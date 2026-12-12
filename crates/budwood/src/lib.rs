@@ -4,6 +4,7 @@
 //! kernel. A tiny EL1 shim ([`shim`]) forwards every exception to the host,
 //! where [`machine`] hands it to the Linux personality in the `lx` crate.
 
+pub mod android;
 pub mod cli;
 pub mod machine;
 pub mod shim;

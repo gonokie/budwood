@@ -6,7 +6,9 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
+use budwood::android::{self, AreaFull, PropertyArea};
 use budwood::cli::{self, Command};
 use budwood::machine::{self, Launch, Outcome};
 use lx::fs::IdMap;
@@ -76,13 +78,33 @@ fn run(
     }
     let mut ids = host_identity();
     let mut owners = IdMap::Identity;
-    let provided = Vec::new();
+    let mut provided = Vec::new();
     if root != Path::new("/") {
         // A separate root is a system image: run as its root user, with
         // the extracted files (owned by the host user) as root's, the way a
         // user namespace maps them.
         (ids.uid, ids.gid) = (0, 0);
         owners = IdMap::current_user_as(0, 0);
+        if android::is_android_root(&root) {
+            let properties = android::load_properties(&root);
+            let area = PropertyArea::from_properties(
+                properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            );
+            match area {
+                Ok(area) => provided.push((
+                    android::PROPERTY_AREA_PATH.to_vec(),
+                    Arc::from(area.to_bytes()),
+                )),
+                Err(AreaFull) => {
+                    return fail("the system properties do not fit in one area".into());
+                }
+            }
+            let apexes = android::installed_apexes(&root);
+            provided.push((
+                android::APEX_INFO_LIST_PATH.to_vec(),
+                Arc::from(android::apex_info_list(&root, &apexes).into_bytes()),
+            ));
+        }
     }
     let launch = Launch {
         root: &root,

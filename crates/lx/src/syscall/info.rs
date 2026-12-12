@@ -1,5 +1,6 @@
 //! `uname`, `clock_gettime` and `getrandom`.
 
+use super::time::host_clock;
 use super::{SysError, SysResult};
 use crate::errno::Errno;
 use crate::layout::to_usize;
@@ -13,22 +14,6 @@ const GRND_RANDOM: u64 = 0x2;
 const GRND_INSECURE: u64 = 0x4;
 /// `getentropy` returns at most 256 bytes per call.
 const ENTROPY_CHUNK: usize = 256;
-
-/// The host clock that implements a Linux clock ID.
-///
-/// Linux's `CLOCK_MONOTONIC` and `CLOCK_MONOTONIC_RAW` stop during suspend, as
-/// macOS's `CLOCK_UPTIME_RAW` does; `CLOCK_BOOTTIME` keeps counting, as
-/// macOS's `CLOCK_MONOTONIC` does. The coarse clocks use the precise ones.
-fn host_clock(linux: u64) -> Option<libc::clockid_t> {
-    Some(match linux {
-        0 | 5 => libc::CLOCK_REALTIME,       // REALTIME, REALTIME_COARSE
-        1 | 4 | 6 => libc::CLOCK_UPTIME_RAW, // MONOTONIC, MONOTONIC_RAW, MONOTONIC_COARSE
-        2 => libc::CLOCK_PROCESS_CPUTIME_ID, // PROCESS_CPUTIME_ID
-        3 => libc::CLOCK_THREAD_CPUTIME_ID,  // THREAD_CPUTIME_ID
-        7 => libc::CLOCK_MONOTONIC,          // BOOTTIME
-        _ => return None,
-    })
-}
 
 impl Process {
     pub(super) fn sys_uname(&mut self, buf: u64) -> SysResult {

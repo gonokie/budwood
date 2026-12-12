@@ -6,8 +6,7 @@
 //! Futexes are keyed by address: a process's threads share one address
 //! space, and shared futexes between processes do not exist yet.
 
-use std::time::{Duration, Instant, SystemTime};
-
+use super::time::Deadline;
 use super::{SysError, SyscallResult};
 use crate::errno::Errno;
 use crate::process::Process;
@@ -20,52 +19,6 @@ const FUTEX_WAIT_BITSET: u64 = 9;
 const FUTEX_WAKE_BITSET: u64 = 10;
 const FUTEX_PRIVATE_FLAG: u64 = 128;
 const FUTEX_CLOCK_REALTIME: u64 = 256;
-const NSEC_PER_SEC: u64 = 1_000_000_000;
-
-/// When a wait ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Deadline {
-    /// After this long (`FUTEX_WAIT`'s timeout is relative).
-    After(Duration),
-    /// At this `CLOCK_MONOTONIC` time (`FUTEX_WAIT_BITSET`).
-    Monotonic(Duration),
-    /// At this `CLOCK_REALTIME` time (with `FUTEX_CLOCK_REALTIME`).
-    Realtime(Duration),
-}
-
-impl Deadline {
-    /// The deadline as an instant on the host's monotonic clock.
-    fn instant(self) -> Option<Instant> {
-        Instant::now().checked_add(self.remaining())
-    }
-
-    /// How long from now until the deadline.
-    fn remaining(self) -> Duration {
-        match self {
-            Self::After(d) => d,
-            Self::Monotonic(at) => at.saturating_sub(monotonic_now()),
-            Self::Realtime(at) => at.saturating_sub(
-                SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap_or_default(),
-            ),
-        }
-    }
-}
-
-/// The time on the clock the guest's `CLOCK_MONOTONIC` reads.
-fn monotonic_now() -> Duration {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid out-pointer; this clock always exists.
-    unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut ts) };
-    Duration::new(
-        u64::try_from(ts.tv_sec).unwrap_or(0),
-        u32::try_from(ts.tv_nsec).unwrap_or(0),
-    )
-}
 
 impl Process {
     pub(super) fn sys_futex(
@@ -109,8 +62,14 @@ impl Process {
                     let at = self.read_timespec(timeout)?;
                     Some(match (cmd, realtime) {
                         (FUTEX_WAIT, _) => Deadline::After(at),
-                        (_, true) => Deadline::Realtime(at),
-                        _ => Deadline::Monotonic(at),
+                        (_, true) => Deadline::At {
+                            clock: libc::CLOCK_REALTIME,
+                            time: at,
+                        },
+                        _ => Deadline::At {
+                            clock: libc::CLOCK_UPTIME_RAW,
+                            time: at,
+                        },
                     })
                 };
                 if !addr.is_multiple_of(4) {
@@ -154,20 +113,6 @@ impl Process {
             _ => Err(SysError::Unsupported(format!("futex operation {cmd}"))),
         }
     }
-
-    /// Reads a `struct timespec`, which must be valid and not negative.
-    pub(super) fn read_timespec(&mut self, addr: u64) -> Result<Duration, Errno> {
-        let mut ts = [0u8; 16];
-        self.mm.read_user(addr, &mut ts)?;
-        let sec = i64::from_le_bytes(ts[..8].try_into().expect("8 bytes"));
-        let nsec = i64::from_le_bytes(ts[8..].try_into().expect("8 bytes"));
-        let sec = u64::try_from(sec).map_err(|_| Errno::EINVAL)?;
-        let nsec = u64::try_from(nsec)
-            .ok()
-            .filter(|&n| n < NSEC_PER_SEC)
-            .ok_or(Errno::EINVAL)?;
-        Ok(Duration::from_secs(sec) + Duration::from_nanos(nsec))
-    }
 }
 
 /// The low 32 bits of an argument the kernel reads as a 32-bit value.
@@ -177,9 +122,12 @@ fn low_word(value: u64) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
     use crate::syscall::table::nr;
-    use crate::syscall::testing::{err, process, ret};
+    use crate::syscall::testing::{err, process, ret, run_blocking};
+    use crate::syscall::time;
     use crate::syscall::{Block, SyscallError};
     use crate::wait::WaitEnd;
 
@@ -197,13 +145,7 @@ mod tests {
     /// Runs a call as the runtime does: when it blocks, waits it out with
     /// nobody to wake it, then finishes it.
     fn run(p: &mut Process, args: [u64; 6]) -> Result<SyscallResult, SyscallError> {
-        match p.syscall(nr::FUTEX, args) {
-            Ok(SyscallResult::Block(block)) => {
-                let end = block.waiter().wait(block.deadline());
-                Ok(p.finish_block(&block, end))
-            }
-            other => other,
-        }
+        run_blocking(p, nr::FUTEX, args)
     }
 
     #[test]
@@ -276,7 +218,7 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_millis(20));
 
         // Absolute deadlines: one in the past returns at once.
-        let now = monotonic_now();
+        let now = time::now(libc::CLOCK_UPTIME_RAW);
         write_ts(&mut p, i64::try_from(now.as_secs()).unwrap() - 1, 0);
         let start = Instant::now();
         let bitset = FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG;
@@ -286,10 +228,7 @@ mod tests {
         );
         assert!(start.elapsed() < Duration::from_secs(1));
         let realtime = bitset | FUTEX_CLOCK_REALTIME;
-        let soon = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            + Duration::from_millis(20);
+        let soon = time::now(libc::CLOCK_REALTIME) + Duration::from_millis(20);
         write_ts(
             &mut p,
             i64::try_from(soon.as_secs()).unwrap(),

@@ -143,6 +143,12 @@ fn signals_reach_spinning_and_sleeping_threads() {
 }
 
 #[test]
+fn sleeps_keep_time_and_end_early_for_handlers() {
+    let r = run(&[], &guest("threads", Link::Static), &["sleeps"]).success();
+    assert_eq!(r.stdout, "slept\n");
+}
+
+#[test]
 fn handlers_run_and_return_with_every_register() {
     let r = run(&[], &guest("signals", Link::Static), &["handler"]).success();
     assert_eq!(r.stdout, "handled\n");

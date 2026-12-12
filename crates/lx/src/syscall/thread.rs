@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{SysError, SyscallResult};
 use crate::errno::Errno;
@@ -75,6 +75,9 @@ enum BlockOn {
     /// One of these signals, for `rt_sigtimedwait`, which stores its
     /// `siginfo_t` at `info`.
     Signals { set: u64, info: u64 },
+    /// Nothing: a sleep, which reports the time left at `rem` (unless null)
+    /// if cut short. `remaining` is what was left when it started.
+    Sleep { rem: u64, remaining: Duration },
 }
 
 impl Block {
@@ -89,6 +92,20 @@ impl Block {
             waiter,
             deadline,
             on: BlockOn::Signals { set, info },
+        }
+    }
+
+    /// A sleep (see [`BlockOn::Sleep`]).
+    pub(super) fn for_sleep(
+        waiter: Arc<Waiter>,
+        deadline: Option<Instant>,
+        rem: u64,
+        remaining: Duration,
+    ) -> Self {
+        Self {
+            waiter,
+            deadline,
+            on: BlockOn::Sleep { rem, remaining },
         }
     }
 
@@ -200,6 +217,10 @@ impl Process {
         bitset: u32,
         deadline: Option<Instant>,
     ) -> SyscallResult {
+        // Like any sleep, it does not start with a handler due to run.
+        if self.has_deliverable_signal() {
+            return SyscallResult::Return(Errno::EINTR.as_syscall_return());
+        }
         let waiter = Arc::new(Waiter::new());
         self.futexes
             .entry(addr)
@@ -284,8 +305,12 @@ impl Process {
     /// on behalf of the current thread (which must be the one that blocked).
     pub fn finish_block(&mut self, block: &Block, end: WaitEnd) -> SyscallResult {
         self.unblock();
-        if let BlockOn::Signals { set, info } = block.on {
-            return self.finish_signal_wait(set, info, end);
+        match block.on {
+            BlockOn::Signals { set, info } => return self.finish_signal_wait(set, info, end),
+            BlockOn::Sleep { rem, remaining } => {
+                return self.finish_sleep(rem, block.deadline, remaining, end);
+            }
+            BlockOn::Futex => {}
         }
         if end != WaitEnd::Woken {
             // Requeueing may have moved the waiter to another futex.

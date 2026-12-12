@@ -18,6 +18,7 @@ mod signal;
 pub mod table;
 mod task;
 mod thread;
+mod time;
 mod trace;
 
 use core::fmt;
@@ -189,6 +190,8 @@ impl Process {
             nr::GETGID | nr::GETEGID => Ok(ids.gid.into()),
             nr::UNAME => self.sys_uname(a0),
             nr::CLOCK_GETTIME => self.sys_clock_gettime(a0, a1),
+            nr::NANOSLEEP => return outcome(self.sys_nanosleep(a0, a1)),
+            nr::CLOCK_NANOSLEEP => return outcome(self.sys_clock_nanosleep(a0, a1, a2, a3)),
             nr::GETRANDOM => self.sys_getrandom(a0, a1, a2),
             nr::BRK => Ok(self.mm.brk(a0)),
             nr::MMAP => self.sys_mmap(a0, a1, a2, a3, a4, a5),
@@ -242,6 +245,21 @@ pub(crate) mod testing {
     use crate::mm::{AddressSpace, Placement};
     use crate::process::{Identity, Process};
     use crate::vma::{Prot, VmaKind};
+
+    /// Makes a call, waiting out any sleep it starts, as the runtime does.
+    pub(crate) fn run_blocking(
+        p: &mut Process,
+        number: u64,
+        args: [u64; 6],
+    ) -> Result<SyscallResult, SyscallError> {
+        match p.syscall(number, args) {
+            Ok(SyscallResult::Block(block)) => {
+                let end = block.waiter().wait(block.deadline());
+                Ok(p.finish_block(&block, end))
+            }
+            other => other,
+        }
+    }
 
     pub(crate) const IDS: Identity = Identity {
         pid: 4242,

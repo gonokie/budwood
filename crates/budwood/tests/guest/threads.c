@@ -479,6 +479,73 @@ static int signal_threads(void) {
     return 0;
 }
 
+/* Sleeps last as long as asked, on the clock they name, and a signal
+ * handler cuts one short with EINTR and the time left. */
+
+#define NR_nanosleep 101
+#define NR_clock_nanosleep 115
+#define CLOCK_MONOTONIC 1
+#define TIMER_ABSTIME 1
+#define NSEC 1000000000L
+
+struct timespec {
+    i64 sec, nsec;
+};
+
+static i64 monotonic_ns(void) {
+    struct timespec now;
+    CHECK(syscall2(NR_clock_gettime, CLOCK_MONOTONIC, (i64)&now) == 0);
+    return now.sec * NSEC + now.nsec;
+}
+
+static volatile i64 left_ns = -1;
+
+static int sleep_long(void *arg) {
+    (void)arg;
+    struct timespec req = {10, 0}, rem = {0, 0};
+    __atomic_store_n(&started, 1, __ATOMIC_RELEASE);
+    i64 r;
+    /* A signal that lands just before the sleep starts ends it at once,
+     * with all of it left; sleep again until one lands during it. */
+    do {
+        r = syscall2(NR_nanosleep, (i64)&req, (i64)&rem);
+    } while (r == -EINTR && rem.sec == req.sec && rem.nsec == req.nsec);
+    CHECK(r == -EINTR);
+    CHECK(handled_on != 0);
+    left_ns = rem.sec * NSEC + rem.nsec;
+    return 0;
+}
+
+static int sleeps(void) {
+    struct timespec req = {0, 30 * 1000 * 1000};
+    i64 start = monotonic_ns();
+    CHECK(syscall2(NR_nanosleep, (i64)&req, 0) == 0);
+    CHECK(monotonic_ns() - start >= 30 * 1000 * 1000);
+
+    i64 until = monotonic_ns() + 20 * 1000 * 1000;
+    struct timespec at = {until / NSEC, until % NSEC};
+    CHECK(syscall4(NR_clock_nanosleep, CLOCK_MONOTONIC, TIMER_ABSTIME, (i64)&at, 0) == 0);
+    CHECK(monotonic_ns() >= until);
+
+    install_usr1();
+    i64 pid = syscall0(NR_getpid);
+    struct thread t = {0};
+    spawn(&t, sleep_long, 0);
+    await_started(1);
+    start = monotonic_ns();
+    while (left_ns < 0) {
+        i64 sent = syscall3(NR_tgkill, pid, t.tid, SIGUSR1);
+        CHECK(sent == 0 || sent == -3 /* ESRCH: it just exited */);
+        struct timespec pause = {0, 1000 * 1000};
+        syscall2(NR_nanosleep, (i64)&pause, 0);
+    }
+    join(&t);
+    CHECK(monotonic_ns() - start < 5 * NSEC);
+    CHECK(left_ns > 5 * NSEC && left_ns < 10 * NSEC);
+    put("slept\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc == 2);
@@ -493,6 +560,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "signal-catcher")) return signal_catcher();
     if (str_eq(what, "requeue")) return requeue();
     if (str_eq(what, "signal-threads")) return signal_threads();
+    if (str_eq(what, "sleeps")) return sleeps();
     put_fd(2, "unknown scenario\n");
     return 2;
 }

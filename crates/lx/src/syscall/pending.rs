@@ -215,6 +215,10 @@ impl Process {
         if timeout.is_some_and(|t| t.is_zero()) {
             return Err(Errno::EAGAIN.into());
         }
+        // Like any sleep, it does not start with a handler due to run.
+        if self.has_deliverable_signal() {
+            return Err(Errno::EINTR.into());
+        }
         let waiter = Arc::new(Waiter::new());
         let tid = self.current_tid();
         self.signals.waiters.insert(tid, (set, Arc::clone(&waiter)));

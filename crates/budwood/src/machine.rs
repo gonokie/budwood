@@ -3,7 +3,10 @@
 //! page faults and signals.
 //!
 //! Threads share the process behind one lock (see [`lx::process`]); a call
-//! that sleeps is waited out with the lock released. The program ends with
+//! that sleeps is waited out with the lock released. Before a thread
+//! returns to the program it acts on its signals, which may enter a
+//! handler; a thread sent a signal while it runs is stopped with
+//! `hv_vcpus_exit` so that it does. The program ends with
 //! the first of `exit_group`, a fatal signal, its last thread's `exit` or a
 //! runtime error: that outcome is kept, every vCPU is stopped and every
 //! sleeping call interrupted.
@@ -18,15 +21,16 @@ use std::thread::Scope;
 use hvf::{MemFlags, Reg, SysReg, Vcpu, VcpuExit, VcpuHandle, Vm};
 use lx::arch::{esr, sysreg};
 use lx::errno::Errno;
-use lx::exception::{self, Trap};
+use lx::exception::{self, SignalAddress, Trap};
 use lx::fs::{IdMap, Root};
 use lx::layout::{HOST_PAGE_SIZE, KERNEL_BASE, KERNEL_SIZE, RAM_IPA_BASE};
 use lx::loader::LoadError;
 use lx::mem::{GuestRam, OutOfMemory};
-use lx::mm::{AddressSpace, FaultOutcome, Flush};
+use lx::mm::{AddressSpace, FaultOutcome, Flush, SegvCode};
 use lx::process::{ExecArgs, Identity, Process, Tid};
+use lx::sigframe::UserRegs;
 use lx::signal::Signal;
-use lx::syscall::{self, NewThread, SyscallError, SyscallResult};
+use lx::syscall::{self, Delivery, Fault, NewThread, SyscallError, SyscallResult};
 use lx::wait::WaitEnd;
 
 use crate::shim;
@@ -262,6 +266,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+// `si_code` values for memory faults (`include/uapi/asm-generic/siginfo.h`).
+const SEGV_MAPERR: i32 = 1;
+const SEGV_ACCERR: i32 = 2;
+const BUS_ADRERR: i32 = 2;
+
 /// What every thread of the running program shares.
 struct Shared<'a> {
     config: &'a Config,
@@ -312,40 +321,38 @@ impl Shared<'_> {
     }
 }
 
-/// The registers a new thread copies from the thread that created it.
-#[derive(Debug, Clone)]
-struct Registers {
-    x: [u64; 31],
-    v: [u128; hvf::SIMD_FP_REGS as usize],
-    fpcr: u64,
-    fpsr: u64,
-    sp_el0: u64,
-    elr_el1: u64,
-    spsr_el1: u64,
-    tpidr_el0: u64,
+/// Reads a thread's user registers, which the vCPU holds in `ELR_EL1`
+/// (pc), `SPSR_EL1` (pstate) and `SP_EL0` while the shim runs.
+fn read_user_regs(vcpu: &Vcpu<'_>) -> Result<UserRegs, hvf::Error> {
+    let mut regs = UserRegs::default();
+    for (n, value) in (0u8..).zip(regs.x.iter_mut()) {
+        *value = vcpu.reg(Reg::x(n))?;
+    }
+    for (n, value) in (0u8..).zip(regs.v.iter_mut()) {
+        *value = vcpu.simd_fp_reg(n)?;
+    }
+    regs.fpcr = vcpu.reg(Reg::FPCR)?;
+    regs.fpsr = vcpu.reg(Reg::FPSR)?;
+    regs.sp = vcpu.sys_reg(SysReg::SP_EL0)?;
+    regs.pc = vcpu.sys_reg(SysReg::ELR_EL1)?;
+    regs.pstate = vcpu.sys_reg(SysReg::SPSR_EL1)?;
+    Ok(regs)
 }
 
-impl Registers {
-    fn read(vcpu: &Vcpu<'_>) -> Result<Self, hvf::Error> {
-        let mut x = [0; 31];
-        for (n, value) in (0u8..).zip(x.iter_mut()) {
-            *value = vcpu.reg(Reg::x(n))?;
-        }
-        let mut v = [0; hvf::SIMD_FP_REGS as usize];
-        for (n, value) in (0u8..).zip(v.iter_mut()) {
-            *value = vcpu.simd_fp_reg(n)?;
-        }
-        Ok(Self {
-            x,
-            v,
-            fpcr: vcpu.reg(Reg::FPCR)?,
-            fpsr: vcpu.reg(Reg::FPSR)?,
-            sp_el0: vcpu.sys_reg(SysReg::SP_EL0)?,
-            elr_el1: vcpu.sys_reg(SysReg::ELR_EL1)?,
-            spsr_el1: vcpu.sys_reg(SysReg::SPSR_EL1)?,
-            tpidr_el0: vcpu.sys_reg(SysReg::TPIDR_EL0)?,
-        })
+/// Writes back what [`read_user_regs`] read.
+fn write_user_regs(vcpu: &mut Vcpu<'_>, regs: &UserRegs) -> Result<(), hvf::Error> {
+    for (n, &value) in (0u8..).zip(&regs.x) {
+        vcpu.set_reg(Reg::x(n), value)?;
     }
+    for (n, &value) in (0u8..).zip(&regs.v) {
+        vcpu.set_simd_fp_reg(n, value)?;
+    }
+    vcpu.set_reg(Reg::FPCR, regs.fpcr)?;
+    vcpu.set_reg(Reg::FPSR, regs.fpsr)?;
+    vcpu.set_sys_reg(SysReg::SP_EL0, regs.sp)?;
+    vcpu.set_sys_reg(SysReg::ELR_EL1, regs.pc)?;
+    vcpu.set_sys_reg(SysReg::SPSR_EL1, regs.pstate)?;
+    Ok(())
 }
 
 /// How a thread starts.
@@ -356,7 +363,8 @@ enum Start {
     /// As a copy of its creator just after the `clone` call, which returns
     /// 0 to it.
     Clone {
-        registers: Box<Registers>,
+        registers: Box<UserRegs>,
+        tpidr_el0: u64,
         thread: NewThread,
     },
 }
@@ -394,21 +402,16 @@ fn configure_vcpu(
                 vcpu.set_reg(Reg::x(n), 0)?;
             }
         }
-        Start::Clone { registers, thread } => {
-            vcpu.set_sys_reg(SysReg::ELR_EL1, registers.elr_el1)?;
-            vcpu.set_sys_reg(SysReg::SPSR_EL1, registers.spsr_el1)?;
-            let sp = thread.stack.unwrap_or(registers.sp_el0);
-            vcpu.set_sys_reg(SysReg::SP_EL0, sp)?;
-            let tls = thread.tls.unwrap_or(registers.tpidr_el0);
-            vcpu.set_sys_reg(SysReg::TPIDR_EL0, tls)?;
-            for (n, &value) in (0u8..).zip(&registers.x).skip(1) {
-                vcpu.set_reg(Reg::x(n), value)?;
+        Start::Clone {
+            registers,
+            tpidr_el0,
+            thread,
+        } => {
+            write_user_regs(vcpu, registers)?;
+            if let Some(stack) = thread.stack {
+                vcpu.set_sys_reg(SysReg::SP_EL0, stack)?;
             }
-            for (n, &value) in (0u8..).zip(&registers.v) {
-                vcpu.set_simd_fp_reg(n, value)?;
-            }
-            vcpu.set_reg(Reg::FPCR, registers.fpcr)?;
-            vcpu.set_reg(Reg::FPSR, registers.fpsr)?;
+            vcpu.set_sys_reg(SysReg::TPIDR_EL0, thread.tls.unwrap_or(*tpidr_el0))?;
         }
     }
     // The boot code installs SCTLR_EL1 from x0, then zeroes x0: the
@@ -510,8 +513,9 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
     fn handle_exit(&mut self) -> Result<Next, RunError> {
         let exit = self.vcpu.run()?;
         let syndrome = match exit {
-            // `finish` stopped it; the loop sees why.
-            VcpuExit::Canceled => return Ok(Next::Resume),
+            // `finish` stopped it, and the loop sees that, or another
+            // thread sent it a signal.
+            VcpuExit::Canceled => return self.kicked(),
             VcpuExit::Exception {
                 syndrome,
                 virtual_address,
@@ -559,30 +563,154 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
             Trap::PageFault { addr, access } => match process.mm.handle_fault(addr, access)? {
                 FaultOutcome::Resolved => self.resume(&mut process),
                 FaultOutcome::Segv(code) => {
-                    let pc = self.vcpu.sys_reg(SysReg::ELR_EL1)?;
-                    Ok(Next::Stop(Outcome::signaled(
-                        Signal::SIGSEGV,
-                        format!("{access:?} access to {addr:#x} at pc {pc:#x} ({code:?})"),
-                    )))
+                    let fault = Fault {
+                        signal: Signal::SIGSEGV,
+                        code: match code {
+                            SegvCode::MapErr => SEGV_MAPERR,
+                            SegvCode::AccErr => SEGV_ACCERR,
+                        },
+                        addr,
+                    };
+                    self.fault(&mut process, fault, |pc| {
+                        format!("{access:?} access to {addr:#x} at pc {pc:#x} ({code:?})")
+                    })
                 }
                 FaultOutcome::Bus => {
-                    let pc = self.vcpu.sys_reg(SysReg::ELR_EL1)?;
-                    Ok(Next::Stop(Outcome::signaled(
-                        Signal::SIGBUS,
+                    let fault = Fault {
+                        signal: Signal::SIGBUS,
+                        code: BUS_ADRERR,
+                        addr,
+                    };
+                    self.fault(&mut process, fault, |pc| {
                         format!(
                             "{access:?} access to {addr:#x} at pc {pc:#x}, past the end of the mapped file"
-                        ),
-                    )))
+                        )
+                    })
                 }
             },
-            Trap::Signal { signal, cause } => {
-                let pc = self.vcpu.sys_reg(SysReg::ELR_EL1)?;
-                Ok(Next::Stop(Outcome::signaled(
-                    signal,
-                    format!("{cause} at pc {pc:#x}"),
-                )))
+            Trap::Signal {
+                signal,
+                code,
+                addr,
+                cause,
+            } => {
+                let addr = match addr {
+                    SignalAddress::Fault(addr) => addr,
+                    SignalAddress::Pc => self.vcpu.sys_reg(SysReg::ELR_EL1)?,
+                    SignalAddress::Sp => self.vcpu.sys_reg(SysReg::SP_EL0)?,
+                };
+                let fault = Fault { signal, code, addr };
+                self.fault(&mut process, fault, |pc| format!("{cause} at pc {pc:#x}"))
             }
         }
+    }
+
+    /// Delivers a fault: its handler runs, or the process ends with
+    /// `detail`, given the faulting pc.
+    fn fault(
+        &mut self,
+        process: &mut Process,
+        fault: Fault,
+        detail: impl FnOnce(u64) -> String,
+    ) -> Result<Next, RunError> {
+        let mut regs = read_user_regs(self.vcpu)?;
+        let pc = regs.pc;
+        match process.deliver_fault(&mut regs, fault) {
+            Delivery::Killed(signal) => Ok(Next::Stop(Outcome::signaled(signal, detail(pc)))),
+            delivery => match self.enter(delivery, &regs)? {
+                Some(outcome) => Ok(Next::Stop(outcome)),
+                None => self.resume(process),
+            },
+        }
+    }
+
+    /// Carries out a delivery whose registers are `regs`: writes them back
+    /// for a handler, or says how the process ended.
+    fn enter(&mut self, delivery: Delivery, regs: &UserRegs) -> Result<Option<Outcome>, RunError> {
+        Ok(match delivery {
+            Delivery::Nothing => None,
+            Delivery::Handler => {
+                write_user_regs(self.vcpu, regs)?;
+                None
+            }
+            Delivery::Killed(signal) => Some(Outcome::signaled(
+                signal,
+                format!("sent by the program itself, pending at pc {:#x}", regs.pc),
+            )),
+            Delivery::BadStack(signal) => Some(Outcome::signaled(
+                Signal::SIGSEGV,
+                format!(
+                    "no room for a {} handler's frame below sp {:#x}",
+                    signal.name(),
+                    regs.sp
+                ),
+            )),
+        })
+    }
+
+    /// Acts on the current thread's signals before it returns to the
+    /// program.
+    fn deliver_signals(&mut self, process: &mut Process) -> Result<Option<Outcome>, RunError> {
+        if !process.has_deliverable_signal() {
+            return Ok(None);
+        }
+        let mut regs = read_user_regs(self.vcpu)?;
+        let delivery = process.deliver_signal(&mut regs);
+        self.enter(delivery, &regs)
+    }
+
+    /// Handles a `Canceled` exit: unless the program is ending, another
+    /// thread sent this one a signal.
+    fn kicked(&mut self) -> Result<Next, RunError> {
+        if self.shared.stopping() {
+            return Ok(Next::Resume);
+        }
+        let mut process = lock(self.shared.process);
+        process.switch_to(self.tid);
+        if !process.has_deliverable_signal() {
+            return Ok(Next::Resume);
+        }
+        self.enter_shim()?;
+        // Any flush stays with `self.flush` or the address space: this exit
+        // proves nothing about it.
+        Ok(match self.deliver_signals(&mut process)? {
+            Some(outcome) => Next::Stop(outcome),
+            None => Next::Resume,
+        })
+    }
+
+    /// Makes the vCPU hold the program's registers the way an exception
+    /// leaves them, if it was stopped in the program rather than in the
+    /// shim: pc and pstate go to `ELR_EL1` and `SPSR_EL1`, and it resumes
+    /// at an `eret`.
+    fn enter_shim(&mut self) -> Result<(), RunError> {
+        let cpsr = self.vcpu.reg(Reg::CPSR)?;
+        if cpsr & sysreg::PSTATE_MODE == sysreg::SPSR_EL0T {
+            let pc = self.vcpu.reg(Reg::PC)?;
+            self.vcpu.set_sys_reg(SysReg::ELR_EL1, pc)?;
+            self.vcpu.set_sys_reg(SysReg::SPSR_EL1, cpsr)?;
+            self.vcpu
+                .set_reg(Reg::PC, KERNEL_BASE + shim::RETURN_OFFSET)?;
+            self.vcpu.set_reg(Reg::CPSR, sysreg::CPSR_EL1H_MASKED)?;
+        }
+        Ok(())
+    }
+
+    /// Stops the vCPUs of threads that were sent a signal while running.
+    fn kick(&self, threads: &[Tid]) -> Result<(), RunError> {
+        if threads.is_empty() {
+            return Ok(());
+        }
+        let vcpus = lock(&self.shared.vcpus);
+        // A thread that has exited since has nothing to act on.
+        let handles: Vec<VcpuHandle> = threads
+            .iter()
+            .filter_map(|t| vcpus.get(t))
+            .copied()
+            .collect();
+        // Holding the lock keeps each vCPU alive until it is told to exit.
+        self.shared.vm.exit_vcpus(&handles)?;
+        Ok(())
     }
 
     /// Resumes the guest thread, first having it invalidate stale
@@ -607,7 +735,8 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
             .config
             .trace
             .then(|| process.describe_call(number, &args));
-        let mut result = process.syscall(number, args);
+        let sp = self.vcpu.sys_reg(SysReg::SP_EL0)?;
+        let mut result = process.syscall_at(sp, number, args);
         if let Ok(SyscallResult::Block(block)) = &result {
             // Sleep with the process unlocked. The call registered the
             // sleep while locked, before `finish` could interrupt it, or
@@ -645,6 +774,13 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
             }
             Ok(SyscallResult::Spawn(thread)) => self.spawn(&mut process, thread)?,
             Ok(SyscallResult::Block(_)) => unreachable!("blocks are finished above"),
+            Ok(SyscallResult::SigReturn) => {
+                let mut regs = read_user_regs(self.vcpu)?;
+                let delivery = process.sigreturn(&mut regs);
+                // Restored registers, or a handler for a bad frame.
+                write_user_regs(self.vcpu, &regs)?;
+                return self.return_to_program(process, delivery, &regs);
+            }
             Err(error) if self.shared.config.permissive => {
                 if lock(&self.shared.warned).insert(number) {
                     let name = syscall::name(number).unwrap_or("unknown");
@@ -667,6 +803,27 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
             }
         };
         self.vcpu.set_reg(Reg::x(0), value)?;
+        self.return_to_program(process, Delivery::Nothing, &UserRegs::default())
+    }
+
+    /// Finishes a system call: signals it sent to running threads reach
+    /// them, and this thread acts on its own (after `delivery`, which
+    /// `rt_sigreturn` may have made) before it resumes.
+    fn return_to_program(
+        &mut self,
+        mut process: MutexGuard<'env, Process>,
+        delivery: Delivery,
+        regs: &UserRegs,
+    ) -> Result<Next, RunError> {
+        self.kick(&process.take_kicks())?;
+        if let Delivery::Killed(_) | Delivery::BadStack(_) = delivery
+            && let Some(outcome) = self.enter(delivery, regs)?
+        {
+            return Ok(Next::Stop(outcome));
+        }
+        if let Some(outcome) = self.deliver_signals(&mut process)? {
+            return Ok(Next::Stop(outcome));
+        }
         self.resume(&mut process)
     }
 
@@ -674,7 +831,8 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
     /// this one. Returns the creator's `clone` result.
     fn spawn(&mut self, process: &mut Process, thread: NewThread) -> Result<u64, RunError> {
         let start = Start::Clone {
-            registers: Box::new(Registers::read(self.vcpu)?),
+            registers: Box::new(read_user_regs(self.vcpu)?),
+            tpidr_el0: self.vcpu.sys_reg(SysReg::TPIDR_EL0)?,
             thread,
         };
         let (shared, scope, tid) = (self.shared, self.scope, thread.tid);
@@ -709,6 +867,7 @@ fn format_trace(
         Ok(SyscallResult::Killed(signal)) => format!("killed by {signal}"),
         Ok(SyscallResult::Spawn(thread)) => format!("{:#x} (new thread)", thread.tid),
         Ok(SyscallResult::Block(_)) => "blocked".into(),
+        Ok(SyscallResult::SigReturn) => "registers restored".into(),
         Err(error) => error.to_string(),
     };
     match thread {

@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::pending::{Pending, Sender};
+use super::pending::{Pending, Sender, SigInfo};
 use super::{SysError, SysResult, SyscallResult};
 use crate::errno::Errno;
 use crate::process::{Process, Tid};
@@ -24,6 +24,12 @@ pub(super) const SIGSET_SIZE: u64 = 8;
 pub(super) const UNBLOCKABLE: u64 = Signal::SIGKILL.mask_bit() | Signal::SIGSTOP.mask_bit();
 pub(super) const SIG_DFL: u64 = 0;
 pub(super) const SIG_IGN: u64 = 1;
+
+/// `sa_flags` bits the runtime acts on.
+pub(super) const SA_ONSTACK: u64 = 0x0800_0000;
+pub(super) const SA_RESTORER: u64 = 0x0400_0000;
+pub(super) const SA_NODEFER: u64 = 0x4000_0000;
+pub(super) const SA_RESETHAND: u64 = 0x8000_0000;
 
 const SIG_BLOCK: u64 = 0;
 const SIG_UNBLOCK: u64 = 1;
@@ -51,6 +57,7 @@ const SS_ONSTACK: u32 = 1;
 const SS_DISABLE: u32 = 2;
 /// Linux's `MINSIGSTKSZ` on arm64.
 const MINSIGSTKSZ: u64 = 5120;
+use crate::sigframe::STACK_T_SIZE;
 
 /// A `struct sigaction` as the arm64 kernel lays it out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -79,7 +86,7 @@ impl SigAction {
         }
     }
 
-    fn encode(self) -> [u8; Self::SIZE] {
+    pub(super) fn encode(self) -> [u8; Self::SIZE] {
         let mut out = [0u8; Self::SIZE];
         for (i, word) in [self.handler, self.flags, self.restorer, self.mask]
             .into_iter()
@@ -91,34 +98,52 @@ impl SigAction {
     }
 }
 
-/// A `stack_t`: the alternate signal stack.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AltStack {
-    sp: u64,
-    flags: u32,
+/// A thread's alternate signal stack: `size` bytes from `base`, or none if
+/// `size` is 0, as Linux records it. Whether the thread is on it depends on
+/// its stack pointer, so `stack_t`s are encoded for one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AltStack {
+    base: u64,
     size: u64,
 }
 
-impl Default for AltStack {
-    fn default() -> Self {
-        Self {
-            sp: 0,
-            flags: SS_DISABLE,
-            size: 0,
-        }
+impl AltStack {
+    /// Whether `sp` is on the stack (Linux's `on_sig_stack`).
+    fn contains(self, sp: u64) -> bool {
+        sp > self.base && sp - self.base <= self.size
+    }
+
+    /// Whether a handler asking for the stack gets it: it is set up and
+    /// not already in use.
+    pub(super) fn is_usable_at(self, sp: u64) -> bool {
+        self.size != 0 && !self.contains(sp)
+    }
+
+    /// Its highest address, where frames on it start.
+    pub(super) fn top(self) -> u64 {
+        self.base.wrapping_add(self.size)
+    }
+
+    /// The `stack_t` describing it to a thread whose stack pointer is `sp`.
+    pub(super) fn encode_at(self, sp: u64) -> [u8; STACK_T_SIZE] {
+        let flags = if self.size == 0 {
+            SS_DISABLE
+        } else if self.contains(sp) {
+            SS_ONSTACK
+        } else {
+            0
+        };
+        stack_t(self.base, flags, self.size)
     }
 }
 
-impl AltStack {
-    const SIZE: usize = 24;
-
-    fn encode(self) -> [u8; Self::SIZE] {
-        let mut out = [0u8; Self::SIZE];
-        out[..8].copy_from_slice(&self.sp.to_le_bytes());
-        out[8..12].copy_from_slice(&self.flags.to_le_bytes());
-        out[16..].copy_from_slice(&self.size.to_le_bytes());
-        out
-    }
+/// A `stack_t`: `ss_sp`, `ss_flags` (and padding), `ss_size`.
+fn stack_t(sp: u64, flags: u32, size: u64) -> [u8; STACK_T_SIZE] {
+    let mut out = [0u8; STACK_T_SIZE];
+    out[..8].copy_from_slice(&sp.to_le_bytes());
+    out[8..12].copy_from_slice(&flags.to_le_bytes());
+    out[16..].copy_from_slice(&size.to_le_bytes());
+    out
 }
 
 /// What a process's threads share about signals: dispositions, signals
@@ -146,7 +171,7 @@ impl Default for SignalState {
 pub(crate) struct ThreadSignals {
     /// The blocked-signal mask.
     pub(crate) mask: u64,
-    altstack: AltStack,
+    pub(crate) altstack: AltStack,
     /// Signals sent to this thread that wait for it to take them.
     pub(crate) pending: Pending,
 }
@@ -168,6 +193,11 @@ impl SignalState {
     /// The disposition of `signal`.
     pub fn action(&self, signal: Signal) -> SigAction {
         self.actions[usize::from(signal.number() - 1)]
+    }
+
+    /// Resets `signal` to its default action, as `SA_RESETHAND` does.
+    pub(super) fn reset(&mut self, signal: Signal) {
+        self.actions[usize::from(signal.number() - 1)] = SigAction::default();
     }
 
     /// The signals whose disposition is `handler` (`SIG_DFL`, `SIG_IGN`) or,
@@ -227,7 +257,7 @@ impl Process {
         set: u64,
         old: u64,
         setsize: u64,
-    ) -> Result<SyscallResult, SysError> {
+    ) -> SysResult {
         if setsize != SIGSET_SIZE {
             return Err(Errno::EINVAL.into());
         }
@@ -251,10 +281,11 @@ impl Process {
                 SIG_UNBLOCK => self.thread().signals.mask & !set,
                 _ => set,
             };
+            // Signals it unblocks are acted on before it returns to the
+            // program (see `deliver_signal`).
             self.thread_mut().signals.mask = mask & !UNBLOCKABLE;
-            return self.deliver_unblocked();
         }
-        Ok(SyscallResult::Return(0))
+        Ok(0)
     }
 
     /// `kill`, `tkill`, `tgkill` and `rt_tgsigqueueinfo` aimed at this
@@ -277,7 +308,7 @@ impl Process {
         let info = self.siginfo(signal, sender);
         // A blocked signal waits, even one that would be ignored: the
         // disposition may change before it is unblocked.
-        if self.queue_if_blocked(target, info) {
+        if self.queue_if_blocked(target, info.clone()) {
             return Ok(SyscallResult::Return(0));
         }
         match self.signals.action(signal).handler {
@@ -291,11 +322,36 @@ impl Process {
                     signal.name()
                 ))),
             },
-            _ => Err(SysError::Unsupported(format!(
-                "a handler for {}",
-                signal.name()
-            ))),
+            _ => {
+                self.queue_for_handler(target, info);
+                Ok(SyscallResult::Return(0))
+            }
         }
+    }
+
+    /// Queues a signal with a handler for a thread that does not block it,
+    /// and makes that thread notice. A signal for the process goes to the
+    /// sender if it can take it, else to the first thread that can.
+    fn queue_for_handler(&mut self, target: Target, info: SigInfo) {
+        let bit = info.signal().mask_bit();
+        let tid = match target {
+            Target::Thread(tid) => {
+                self.thread_by_tid_mut(tid).signals.pending.add(info);
+                tid
+            }
+            Target::Process => {
+                self.signals.pending.add(info);
+                if self.thread().signals.mask & bit == 0 {
+                    self.current_tid()
+                } else {
+                    self.threads_with_ids()
+                        .find(|(_, t)| t.signals.mask & bit == 0)
+                        .map(|(tid, _)| tid)
+                        .expect("queue_if_blocked found a thread not blocking it")
+                }
+            }
+        };
+        self.notify(tid);
     }
 
     pub(super) fn sys_rt_tgsigqueueinfo(
@@ -334,33 +390,52 @@ impl Process {
         Ok(target.filter(|_| tgid == self.ids().pid))
     }
 
-    pub(super) fn sys_sigaltstack(&mut self, new: u64, old: u64) -> SysResult {
+    /// `sigaltstack(new, old)` from a thread whose stack pointer is `sp`.
+    pub(super) fn sys_sigaltstack(&mut self, new: u64, old: u64, sp: u64) -> SysResult {
         let replacement = if new == 0 {
             None
         } else {
-            let mut bytes = [0u8; AltStack::SIZE];
+            let mut bytes = [0u8; STACK_T_SIZE];
             self.mm.read_user(new, &mut bytes)?;
-            let sp = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
-            let flags = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
-            let size = u64::from_le_bytes(bytes[16..].try_into().expect("8 bytes"));
-            match flags {
-                SS_DISABLE => Some(AltStack::default()),
-                0 if size < MINSIGSTKSZ => return Err(Errno::ENOMEM.into()),
-                0 => Some(AltStack { sp, flags: 0, size }),
-                _ => return Err(Errno::EINVAL.into()),
-            }
+            Some(bytes)
         };
         if old != 0 {
-            self.mm
-                .write_user(old, &self.thread().signals.altstack.encode())?;
+            let current = self.thread().signals.altstack.encode_at(sp);
+            self.mm.write_user(old, &current)?;
         }
-        if let Some(stack) = replacement {
-            // No handler ever runs yet, so the stack is never in use
-            // (SS_ONSTACK) and may always be replaced.
-            debug_assert_eq!(self.thread().signals.altstack.flags & SS_ONSTACK, 0);
-            self.thread_mut().signals.altstack = stack;
+        if let Some(bytes) = replacement {
+            self.set_altstack(&bytes, sp)?;
         }
         Ok(0)
+    }
+
+    /// Replaces the current thread's alternate stack with a `stack_t`'s, as
+    /// `sigaltstack` and `rt_sigreturn` do. A stack in use cannot change.
+    pub(super) fn set_altstack(
+        &mut self,
+        bytes: &[u8; STACK_T_SIZE],
+        sp: u64,
+    ) -> Result<(), SysError> {
+        /// `SS_AUTODISARM`, which Linux accepts with either mode.
+        const SS_AUTODISARM: u32 = 1 << 31;
+        let base = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
+        let flags = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
+        let size = u64::from_le_bytes(bytes[16..].try_into().expect("8 bytes"));
+        if self.thread().signals.altstack.contains(sp) {
+            return Err(Errno::EPERM.into());
+        }
+        if flags & SS_AUTODISARM != 0 {
+            return Err(SysError::Unsupported("SS_AUTODISARM".into()));
+        }
+        let stack = match flags {
+            SS_DISABLE => AltStack::default(),
+            // SS_ONSTACK is accepted as 0, for old programs.
+            0 | SS_ONSTACK if size < MINSIGSTKSZ => return Err(Errno::ENOMEM.into()),
+            0 | SS_ONSTACK => AltStack { base, size },
+            _ => return Err(Errno::EINVAL.into()),
+        };
+        self.thread_mut().signals.altstack = stack;
+        Ok(())
     }
 }
 
@@ -465,10 +540,9 @@ mod tests {
         install(&mut p, scratch, 15, SIG_IGN);
         assert_eq!(p.syscall(nr::TKILL, [pid, 15, 0, 0, 0, 0]), ret(0));
         install(&mut p, scratch, 15, 0x40_1000);
-        assert_eq!(
-            p.syscall(nr::TGKILL, [pid, pid, 15, 0, 0, 0]),
-            Err(SyscallError::Unsupported("a handler for SIGTERM".into()))
-        );
+        // A handler runs once the call returns (see `deliver`).
+        assert_eq!(p.syscall(nr::TGKILL, [pid, pid, 15, 0, 0, 0]), ret(0));
+        assert!(p.has_deliverable_signal());
         p.mm.write_user(scratch, &Signal::SIGABRT.mask_bit().to_le_bytes())
             .unwrap();
         assert_eq!(
@@ -591,37 +665,56 @@ mod tests {
         let (mut p, scratch) = process();
         // Initially disabled.
         assert_eq!(p.syscall(nr::SIGALTSTACK, [0, scratch, 0, 0, 0, 0]), ret(0));
-        let mut old = [0u8; AltStack::SIZE];
+        let mut old = [0u8; STACK_T_SIZE];
         p.mm.read_user(scratch, &mut old).unwrap();
-        assert_eq!(old, AltStack::default().encode());
+        assert_eq!(old, stack_t(0, SS_DISABLE, 0));
 
-        let stack = AltStack {
-            sp: 0x7000_0000,
-            flags: 0,
-            size: 64 * 1024,
-        };
-        p.mm.write_user(scratch, &stack.encode()).unwrap();
+        let (base, size) = (0x7000_0000, 64 * 1024);
+        for flags in [0, SS_ONSTACK] {
+            p.mm.write_user(scratch, &stack_t(base, flags, size))
+                .unwrap();
+            assert_eq!(
+                p.syscall(nr::SIGALTSTACK, [scratch, scratch + 32, 0, 0, 0, 0]),
+                ret(0)
+            );
+            assert_eq!(p.thread().signals.altstack, AltStack { base, size });
+        }
+        // Read back, off the stack and on it.
         assert_eq!(
-            p.syscall(nr::SIGALTSTACK, [scratch, scratch + 32, 0, 0, 0, 0]),
+            p.syscall(nr::SIGALTSTACK, [0, scratch + 32, 0, 0, 0, 0]),
             ret(0)
         );
-        assert_eq!(p.thread().signals.altstack, stack);
-        let small = AltStack {
-            size: 1024,
-            ..stack
-        };
-        p.mm.write_user(scratch, &small.encode()).unwrap();
+        p.mm.read_user(scratch + 32, &mut old).unwrap();
+        assert_eq!(old, stack_t(base, 0, size));
+        let on = base + 0x100;
+        assert_eq!(
+            p.syscall_at(on, nr::SIGALTSTACK, [0, scratch + 32, 0, 0, 0, 0]),
+            ret(0)
+        );
+        p.mm.read_user(scratch + 32, &mut old).unwrap();
+        assert_eq!(old, stack_t(base, SS_ONSTACK, size));
+        assert_eq!(
+            p.syscall_at(on, nr::SIGALTSTACK, [scratch, 0, 0, 0, 0, 0]),
+            err(Errno::EPERM)
+        );
+
+        for (bad, errno) in [
+            (stack_t(base, 0, 1024), Errno::ENOMEM),
+            (stack_t(base, 8, size), Errno::EINVAL),
+        ] {
+            p.mm.write_user(scratch, &bad).unwrap();
+            assert_eq!(
+                p.syscall(nr::SIGALTSTACK, [scratch, 0, 0, 0, 0, 0]),
+                err(errno)
+            );
+        }
+        p.mm.write_user(scratch, &stack_t(base, 1 << 31, size))
+            .unwrap();
         assert_eq!(
             p.syscall(nr::SIGALTSTACK, [scratch, 0, 0, 0, 0, 0]),
-            err(Errno::ENOMEM)
+            Err(SyscallError::Unsupported("SS_AUTODISARM".into()))
         );
-        let bad = AltStack { flags: 8, ..stack };
-        p.mm.write_user(scratch, &bad.encode()).unwrap();
-        assert_eq!(
-            p.syscall(nr::SIGALTSTACK, [scratch, 0, 0, 0, 0, 0]),
-            err(Errno::EINVAL)
-        );
-        p.mm.write_user(scratch, &AltStack::default().encode())
+        p.mm.write_user(scratch, &stack_t(0, SS_DISABLE, 0))
             .unwrap();
         assert_eq!(p.syscall(nr::SIGALTSTACK, [scratch, 0, 0, 0, 0, 0]), ret(0));
         assert_eq!(p.thread().signals.altstack, AltStack::default());

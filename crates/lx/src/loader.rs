@@ -3,6 +3,7 @@
 
 use core::fmt;
 
+use crate::arch::insn;
 use crate::elf::{Elf, ElfError, ElfType, PF_R, PF_W, PF_X, ProgramHeader};
 use crate::errno::Errno;
 use crate::layout::{
@@ -54,7 +55,18 @@ pub struct Loaded {
     pub load_bias: u64,
     /// Where the interpreter was loaded (`AT_BASE`), if there is one.
     pub interpreter_base: Option<u64>,
+    /// The `rt_sigreturn` trampoline signal handlers return to.
+    pub sigreturn_trampoline: u64,
 }
+
+/// The code of the page holding the `rt_sigreturn` trampoline, which starts
+/// after the `nop`. It is what Linux's vDSO has (`__kernel_rt_sigreturn`):
+/// unwinders such as libunwindstack recognise a signal frame by these two
+/// instructions at the return address, and the `nop` keeps the address
+/// before it inside the routine for unwinders that look one instruction
+/// back.
+const SIGPAGE: [u32; 3] = [insn::NOP, insn::MOV_X8_RT_SIGRETURN, insn::SVC_0];
+const SIGRETURN_OFFSET: u64 = 4;
 
 /// Reads the interpreter a program names in `PT_INTERP`.
 pub type ReadInterpreter<'a> = dyn FnMut(&str) -> Result<Vec<u8>, Errno> + 'a;
@@ -311,6 +323,12 @@ pub fn load(
         VmaKind::Stack,
     )
     .map_err(LoadError::Memory)?;
+    let sigpage = mm
+        .map_anonymous(Placement::Hint(0), PAGE_SIZE, Prot::RX, VmaKind::SigPage)
+        .map_err(LoadError::Memory)?;
+    let code: Vec<u8> = SIGPAGE.iter().flat_map(|word| word.to_le_bytes()).collect();
+    mm.write_loader(sigpage, &code).map_err(LoadError::Memory)?;
+
     let aux = [
         (auxv::AT_PHDR, program.phdr),
         (auxv::AT_PHENT, 56),
@@ -344,6 +362,7 @@ pub fn load(
         stack_pointer: initial.sp,
         load_bias: program.bias,
         interpreter_base: interpreter.map(|i| i.bias),
+        sigreturn_trampoline: sigpage + SIGRETURN_OFFSET,
     })
 }
 
@@ -473,9 +492,16 @@ mod tests {
         );
 
         let vmas: Vec<Vma> = mm.vmas().cloned().collect();
-        assert_eq!(vmas.len(), 3);
-        assert_eq!(vmas[2].kind, VmaKind::Stack);
-        assert_eq!(vmas[2].end, STACK_TOP);
+        assert_eq!(vmas.len(), 4);
+        assert_eq!(vmas[2].kind, VmaKind::SigPage);
+        assert_eq!(vmas[3].kind, VmaKind::Stack);
+        assert_eq!(vmas[3].end, STACK_TOP);
+        // The trampoline: `mov x8, #139; svc #0`, read-only and executable.
+        let mut trampoline = [0; 8];
+        mm.read_user(loaded.sigreturn_trampoline, &mut trampoline)
+            .unwrap();
+        assert_eq!(u64::from_le_bytes(trampoline), 0xd400_0001_d280_1168);
+        assert!(vmas[2].prot == Prot::RX);
 
         let mut argc = [0; 8];
         mm.read_user(loaded.stack_pointer, &mut argc).unwrap();

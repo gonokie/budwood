@@ -40,6 +40,11 @@ const VECTOR_COUNT: u16 = 16;
 /// `SError`s, or exceptions taken in the shim itself, none of which should
 /// happen.
 pub const VECTOR_LOWER_EL_SYNC: u16 = 8;
+/// Offset of an `eret` that returns to the program: the one after the
+/// system call vector's `hvc`. The host resumes a vCPU it stopped in the
+/// program here, after moving the program's pc and pstate to `ELR_EL1` and
+/// `SPSR_EL1`.
+pub const RETURN_OFFSET: u64 = VECTORS_OFFSET + VECTOR_LOWER_EL_SYNC as u64 * VECTOR_STRIDE + 4;
 
 const BOOT: [u32; 6] = [
     insn::IC_IALLU, // discard instructions cached before the program was loaded
@@ -121,5 +126,6 @@ mod tests {
             insn::ERET
         );
         assert_eq!(word(&page, BOOT_OFFSET + 8), insn::MSR_SCTLR_EL1_X0);
+        assert_eq!(word(&page, RETURN_OFFSET), insn::ERET);
     }
 }

@@ -94,7 +94,7 @@ Tests:
   1. ✅ Run static AArch64 Linux programs and measure the syscall round trip.
   2. ✅ Run Android's `linker64` and `dalvikvm64` unmodified, logging every system call.
   3. ✅ Print "hello" from a DEX file.
-- **M1**: files and `/system` image ✅, threads (`clone`) ✅, futexes ✅, signals (pending and `rt_sigtimedwait` ✅; running handlers next).
+- **M1**: files and `/system` image ✅, threads (`clone`) ✅, futexes ✅, signals ✅ (handlers, fault handlers, alternate stacks, `rt_sigtimedwait`).
 - **M2**: Binder, graphics (gfxstream), input; a first APK.
 
 ## License

@@ -1,0 +1,478 @@
+//! Running signal handlers: what a thread does with its signals on its way
+//! back to user code, and `rt_sigreturn`.
+//!
+//! The runtime asks [`Process::deliver_signal`] whenever a thread is about
+//! to resume after a system call, after `rt_sigreturn`, and after another
+//! thread signalled it (see [`Process::take_kicks`]). A handler runs on a
+//! frame pushed on the thread's stack ([`crate::sigframe`]); a signal whose
+//! action is to terminate ends the process.
+//!
+//! Differences from Linux, none of which Android relies on:
+//! - A call that sleeps (a futex wait, `rt_sigtimedwait`) and is
+//!   interrupted by a handler returns `EINTR`, even with `SA_RESTART`. Every
+//!   sleeping call budwood has may return `EINTR` on Linux too.
+//! - With no job control, stop signals that would stop the process when
+//!   delivered are discarded, as if it were continued at once.
+//! - If the frame cannot be written, the process dies of `SIGSEGV`; Linux
+//!   would first try a `SIGSEGV` handler.
+
+use super::pending::SigInfo;
+use super::signal::{
+    SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTORER, SIG_DFL, SIG_IGN, SigAction, UNBLOCKABLE,
+};
+use crate::process::{Process, Tid};
+use crate::sigframe::{
+    self, FRAME_SIZE, FrameContents, PSTATE_BTYPE, RECORD_SIZE, UCONTEXT, UserRegs,
+};
+use crate::signal::{DefaultAction, Signal};
+
+/// What became of a thread's signals on its way back to user code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Nothing to do: the thread resumes where it was.
+    Nothing,
+    /// The registers now enter a handler.
+    Handler,
+    /// The signal's action ends the process.
+    Killed(Signal),
+    /// Running a handler for the signal needed a frame on a stack that
+    /// cannot take it, so the process dies of `SIGSEGV`.
+    BadStack(Signal),
+}
+
+/// A fault the thread cannot continue past, as a signal: what Linux sends
+/// with `force_sig_fault`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fault {
+    /// The signal.
+    pub signal: Signal,
+    /// Its `si_code`, such as `SEGV_MAPERR`.
+    pub code: i32,
+    /// The faulting address (`si_addr`): the data address, or the
+    /// instruction for faults that have none.
+    pub addr: u64,
+}
+
+impl Process {
+    /// Whether the current thread has a signal to act on: one pending for
+    /// it or for the process that it does not block.
+    pub fn has_deliverable_signal(&self) -> bool {
+        let pending = self.thread().signals.pending.set() | self.signals.pending.set();
+        pending & !self.thread().signals.mask != 0
+    }
+
+    /// Threads other than the current one that were sent a signal to act
+    /// on while running: the runtime stops their vCPUs so that they do.
+    pub fn take_kicks(&mut self) -> Vec<Tid> {
+        std::mem::take(&mut self.kicks)
+    }
+
+    /// Makes thread `tid` notice a signal it was sent: a sleeping call ends
+    /// early; a running thread is kicked.
+    pub(super) fn notify(&mut self, tid: Tid) {
+        if tid != self.current_tid() && !self.interrupt(tid) && !self.kicks.contains(&tid) {
+            self.kicks.push(tid);
+        }
+    }
+
+    /// Acts on the current thread's deliverable signals, lowest first:
+    /// discards ignored ones and enters a handler for the first that has
+    /// one, changing `regs` to run it.
+    pub fn deliver_signal(&mut self, regs: &mut UserRegs) -> Delivery {
+        while let Some(info) = self.take_pending(!self.thread().signals.mask) {
+            let signal = info.signal();
+            let action = self.signals.action(signal);
+            match action.handler {
+                SIG_IGN => {}
+                SIG_DFL => match signal.default_action() {
+                    DefaultAction::Terminate => return Delivery::Killed(signal),
+                    DefaultAction::Ignore | DefaultAction::Continue | DefaultAction::Stop => {}
+                },
+                _ => return self.enter_handler(regs, &info, action, 0),
+            }
+        }
+        Delivery::Nothing
+    }
+
+    /// Delivers a fault to the current thread at once. As on Linux, a fault
+    /// that is blocked or has no handler ends the process: it cannot be
+    /// ignored, and retrying the instruction would fault again.
+    pub fn deliver_fault(&mut self, regs: &mut UserRegs, fault: Fault) -> Delivery {
+        let action = self.signals.action(fault.signal);
+        let blocked = self.thread().signals.mask & fault.signal.mask_bit() != 0;
+        if blocked || matches!(action.handler, SIG_DFL | SIG_IGN) {
+            return Delivery::Killed(fault.signal);
+        }
+        let info = SigInfo::fault(fault.signal, fault.code, fault.addr);
+        self.enter_handler(regs, &info, action, fault.addr)
+    }
+
+    /// Pushes a frame for `info` and points `regs` at the handler, as
+    /// Linux's `setup_rt_frame` does.
+    fn enter_handler(
+        &mut self,
+        regs: &mut UserRegs,
+        info: &SigInfo,
+        action: SigAction,
+        fault_address: u64,
+    ) -> Delivery {
+        let signal = info.signal();
+        let altstack = self.thread().signals.altstack;
+        // The handler runs on the alternate stack if it asked to and the
+        // thread is not on it already (a nested signal stays there).
+        let top = if action.flags & SA_ONSTACK != 0 && altstack.is_usable_at(regs.sp) {
+            altstack.top()
+        } else {
+            regs.sp
+        };
+        let Some(record) = top.checked_sub(RECORD_SIZE).map(|r| r & !15) else {
+            return Delivery::BadStack(signal);
+        };
+        let Some(frame) = record.checked_sub(FRAME_SIZE) else {
+            return Delivery::BadStack(signal);
+        };
+        let contents = FrameContents {
+            info: info.bytes(),
+            stack: altstack.encode_at(regs.sp),
+            mask: self.thread().signals.mask,
+            fault_address,
+        };
+        let mut frame_record = [0u8; 16];
+        frame_record[..8].copy_from_slice(&regs.x[29].to_le_bytes());
+        frame_record[8..].copy_from_slice(&regs.x[30].to_le_bytes());
+        let written = self
+            .mm
+            .write_user(frame, &sigframe::encode(regs, &contents))
+            .and_then(|()| self.mm.write_user(record, &frame_record));
+        if written.is_err() {
+            return Delivery::BadStack(signal);
+        }
+
+        regs.x[0] = signal.number().into();
+        regs.x[1] = frame;
+        regs.x[2] = frame + UCONTEXT as u64;
+        regs.x[29] = record;
+        regs.x[30] = if action.flags & SA_RESTORER != 0 {
+            action.restorer
+        } else {
+            self.sigreturn_trampoline()
+        };
+        regs.sp = frame;
+        regs.pc = action.handler;
+        regs.pstate &= !PSTATE_BTYPE;
+
+        let mut blocked = action.mask;
+        if action.flags & SA_NODEFER == 0 {
+            blocked |= signal.mask_bit();
+        }
+        self.thread_mut().signals.mask |= blocked & !UNBLOCKABLE;
+        if action.flags & SA_RESETHAND != 0 {
+            self.signals.reset(signal);
+        }
+        Delivery::Handler
+    }
+
+    /// `rt_sigreturn`: restores the registers, signal mask and alternate
+    /// stack from the frame at `regs.sp`. A frame that cannot be read or
+    /// restored is a fault (`SIGSEGV`), as on Linux.
+    pub fn sigreturn(&mut self, regs: &mut UserRegs) -> Delivery {
+        const SI_KERNEL: i32 = 0x80;
+        let bad = |process: &mut Self, regs: &mut UserRegs| {
+            let fault = Fault {
+                signal: Signal::SIGSEGV,
+                code: SI_KERNEL,
+                addr: 0,
+            };
+            process.deliver_fault(regs, fault)
+        };
+        if !regs.sp.is_multiple_of(16) {
+            return bad(self, regs);
+        }
+        let mut frame = vec![0u8; crate::layout::to_usize(FRAME_SIZE)];
+        if self.mm.read_user(regs.sp, &mut frame).is_err() {
+            return bad(self, regs);
+        }
+        let Ok(restored) = sigframe::decode(&frame) else {
+            return bad(self, regs);
+        };
+        *regs = restored.regs;
+        self.thread_mut().signals.mask = restored.mask & !UNBLOCKABLE;
+        // Linux ignores a stack it cannot restore, too.
+        let _ = self.set_altstack(&restored.stack, regs.sp);
+        Delivery::Nothing
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syscall::SyscallResult;
+    use crate::syscall::table::nr;
+    use crate::syscall::testing::{IDS, process, ret};
+
+    const SIGUSR1: u64 = 10;
+    const SIGUSR2: u64 = 12;
+    const SA_SIGINFO: u64 = 4;
+    const HANDLER: u64 = 0x40_1000;
+    const RESTORER: u64 = 0x40_2000;
+
+    fn install(p: &mut Process, scratch: u64, signal: u64, flags: u64, mask: u64) {
+        let act = SigAction {
+            handler: HANDLER,
+            flags: flags | SA_RESTORER,
+            restorer: RESTORER,
+            mask,
+        };
+        p.mm.write_user(scratch, &act.encode()).unwrap();
+        assert_eq!(
+            p.syscall(nr::RT_SIGACTION, [signal, scratch, 0, 8, 0, 0]),
+            ret(0)
+        );
+    }
+
+    /// Registers as a thread would have them, its stack in the scratch
+    /// mapping.
+    fn regs(stack_top: u64) -> UserRegs {
+        let mut regs = UserRegs::default();
+        for (i, x) in regs.x.iter_mut().enumerate() {
+            *x = 0x100 + i as u64;
+        }
+        regs.v[31] = 0xfeed;
+        regs.sp = stack_top;
+        regs.pc = 0x40_0800;
+        regs.pstate = 0x2000_0000 | PSTATE_BTYPE;
+        regs
+    }
+
+    fn mask(p: &Process) -> u64 {
+        p.thread().signals.mask
+    }
+
+    #[test]
+    fn a_handler_runs_on_a_frame_and_returns() {
+        let (mut p, scratch) = process();
+        let pid = u64::from(IDS.pid);
+        install(&mut p, scratch, SIGUSR1, SA_SIGINFO, 1 << (SIGUSR2 - 1));
+        // Sending it to itself: the call returns, then the handler runs.
+        assert_eq!(p.syscall(nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]), ret(0));
+        assert!(p.has_deliverable_signal());
+        let stack_top = scratch + 0x8000;
+        let before = regs(stack_top);
+        let mut regs = before.clone();
+        assert_eq!(p.deliver_signal(&mut regs), Delivery::Handler);
+        assert!(!p.has_deliverable_signal());
+
+        let frame = regs.sp;
+        assert_eq!(frame % 16, 0);
+        assert_eq!(frame + FRAME_SIZE, (stack_top - RECORD_SIZE) & !15);
+        assert_eq!(
+            (regs.pc, regs.x[0], regs.x[1], regs.x[2]),
+            (HANDLER, SIGUSR1, frame, frame + 128)
+        );
+        assert_eq!(regs.x[30], RESTORER);
+        assert_eq!(regs.x[29], frame + FRAME_SIZE);
+        assert_eq!(regs.pstate, 0x2000_0000, "BTYPE cleared");
+        // The signal itself and sa_mask are blocked while it runs.
+        assert_eq!(mask(&p), 1 << (SIGUSR1 - 1) | 1 << (SIGUSR2 - 1));
+        // The frame record links to the interrupted code's frame.
+        let mut record = [0u8; 16];
+        p.mm.read_user(frame + FRAME_SIZE, &mut record).unwrap();
+        assert_eq!(record[..8], before.x[29].to_le_bytes());
+        assert_eq!(record[8..], before.x[30].to_le_bytes());
+        // siginfo: the signal, SI_USER, and the sender.
+        let mut info = [0u8; 24];
+        p.mm.read_user(frame, &mut info).unwrap();
+        assert_eq!(info[0], 10);
+        assert_eq!(info[16..20], IDS.pid.to_le_bytes());
+
+        // The handler changes a register in its context, then returns.
+        let x0_slot = frame + 128 + 176 + 8;
+        p.mm.write_user(x0_slot, &42u64.to_le_bytes()).unwrap();
+        assert_eq!(
+            p.syscall(nr::RT_SIGRETURN, [0; 6]),
+            Ok(SyscallResult::SigReturn)
+        );
+        assert_eq!(p.sigreturn(&mut regs), Delivery::Nothing);
+        let mut expected = before;
+        expected.x[0] = 42;
+        assert!(regs == expected, "{regs:?}");
+        assert_eq!(mask(&p), 0);
+    }
+
+    #[test]
+    fn flags_change_masking_and_reset_the_handler() {
+        let (mut p, scratch) = process();
+        let pid = u64::from(IDS.pid);
+        install(&mut p, scratch, SIGUSR1, SA_NODEFER | SA_RESETHAND, 0);
+        assert_eq!(p.syscall(nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]), ret(0));
+        let mut regs = regs(scratch + 0x8000);
+        assert_eq!(p.deliver_signal(&mut regs), Delivery::Handler);
+        assert_eq!(mask(&p), 0, "SA_NODEFER");
+        assert_eq!(
+            p.signals
+                .action(Signal::from_number(SIGUSR1).unwrap())
+                .handler,
+            SIG_DFL
+        );
+        // Now at its default action, a second one is fatal.
+        assert_eq!(
+            p.syscall(nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]),
+            Ok(SyscallResult::Killed(Signal::from_number(SIGUSR1).unwrap()))
+        );
+    }
+
+    #[test]
+    fn handlers_on_the_alternate_stack() {
+        let (mut p, scratch) = process();
+        let pid = u64::from(IDS.pid);
+        let (alt, alt_size) = (scratch + 0x8000, 0x4000u64);
+        let mut stack_t = [0u8; 24];
+        stack_t[..8].copy_from_slice(&alt.to_le_bytes());
+        stack_t[16..].copy_from_slice(&alt_size.to_le_bytes());
+        p.mm.write_user(scratch, &stack_t).unwrap();
+        assert_eq!(p.syscall(nr::SIGALTSTACK, [scratch, 0, 0, 0, 0, 0]), ret(0));
+        install(&mut p, scratch, SIGUSR1, SA_ONSTACK | SA_NODEFER, 0);
+
+        assert_eq!(p.syscall(nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]), ret(0));
+        let mut regs = regs(scratch + 0x4000);
+        assert_eq!(p.deliver_signal(&mut regs), Delivery::Handler);
+        let first = regs.sp;
+        assert!(
+            first > alt && first < alt + alt_size,
+            "on the alternate stack"
+        );
+        // On it, sigaltstack reports SS_ONSTACK and refuses changes.
+        assert_eq!(
+            p.syscall_at(regs.sp, nr::SIGALTSTACK, [0, scratch + 0x100, 0, 0, 0, 0]),
+            ret(0)
+        );
+        let mut flags = [0u8; 4];
+        p.mm.read_user(scratch + 0x108, &mut flags).unwrap();
+        assert_eq!(u32::from_le_bytes(flags), 1, "SS_ONSTACK");
+        assert_eq!(
+            p.syscall_at(regs.sp, nr::SIGALTSTACK, [scratch, 0, 0, 0, 0, 0]),
+            crate::syscall::testing::err(crate::errno::Errno::EPERM)
+        );
+        // A nested signal stays on the alternate stack, below the first.
+        assert_eq!(p.syscall(nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]), ret(0));
+        assert_eq!(p.deliver_signal(&mut regs), Delivery::Handler);
+        assert!(regs.sp < first && regs.sp > alt);
+    }
+
+    #[test]
+    fn faults_run_handlers_or_end_the_process() {
+        let (mut p, scratch) = process();
+        let segv = Fault {
+            signal: Signal::SIGSEGV,
+            code: 1,
+            addr: 0xdead_0000,
+        };
+        let mut regs = regs(scratch + 0x8000);
+        assert_eq!(
+            p.deliver_fault(&mut regs, segv),
+            Delivery::Killed(Signal::SIGSEGV)
+        );
+
+        install(&mut p, scratch, 11, SA_SIGINFO, 0);
+        assert_eq!(p.deliver_fault(&mut regs, segv), Delivery::Handler);
+        let mut info = [0u8; 24];
+        p.mm.read_user(regs.sp, &mut info).unwrap();
+        assert_eq!(info[8..12], 1i32.to_le_bytes(), "si_code");
+        assert_eq!(info[16..24], 0xdead_0000u64.to_le_bytes(), "si_addr");
+        let mut fault_address = [0u8; 8];
+        p.mm.read_user(regs.sp + 128 + 176, &mut fault_address)
+            .unwrap();
+        assert_eq!(u64::from_le_bytes(fault_address), 0xdead_0000);
+        // A second fault inside the handler, with SIGSEGV blocked, is fatal.
+        assert_eq!(
+            p.deliver_fault(&mut regs, segv),
+            Delivery::Killed(Signal::SIGSEGV)
+        );
+    }
+
+    #[test]
+    fn frames_that_do_not_fit_or_do_not_restore() {
+        let (mut p, scratch) = process();
+        let pid = u64::from(IDS.pid);
+        install(&mut p, scratch, SIGUSR1, 0, 0);
+        install(&mut p, scratch, 11, 0, 0);
+        assert_eq!(p.syscall(nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]), ret(0));
+        // A stack pointer into unmapped memory.
+        let mut regs = regs(0x1000);
+        assert_eq!(
+            p.deliver_signal(&mut regs),
+            Delivery::BadStack(Signal::from_number(SIGUSR1).unwrap())
+        );
+        // rt_sigreturn with garbage on the stack is a SIGSEGV, which has a
+        // handler here.
+        let mut regs = regs_at(scratch + 0x2000);
+        p.mm.write_user(regs.sp + 128 + 176 + 272, &5u64.to_le_bytes())
+            .unwrap();
+        assert_eq!(p.sigreturn(&mut regs), Delivery::Handler);
+        assert_eq!(regs.x[0], 11);
+        regs.sp += 8;
+        assert_eq!(
+            p.sigreturn(&mut regs),
+            Delivery::Killed(Signal::SIGSEGV),
+            "misaligned, and SIGSEGV is blocked"
+        );
+    }
+
+    fn regs_at(sp: u64) -> UserRegs {
+        let mut regs = regs(sp);
+        regs.sp = sp;
+        regs
+    }
+
+    #[test]
+    fn signals_for_other_threads_wake_or_kick_them() {
+        let (mut p, scratch) = process();
+        let pid = u64::from(IDS.pid);
+        install(&mut p, scratch, SIGUSR1, 0, 0);
+        let spawn = |p: &mut Process| match p.syscall(nr::CLONE, [0x5_0f00, 0, 0, 0, 0, 0]) {
+            Ok(SyscallResult::Spawn(thread)) => thread.tid,
+            other => panic!("{other:?}"),
+        };
+        let (running, sleeping) = (spawn(&mut p), spawn(&mut p));
+        p.switch_to(sleeping);
+        let futex = scratch + 0x100;
+        let Ok(SyscallResult::Block(block)) = p.syscall(nr::FUTEX, [futex, 0x80, 0, 0, 0, 0])
+        else {
+            panic!("expected to sleep");
+        };
+        p.switch_to(IDS.pid);
+        assert_eq!(
+            p.syscall(nr::TGKILL, [pid, u64::from(running), SIGUSR1, 0, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            p.syscall(nr::TGKILL, [pid, u64::from(sleeping), SIGUSR1, 0, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(p.take_kicks(), [running], "the running thread is kicked");
+        assert!(p.take_kicks().is_empty());
+        assert_eq!(
+            block.waiter().ended(),
+            Some(crate::wait::WaitEnd::Interrupted)
+        );
+        assert!(!p.has_deliverable_signal(), "not for the main thread");
+        p.switch_to(sleeping);
+        assert_eq!(
+            p.finish_block(&block, crate::wait::WaitEnd::Interrupted),
+            SyscallResult::Return(crate::errno::Errno::EINTR.as_syscall_return())
+        );
+        assert!(p.has_deliverable_signal());
+
+        // A signal for the process goes to a thread that does not block it,
+        // the sender first.
+        p.switch_to(IDS.pid);
+        let block_usr1 = 1u64 << (SIGUSR1 - 1);
+        p.mm.write_user(scratch, &block_usr1.to_le_bytes()).unwrap();
+        assert_eq!(
+            p.syscall(nr::RT_SIGPROCMASK, [0, scratch, 0, 8, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(p.syscall(nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]), ret(0));
+        assert_eq!(p.take_kicks(), [running]);
+    }
+}

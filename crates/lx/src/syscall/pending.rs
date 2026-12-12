@@ -1,5 +1,7 @@
-//! Pending signals: signals sent while every thread that could take them
-//! blocks them, and `rt_sigtimedwait`, which takes them synchronously.
+//! Pending signals: signals sent but not yet acted on, either because every
+//! thread that could take them blocks them or because the thread that will
+//! run their handler has not got to it yet (see [`super::deliver`]), and
+//! `rt_sigtimedwait`, which takes them synchronously.
 //!
 //! As on Linux, each thread has its own queue for signals aimed at it, and
 //! the process has one for signals aimed at the whole process. Standard
@@ -10,16 +12,15 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::signal::{SIG_DFL, SIG_IGN, SIGSET_SIZE, Target, UNBLOCKABLE};
+use super::signal::{SIGSET_SIZE, Target, UNBLOCKABLE};
 use super::thread::Block;
 use super::{SysError, SyscallResult};
 use crate::errno::Errno;
 use crate::process::{Process, Tid};
-use crate::signal::{DefaultAction, Signal};
+use crate::sigframe::SIGINFO_SIZE;
+use crate::signal::Signal;
 use crate::wait::{WaitEnd, Waiter};
 
-/// Size of a `siginfo_t`.
-const SIGINFO_SIZE: usize = 128;
 /// `si_code` for `kill`.
 const SI_USER: i32 = 0;
 /// `si_code` for `tkill` and `tgkill`.
@@ -57,6 +58,19 @@ impl SigInfo {
         Self(bytes)
     }
 
+    /// What a fault records: the signal, its code, and the address.
+    pub(super) fn fault(signal: Signal, code: i32, addr: u64) -> Self {
+        let mut bytes = [0u8; SIGINFO_SIZE];
+        bytes[..4].copy_from_slice(&i32::from(signal.number()).to_le_bytes());
+        bytes[8..12].copy_from_slice(&code.to_le_bytes());
+        bytes[16..24].copy_from_slice(&addr.to_le_bytes());
+        Self(bytes)
+    }
+
+    pub(super) fn bytes(&self) -> &[u8; SIGINFO_SIZE] {
+        &self.0
+    }
+
     fn signo(&self) -> u8 {
         self.0[0]
     }
@@ -65,7 +79,7 @@ impl SigInfo {
         i32::from_le_bytes(self.0[8..12].try_into().expect("4 bytes"))
     }
 
-    fn signal(&self) -> Signal {
+    pub(super) fn signal(&self) -> Signal {
         Signal::from_number(self.signo().into()).expect("queued signals are valid")
     }
 }
@@ -84,7 +98,7 @@ impl Pending {
 
     /// Queues a signal. A standard signal already pending is not queued
     /// twice.
-    fn add(&mut self, info: SigInfo) {
+    pub(super) fn add(&mut self, info: SigInfo) {
         let signal = info.signal();
         if signal.number() < Signal::FIRST_REALTIME && self.set() & signal.mask_bit() != 0 {
             return;
@@ -167,41 +181,12 @@ impl Process {
 
     /// Takes the lowest pending signal in `set` for the current thread: its
     /// own first, then the process's.
-    fn take_pending(&mut self, set: u64) -> Option<SigInfo> {
+    pub(super) fn take_pending(&mut self, set: u64) -> Option<SigInfo> {
         self.thread_mut()
             .signals
             .pending
             .take(set)
             .or_else(|| self.signals.pending.take(set))
-    }
-
-    /// Acts on pending signals the current thread no longer blocks, after
-    /// its mask changed.
-    pub(super) fn deliver_unblocked(&mut self) -> Result<SyscallResult, SysError> {
-        let unblocked = !self.thread().signals.mask;
-        while let Some(info) = self.take_pending(unblocked) {
-            let signal = info.signal();
-            match self.signals.action(signal).handler {
-                SIG_IGN => {}
-                SIG_DFL => match signal.default_action() {
-                    DefaultAction::Terminate => return Ok(SyscallResult::Killed(signal)),
-                    DefaultAction::Ignore | DefaultAction::Continue => {}
-                    DefaultAction::Stop => {
-                        return Err(SysError::Unsupported(format!(
-                            "stopping on {}",
-                            signal.name()
-                        )));
-                    }
-                },
-                _ => {
-                    return Err(SysError::Unsupported(format!(
-                        "a handler for {}",
-                        signal.name()
-                    )));
-                }
-            }
-        }
-        Ok(SyscallResult::Return(0))
     }
 
     /// `rt_sigtimedwait(set, info, timeout, sigsetsize)`.
@@ -396,16 +381,18 @@ mod tests {
             "SIGWINCH"
         );
         assert_eq!(p.syscall(nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]), ret(0));
-        // SIGWINCH is ignored by default; SIGUSR1 terminates.
-        p.mm.write_user(scratch, &bit(SIGUSR1).to_le_bytes())
-            .unwrap();
+        assert!(!p.has_deliverable_signal());
+        // Unblocked, they are acted on before the thread returns to the
+        // program: SIGWINCH is ignored by default; SIGUSR1 terminates.
+        p.mm.write_user(scratch, &0u64.to_le_bytes()).unwrap();
         assert_eq!(
-            p.syscall(nr::RT_SIGPROCMASK, [0, scratch, 0, 8, 0, 0]),
+            p.syscall(nr::RT_SIGPROCMASK, [2, scratch, 0, 8, 0, 0]),
             ret(0)
         );
+        assert!(p.has_deliverable_signal());
         assert_eq!(
-            p.syscall(nr::RT_SIGPROCMASK, [2, scratch + 8, 0, 8, 0, 0]),
-            Ok(SyscallResult::Killed(Signal::from_number(SIGUSR1).unwrap()))
+            p.deliver_signal(&mut crate::sigframe::UserRegs::default()),
+            crate::syscall::Delivery::Killed(Signal::from_number(SIGUSR1).unwrap())
         );
     }
 

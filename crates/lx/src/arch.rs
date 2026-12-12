@@ -25,6 +25,12 @@ pub mod insn {
     pub const MSR_SCTLR_EL1_X0: u32 = 0xd518_1000;
     /// `mov x0, #0`
     pub const MOV_X0_ZERO: u32 = 0xd280_0000;
+    /// `nop`
+    pub const NOP: u32 = 0xd503_201f;
+    /// `mov x8, #139` (`__NR_rt_sigreturn`)
+    pub const MOV_X8_RT_SIGRETURN: u32 = 0xd280_1168;
+    /// `svc #0`
+    pub const SVC_0: u32 = 0xd400_0001;
 }
 
 /// Exception syndrome register (`ESR_ELx`) decoding.
@@ -205,6 +211,9 @@ pub mod sysreg {
 
     /// `SPSR_EL1` for returning to EL0 (AArch64, `SP_EL0`, interrupts unmasked).
     pub const SPSR_EL0T: u64 = 0;
+    /// `PSTATE.M[4:0]`: the execution state and exception level, `SPSR_EL0T`
+    /// for a program.
+    pub const PSTATE_MODE: u64 = 0x1f;
 
     /// `CPSR` for starting the vCPU at EL1 on `SP_EL1` with interrupts masked.
     pub const CPSR_EL1H_MASKED: u64 = 0x3c5;

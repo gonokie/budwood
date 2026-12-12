@@ -112,6 +112,8 @@ pub enum VmaKind {
     File,
     /// The runtime's EL1 region, reserved so programs cannot map over it.
     Reserved,
+    /// The page holding the `rt_sigreturn` trampoline.
+    SigPage,
 }
 
 /// The contents of a mapped file, as the address space needs them: pages

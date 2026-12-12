@@ -78,6 +78,11 @@ pub struct Process {
     pub(crate) futexes: HashMap<u64, VecDeque<(Arc<Waiter>, u32)>>,
     /// Every thread blocked in a call, so the runtime can interrupt them.
     blocked: BTreeMap<Tid, Arc<Waiter>>,
+    /// Running threads sent a signal to act on (see `take_kicks`).
+    pub(crate) kicks: Vec<Tid>,
+    /// The `rt_sigreturn` trampoline handlers return to when they name no
+    /// restorer, in the page `execve` maps for it.
+    sigreturn_trampoline: u64,
     /// The main thread's exit status, once it has exited.
     pub(crate) leader_status: Option<u8>,
     /// The file mode creation mask.
@@ -130,6 +135,8 @@ impl Process {
             next_tid: ids.pid.wrapping_add(1),
             futexes: HashMap::new(),
             blocked: BTreeMap::new(),
+            kicks: Vec::new(),
+            sigreturn_trampoline: 0,
             leader_status: None,
             umask: 0o022,
             limits: Limits::default(),
@@ -179,6 +186,11 @@ impl Process {
     /// The live threads.
     pub(crate) fn threads(&self) -> impl Iterator<Item = &Thread> {
         self.threads.values()
+    }
+
+    /// The live threads with their IDs, in ID order.
+    pub(crate) fn threads_with_ids(&self) -> impl Iterator<Item = (Tid, &Thread)> {
+        self.threads.iter().map(|(&tid, thread)| (tid, thread))
     }
 
     /// A live thread.
@@ -234,6 +246,7 @@ impl Process {
     pub(crate) fn remove_current_thread(&mut self) {
         self.threads.remove(&self.current);
         self.blocked.remove(&self.current);
+        self.kicks.retain(|&tid| tid != self.current);
     }
 
     /// Records that the current thread sleeps on `waiter`.
@@ -244,6 +257,19 @@ impl Process {
     /// Records that the current thread's sleep is over.
     pub(crate) fn unblock(&mut self) {
         self.blocked.remove(&self.current);
+    }
+
+    /// Interrupts thread `tid`'s sleep, if it sleeps: returns whether it did.
+    pub(crate) fn interrupt(&self, tid: Tid) -> bool {
+        self.blocked
+            .get(&tid)
+            .inspect(|waiter| waiter.interrupt())
+            .is_some()
+    }
+
+    /// Where handlers without a restorer return to.
+    pub(crate) fn sigreturn_trampoline(&self) -> u64 {
+        self.sigreturn_trampoline
     }
 
     /// Interrupts every blocked thread, as when the process exits.
@@ -353,6 +379,7 @@ impl Process {
             .flat_map(|a| a.iter().copied().chain([0]))
             .collect();
         self.start_stack = loaded.stack_pointer;
+        self.sigreturn_trampoline = loaded.sigreturn_trampoline;
         Ok(loaded)
     }
 }

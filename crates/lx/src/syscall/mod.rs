@@ -6,6 +6,7 @@
 //! mappings) as [`SyscallError::Unsupported`], rather than failing quietly.
 //! The runtime decides whether to stop (strict mode) or return `ENOSYS`.
 
+mod deliver;
 mod fs;
 mod futex;
 mod info;
@@ -27,6 +28,7 @@ use crate::signal::Signal;
 use pending::Sender;
 use table::nr;
 
+pub use deliver::{Delivery, Fault};
 pub(crate) use limits::Limits;
 pub(crate) use signal::ThreadSignals;
 pub use signal::{SigAction, SignalState};
@@ -49,6 +51,9 @@ pub enum SyscallResult {
     /// The calling thread sleeps: the runtime waits on this with the
     /// process unlocked, then passes it to [`Process::finish_block`].
     Block(Block),
+    /// `rt_sigreturn`: the runtime passes the thread's registers to
+    /// [`Process::sigreturn`], which restores them from the signal frame.
+    SigReturn,
 }
 
 /// A system call the runtime cannot perform faithfully.
@@ -93,8 +98,14 @@ pub fn name(number: u64) -> Option<&'static str> {
 }
 
 impl Process {
-    /// Performs system call `number` with `args` (`x0`-`x5`).
-    pub fn syscall(&mut self, number: u64, args: [u64; 6]) -> Result<SyscallResult, SyscallError> {
+    /// Performs system call `number` with `args` (`x0`-`x5`) for the
+    /// current thread, whose stack pointer is `sp`.
+    pub fn syscall_at(
+        &mut self,
+        sp: u64,
+        number: u64,
+        args: [u64; 6],
+    ) -> Result<SyscallResult, SyscallError> {
         let [a0, a1, a2, a3, a4, a5] = args;
         let ids = self.ids();
         let result = match number {
@@ -130,9 +141,10 @@ impl Process {
             nr::STATFS => self.sys_statfs(a0, a1),
             nr::FSTATFS => self.sys_fstatfs(a0, a1),
             nr::RT_SIGACTION => self.sys_rt_sigaction(a0, a1, a2, a3),
-            nr::RT_SIGPROCMASK => return outcome(self.sys_rt_sigprocmask(a0, a1, a2, a3)),
+            nr::RT_SIGPROCMASK => self.sys_rt_sigprocmask(a0, a1, a2, a3),
             nr::RT_SIGTIMEDWAIT => return outcome(self.sys_rt_sigtimedwait(a0, a1, a2, a3)),
-            nr::SIGALTSTACK => self.sys_sigaltstack(a0, a1),
+            nr::SIGALTSTACK => self.sys_sigaltstack(a0, a1, sp),
+            nr::RT_SIGRETURN => return Ok(SyscallResult::SigReturn),
             nr::PRCTL => self.sys_prctl(a0, a1, a2, a3, a4),
             nr::SCHED_GETSCHEDULER => self.sys_sched_getscheduler(a0),
             nr::SCHED_GETPARAM => self.sys_sched_getparam(a0, a1),
@@ -192,6 +204,19 @@ impl Process {
             _ => return Err(SyscallError::Unimplemented),
         };
         outcome(result.map(SyscallResult::Return))
+    }
+}
+
+#[cfg(test)]
+impl Process {
+    /// [`Process::syscall_at`] from a thread whose stack pointer is on no
+    /// alternate stack, which is all most tests need.
+    pub(crate) fn syscall(
+        &mut self,
+        number: u64,
+        args: [u64; 6],
+    ) -> Result<SyscallResult, SyscallError> {
+        self.syscall_at(0, number, args)
     }
 }
 

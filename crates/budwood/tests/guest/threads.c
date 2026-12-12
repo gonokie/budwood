@@ -414,6 +414,71 @@ static int requeue(void) {
     return 0;
 }
 
+/* Signals for other threads: one spinning without system calls must be
+ * stopped to run its handler, and one sleeping on a futex is woken with
+ * EINTR. Handlers are the process's; each runs on the thread signalled. */
+
+#define NR_rt_sigaction 134
+#define NR_gettid 178
+#define SA_SIGINFO 4
+#define EINTR 4
+
+static volatile u32 spinner_tid, interrupted;
+static volatile u32 handled_on;
+
+static void on_usr1(int sig, void *info, void *uc) {
+    (void)info;
+    (void)uc;
+    CHECK(sig == SIGUSR1);
+    handled_on = (u32)syscall0(NR_gettid);
+}
+
+static void install_usr1(void) {
+    struct { void (*h)(int, void *, void *); u64 flags; void *restorer; u64 mask; } act = {
+        on_usr1, SA_SIGINFO, 0, 0};
+    CHECK(syscall4(NR_rt_sigaction, SIGUSR1, (i64)&act, 0, 8) == 0);
+}
+
+static int spin_until_handled(void *arg) {
+    (void)arg;
+    spinner_tid = (u32)syscall0(NR_gettid);
+    while (handled_on != spinner_tid) __asm__ volatile("" ::: "memory");
+    return 0;
+}
+
+static int sleep_until_interrupted(void *arg) {
+    (void)arg;
+    static volatile u32 word;
+    __atomic_store_n(&started, 1, __ATOMIC_RELEASE);
+    while (futex(&word, FUTEX_WAIT, 0) != -EINTR) {}
+    interrupted = 1;
+    return 0;
+}
+
+static int signal_threads(void) {
+    install_usr1();
+    i64 pid = syscall0(NR_getpid);
+    struct thread t = {0};
+    spawn(&t, spin_until_handled, 0);
+    while (spinner_tid == 0) syscall0(NR_sched_yield);
+    CHECK(syscall3(NR_tgkill, pid, spinner_tid, SIGUSR1) == 0);
+    join(&t);
+    CHECK(handled_on == spinner_tid);
+
+    struct thread u = {0};
+    spawn(&u, sleep_until_interrupted, 0);
+    await_started(1);
+    /* Until the signal lands while it sleeps rather than just before. */
+    while (!interrupted) {
+        i64 sent = syscall3(NR_tgkill, pid, u.tid, SIGUSR1);
+        CHECK(sent == 0 || (sent == -3 /* ESRCH: it just exited */ && interrupted));
+        syscall0(NR_sched_yield);
+    }
+    join(&u);
+    put("threads signalled\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc == 2);
@@ -427,6 +492,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "discard-race")) return discard_race();
     if (str_eq(what, "signal-catcher")) return signal_catcher();
     if (str_eq(what, "requeue")) return requeue();
+    if (str_eq(what, "signal-threads")) return signal_threads();
     put_fd(2, "unknown scenario\n");
     return 2;
 }

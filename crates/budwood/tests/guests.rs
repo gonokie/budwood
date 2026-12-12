@@ -137,6 +137,34 @@ fn condition_broadcasts_requeue_waiters_onto_the_mutex() {
 }
 
 #[test]
+fn signals_reach_spinning_and_sleeping_threads() {
+    let r = run(&[], &guest("threads", Link::Static), &["signal-threads"]).success();
+    assert_eq!(r.stdout, "threads signalled\n");
+}
+
+#[test]
+fn handlers_run_and_return_with_every_register() {
+    let r = run(&[], &guest("signals", Link::Static), &["handler"]).success();
+    assert_eq!(r.stdout, "handled\n");
+}
+
+#[test]
+fn fault_handlers_can_resume_past_the_fault() {
+    let exe = guest("signals", Link::Static);
+    let r = run(&[], &exe, &["null-checks"]).success();
+    assert_eq!(r.stdout, "null checks done\n");
+    let r = run(&[], &exe, &["stack-overflow"]).success();
+    assert_eq!(r.stdout, "recovered from stack overflow\n");
+}
+
+#[test]
+fn a_frame_cannot_return_to_a_privileged_state() {
+    let r = run(&[], &guest("signals", Link::Static), &["bad-return"]);
+    assert_eq!(r.code, 128 + 11, "{}", r.stderr);
+    assert_eq!(r.stdout, "");
+}
+
+#[test]
 fn new_threads_copy_their_creators_registers() {
     let r = run(&[], &guest("threads", Link::Static), &["registers"]).success();
     assert_eq!(r.stdout, "registers copied\n");

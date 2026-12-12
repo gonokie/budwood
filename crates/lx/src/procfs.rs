@@ -27,6 +27,7 @@ fn maps_line(vma: &Vma) -> Option<String> {
         ),
         (VmaKind::Heap, _) => (0, Some("[heap]".into())),
         (VmaKind::Stack, _) => (0, Some("[stack]".into())),
+        (VmaKind::SigPage, _) => (0, Some("[sigpage]".into())),
         _ => (0, vma.name.as_ref().map(|name| format!("[anon:{name}]"))),
     };
     let flag = |on: bool, c: char| if on { c } else { '-' };

@@ -1,0 +1,299 @@
+//! Guest physical memory.
+//!
+//! Guest RAM is one anonymous host mapping, reserved with `MAP_NORESERVE` so
+//! the host commits pages only when they are touched. It is carved into 4 KiB
+//! frames for page tables and user pages.
+//!
+//! The host never holds references into guest RAM across calls: all access
+//! copies through [`GuestRam::read`] and [`GuestRam::write`]. The guest can
+//! only change this memory while a vCPU runs, and the host only touches it
+//! while every vCPU is stopped.
+
+use std::io;
+use std::ptr::NonNull;
+
+use crate::layout::{HOST_PAGE_SIZE, PAGE_SIZE, to_usize};
+
+/// Guest RAM has no free frame left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutOfMemory;
+
+/// Hands out 4 KiB frames from a fixed range of guest physical addresses.
+#[derive(Debug)]
+struct FrameAllocator {
+    /// First never-allocated frame. Frames at and above it are untouched, so
+    /// still zero from the anonymous mapping.
+    next_fresh: u64,
+    end: u64,
+    /// Freed frames, which may hold stale data.
+    recycled: Vec<u64>,
+}
+
+/// A frame handed out by [`FrameAllocator`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Frame {
+    ipa: u64,
+    /// Whether the frame may hold stale data and must be zeroed before use.
+    dirty: bool,
+}
+
+impl FrameAllocator {
+    fn new(base: u64, end: u64) -> Self {
+        Self {
+            next_fresh: base,
+            end,
+            recycled: Vec::new(),
+        }
+    }
+
+    fn alloc(&mut self) -> Result<Frame, OutOfMemory> {
+        if let Some(ipa) = self.recycled.pop() {
+            return Ok(Frame { ipa, dirty: true });
+        }
+        if self.next_fresh >= self.end {
+            return Err(OutOfMemory);
+        }
+        let ipa = self.next_fresh;
+        self.next_fresh += PAGE_SIZE;
+        Ok(Frame { ipa, dirty: false })
+    }
+
+    fn free(&mut self, ipa: u64) {
+        debug_assert!(
+            ipa < self.next_fresh,
+            "freeing a frame that was never allocated"
+        );
+        debug_assert!(
+            !self.recycled.contains(&ipa),
+            "double free of frame {ipa:#x}"
+        );
+        self.recycled.push(ipa);
+    }
+
+    #[cfg(test)]
+    fn allocated(&self, base: u64) -> u64 {
+        (self.next_fresh - base) / PAGE_SIZE - self.recycled.len() as u64
+    }
+}
+
+/// Guest RAM: a host mapping that appears at a fixed guest physical address.
+#[derive(Debug)]
+pub struct GuestRam {
+    host: NonNull<u8>,
+    len: u64,
+    ipa_base: u64,
+    frames: FrameAllocator,
+}
+
+impl GuestRam {
+    /// Reserves `len` bytes of guest RAM that the guest will see at
+    /// `ipa_base`. Both must be multiples of the 16 KiB host page.
+    pub fn new(ipa_base: u64, len: u64) -> io::Result<Self> {
+        if len == 0
+            || !len.is_multiple_of(HOST_PAGE_SIZE)
+            || !ipa_base.is_multiple_of(HOST_PAGE_SIZE)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "guest RAM base and size must be non-zero multiples of 16 KiB",
+            ));
+        }
+        let size = usize::try_from(len).map_err(|_| io::ErrorKind::InvalidInput)?;
+        // SAFETY: an anonymous private mapping with no address hint has no
+        // preconditions.
+        let ptr = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let host = NonNull::new(ptr.cast::<u8>()).ok_or(io::ErrorKind::OutOfMemory)?;
+        Ok(Self {
+            host,
+            len,
+            ipa_base,
+            frames: FrameAllocator::new(ipa_base, ipa_base + len),
+        })
+    }
+
+    /// Host address of the start of guest RAM, for mapping it into the VM.
+    pub fn host_base(&self) -> NonNull<u8> {
+        self.host
+    }
+
+    /// Size in bytes.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Guest RAM is never empty; provided for API completeness with `len`.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Guest physical address of the first byte.
+    pub fn ipa_base(&self) -> u64 {
+        self.ipa_base
+    }
+
+    /// Number of frames currently allocated.
+    #[cfg(test)]
+    pub(crate) fn allocated_frames(&self) -> u64 {
+        self.frames.allocated(self.ipa_base)
+    }
+
+    /// Allocates a zeroed 4 KiB frame and returns its guest physical address.
+    pub fn alloc_frame(&mut self) -> Result<u64, OutOfMemory> {
+        let frame = self.frames.alloc()?;
+        if frame.dirty {
+            self.fill(frame.ipa, PAGE_SIZE, 0);
+        }
+        Ok(frame.ipa)
+    }
+
+    /// Returns a frame to the allocator.
+    pub fn free_frame(&mut self, ipa: u64) {
+        debug_assert_eq!(ipa % PAGE_SIZE, 0);
+        self.frames.free(ipa);
+    }
+
+    /// Host pointer for `ipa..ipa + len`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the range is not inside guest RAM. Callers only pass
+    /// addresses taken from the runtime's own page tables, so a bad address is
+    /// a runtime bug, never guest input.
+    fn host_ptr(&self, ipa: u64, len: u64) -> *mut u8 {
+        let offset = ipa
+            .checked_sub(self.ipa_base)
+            .filter(|off| off.checked_add(len).is_some_and(|end| end <= self.len))
+            .unwrap_or_else(|| {
+                panic!("guest physical range {ipa:#x}+{len:#x} is outside guest RAM")
+            });
+        // SAFETY: `offset + len <= self.len`, so the result stays inside the
+        // mapping (and `offset` fits in usize because the mapping does).
+        unsafe { self.host.as_ptr().add(to_usize(offset)) }
+    }
+
+    /// Copies guest memory at `ipa` into `buf`.
+    pub fn read(&self, ipa: u64, buf: &mut [u8]) {
+        let src = self.host_ptr(ipa, buf.len() as u64);
+        // SAFETY: `src` is valid for `buf.len()` bytes (checked by
+        // `host_ptr`) and cannot overlap a Rust-owned buffer.
+        unsafe { core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), buf.len()) };
+    }
+
+    /// Copies `data` into guest memory at `ipa`.
+    pub fn write(&mut self, ipa: u64, data: &[u8]) {
+        let dst = self.host_ptr(ipa, data.len() as u64);
+        // SAFETY: `dst` is valid for `data.len()` bytes (checked by
+        // `host_ptr`) and cannot overlap a Rust-owned buffer.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) };
+    }
+
+    /// Sets `len` bytes at `ipa` to `byte`.
+    pub fn fill(&mut self, ipa: u64, len: u64, byte: u8) {
+        let dst = self.host_ptr(ipa, len);
+        // SAFETY: `dst` is valid for `len` bytes (checked by `host_ptr`).
+        unsafe { core::ptr::write_bytes(dst, byte, to_usize(len)) };
+    }
+
+    /// Reads a little-endian `u64` at an 8-byte aligned `ipa`.
+    pub fn read_u64(&self, ipa: u64) -> u64 {
+        let mut bytes = [0; 8];
+        self.read(ipa, &mut bytes);
+        u64::from_le_bytes(bytes)
+    }
+
+    /// Writes a little-endian `u64` at an 8-byte aligned `ipa`.
+    pub fn write_u64(&mut self, ipa: u64, value: u64) {
+        self.write(ipa, &value.to_le_bytes());
+    }
+}
+
+impl Drop for GuestRam {
+    fn drop(&mut self) {
+        // SAFETY: unmaps exactly the mapping created in `new`; `len` fit in
+        // usize when it was mapped.
+        unsafe { libc::munmap(self.host.as_ptr().cast(), to_usize(self.len)) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: u64 = 0x4000_0000;
+
+    fn ram(pages: u64) -> GuestRam {
+        GuestRam::new(BASE, pages * PAGE_SIZE).expect("allocate guest RAM")
+    }
+
+    #[test]
+    fn rejects_misaligned_geometry() {
+        assert!(GuestRam::new(BASE, 0).is_err());
+        assert!(
+            GuestRam::new(BASE, PAGE_SIZE).is_err(),
+            "4 KiB is below the 16 KiB host page"
+        );
+        assert!(GuestRam::new(BASE + PAGE_SIZE, HOST_PAGE_SIZE).is_err());
+    }
+
+    #[test]
+    fn frames_are_unique_until_exhausted() {
+        let mut ram = ram(4);
+        let frames: Vec<u64> = (0..4).map(|_| ram.alloc_frame().unwrap()).collect();
+        assert_eq!(
+            frames,
+            vec![BASE, BASE + 0x1000, BASE + 0x2000, BASE + 0x3000]
+        );
+        assert_eq!(ram.alloc_frame(), Err(OutOfMemory));
+        assert_eq!(ram.allocated_frames(), 4);
+    }
+
+    #[test]
+    fn recycled_frames_come_back_zeroed() {
+        let mut ram = ram(4);
+        let frame = ram.alloc_frame().unwrap();
+        ram.fill(frame, PAGE_SIZE, 0xaa);
+        ram.free_frame(frame);
+        assert_eq!(ram.allocated_frames(), 0);
+        let again = ram.alloc_frame().unwrap();
+        assert_eq!(again, frame, "freed frames are reused first");
+        let mut page = vec![0xff; to_usize(PAGE_SIZE)];
+        ram.read(again, &mut page);
+        assert!(page.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn read_write_round_trip() {
+        let mut ram = ram(4);
+        ram.write_u64(BASE + 0x1008, 0x0123_4567_89ab_cdef);
+        assert_eq!(ram.read_u64(BASE + 0x1008), 0x0123_4567_89ab_cdef);
+        let mut bytes = [0; 2];
+        ram.read(BASE + 0x1008, &mut bytes);
+        assert_eq!(bytes, [0xef, 0xcd], "little endian");
+    }
+
+    #[test]
+    #[should_panic(expected = "outside guest RAM")]
+    fn out_of_range_access_panics() {
+        let ram = ram(4);
+        let _ = ram.read_u64(BASE + 4 * PAGE_SIZE);
+    }
+
+    #[test]
+    #[should_panic(expected = "outside guest RAM")]
+    fn access_below_base_panics() {
+        let ram = ram(4);
+        let _ = ram.read_u64(BASE - 8);
+    }
+}

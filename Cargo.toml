@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = ["crates/hvf", "crates/lx", "crates/budwood"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "Apache-2.0"
+repository = "https://github.com/gonokie/budwood"
+
+[workspace.dependencies]
+hvf = { path = "crates/hvf" }
+lx = { path = "crates/lx" }
+libc = "0.2"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_possible_wrap = "warn"
+needless_pass_by_value = "warn"
+redundant_closure_for_method_calls = "warn"
+semicolon_if_nothing_returned = "warn"
+explicit_iter_loop = "warn"
+manual_let_else = "warn"
+match_same_arms = "warn"
+unwrap_used = "warn"
+dbg_macro = "deny"
+todo = "deny"
+print_stdout = "warn"
+
+[profile.release]
+debug = "line-tables-only"

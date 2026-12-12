@@ -1,0 +1,176 @@
+//! Command-line parsing.
+
+use std::ffi::OsString;
+
+use lx::layout::{HOST_PAGE_SIZE, RAM_MAX_SIZE};
+
+use crate::machine::Config;
+
+/// Default guest RAM: 4 GiB, reserved lazily on the host.
+const DEFAULT_MEMORY_MIB: u64 = 4096;
+/// The most guest RAM the IPA layout allows.
+const MAX_MEMORY_MIB: u64 = RAM_MAX_SIZE >> 20;
+
+/// Usage text for `--help`.
+pub const USAGE: &str = "\
+Run an AArch64 Linux program on macOS.
+
+Usage: budwood [OPTIONS] <PROGRAM> [ARGS...]
+
+Options:
+      --trace          Print every system call to stderr
+      --permissive     Return ENOSYS for unimplemented system calls instead of stopping
+      --memory <MIB>   Guest RAM in MiB [default: 4096]
+  -h, --help           Print help
+  -V, --version        Print version
+
+Exit status is the program's own, 128+N if it is killed by signal N, or 125
+if budwood itself fails.";
+
+/// What the command line asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Run a program.
+    Run {
+        /// Runtime options.
+        config: Config,
+        /// Path to the program.
+        program: OsString,
+        /// Its arguments, including `argv[0]`.
+        args: Vec<OsString>,
+    },
+    /// Print usage.
+    Help,
+    /// Print the version.
+    Version,
+}
+
+/// Parses arguments (without the executable name). Options end at the first
+/// non-option argument, which is the program; everything after it belongs to
+/// the program.
+pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut config = Config {
+        ram_size: DEFAULT_MEMORY_MIB << 20,
+        trace: false,
+        permissive: false,
+    };
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("-h" | "--help") => return Ok(Command::Help),
+            Some("-V" | "--version") => return Ok(Command::Version),
+            Some("--trace") => config.trace = true,
+            Some("--permissive") => config.permissive = true,
+            Some("--memory") => {
+                let value = args.next().ok_or("--memory needs a value")?;
+                config.ram_size = parse_memory(&value)?;
+            }
+            Some("--") => {
+                let program = args.next().ok_or("missing program")?;
+                return Ok(run(config, program, args));
+            }
+            Some(option) if option.starts_with('-') => {
+                return Err(format!("unknown option {option}"));
+            }
+            _ => return Ok(run(config, arg, args)),
+        }
+    }
+    Err("missing program".into())
+}
+
+fn run(config: Config, program: OsString, rest: impl Iterator<Item = OsString>) -> Command {
+    let args = core::iter::once(program.clone()).chain(rest).collect();
+    Command::Run {
+        config,
+        program,
+        args,
+    }
+}
+
+fn parse_memory(value: &OsString) -> Result<u64, String> {
+    let mib: u64 = value
+        .to_str()
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| format!("invalid --memory value {}", value.to_string_lossy()))?;
+    if !(16..=MAX_MEMORY_MIB).contains(&mib) {
+        return Err(format!(
+            "--memory must be between 16 and {MAX_MEMORY_MIB} MiB"
+        ));
+    }
+    let bytes = mib << 20;
+    debug_assert_eq!(bytes % HOST_PAGE_SIZE, 0);
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_strs(args: &[&str]) -> Result<Command, String> {
+        parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn program_and_arguments() {
+        let Command::Run {
+            config,
+            program,
+            args,
+        } = parse_strs(&["--trace", "./hello", "--trace", "x"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert!(config.trace && !config.permissive);
+        assert_eq!(program, "./hello");
+        assert_eq!(
+            args,
+            ["./hello", "--trace", "x"],
+            "options after the program belong to it"
+        );
+        assert_eq!(config.ram_size, 4096 << 20);
+    }
+
+    #[test]
+    fn options() {
+        let Command::Run { config, .. } =
+            parse_strs(&["--permissive", "--memory", "64", "p"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert!(config.permissive);
+        assert_eq!(config.ram_size, 64 << 20);
+        assert_eq!(parse_strs(&["-h"]), Ok(Command::Help));
+        assert_eq!(parse_strs(&["--version", "p"]), Ok(Command::Version));
+        let Command::Run { program, .. } = parse_strs(&["--", "-dash"]).unwrap() else {
+            panic!("expected Run")
+        };
+        assert_eq!(program, "-dash");
+    }
+
+    #[test]
+    fn errors() {
+        assert_eq!(parse_strs(&[]), Err("missing program".into()));
+        assert_eq!(
+            parse_strs(&["--bogus", "p"]),
+            Err("unknown option --bogus".into())
+        );
+        assert_eq!(
+            parse_strs(&["--memory"]),
+            Err("--memory needs a value".into())
+        );
+        assert!(
+            parse_strs(&["--memory", "lots", "p"])
+                .unwrap_err()
+                .contains("invalid --memory")
+        );
+        assert!(
+            parse_strs(&["--memory", "8", "p"])
+                .unwrap_err()
+                .contains("between")
+        );
+        assert!(
+            parse_strs(&["--memory", "1000000", "p"])
+                .unwrap_err()
+                .contains("between")
+        );
+    }
+}

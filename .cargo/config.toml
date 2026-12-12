@@ -1,0 +1,6 @@
+# Hypervisor.framework refuses to create a VM unless the calling binary is
+# signed with the `com.apple.security.hypervisor` entitlement. The runner signs
+# every binary cargo executes (`cargo run`, `cargo test`, `cargo bench`) before
+# launching it.
+[target.aarch64-apple-darwin]
+runner = "scripts/codesign-run.sh"

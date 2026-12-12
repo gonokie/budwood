@@ -1,0 +1,9 @@
+//! `budwood`: runs AArch64 Linux programs on macOS.
+//!
+//! Each program runs at EL0 in its own Hypervisor.framework VM with no guest
+//! kernel. A tiny EL1 shim ([`shim`]) forwards every exception to the host,
+//! where [`machine`] hands it to the Linux personality in the `lx` crate.
+
+pub mod cli;
+pub mod machine;
+pub mod shim;

@@ -1,0 +1,152 @@
+//! Classifying synchronous exceptions taken from EL0.
+
+use crate::arch::esr::{self, FaultKind};
+use crate::signal::Signal;
+use crate::vma::Access;
+
+/// What a synchronous exception from user code means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trap {
+    /// `svc #0`: a system call.
+    Syscall,
+    /// A translation, access-flag or permission fault, which the address
+    /// space may resolve by demand paging.
+    PageFault {
+        /// The faulting address.
+        addr: u64,
+        /// The kind of access.
+        access: Access,
+    },
+    /// Anything that becomes a signal right away.
+    Signal {
+        /// The signal to deliver.
+        signal: Signal,
+        /// A human-readable cause, for diagnostics.
+        cause: &'static str,
+    },
+}
+
+/// Classifies an exception from EL0 given `ESR_EL1` and `FAR_EL1`.
+pub fn classify(esr: u64, far: u64) -> Trap {
+    let signal = |signal, cause| Trap::Signal { signal, cause };
+    match esr::ec(esr) {
+        esr::EC_SVC64 => Trap::Syscall,
+        ec @ (esr::EC_DABT_LOWER | esr::EC_IABT_LOWER) => {
+            let access = if ec == esr::EC_IABT_LOWER {
+                Access::Exec
+            } else if esr::is_write(esr) {
+                Access::Write
+            } else {
+                Access::Read
+            };
+            match esr::fault_kind(esr) {
+                _ if esr::far_not_valid(esr) => {
+                    signal(Signal::SIGBUS, "abort with unknown address")
+                }
+                FaultKind::Translation | FaultKind::AccessFlag | FaultKind::Permission => {
+                    Trap::PageFault { addr: far, access }
+                }
+                FaultKind::Alignment => signal(Signal::SIGBUS, "misaligned access"),
+                FaultKind::Other => signal(Signal::SIGBUS, "external abort"),
+            }
+        }
+        esr::EC_UNKNOWN => signal(Signal::SIGILL, "undefined instruction"),
+        esr::EC_ILLEGAL_STATE => signal(Signal::SIGILL, "illegal execution state"),
+        esr::EC_SYS64 => signal(Signal::SIGILL, "trapped system register access"),
+        esr::EC_FP_ACCESS => signal(Signal::SIGILL, "trapped floating-point access"),
+        esr::EC_FP_EXCEPTION => signal(Signal::SIGFPE, "floating-point exception"),
+        esr::EC_PC_ALIGNMENT => signal(Signal::SIGBUS, "misaligned program counter"),
+        esr::EC_SP_ALIGNMENT => signal(Signal::SIGBUS, "misaligned stack pointer"),
+        esr::EC_BRK64 => signal(Signal::SIGTRAP, "breakpoint"),
+        _ => signal(Signal::SIGILL, "unhandled exception class"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn esr(ec: u8, iss: u64) -> u64 {
+        u64::from(ec) << 26 | 1 << 25 | iss
+    }
+
+    #[test]
+    fn syscalls() {
+        assert_eq!(classify(esr(esr::EC_SVC64, 0), 0), Trap::Syscall);
+    }
+
+    #[test]
+    fn page_faults_carry_address_and_access() {
+        let write_l3 = esr(esr::EC_DABT_LOWER, 1 << 6 | 0x07);
+        assert_eq!(
+            classify(write_l3, 0x1234),
+            Trap::PageFault {
+                addr: 0x1234,
+                access: Access::Write
+            }
+        );
+        let read_perm = esr(esr::EC_DABT_LOWER, 0x0f);
+        assert_eq!(
+            classify(read_perm, 0x10),
+            Trap::PageFault {
+                addr: 0x10,
+                access: Access::Read
+            }
+        );
+        let fetch = esr(esr::EC_IABT_LOWER, 0x06);
+        assert_eq!(
+            classify(fetch, 0x40_0000),
+            Trap::PageFault {
+                addr: 0x40_0000,
+                access: Access::Exec
+            }
+        );
+    }
+
+    #[test]
+    fn other_aborts_become_sigbus() {
+        let misaligned = esr(esr::EC_DABT_LOWER, 0x21);
+        assert!(matches!(
+            classify(misaligned, 0),
+            Trap::Signal {
+                signal: Signal::SIGBUS,
+                ..
+            }
+        ));
+        let no_far = esr(esr::EC_DABT_LOWER, 1 << 10 | 0x07);
+        assert!(matches!(
+            classify(no_far, 0),
+            Trap::Signal {
+                signal: Signal::SIGBUS,
+                ..
+            }
+        ));
+        let external = esr(esr::EC_DABT_LOWER, 0x10);
+        assert!(matches!(
+            classify(external, 0),
+            Trap::Signal {
+                signal: Signal::SIGBUS,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn instruction_level_signals() {
+        let cases = [
+            (esr::EC_UNKNOWN, Signal::SIGILL),
+            (esr::EC_BRK64, Signal::SIGTRAP),
+            (esr::EC_PC_ALIGNMENT, Signal::SIGBUS),
+            (esr::EC_SP_ALIGNMENT, Signal::SIGBUS),
+            (esr::EC_FP_EXCEPTION, Signal::SIGFPE),
+            (esr::EC_SYS64, Signal::SIGILL),
+            (0x3f, Signal::SIGILL),
+        ];
+        for (ec, expected) in cases {
+            match classify(esr(ec, 0), 0) {
+                Trap::Signal { signal, .. } => assert_eq!(signal, expected, "EC {ec:#x}"),
+                other => panic!("EC {ec:#x} gave {other:?}"),
+            }
+        }
+    }
+}

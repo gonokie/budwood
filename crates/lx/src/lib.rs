@@ -1,0 +1,25 @@
+//! A Linux personality for AArch64 guests.
+//!
+//! This crate holds everything about running a Linux program that does not
+//! depend on how guest code executes: guest physical memory, stage-1 page
+//! tables, the virtual memory map, ELF loading, the initial process stack,
+//! exception classification and system calls. None of it calls the
+//! hypervisor, so all of it is testable on its own.
+
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("lx requires a 64-bit host");
+
+pub mod arch;
+pub mod elf;
+pub mod errno;
+pub mod exception;
+pub mod layout;
+pub mod loader;
+pub mod mem;
+pub mod mm;
+pub mod mmu;
+pub mod process;
+pub mod signal;
+pub mod stack;
+pub mod syscall;
+pub mod vma;

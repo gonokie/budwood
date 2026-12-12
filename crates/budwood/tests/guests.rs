@@ -1,0 +1,224 @@
+//! End-to-end tests: real AArch64 Linux programs running under `budwood`.
+
+mod support;
+
+use support::{Link, guest, run, run_with};
+
+/// Exit status for runtime failures.
+const RUNTIME_ERROR: i32 = 125;
+
+#[test]
+fn hello_prints_and_exits_zero() {
+    for link in [Link::Static, Link::Pie] {
+        let r = run(&[], &guest("hello", link), &[]).success();
+        assert_eq!(r.stdout, "hello from the guest\n", "{link:?}");
+        assert_eq!(r.stderr, "", "{link:?}");
+    }
+}
+
+#[test]
+fn exit_status_passes_through() {
+    let exe = guest("exit_code", Link::Static);
+    for (arg, expected) in [
+        ("0", 0),
+        ("1", 1),
+        ("42", 42),
+        ("255", 255),
+        ("256", 0),
+        ("300", 44),
+    ] {
+        assert_eq!(run(&[], &exe, &[arg]).code, expected, "exit({arg})");
+    }
+}
+
+#[test]
+fn startup_state_matches_linux() {
+    for link in [Link::Static, Link::Pie] {
+        let exe = guest("startup", link);
+        let r = run_with(&[], &exe, &["first", "", "with space", "ünïcode"], |c| {
+            c.env("BUDWOOD_TEST_A", "1").env("BUDWOOD_TEST_B", "x=y");
+        })
+        .success();
+        let expected_argv = format!(
+            "argv[0]={}\nargv[1]=first\nargv[2]=\nargv[3]=with space\nargv[4]=ünïcode\n",
+            exe.display()
+        );
+        assert!(
+            r.stdout.starts_with(&expected_argv),
+            "{link:?}: {}",
+            r.stdout
+        );
+        assert!(r.stdout.contains("env BUDWOOD_TEST_A=1\n"), "{}", r.stdout);
+        assert!(
+            r.stdout.contains("env BUDWOOD_TEST_B=x=y\n"),
+            "{}",
+            r.stdout
+        );
+        assert!(r.stdout.ends_with("startup ok\n"), "{}", r.stdout);
+    }
+}
+
+#[test]
+fn low_4gib_is_usable() {
+    let r = run(&[], &guest("low4g", Link::Static), &[]).success();
+    assert_eq!(r.stdout, "low4g ok\n");
+}
+
+#[test]
+fn registers_survive_syscalls_and_faults() {
+    let r = run(&[], &guest("preserve", Link::Static), &[]).success();
+    assert_eq!(r.stdout, "preserve ok\n");
+}
+
+#[test]
+fn memory_management() {
+    // 512 MiB of RAM backs a 256 MiB sparse mapping only because pages are
+    // allocated on first touch.
+    let r = run(&["--memory", "512"], &guest("memory", Link::Static), &[]).success();
+    assert_eq!(r.stdout, "memory ok\n");
+}
+
+#[test]
+fn faults_become_signals() {
+    let exe = guest("faults", Link::Static);
+    let cases = [
+        ("null-read", "SIGSEGV", "Read access to 0x0"),
+        ("null-write", "SIGSEGV", "Write access to 0x8"),
+        ("rodata-write", "SIGSEGV", "AccErr"),
+        ("unmapped", "SIGSEGV", "MapErr"),
+        ("prot-none", "SIGSEGV", "AccErr"),
+        ("exec-data", "SIGSEGV", "Exec access"),
+        ("kernel-read", "SIGSEGV", "Read access to 0xfffff8000"),
+        ("high-address", "SIGSEGV", "MapErr"),
+        ("stack-overflow", "SIGSEGV", "MapErr"),
+        ("udf", "SIGILL", "undefined instruction"),
+        ("brk", "SIGTRAP", "breakpoint"),
+        ("privileged", "SIGILL", "undefined instruction"),
+        ("sp-misaligned", "SIGBUS", "misaligned stack pointer"),
+    ];
+    for (what, signal, detail) in cases {
+        let r = run(&[], &exe, &[what]);
+        let number = match signal {
+            "SIGILL" => 4,
+            "SIGTRAP" => 5,
+            "SIGBUS" => 7,
+            "SIGSEGV" => 11,
+            _ => unreachable!(),
+        };
+        assert_eq!(r.code, 128 + number, "{what}: {}", r.stderr);
+        assert!(
+            r.stderr.contains(&format!("killed by {signal}")),
+            "{what}: {}",
+            r.stderr
+        );
+        assert!(r.stderr.contains(detail), "{what}: {}", r.stderr);
+    }
+}
+
+#[test]
+fn info_syscalls() {
+    let r = run(&[], &guest("syscalls", Link::Static), &["info"]).success();
+    assert_eq!(r.stdout, "info ok\n");
+}
+
+#[test]
+fn writev_semantics() {
+    let r = run(&[], &guest("syscalls", Link::Static), &["writev"]).success();
+    assert_eq!(r.stdout, "one two\nthree\n");
+}
+
+#[test]
+fn large_writes_are_complete() {
+    let n = 1_000_003;
+    let r = run(
+        &[],
+        &guest("syscalls", Link::Static),
+        &["big-write", &n.to_string()],
+    )
+    .success();
+    assert_eq!(r.stdout.len(), n);
+    let expected = (b'a'..=b'z').cycle().take(n);
+    assert!(r.stdout.bytes().eq(expected), "pattern mismatch");
+}
+
+#[test]
+fn unknown_syscall_is_fatal_in_strict_mode() {
+    let r = run(&[], &guest("syscalls", Link::Static), &["unknown"]);
+    assert_eq!(r.code, RUNTIME_ERROR);
+    assert_eq!(r.stdout, "");
+    assert!(
+        r.stderr
+            .contains("system call unknown (1000) not implemented"),
+        "{}",
+        r.stderr
+    );
+    assert!(r.stderr.contains("--permissive"), "{}", r.stderr);
+}
+
+#[test]
+fn unknown_syscall_returns_enosys_when_permissive() {
+    let r = run(
+        &["--permissive"],
+        &guest("syscalls", Link::Static),
+        &["unknown"],
+    )
+    .success();
+    assert_eq!(r.stdout, "unknown returned ENOSYS\n");
+    assert_eq!(
+        r.stderr.matches("warning").count(),
+        1,
+        "warn once per call: {}",
+        r.stderr
+    );
+}
+
+#[test]
+fn trace_logs_each_syscall() {
+    let r = run(&["--trace"], &guest("hello", Link::Static), &[]).success();
+    assert_eq!(r.stdout, "hello from the guest\n");
+    let lines: Vec<_> = r.stderr.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", r.stderr);
+    assert!(
+        lines[0].starts_with("[budwood] write(0x1, ") && lines[0].ends_with(") = 0x15"),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].starts_with("[budwood] exit_group(0x0, ") && lines[1].ends_with("= exit 0"),
+        "{}",
+        lines[1]
+    );
+}
+
+#[test]
+fn runtime_errors_use_status_125() {
+    let missing = std::path::Path::new("/nonexistent/program");
+    let r = run(&[], missing, &[]);
+    assert_eq!(r.code, RUNTIME_ERROR);
+    assert!(
+        r.stderr.contains("cannot read /nonexistent/program"),
+        "{}",
+        r.stderr
+    );
+
+    // A host (Mach-O) binary is not a Linux program.
+    let r = run(&[], std::path::Path::new(support::budwood()), &[]);
+    assert_eq!(r.code, RUNTIME_ERROR);
+    assert!(r.stderr.contains("cannot load program"), "{}", r.stderr);
+
+    // The bench guest touches one fresh page per iteration: 40 MiB here.
+    let r = run(
+        &["--memory", "16"],
+        &guest("bench", Link::Static),
+        &["10000"],
+    );
+    assert_eq!(r.code, RUNTIME_ERROR, "{}", r.stderr);
+    assert!(r.stderr.contains("guest RAM exhausted"), "{}", r.stderr);
+}
+
+#[test]
+fn usage_errors() {
+    let r = run(&["--bogus"], std::path::Path::new("x"), &[]);
+    assert_eq!(r.code, 2);
+    assert!(r.stderr.contains("unknown option --bogus"));
+}

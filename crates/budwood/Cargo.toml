@@ -1,0 +1,21 @@
+[package]
+name = "budwood"
+description = "Run AArch64 Linux programs on macOS through Hypervisor.framework"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hvf.workspace = true
+lx.workspace = true
+libc.workspace = true
+
+[[bench]]
+name = "syscall"
+harness = false
+
+[lints]
+workspace = true

@@ -1,0 +1,426 @@
+//! The virtual memory area (VMA) map: which address ranges a process has
+//! mapped, with what protection.
+//!
+//! VMAs record intent; page table entries are created lazily when a page is
+//! first touched. Adjacent VMAs with identical attributes are not merged:
+//! merging only saves memory, and its absence never changes behavior.
+
+use std::collections::BTreeMap;
+use std::ops::Bound;
+
+/// Memory protection, as in `mmap(2)` and `mprotect(2)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Prot {
+    /// Readable.
+    pub read: bool,
+    /// Writable.
+    pub write: bool,
+    /// Executable.
+    pub exec: bool,
+}
+
+const PROT_READ: u64 = 0x1;
+const PROT_WRITE: u64 = 0x2;
+const PROT_EXEC: u64 = 0x4;
+
+impl Prot {
+    /// No access.
+    pub const NONE: Self = Self {
+        read: false,
+        write: false,
+        exec: false,
+    };
+    /// Read-only.
+    pub const R: Self = Self {
+        read: true,
+        write: false,
+        exec: false,
+    };
+    /// Read-write.
+    pub const RW: Self = Self {
+        read: true,
+        write: true,
+        exec: false,
+    };
+    /// Read-execute.
+    pub const RX: Self = Self {
+        read: true,
+        write: false,
+        exec: true,
+    };
+
+    /// Decodes Linux `PROT_*` bits, rejecting unknown ones.
+    pub fn from_linux(bits: u64) -> Option<Self> {
+        (bits & !(PROT_READ | PROT_WRITE | PROT_EXEC) == 0).then_some(Self {
+            read: bits & PROT_READ != 0,
+            write: bits & PROT_WRITE != 0,
+            exec: bits & PROT_EXEC != 0,
+        })
+    }
+
+    /// Whether any access is allowed. AArch64 page tables cannot express
+    /// write-only or execute-only user pages, so, as on Linux/arm64, write
+    /// and execute both imply read.
+    pub fn is_accessible(self) -> bool {
+        self.read || self.write || self.exec
+    }
+
+    /// Whether this protection permits `access`.
+    pub fn allows(self, access: Access) -> bool {
+        match access {
+            Access::Read => self.is_accessible(),
+            Access::Write => self.write,
+            Access::Exec => self.exec,
+        }
+    }
+
+    /// The union of two protections.
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            read: self.read || other.read,
+            write: self.write || other.write,
+            exec: self.exec || other.exec,
+        }
+    }
+}
+
+/// A kind of memory access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// A load.
+    Read,
+    /// A store.
+    Write,
+    /// An instruction fetch.
+    Exec,
+}
+
+/// What a VMA holds, for diagnostics and special handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmaKind {
+    /// Segments of the executable.
+    Image,
+    /// The `brk` heap.
+    Heap,
+    /// The main thread's stack.
+    Stack,
+    /// An anonymous `mmap`.
+    Anonymous,
+    /// The runtime's EL1 region, reserved so programs cannot map over it.
+    Reserved,
+}
+
+/// One mapped range, `start..end`, both page aligned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vma {
+    /// First address.
+    pub start: u64,
+    /// One past the last address.
+    pub end: u64,
+    /// Protection.
+    pub prot: Prot,
+    /// What the range holds.
+    pub kind: VmaKind,
+}
+
+/// The range overlaps an existing VMA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Overlap;
+
+/// Part of the range is not mapped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotMapped;
+
+/// A set of non-overlapping VMAs, keyed by start address.
+#[derive(Debug, Default)]
+pub struct VmaSet {
+    vmas: BTreeMap<u64, Vma>,
+}
+
+impl VmaSet {
+    /// An empty set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The VMA containing `addr`.
+    pub fn find(&self, addr: u64) -> Option<&Vma> {
+        self.vmas
+            .range(..=addr)
+            .next_back()
+            .map(|(_, vma)| vma)
+            .filter(|vma| addr < vma.end)
+    }
+
+    /// Iterates over the VMAs in address order.
+    pub fn iter(&self) -> impl Iterator<Item = &Vma> {
+        self.vmas.values()
+    }
+
+    /// Whether no VMA intersects `start..end`.
+    pub fn is_free(&self, start: u64, end: u64) -> bool {
+        debug_assert!(start < end);
+        let previous_ends_before = self
+            .vmas
+            .range(..start)
+            .next_back()
+            .is_none_or(|(_, v)| v.end <= start);
+        let none_starts_inside = self.vmas.range(start..end).next().is_none();
+        previous_ends_before && none_starts_inside
+    }
+
+    /// Adds a VMA that must not overlap any existing one.
+    pub fn insert(&mut self, vma: Vma) -> Result<(), Overlap> {
+        assert!(vma.start < vma.end, "empty VMA {vma:?}");
+        if !self.is_free(vma.start, vma.end) {
+            return Err(Overlap);
+        }
+        self.vmas.insert(vma.start, vma);
+        Ok(())
+    }
+
+    /// Splits the VMA containing `addr`, if any, so that a VMA starts at
+    /// `addr`.
+    fn split_at(&mut self, addr: u64) {
+        let Some(vma) = self.find(addr).copied() else {
+            return;
+        };
+        if vma.start == addr {
+            return;
+        }
+        self.vmas.insert(vma.start, Vma { end: addr, ..vma });
+        self.vmas.insert(addr, Vma { start: addr, ..vma });
+    }
+
+    /// Removes everything in `start..end`, splitting VMAs that straddle the
+    /// edges. Holes in the range are allowed, as with `munmap(2)`.
+    pub fn remove(&mut self, start: u64, end: u64) {
+        self.split_at(start);
+        self.split_at(end);
+        let doomed: Vec<u64> = self.vmas.range(start..end).map(|(&s, _)| s).collect();
+        for s in doomed {
+            self.vmas.remove(&s);
+        }
+    }
+
+    /// Sets the protection of `start..end`, which must be fully mapped, as
+    /// with `mprotect(2)`. Returns the VMAs that were changed, with their old
+    /// protection, so the caller can update page tables.
+    pub fn protect(&mut self, start: u64, end: u64, prot: Prot) -> Result<Vec<Vma>, NotMapped> {
+        if !self.is_fully_mapped(start, end) {
+            return Err(NotMapped);
+        }
+        self.split_at(start);
+        self.split_at(end);
+        let mut old = Vec::new();
+        for (_, vma) in self.vmas.range_mut(start..end) {
+            old.push(*vma);
+            vma.prot = prot;
+        }
+        Ok(old)
+    }
+
+    /// Whether every address in `start..end` belongs to some VMA.
+    pub fn is_fully_mapped(&self, start: u64, end: u64) -> bool {
+        let mut cursor = start;
+        while cursor < end {
+            match self.find(cursor) {
+                Some(vma) => cursor = vma.end,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// Finds the highest free, `len`-byte range that lies within
+    /// `lowest..highest`, like Linux's top-down `mmap` allocator.
+    pub fn find_free_top_down(&self, len: u64, lowest: u64, highest: u64) -> Option<u64> {
+        let mut gap_end = highest;
+        // Walk VMAs from the top; each VMA ends a candidate gap above it.
+        let mut iter = self
+            .vmas
+            .range((Bound::Unbounded, Bound::Excluded(highest)))
+            .rev();
+        loop {
+            let (gap_start, next_end) = match iter.next() {
+                Some((_, vma)) => (vma.end.min(gap_end), vma.start),
+                None => (lowest, lowest),
+            };
+            let gap_start = gap_start.max(lowest);
+            if gap_end >= gap_start && gap_end - gap_start >= len {
+                return Some(gap_end - len);
+            }
+            if next_end <= lowest {
+                return None;
+            }
+            gap_end = gap_end.min(next_end);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::to_usize;
+
+    fn vma(start: u64, end: u64, prot: Prot) -> Vma {
+        Vma {
+            start,
+            end,
+            prot,
+            kind: VmaKind::Anonymous,
+        }
+    }
+
+    fn ranges(set: &VmaSet) -> Vec<(u64, u64)> {
+        set.iter().map(|v| (v.start, v.end)).collect()
+    }
+
+    #[test]
+    fn prot_decoding() {
+        assert_eq!(Prot::from_linux(0x3), Some(Prot::RW));
+        assert_eq!(Prot::from_linux(0), Some(Prot::NONE));
+        assert_eq!(Prot::from_linux(0x8), None, "unknown bits are rejected");
+        assert!(
+            Prot {
+                write: true,
+                ..Prot::NONE
+            }
+            .allows(Access::Read),
+            "write implies read"
+        );
+        assert!(!Prot::R.allows(Access::Write));
+        assert!(!Prot::RW.allows(Access::Exec));
+        assert!(!Prot::NONE.allows(Access::Read));
+        assert_eq!(Prot::R.union(Prot::RX), Prot::RX);
+    }
+
+    #[test]
+    fn insert_rejects_overlap() {
+        let mut set = VmaSet::new();
+        set.insert(vma(0x1000, 0x3000, Prot::RW)).unwrap();
+        assert_eq!(set.insert(vma(0x2000, 0x4000, Prot::RW)), Err(Overlap));
+        assert_eq!(set.insert(vma(0x0, 0x1001, Prot::RW)), Err(Overlap));
+        set.insert(vma(0x3000, 0x4000, Prot::R)).unwrap();
+        set.insert(vma(0x0, 0x1000, Prot::R)).unwrap();
+        assert_eq!(
+            ranges(&set),
+            vec![(0, 0x1000), (0x1000, 0x3000), (0x3000, 0x4000)]
+        );
+    }
+
+    #[test]
+    fn find_respects_half_open_ranges() {
+        let mut set = VmaSet::new();
+        set.insert(vma(0x1000, 0x3000, Prot::RW)).unwrap();
+        assert!(set.find(0xfff).is_none());
+        assert_eq!(set.find(0x1000).unwrap().start, 0x1000);
+        assert_eq!(set.find(0x2fff).unwrap().start, 0x1000);
+        assert!(set.find(0x3000).is_none());
+    }
+
+    #[test]
+    fn remove_splits_straddling_vmas() {
+        let mut set = VmaSet::new();
+        set.insert(vma(0x1000, 0x5000, Prot::RW)).unwrap();
+        set.remove(0x2000, 0x3000);
+        assert_eq!(ranges(&set), vec![(0x1000, 0x2000), (0x3000, 0x5000)]);
+        // Holes in the range are fine.
+        set.remove(0x0, 0x10000);
+        assert!(ranges(&set).is_empty());
+    }
+
+    #[test]
+    fn protect_requires_full_coverage_and_splits() {
+        let mut set = VmaSet::new();
+        set.insert(vma(0x1000, 0x4000, Prot::RW)).unwrap();
+        assert_eq!(set.protect(0x3000, 0x5000, Prot::R), Err(NotMapped));
+        assert_eq!(
+            ranges(&set),
+            vec![(0x1000, 0x4000)],
+            "failed protect changes nothing"
+        );
+
+        let old = set.protect(0x2000, 0x3000, Prot::R).unwrap();
+        assert_eq!(old, vec![vma(0x2000, 0x3000, Prot::RW)]);
+        assert_eq!(
+            ranges(&set),
+            vec![(0x1000, 0x2000), (0x2000, 0x3000), (0x3000, 0x4000)]
+        );
+        assert_eq!(set.find(0x2800).unwrap().prot, Prot::R);
+        assert_eq!(set.find(0x3800).unwrap().prot, Prot::RW);
+    }
+
+    #[test]
+    fn top_down_search() {
+        let mut set = VmaSet::new();
+        assert_eq!(
+            set.find_free_top_down(0x1000, 0x1000, 0x10000),
+            Some(0xf000)
+        );
+        set.insert(vma(0xe000, 0x10000, Prot::RW)).unwrap();
+        assert_eq!(
+            set.find_free_top_down(0x1000, 0x1000, 0x10000),
+            Some(0xd000)
+        );
+        set.insert(vma(0x3000, 0xd000, Prot::RW)).unwrap();
+        // Only 0x1000..0x3000 is left.
+        assert_eq!(
+            set.find_free_top_down(0x2000, 0x1000, 0x10000),
+            Some(0x1000)
+        );
+        assert_eq!(set.find_free_top_down(0x3000, 0x1000, 0x10000), None);
+        // VMAs above `highest` are ignored, as are gaps below `lowest`.
+        assert_eq!(set.find_free_top_down(0x1000, 0x2000, 0x3000), Some(0x2000));
+    }
+
+    #[test]
+    fn top_down_search_handles_vma_straddling_highest() {
+        let mut set = VmaSet::new();
+        set.insert(vma(0x8000, 0x20000, Prot::RW)).unwrap();
+        assert_eq!(
+            set.find_free_top_down(0x1000, 0x1000, 0x10000),
+            Some(0x7000)
+        );
+    }
+
+    /// Randomized check of `find_free_top_down` against a page-by-page model.
+    #[test]
+    fn top_down_search_matches_model() {
+        const PAGES: u64 = 64;
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..500 {
+            let mut set = VmaSet::new();
+            let mut used = [false; to_usize(PAGES)];
+            for _ in 0..(next() % 8) {
+                let start = next() % PAGES;
+                let len = 1 + next() % 6;
+                let end = (start + len).min(PAGES);
+                if set
+                    .insert(vma(start * 0x1000, end * 0x1000, Prot::RW))
+                    .is_ok()
+                {
+                    used[to_usize(start)..to_usize(end)].fill(true);
+                }
+            }
+            let len = 1 + next() % 8;
+            let lowest = next() % 16;
+            let highest = PAGES - next() % 16;
+            let expected = (lowest..=highest.saturating_sub(len))
+                .rev()
+                .find(|&p| (p..p + len).all(|q| !used[to_usize(q)]))
+                .map(|p| p * 0x1000);
+            assert_eq!(
+                set.find_free_top_down(len * 0x1000, lowest * 0x1000, highest * 0x1000),
+                expected,
+                "len {len} in {lowest}..{highest}, used {used:?}"
+            );
+        }
+    }
+}

@@ -7,6 +7,7 @@ mod file;
 mod ids;
 mod path;
 mod pipe;
+mod socket;
 mod table;
 mod timerfd;
 
@@ -17,6 +18,10 @@ pub use file::{OpenFile, OpenFlags, STAT_SIZE, host_stat, linux_stat};
 pub use ids::{IdMap, OVERFLOW_ID};
 pub use path::{Follow, PATH_MAX, Resolved, Root};
 pub use pipe::{PIPE_BUF, PipeEnd, pipe};
+pub use socket::{
+    AF_UNIX, Address, DatagramService, Lookup, Name, Namespace, Peer, Received, SCM_MAX_FD,
+    Shutdown, SocketType, Ucred, UnixSocket,
+};
 pub use table::{FdTable, MAX_FDS, fd_arg};
 pub use timerfd::{TimerFd, TimerSetting};
 

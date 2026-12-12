@@ -168,6 +168,28 @@ fn broken_pipes_fail_or_raise_sigpipe() {
 }
 
 #[test]
+fn unix_sockets_carry_streams_packets_and_descriptors() {
+    let r = run(&[], &guest("threads", Link::Static), &["sockets"]).success();
+    assert_eq!(r.stdout, "sockets\n");
+}
+
+#[test]
+fn log_records_reach_stderr_as_logcat_lines() {
+    let r = run(&[], &guest("threads", Link::Static), &["logd"]).success();
+    assert_eq!(r.stdout, "logged\n");
+    // The guest has budwood's process ID, which the lines carry.
+    let lines: Vec<_> = r.stderr.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", r.stderr);
+    for (line, text) in lines.iter().zip(["hello", "logd"]) {
+        let pid = line
+            .strip_prefix("I/budwood (")
+            .and_then(|rest| rest.strip_suffix(&format!("): {text}")))
+            .unwrap_or_else(|| panic!("not a logcat line: {line}"));
+        assert!(pid.trim_start().parse::<u32>().is_ok(), "{line}");
+    }
+}
+
+#[test]
 fn handlers_run_and_return_with_every_register() {
     let r = run(&[], &guest("signals", Link::Static), &["handler"]).success();
     assert_eq!(r.stdout, "handled\n");

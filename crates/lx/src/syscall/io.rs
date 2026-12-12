@@ -21,7 +21,7 @@ use super::signal::Target;
 use super::thread::Block;
 
 /// Linux caps a single read or write at `MAX_RW_COUNT` (2 GiB minus a page).
-const MAX_RW_COUNT: u64 = 0x7fff_f000;
+pub(super) const MAX_RW_COUNT: u64 = 0x7fff_f000;
 /// Linux's `UIO_MAXIOV`.
 const UIO_MAXIOV: u64 = 1024;
 /// Bytes moved per host call.
@@ -41,6 +41,11 @@ pub(super) struct Io {
 }
 
 impl Io {
+    /// The description, the buffers and whether it writes.
+    pub(super) fn into_parts(self) -> (Arc<Description>, Vec<(u64, u64)>, bool) {
+        (self.file, self.vectors, self.write)
+    }
+
     /// The bytes asked for.
     fn total(&self) -> u64 {
         self.vectors.iter().map(|&(_, len)| len).sum()
@@ -75,7 +80,7 @@ impl Process {
     }
 
     /// Reads the `iovec` array at `iov`, rejecting totals Linux rejects.
-    fn read_iovecs(&mut self, iov: u64, count: u64) -> Result<Vec<(u64, u64)>, Errno> {
+    pub(super) fn read_iovecs(&mut self, iov: u64, count: u64) -> Result<Vec<(u64, u64)>, Errno> {
         if count > UIO_MAXIOV {
             return Err(Errno::EINVAL);
         }
@@ -160,6 +165,10 @@ impl Process {
     /// Makes one try at `io`, and sleeps if a pipe or eventfd is not ready
     /// for all of it (unless the descriptor is non-blocking).
     pub(super) fn transfer(&mut self, io: Io) -> SyscallOutcome {
+        if io.file.as_socket().is_some() {
+            // Keeps a datagram whole, and passes the socket's own options.
+            return self.socket_io(io);
+        }
         let blocking = io.file.host().is_none() && !io.file.is_nonblocking();
         if !io.write {
             return match self.read_vectors(&io) {
@@ -362,7 +371,7 @@ impl Process {
 
     /// How many bytes from `addr`, up to `len`, allow `access`: whole pages
     /// up to the first that does not.
-    fn accessible_prefix(&self, addr: u64, len: u64, access: Access) -> u64 {
+    pub(super) fn accessible_prefix(&self, addr: u64, len: u64, access: Access) -> u64 {
         let limit = addr.saturating_add(len);
         let mut end = addr;
         while end < limit {

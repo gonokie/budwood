@@ -94,7 +94,7 @@ Tests:
   1. ✅ Run static AArch64 Linux programs and measure the syscall round trip.
   2. ✅ Run Android's `linker64` and `dalvikvm64` unmodified, logging every system call.
   3. ✅ Print "hello" from a DEX file.
-- **M1**: files and `/system` image ✅, threads (`clone`) ✅, futexes ✅, signals ✅ (handlers, fault handlers, alternate stacks, `rt_sigtimedwait`), sleeps ✅, pipes, eventfds, timerfds, `ppoll` and epoll ✅ (level-triggered; edge-triggered is not yet supported).
+- **M1**: files and `/system` image ✅, threads (`clone`) ✅, futexes ✅, signals ✅ (handlers, fault handlers, alternate stacks, `rt_sigtimedwait`), sleeps ✅, pipes, eventfds, timerfds, `ppoll` and epoll ✅ (level-triggered; edge-triggered is not yet supported), Unix domain sockets ✅ (streams, datagrams, sequenced packets, descriptor passing; Android's log messages are printed to stderr as `logcat` lines).
 - **M2**: Binder, graphics (gfxstream), input; a first APK.
 
 ## License

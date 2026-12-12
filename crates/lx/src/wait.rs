@@ -116,6 +116,8 @@ pub mod events {
     pub const RDNORM: u32 = 0x040;
     /// Room to write normal data: reported with `OUT`.
     pub const WRNORM: u32 = 0x100;
+    /// The peer stopped writing (a socket's `shutdown`).
+    pub const RDHUP: u32 = 0x2000;
 }
 
 /// The threads waiting for something to happen to one object (a pipe, an

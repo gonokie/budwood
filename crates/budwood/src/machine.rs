@@ -22,7 +22,7 @@ use hvf::{MemFlags, Reg, SysReg, Vcpu, VcpuExit, VcpuHandle, Vm};
 use lx::arch::{esr, sysreg};
 use lx::errno::Errno;
 use lx::exception::{self, SignalAddress, Trap};
-use lx::fs::{IdMap, Root};
+use lx::fs::{DatagramService, IdMap, Root};
 use lx::layout::{HOST_PAGE_SIZE, KERNEL_BASE, KERNEL_SIZE, RAM_IPA_BASE};
 use lx::loader::LoadError;
 use lx::mem::{GuestRam, OutOfMemory};
@@ -69,6 +69,8 @@ pub struct Launch<'a> {
     pub owners: IdMap,
     /// Read-only files to provide at these guest paths.
     pub provided: Vec<(Vec<u8>, Arc<[u8]>)>,
+    /// Services taking the datagrams sent to these socket paths.
+    pub services: Vec<(Vec<u8>, Arc<dyn DatagramService>)>,
     /// The bytes `AT_RANDOM` points to.
     pub random: [u8; 16],
 }
@@ -191,6 +193,9 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     let mut process = Process::new(mm, launch.ids, root, launch.cwd).map_err(RunError::Root)?;
     for (path, contents) in &launch.provided {
         process.provide_file(path, Arc::clone(contents));
+    }
+    for (path, service) in &launch.services {
+        process.serve_datagrams(path, Arc::clone(service));
     }
     let exec = ExecArgs {
         args: launch.args,

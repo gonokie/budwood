@@ -8,7 +8,8 @@
 //! unlocked.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::io::Io;
@@ -84,7 +85,32 @@ enum BlockOn {
     Io(Io),
     /// A `ppoll` or epoll wait.
     Poll(Poll),
+    /// A call that finishes in its own way (see [`Block::for_retry`]).
+    Retry(Retry),
 }
+
+/// How a call that slept finishes: given how the sleep ended, it tries
+/// again (and may sleep again) or returns.
+pub(super) type Resume =
+    Box<dyn FnOnce(&mut Process, WaitEnd) -> Result<SyscallResult, SysError> + Send>;
+
+/// A [`Resume`], run once however many copies of the block there are.
+#[derive(Clone)]
+pub(super) struct Retry(Arc<Mutex<Option<Resume>>>);
+
+impl fmt::Debug for Retry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Retry")
+    }
+}
+
+impl PartialEq for Retry {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Retry {}
 
 impl Block {
     /// An `rt_sigtimedwait` for one of `set`.
@@ -131,6 +157,20 @@ impl Block {
             waiter,
             deadline,
             on: BlockOn::Poll(poll),
+        }
+    }
+
+    /// A call that sleeps until `deadline` at the latest and then finishes
+    /// with `resume`.
+    pub(super) fn for_retry(
+        waiter: Arc<Waiter>,
+        deadline: Option<Instant>,
+        resume: Resume,
+    ) -> Self {
+        Self {
+            waiter,
+            deadline,
+            on: BlockOn::Retry(Retry(Arc::new(Mutex::new(Some(resume))))),
         }
     }
 
@@ -337,6 +377,18 @@ impl Process {
             }
             BlockOn::Io(io) => return self.finish_io(io.clone(), end),
             BlockOn::Poll(poll) => return self.finish_poll(poll.clone(), end),
+            BlockOn::Retry(Retry(resume)) => {
+                let resume = resume
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                    .expect("a block is finished once");
+                return match resume(self, end) {
+                    Ok(result) => result,
+                    Err(SysError::Errno(errno)) => SyscallResult::Return(errno.as_syscall_return()),
+                    Err(SysError::Unsupported(what)) => unreachable!("a resumed call: {what}"),
+                };
+            }
             BlockOn::Futex => {}
         }
         if end != WaitEnd::Woken {

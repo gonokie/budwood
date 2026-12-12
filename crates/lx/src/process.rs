@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::errno::Errno;
-use crate::fs::{FdTable, Follow, OpenFile, Root};
+use crate::fs::{DatagramService, FdTable, Follow, Name, Namespace, OpenFile, Root};
 use crate::loader::{self, AuxInfo, Exec, LoadError, Loaded};
 use crate::mm::AddressSpace;
 use crate::syscall::{Limits, SignalState, ThreadSignals};
@@ -99,6 +99,8 @@ pub struct Process {
     cmdline: Vec<u8>,
     /// Read-only files the runtime provides, by canonical guest path.
     provided: BTreeMap<Vec<u8>, Arc<[u8]>>,
+    /// The names Unix sockets are bound to.
+    pub(crate) unix_names: Namespace,
 }
 
 impl Process {
@@ -145,6 +147,7 @@ impl Process {
             exe: Vec::new(),
             cmdline: Vec::new(),
             provided: BTreeMap::new(),
+            unix_names: Namespace::default(),
         })
     }
 
@@ -303,6 +306,13 @@ impl Process {
     /// (such as Android's `/dev/__properties__`).
     pub fn provide_file(&mut self, path: &[u8], contents: Arc<[u8]>) {
         self.provided.insert(path.to_vec(), contents);
+    }
+
+    /// Makes `service` take the datagrams sent to the socket path `path`
+    /// (canonical in the guest), as Android's `logd` takes log records at
+    /// `/dev/socket/logdw`.
+    pub fn serve_datagrams(&mut self, path: &[u8], service: Arc<dyn DatagramService>) {
+        self.unix_names.serve(Name::Path(path.to_vec()), service);
     }
 
     /// A file provided with [`Process::provide_file`].

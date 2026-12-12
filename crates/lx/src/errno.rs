@@ -28,6 +28,7 @@ impl Errno {
     pub const ENOTTY: Self = Self(25);
     pub const ESPIPE: Self = Self(29);
     pub const EPIPE: Self = Self(32);
+    pub const EDOM: Self = Self(33);
     pub const ERANGE: Self = Self(34);
     pub const EDEADLK: Self = Self(35);
     pub const ENAMETOOLONG: Self = Self(36);
@@ -35,8 +36,22 @@ impl Errno {
     pub const ENOTEMPTY: Self = Self(39);
     pub const ELOOP: Self = Self(40);
     pub const EOVERFLOW: Self = Self(75);
+    pub const ENOTSOCK: Self = Self(88);
+    pub const EDESTADDRREQ: Self = Self(89);
+    pub const EMSGSIZE: Self = Self(90);
+    pub const EPROTOTYPE: Self = Self(91);
+    pub const ENOPROTOOPT: Self = Self(92);
+    pub const EPROTONOSUPPORT: Self = Self(93);
+    pub const ESOCKTNOSUPPORT: Self = Self(94);
     pub const EOPNOTSUPP: Self = Self(95);
+    pub const EAFNOSUPPORT: Self = Self(97);
+    pub const EADDRINUSE: Self = Self(98);
+    pub const ECONNRESET: Self = Self(104);
+    pub const ENOBUFS: Self = Self(105);
+    pub const EISCONN: Self = Self(106);
+    pub const ENOTCONN: Self = Self(107);
     pub const ETIMEDOUT: Self = Self(110);
+    pub const ECONNREFUSED: Self = Self(111);
     pub const EDQUOT: Self = Self(122);
 }
 
@@ -116,6 +131,7 @@ impl Errno {
             25 => "ENOTTY",
             29 => "ESPIPE",
             32 => "EPIPE",
+            33 => "EDOM",
             34 => "ERANGE",
             35 => "EDEADLK",
             36 => "ENAMETOOLONG",
@@ -123,8 +139,22 @@ impl Errno {
             39 => "ENOTEMPTY",
             40 => "ELOOP",
             75 => "EOVERFLOW",
+            88 => "ENOTSOCK",
+            89 => "EDESTADDRREQ",
+            90 => "EMSGSIZE",
+            91 => "EPROTOTYPE",
+            92 => "ENOPROTOOPT",
+            93 => "EPROTONOSUPPORT",
+            94 => "ESOCKTNOSUPPORT",
             95 => "EOPNOTSUPP",
+            97 => "EAFNOSUPPORT",
+            98 => "EADDRINUSE",
+            104 => "ECONNRESET",
+            105 => "ENOBUFS",
+            106 => "EISCONN",
+            107 => "ENOTCONN",
             110 => "ETIMEDOUT",
+            111 => "ECONNREFUSED",
             122 => "EDQUOT",
             _ => return None,
         })

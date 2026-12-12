@@ -705,6 +705,139 @@ static int broken_pipe(void) {
     return 1;
 }
 
+/* Unix sockets between threads: a stream socketpair carrying a large
+ * stream, sequenced packets keeping their boundaries, a descriptor passed
+ * with SCM_RIGHTS, and a named listener accepting a connection. */
+
+#define NR_socket 198
+#define NR_socketpair 199
+#define NR_bind 200
+#define NR_listen 201
+#define NR_accept4 242
+#define NR_connect 203
+#define NR_sendmsg 211
+#define NR_recvmsg 212
+#define NR_shutdown 210
+#define AF_UNIX 1
+#define SOCK_STREAM 1
+#define SOCK_DGRAM 2
+#define SOCK_SEQPACKET 5
+#define SOCK_NONBLOCK 0x800
+#define SOCK_CLOEXEC 0x80000
+#define SOL_SOCKET 1
+#define SCM_RIGHTS 1
+#define SHUT_WR 1
+
+struct iovec {
+    void *base;
+    u64 len;
+};
+
+struct msghdr {
+    void *name;
+    u32 namelen;
+    struct iovec *iov;
+    u64 iovlen;
+    void *control;
+    u64 controllen;
+    int flags;
+};
+
+struct sockaddr_un {
+    unsigned short family;
+    char path[108];
+};
+
+static int packets_out(void *arg) {
+    int fd = (int)(i64)arg;
+    CHECK(syscall3(NR_write, fd, "one", 3) == 3);
+    CHECK(syscall3(NR_write, fd, "three", 5) == 5);
+    /* An eventfd holding 41 goes along with the last packet. */
+    int efd = (int)syscall2(NR_eventfd2, 41, 0);
+    CHECK(efd >= 0);
+    struct { u64 len; int level, type; int fd; int pad; } cmsg = {20, SOL_SOCKET, SCM_RIGHTS, efd, 0};
+    struct iovec iov = {"fd", 2};
+    struct msghdr msg = {0, 0, &iov, 1, &cmsg, 24, 0};
+    CHECK(syscall3(NR_sendmsg, fd, &msg, 0) == 2);
+    CHECK(syscall1(NR_close, efd) == 0);
+    CHECK(syscall2(NR_shutdown, fd, SHUT_WR) == 0);
+    return 0;
+}
+
+static int connect_and_greet(void *arg) {
+    const struct sockaddr_un *addr = arg;
+    int fd = (int)syscall3(NR_socket, AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(fd >= 0);
+    CHECK(syscall3(NR_connect, fd, addr, 2 + str_len(addr->path + 1) + 1) == 0);
+    CHECK(syscall3(NR_write, fd, "hi", 2) == 2);
+    CHECK(syscall1(NR_close, fd) == 0);
+    return 0;
+}
+
+static int sockets(void) {
+    /* A stream: the same check as for pipes, through a socket. */
+    for (u64 i = 0; i < STREAM; i++) stream_data[i] = (u8)(i * 13 + i / 241);
+    int sv[2];
+    CHECK(syscall4(NR_socketpair, AF_UNIX, SOCK_STREAM, 0, (i64)sv) == 0);
+    struct thread t = {0};
+    spawn(&t, stream_out, (void *)(i64)sv[0]);
+    static u8 got[STREAM];
+    u64 total = 0;
+    i64 n;
+    while ((n = syscall3(NR_read, sv[1], got + total, STREAM - total)) > 0) total += (u64)n;
+    CHECK(n == 0);
+    join(&t);
+    CHECK(total == STREAM);
+    for (u64 i = 0; i < STREAM; i++) CHECK(got[i] == stream_data[i]);
+    CHECK(syscall1(NR_close, sv[1]) == 0);
+
+    /* Packets, read as they were written, and a descriptor with one. */
+    CHECK(syscall4(NR_socketpair, AF_UNIX, SOCK_SEQPACKET, 0, (i64)sv) == 0);
+    spawn(&t, packets_out, (void *)(i64)sv[0]);
+    char buf[16];
+    CHECK(syscall3(NR_read, sv[1], buf, sizeof buf) == 3);
+    CHECK(syscall3(NR_read, sv[1], buf, 2) == 2); /* "three" cut short */
+    struct { u64 len; int level, type; int fd; int pad; } cmsg = {0};
+    struct iovec iov = {buf, sizeof buf};
+    struct msghdr msg = {0, 0, &iov, 1, &cmsg, sizeof cmsg, 0};
+    CHECK(syscall3(NR_recvmsg, sv[1], &msg, 0) == 2);
+    CHECK(cmsg.len == 20 && cmsg.level == SOL_SOCKET && cmsg.type == SCM_RIGHTS);
+    u64 count;
+    CHECK(syscall3(NR_read, cmsg.fd, &count, 8) == 8 && count == 41);
+    CHECK(syscall3(NR_read, sv[1], buf, sizeof buf) == 0); /* shut down */
+    join(&t);
+    CHECK(syscall1(NR_close, sv[0]) == 0);
+    CHECK(syscall1(NR_close, sv[1]) == 0);
+
+    /* A listener with an abstract name; accept waits for the client. */
+    static struct sockaddr_un addr = {AF_UNIX, "\0budwood-test"};
+    int listener = (int)syscall3(NR_socket, AF_UNIX, SOCK_STREAM, 0);
+    CHECK(syscall3(NR_bind, listener, &addr, 2 + 1 + 12) == 0);
+    CHECK(syscall2(NR_listen, listener, 4) == 0);
+    spawn(&t, connect_and_greet, &addr);
+    int conn = (int)syscall4(NR_accept4, listener, 0, 0, SOCK_CLOEXEC);
+    CHECK(conn >= 0);
+    CHECK(syscall3(NR_read, conn, buf, sizeof buf) == 2 && buf[0] == 'h' && buf[1] == 'i');
+    CHECK(syscall3(NR_read, conn, buf, sizeof buf) == 0);
+    join(&t);
+    put("sockets\n");
+    return 0;
+}
+
+/* A log record sent the way liblog sends one to logd. */
+static int logd(void) {
+    int fd = (int)syscall3(NR_socket, AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    CHECK(fd >= 0);
+    static struct sockaddr_un addr = {AF_UNIX, "/dev/socket/logdw"};
+    CHECK(syscall3(NR_connect, fd, &addr, sizeof addr) == 0);
+    u8 header[11] = {0 /* main */, 7, 0};
+    u8 priority = 4; /* info */
+    struct iovec iov[4] = {{header, 11}, {&priority, 1}, {"budwood", 8}, {"hello\nlogd", 11}};
+    CHECK(syscall3(NR_writev, fd, iov, 4) == 11 + 1 + 8 + 11);
+    put("logged\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc == 2);
@@ -723,6 +856,8 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "pipes")) return pipes();
     if (str_eq(what, "looper")) return looper();
     if (str_eq(what, "broken-pipe")) return broken_pipe();
+    if (str_eq(what, "sockets")) return sockets();
+    if (str_eq(what, "logd")) return logd();
     put_fd(2, "unknown scenario\n");
     return 2;
 }

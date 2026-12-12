@@ -1,6 +1,6 @@
 //! What a file descriptor refers to: an open host file, or an object the
 //! runtime implements itself (a pipe end, an eventfd, a timerfd, an epoll
-//! instance).
+//! instance, a Unix socket).
 //!
 //! Runtime objects never block: an operation that would reports `EAGAIN`,
 //! and the system call layer either returns that (`O_NONBLOCK`) or waits on
@@ -14,6 +14,7 @@ use super::eventfd::EventFd;
 use super::file::{OpenFile, OpenFlags, STAT_SIZE};
 use super::ids::IdMap;
 use super::pipe::PipeEnd;
+use super::socket::{SocketHandle, UnixSocket};
 use super::timerfd::TimerFd;
 use crate::errno::Errno;
 use crate::wait::Waiter;
@@ -43,10 +44,14 @@ pub enum Object {
     Timer(TimerFd),
     /// An epoll instance.
     Epoll(Epoll),
+    /// A Unix domain socket.
+    Socket(SocketHandle),
 }
 
 /// `S_IFIFO`.
 const S_IFIFO: u32 = 0o010_000;
+/// `S_IFSOCK`.
+const S_IFSOCK: u32 = 0o140_000;
 
 impl From<OpenFile> for Description {
     fn from(file: OpenFile) -> Self {
@@ -87,6 +92,22 @@ impl Description {
         Self::object(Object::Epoll(epoll), OpenFlags::RDWR)
     }
 
+    /// A socket, with `O_NONBLOCK` from `flags`.
+    pub fn socket(socket: Arc<UnixSocket>, flags: u32) -> Self {
+        Self::object(
+            Object::Socket(SocketHandle::new(socket)),
+            OpenFlags::RDWR | flags & OpenFlags::NONBLOCK,
+        )
+    }
+
+    /// The socket, if it is one.
+    pub fn as_socket(&self) -> Option<&Arc<UnixSocket>> {
+        match self.object_ref() {
+            Some(Object::Socket(handle)) => Some(handle.socket()),
+            _ => None,
+        }
+    }
+
     /// The runtime object, if it is one.
     pub fn object_ref(&self) -> Option<&Object> {
         match self {
@@ -125,6 +146,7 @@ impl Description {
                 Object::EventFd(_) => b"anon_inode:[eventfd]".to_vec(),
                 Object::Timer(_) => b"anon_inode:[timerfd]".to_vec(),
                 Object::Epoll(_) => b"anon_inode:[eventpoll]".to_vec(),
+                Object::Socket(socket) => format!("socket:[{}]", socket.ino()).into_bytes(),
             },
         }
     }
@@ -172,6 +194,9 @@ impl Description {
             Object::Pipe(end) => (u16::try_from(S_IFIFO | 0o600).expect("fits"), end.ino()),
             // An anonymous inode has no file type bits.
             Object::EventFd(_) | Object::Timer(_) | Object::Epoll(_) => (0o600, 0),
+            Object::Socket(socket) => {
+                (u16::try_from(S_IFSOCK | 0o777).expect("fits"), socket.ino())
+            }
         };
         st.st_nlink = 1;
         // SAFETY: getuid cannot fail.
@@ -192,6 +217,12 @@ impl Description {
                 Object::EventFd(eventfd) => eventfd.read(buf),
                 Object::Timer(timer) => timer.read(buf),
                 Object::Epoll(_) => Err(Errno::EINVAL),
+                Object::Socket(socket) => {
+                    // Descriptors that came with the bytes are dropped.
+                    let data = socket.recv(buf.len(), false)?.data;
+                    buf[..data.len()].copy_from_slice(&data);
+                    Ok(data.len())
+                }
             },
         }
     }
@@ -206,6 +237,7 @@ impl Description {
                 Object::Pipe(end) => end.write(data, atomic),
                 Object::EventFd(eventfd) => eventfd.write(data),
                 Object::Timer(_) | Object::Epoll(_) => Err(Errno::EINVAL),
+                Object::Socket(socket) => socket.socket().send(data, Vec::new(), None),
             },
         }
     }
@@ -241,6 +273,7 @@ impl Description {
                 Object::EventFd(eventfd) => eventfd.poll(),
                 Object::Timer(timer) => timer.poll(),
                 Object::Epoll(epoll) => epoll.poll(),
+                Object::Socket(socket) => socket.poll(),
             },
         }
     }
@@ -254,6 +287,7 @@ impl Description {
             Some(Object::Pipe(end)) => end.wait(waiter, events),
             Some(Object::EventFd(eventfd)) => eventfd.wait(waiter, events),
             Some(Object::Timer(timer)) => timer.wait(waiter, events),
+            Some(Object::Socket(socket)) => socket.wait(waiter, events),
             Some(Object::Epoll(_)) | None => {}
         }
     }

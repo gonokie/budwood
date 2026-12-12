@@ -1,0 +1,1229 @@
+//! Unix domain sockets (`unix(7)`), implemented in the runtime: stream,
+//! datagram and sequenced-packet sockets, bound to paths or abstract names,
+//! connected in pairs or through a listening socket, carrying descriptors
+//! (`SCM_RIGHTS`) and credentials.
+//!
+//! Each socket has a receive queue of messages; sending appends to the
+//! peer's. A stream reads across message boundaries; the others read one
+//! message at a time. Like the other runtime objects, operations never
+//! block: they report `EAGAIN`, and the system call layer waits on the
+//! socket's [`WaitQueue`] and tries again.
+//!
+//! Names live in a [`Namespace`], which can also hold the runtime's own
+//! datagram services (such as Android's `logd`; see [`DatagramService`]).
+//! Binding a path does not create a file on the host. Unlike Linux, binding
+//! a path whose socket has been closed replaces it rather than failing with
+//! `EADDRINUSE`, since there is no file to unlink. Nor is there Linux's
+//! collector for descriptors in flight: a socket whose own descriptor waits
+//! unread in a queue that only it reaches stays open until the process ends.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
+
+use super::description::Description;
+use crate::errno::Errno;
+use crate::wait::{WaitQueue, Waiter, events};
+
+/// `AF_UNIX`.
+pub const AF_UNIX: u16 = 1;
+/// Linux's default socket buffer size (`net.core.wmem_default`), also the
+/// most `SO_SNDBUF` and `SO_RCVBUF` may ask for (`wmem_max`, `rmem_max`).
+const DEFAULT_BUFFER: usize = 212_992;
+/// The smallest send buffer (`SOCK_MIN_SNDBUF`).
+const MIN_SEND_BUFFER: usize = 4608;
+/// The smallest receive buffer (`SOCK_MIN_RCVBUF`).
+const MIN_RECEIVE_BUFFER: usize = 2304;
+/// How many datagrams wait for a reader that is not connected back to the
+/// sender (`net.unix.max_dgram_qlen`).
+const MAX_DATAGRAM_QUEUE: usize = 10;
+/// The longest a listen queue gets (`net.core.somaxconn`).
+const SOMAXCONN: usize = 4096;
+/// The most descriptors one message carries (`SCM_MAX_FD`).
+pub const SCM_MAX_FD: usize = 253;
+
+/// A socket's type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocketType {
+    /// `SOCK_STREAM`: a byte stream.
+    Stream,
+    /// `SOCK_DGRAM`: unconnected messages.
+    Datagram,
+    /// `SOCK_SEQPACKET`: messages over a connection.
+    SeqPacket,
+}
+
+impl SocketType {
+    /// The type for a Linux `SOCK_*` value. `SOCK_RAW` is a datagram
+    /// socket in the Unix domain.
+    pub fn from_linux(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(Self::Stream),
+            2 | 3 => Some(Self::Datagram),
+            5 => Some(Self::SeqPacket),
+            _ => None,
+        }
+    }
+
+    /// The Linux `SOCK_*` value.
+    pub fn linux(self) -> u32 {
+        match self {
+            Self::Stream => 1,
+            Self::Datagram => 2,
+            Self::SeqPacket => 5,
+        }
+    }
+
+    fn connection_oriented(self) -> bool {
+        self != Self::Datagram
+    }
+}
+
+/// Who a socket belongs to, as `SO_PEERCRED` and `SCM_CREDENTIALS` report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Ucred {
+    /// The process ID.
+    pub pid: u32,
+    /// The user ID.
+    pub uid: u32,
+    /// The group ID.
+    pub gid: u32,
+}
+
+/// A name in the [`Namespace`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Name {
+    /// A path, canonical in the guest's file system.
+    Path(Vec<u8>),
+    /// An abstract name: `sun_path` after its leading NUL.
+    Abstract(Vec<u8>),
+}
+
+/// A socket's address: its name and the `sun_path` bytes it was bound with,
+/// which `getsockname` returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Address {
+    /// The name.
+    pub name: Name,
+    /// `sun_path` as bound: a path as given with its NUL, or a NUL and the
+    /// abstract name.
+    pub sun_path: Vec<u8>,
+}
+
+impl Address {
+    /// The address as a `struct sockaddr_un`, as long as Linux reports it.
+    pub fn sockaddr(&self) -> Vec<u8> {
+        let mut raw = AF_UNIX.to_le_bytes().to_vec();
+        raw.extend_from_slice(&self.sun_path);
+        raw
+    }
+}
+
+/// A datagram endpoint the runtime implements, reached by connecting to or
+/// sending to its name.
+pub trait DatagramService: Send + Sync + fmt::Debug {
+    /// Takes a datagram from a socket whose owner is `sender`.
+    fn receive(&self, data: &[u8], sender: Ucred);
+}
+
+/// What a name leads to.
+#[derive(Debug, Clone)]
+pub enum Peer {
+    /// A socket.
+    Socket(Arc<UnixSocket>),
+    /// One of the runtime's services.
+    Service(Arc<dyn DatagramService>),
+}
+
+#[derive(Debug, Clone)]
+enum Endpoint {
+    Socket(Weak<UnixSocket>),
+    Service(Arc<dyn DatagramService>),
+}
+
+/// The result of looking up a name.
+#[derive(Debug)]
+pub enum Lookup {
+    /// A live socket or a service.
+    Found(Peer),
+    /// A socket that has been closed.
+    Closed,
+    /// Nothing.
+    Missing,
+}
+
+/// The names sockets are bound to.
+#[derive(Debug, Default)]
+pub struct Namespace(HashMap<Name, Endpoint>);
+
+impl Namespace {
+    /// Makes `service` reachable at `name`.
+    pub fn serve(&mut self, name: Name, service: Arc<dyn DatagramService>) {
+        self.0.insert(name, Endpoint::Service(service));
+    }
+
+    /// What `name` leads to.
+    pub fn lookup(&self, name: &Name) -> Lookup {
+        match self.0.get(name) {
+            None => Lookup::Missing,
+            Some(Endpoint::Service(service)) => Lookup::Found(Peer::Service(Arc::clone(service))),
+            Some(Endpoint::Socket(socket)) => match socket.upgrade() {
+                Some(socket) if !socket.lock().closed => Lookup::Found(Peer::Socket(socket)),
+                _ => Lookup::Closed,
+            },
+        }
+    }
+
+    fn claim(&mut self, name: &Name, socket: &Arc<UnixSocket>) -> Result<(), Errno> {
+        if let Lookup::Found(_) = self.lookup(name) {
+            return Err(Errno::EADDRINUSE);
+        }
+        self.0
+            .insert(name.clone(), Endpoint::Socket(Arc::downgrade(socket)));
+        Ok(())
+    }
+
+    /// An unused abstract name for an unbound socket that needs one, as
+    /// Linux makes them: five hex digits.
+    fn autobind_name(&self) -> Address {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed) & 0xf_ffff;
+            let name = format!("{n:05x}").into_bytes();
+            let name = Name::Abstract(name);
+            if let Lookup::Missing | Lookup::Closed = self.lookup(&name) {
+                let Name::Abstract(bytes) = &name else {
+                    unreachable!()
+                };
+                let mut sun_path = vec![0];
+                sun_path.extend_from_slice(bytes);
+                return Address { name, sun_path };
+            }
+        }
+    }
+}
+
+/// A message in a receive queue.
+#[derive(Debug)]
+struct Message {
+    data: Vec<u8>,
+    /// How much of a stream message has been read.
+    read: usize,
+    rights: Vec<Arc<Description>>,
+    creds: Ucred,
+    from: Option<Address>,
+}
+
+/// What a receive got.
+#[derive(Debug, Default)]
+pub struct Received {
+    /// The bytes read.
+    pub data: Vec<u8>,
+    /// The whole message's length, which exceeds `data`'s for a truncated
+    /// datagram.
+    pub size: usize,
+    /// Descriptors that came with it.
+    pub rights: Vec<Arc<Description>>,
+    /// The sender's credentials, if the socket asked for them
+    /// (`SO_PASSCRED`).
+    pub creds: Option<Ucred>,
+    /// The sender's address, if it has one.
+    pub from: Option<Address>,
+}
+
+#[derive(Debug)]
+struct Listen {
+    backlog: usize,
+    pending: VecDeque<Arc<UnixSocket>>,
+}
+
+#[derive(Debug)]
+struct State {
+    address: Option<Address>,
+    /// Where sends go: the connected peer.
+    peer: Option<Peer>,
+    /// The peer's address and credentials as of connecting.
+    peer_address: Option<Address>,
+    peer_creds: Option<Ucred>,
+    /// A connection-oriented socket was connected (and stays so after its
+    /// peer closes, reading end of file and writing `EPIPE`).
+    connected: bool,
+    listen: Option<Listen>,
+    inbox: VecDeque<Message>,
+    inbox_bytes: usize,
+    /// Linux's `RCV_SHUTDOWN` and `SEND_SHUTDOWN`.
+    shut_read: bool,
+    shut_write: bool,
+    closed: bool,
+    pass_credentials: bool,
+    send_buffer: usize,
+    receive_buffer: usize,
+    receive_timeout: Option<Duration>,
+    send_timeout: Option<Duration>,
+    queue: WaitQueue,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            address: None,
+            peer: None,
+            peer_address: None,
+            peer_creds: None,
+            connected: false,
+            listen: None,
+            inbox: VecDeque::new(),
+            inbox_bytes: 0,
+            shut_read: false,
+            shut_write: false,
+            closed: false,
+            pass_credentials: false,
+            send_buffer: DEFAULT_BUFFER,
+            receive_buffer: DEFAULT_BUFFER,
+            receive_timeout: None,
+            send_timeout: None,
+            queue: WaitQueue::default(),
+        }
+    }
+}
+
+/// A Unix domain socket.
+pub struct UnixSocket {
+    kind: SocketType,
+    /// Its owner, as its peer sees it.
+    creds: Ucred,
+    /// The inode number `fstat` and `/proc/self/fd` show.
+    ino: u64,
+    state: Mutex<State>,
+}
+
+impl fmt::Debug for UnixSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Not the state: peers refer to each other.
+        f.debug_struct("UnixSocket")
+            .field("kind", &self.kind)
+            .field("ino", &self.ino)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A socket held by descriptors: when the last one closes, so does the
+/// socket.
+#[derive(Debug)]
+pub struct SocketHandle(Arc<UnixSocket>);
+
+impl SocketHandle {
+    /// Holds `socket` open.
+    pub fn new(socket: Arc<UnixSocket>) -> Self {
+        Self(socket)
+    }
+
+    /// The socket.
+    pub fn socket(&self) -> &Arc<UnixSocket> {
+        &self.0
+    }
+}
+
+impl Deref for SocketHandle {
+    type Target = UnixSocket;
+
+    fn deref(&self) -> &UnixSocket {
+        &self.0
+    }
+}
+
+impl Drop for SocketHandle {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// How `shutdown` stops a socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shutdown {
+    /// `SHUT_RD`.
+    Read,
+    /// `SHUT_WR`.
+    Write,
+    /// `SHUT_RDWR`.
+    Both,
+}
+
+impl UnixSocket {
+    /// An unbound, unconnected socket owned by `creds`.
+    pub fn new(kind: SocketType, creds: Ucred) -> Arc<Self> {
+        static NEXT_INO: AtomicU64 = AtomicU64::new(1);
+        Arc::new(Self {
+            kind,
+            creds,
+            ino: NEXT_INO.fetch_add(1, Ordering::Relaxed),
+            state: Mutex::new(State::default()),
+        })
+    }
+
+    /// Two sockets connected to each other (`socketpair`).
+    pub fn pair(kind: SocketType, creds: Ucred) -> (Arc<Self>, Arc<Self>) {
+        let (a, b) = (Self::new(kind, creds), Self::new(kind, creds));
+        for (this, other) in [(&a, &b), (&b, &a)] {
+            let mut state = this.lock();
+            state.peer = Some(Peer::Socket(Arc::clone(other)));
+            state.peer_creds = Some(creds);
+            state.connected = kind.connection_oriented();
+        }
+        (a, b)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // Every update leaves the state consistent.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Its type.
+    pub fn kind(&self) -> SocketType {
+        self.kind
+    }
+
+    /// Its inode number.
+    pub fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    /// The address it is bound to.
+    pub fn address(&self) -> Option<Address> {
+        self.lock().address.clone()
+    }
+
+    /// The address of its peer, which has none if it is unbound;
+    /// `ENOTCONN` if it is not connected.
+    pub fn peer_address(&self) -> Result<Option<Address>, Errno> {
+        let state = self.lock();
+        if state.peer.is_none() && !state.connected {
+            return Err(Errno::ENOTCONN);
+        }
+        Ok(state.peer_address.clone())
+    }
+
+    /// The peer's credentials (`SO_PEERCRED`), if connected.
+    pub fn peer_creds(&self) -> Option<Ucred> {
+        self.lock().peer_creds
+    }
+
+    /// Whether it is listening (`SO_ACCEPTCONN`).
+    pub fn is_listening(&self) -> bool {
+        self.lock().listen.is_some()
+    }
+
+    /// Whether received messages carry credentials (`SO_PASSCRED`).
+    pub fn passes_credentials(&self) -> bool {
+        self.lock().pass_credentials
+    }
+
+    /// Sets `SO_PASSCRED`.
+    pub fn set_pass_credentials(&self, on: bool) {
+        self.lock().pass_credentials = on;
+    }
+
+    /// The buffer sizes, send and receive (`SO_SNDBUF`, `SO_RCVBUF`).
+    pub fn buffers(&self) -> (usize, usize) {
+        let state = self.lock();
+        (state.send_buffer, state.receive_buffer)
+    }
+
+    /// Sets the send or receive buffer from a requested size, as Linux
+    /// does: capped, doubled for bookkeeping, and at least a minimum.
+    pub fn set_buffer(&self, send: bool, requested: usize) {
+        let size = requested.min(DEFAULT_BUFFER) * 2;
+        let mut state = self.lock();
+        if send {
+            state.send_buffer = size.max(MIN_SEND_BUFFER);
+        } else {
+            state.receive_buffer = size.max(MIN_RECEIVE_BUFFER);
+        }
+    }
+
+    /// The receive and send timeouts (`SO_RCVTIMEO`, `SO_SNDTIMEO`); `None`
+    /// waits forever.
+    pub fn timeouts(&self) -> (Option<Duration>, Option<Duration>) {
+        let state = self.lock();
+        (state.receive_timeout, state.send_timeout)
+    }
+
+    /// Sets a timeout.
+    pub fn set_timeout(&self, receive: bool, timeout: Option<Duration>) {
+        let mut state = self.lock();
+        if receive {
+            state.receive_timeout = timeout;
+        } else {
+            state.send_timeout = timeout;
+        }
+    }
+
+    /// Binds it to `address` in `names` (or to a fresh abstract name if
+    /// `address` is `None`, as for an empty `sockaddr_un`).
+    pub fn bind(
+        self: &Arc<Self>,
+        names: &mut Namespace,
+        address: Option<Address>,
+    ) -> Result<(), Errno> {
+        if self.lock().address.is_some() {
+            return Err(Errno::EINVAL);
+        }
+        let address = address.unwrap_or_else(|| names.autobind_name());
+        names.claim(&address.name, self)?;
+        self.lock().address = Some(address);
+        Ok(())
+    }
+
+    /// Starts listening, with room for `backlog` waiting connections
+    /// (beyond the first, as on Linux).
+    pub fn listen(&self, backlog: usize) -> Result<(), Errno> {
+        if !self.kind.connection_oriented() {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let mut state = self.lock();
+        if state.address.is_none() || state.connected {
+            return Err(Errno::EINVAL);
+        }
+        let backlog = backlog.min(SOMAXCONN);
+        match &mut state.listen {
+            Some(listen) => listen.backlog = backlog,
+            None => {
+                state.listen = Some(Listen {
+                    backlog,
+                    pending: VecDeque::new(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Connects to `target`, found at `address`. A connection-oriented
+    /// socket joins the target's listen queue (`EAGAIN` if full); a
+    /// datagram socket only sets where its sends go.
+    pub fn connect(self: &Arc<Self>, target: Peer, address: Address) -> Result<(), Errno> {
+        if !self.kind.connection_oriented() {
+            if let Peer::Socket(socket) = &target
+                && socket.kind != self.kind
+            {
+                return Err(Errno::EPROTOTYPE);
+            }
+            let creds = match &target {
+                Peer::Socket(socket) => socket.creds,
+                Peer::Service(_) => Ucred::default(),
+            };
+            let mut state = self.lock();
+            state.peer = Some(target);
+            state.peer_address = Some(address);
+            state.peer_creds = Some(creds);
+            return Ok(());
+        }
+        {
+            let state = self.lock();
+            if state.connected {
+                return Err(Errno::EISCONN);
+            }
+            if state.listen.is_some() {
+                return Err(Errno::EINVAL);
+            }
+        }
+        let Peer::Socket(listener) = target else {
+            // The runtime's services take datagrams only.
+            return Err(Errno::EPROTOTYPE);
+        };
+        if listener.kind != self.kind {
+            return Err(Errno::EPROTOTYPE);
+        }
+        let server = Self::new(self.kind, listener.creds);
+        let own_address = self.lock().address.clone();
+        {
+            let mut theirs = listener.lock();
+            let closed = theirs.closed;
+            let Some(listen) = theirs.listen.as_mut().filter(|_| !closed) else {
+                return Err(Errno::ECONNREFUSED);
+            };
+            if listen.pending.len() > listen.backlog {
+                return Err(Errno::EAGAIN);
+            }
+            let mut state = server.lock();
+            state.address = theirs.address.clone();
+            state.peer = Some(Peer::Socket(Arc::clone(self)));
+            state.peer_address = own_address;
+            state.peer_creds = Some(self.creds);
+            state.connected = true;
+            drop(state);
+            let listen = theirs.listen.as_mut().expect("checked above");
+            listen.pending.push_back(Arc::clone(&server));
+            theirs.queue.notify(events::IN | events::RDNORM);
+        }
+        let mut state = self.lock();
+        state.peer = Some(Peer::Socket(server));
+        state.peer_address = Some(address);
+        state.peer_creds = Some(listener.creds);
+        state.connected = true;
+        Ok(())
+    }
+
+    /// Disconnects a datagram socket (`connect` with `AF_UNSPEC`).
+    pub fn disconnect(&self) {
+        if !self.kind.connection_oriented() {
+            let mut state = self.lock();
+            state.peer = None;
+            state.peer_address = None;
+            state.peer_creds = None;
+        }
+    }
+
+    /// Takes a waiting connection: `EAGAIN` if none, `EINVAL` if not
+    /// listening.
+    pub fn accept(&self) -> Result<Arc<Self>, Errno> {
+        if !self.kind.connection_oriented() {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let mut state = self.lock();
+        let listen = state.listen.as_mut().ok_or(Errno::EINVAL)?;
+        let server = listen.pending.pop_front().ok_or(Errno::EAGAIN)?;
+        // Room for another connection.
+        state.queue.notify(events::OUT | events::WRNORM);
+        Ok(server)
+    }
+
+    /// Sends `data` with `rights`, to `to` or else the connected peer.
+    /// Returns how much was sent: all of it but for a stream, which takes
+    /// what fits. `EAGAIN` if nothing fits.
+    pub fn send(
+        self: &Arc<Self>,
+        data: &[u8],
+        rights: Vec<Arc<Description>>,
+        to: Option<Peer>,
+    ) -> Result<usize, Errno> {
+        let (peer, from) = {
+            let state = self.lock();
+            if state.shut_write {
+                return Err(Errno::EPIPE);
+            }
+            let peer = match (self.kind, to) {
+                (SocketType::Stream, Some(_)) => {
+                    return Err(if state.connected {
+                        Errno::EISCONN
+                    } else {
+                        Errno::EOPNOTSUPP
+                    });
+                }
+                // A sequenced-packet socket ignores an address.
+                (SocketType::Stream | SocketType::SeqPacket, _) => match &state.peer {
+                    Some(peer) => peer.clone(),
+                    None if state.connected => return Err(Errno::EPIPE),
+                    None => return Err(Errno::ENOTCONN),
+                },
+                (SocketType::Datagram, Some(to)) => to,
+                (SocketType::Datagram, None) => state.peer.clone().ok_or(Errno::ENOTCONN)?,
+            };
+            (peer, state.address.clone())
+        };
+        if self.kind != SocketType::Stream && data.len() + 32 > self.lock().send_buffer {
+            return Err(Errno::EMSGSIZE);
+        }
+        match peer {
+            Peer::Service(service) => {
+                service.receive(data, self.creds);
+                Ok(data.len())
+            }
+            Peer::Socket(peer) => peer.deliver(self, data, rights, from),
+        }
+    }
+
+    /// Puts a message from `sender` in this socket's queue.
+    fn deliver(
+        &self,
+        sender: &Arc<Self>,
+        data: &[u8],
+        rights: Vec<Arc<Description>>,
+        from: Option<Address>,
+    ) -> Result<usize, Errno> {
+        let mut state = self.lock();
+        if state.closed {
+            return Err(if self.kind.connection_oriented() {
+                Errno::EPIPE
+            } else {
+                Errno::ECONNREFUSED
+            });
+        }
+        if self.kind != sender.kind {
+            return Err(Errno::EPROTOTYPE);
+        }
+        let len = match self.kind {
+            SocketType::Stream => {
+                if data.is_empty() {
+                    return Ok(0);
+                }
+                let room = state.receive_buffer.saturating_sub(state.inbox_bytes);
+                if room == 0 {
+                    return Err(Errno::EAGAIN);
+                }
+                data.len().min(room)
+            }
+            SocketType::SeqPacket | SocketType::Datagram => {
+                if state.shut_read {
+                    return Err(Errno::EPIPE);
+                }
+                let peer_is_sender = matches!(
+                    &state.peer,
+                    Some(Peer::Socket(peer)) if Arc::ptr_eq(peer, sender)
+                );
+                if self.kind == SocketType::Datagram && state.peer.is_some() && !peer_is_sender {
+                    // Connected elsewhere: it takes datagrams only from there.
+                    return Err(Errno::EPERM);
+                }
+                // A reader connected back to the sender is limited by bytes
+                // alone; others hold a few datagrams.
+                let queue_full = self.kind == SocketType::Datagram
+                    && !peer_is_sender
+                    && state.inbox.len() >= MAX_DATAGRAM_QUEUE;
+                let bytes_full = !state.inbox.is_empty()
+                    && state.inbox_bytes + data.len() > state.receive_buffer;
+                if queue_full || bytes_full {
+                    return Err(Errno::EAGAIN);
+                }
+                data.len()
+            }
+        };
+        state.inbox.push_back(Message {
+            data: data[..len].to_vec(),
+            read: 0,
+            rights,
+            creds: sender.creds,
+            from,
+        });
+        state.inbox_bytes += len;
+        state.queue.notify(events::IN | events::RDNORM);
+        Ok(len)
+    }
+
+    /// Receives up to `len` bytes: from a stream, across messages up to one
+    /// carrying descriptors; otherwise one message, truncated to `len`.
+    /// With `peek`, nothing is taken. At end of file, nothing is read;
+    /// `EAGAIN` if nothing is there yet.
+    pub fn recv(&self, len: usize, peek: bool) -> Result<Received, Errno> {
+        let mut state = self.lock();
+        match self.kind {
+            SocketType::Stream if !state.connected => return Err(Errno::EINVAL),
+            SocketType::SeqPacket if !state.connected => return Err(Errno::ENOTCONN),
+            _ => {}
+        }
+        if state.inbox.is_empty() {
+            return if state.shut_read {
+                Ok(Received::default())
+            } else {
+                Err(Errno::EAGAIN)
+            };
+        }
+        let creds = state.pass_credentials.then(|| state.inbox[0].creds);
+        let received = if self.kind == SocketType::Stream {
+            Self::read_stream(&mut state, len, peek)
+        } else {
+            let message = &state.inbox[0];
+            let take = len.min(message.data.len());
+            let mut received = Received {
+                data: message.data[..take].to_vec(),
+                size: message.data.len(),
+                from: message.from.clone(),
+                ..Received::default()
+            };
+            if peek {
+                received.rights.clone_from(&message.rights);
+            } else {
+                let message = state.inbox.pop_front().expect("not empty");
+                state.inbox_bytes -= message.data.len();
+                received.rights = message.rights;
+            }
+            received
+        };
+        if !peek {
+            // Room for the senders.
+            state.queue.notify(events::OUT | events::WRNORM);
+        }
+        Ok(Received { creds, ..received })
+    }
+
+    fn read_stream(state: &mut State, len: usize, peek: bool) -> Received {
+        let mut received = Received {
+            from: state.inbox[0].from.clone(),
+            ..Received::default()
+        };
+        let mut index = 0;
+        while received.data.len() < len {
+            let Some(message) = state.inbox.get_mut(index) else {
+                break;
+            };
+            // Descriptors come with the first byte of their message, which
+            // starts a read of its own.
+            if !received.data.is_empty() && !message.rights.is_empty() {
+                break;
+            }
+            let take = (len - received.data.len()).min(message.data.len() - message.read);
+            received
+                .data
+                .extend_from_slice(&message.data[message.read..message.read + take]);
+            let with_rights = !message.rights.is_empty();
+            if peek {
+                received.rights.extend(message.rights.iter().cloned());
+                index += 1;
+            } else {
+                received.rights.append(&mut message.rights);
+                message.read += take;
+                if message.read == message.data.len() {
+                    state.inbox.pop_front();
+                }
+                state.inbox_bytes -= take;
+            }
+            if with_rights {
+                break;
+            }
+        }
+        received.size = received.data.len();
+        received
+    }
+
+    /// Stops reading, writing or both. The peer of a connection reads end
+    /// of file once this side stops writing, and gets `EPIPE` writing once
+    /// it stops reading.
+    pub fn shutdown(&self, how: Shutdown) {
+        let (read, write) = match how {
+            Shutdown::Read => (true, false),
+            Shutdown::Write => (false, true),
+            Shutdown::Both => (true, true),
+        };
+        let peer = {
+            let mut state = self.lock();
+            state.shut_read |= read;
+            state.shut_write |= write;
+            state.queue.notify(u32::MAX);
+            state.peer.clone()
+        };
+        if let Some(Peer::Socket(peer)) = peer
+            && self.kind.connection_oriented()
+        {
+            let mut theirs = peer.lock();
+            theirs.shut_read |= write;
+            theirs.shut_write |= read;
+            theirs.queue.notify(u32::MAX);
+        }
+    }
+
+    /// The readiness, as `poll` reports it.
+    pub fn poll(&self) -> u32 {
+        let (mut ready, peer) = {
+            let state = self.lock();
+            if let Some(listen) = &state.listen {
+                return if listen.pending.is_empty() {
+                    0
+                } else {
+                    events::IN | events::RDNORM
+                };
+            }
+            let mut ready = 0;
+            if !state.inbox.is_empty() {
+                ready |= events::IN | events::RDNORM;
+            }
+            if state.shut_read {
+                ready |= events::RDHUP | events::IN | events::RDNORM;
+            }
+            if state.shut_read && state.shut_write {
+                ready |= events::HUP;
+            }
+            if self.kind.connection_oriented() && !state.connected {
+                ready |= events::HUP;
+            }
+            (ready, state.peer.clone())
+        };
+        let writable = match peer {
+            Some(Peer::Socket(peer)) => peer.has_room_for(self),
+            _ => true,
+        };
+        if writable {
+            ready |= events::OUT | events::WRNORM;
+        }
+        ready
+    }
+
+    /// Whether a message from `sender` would fit in the queue now.
+    fn has_room_for(&self, sender: &Self) -> bool {
+        let state = self.lock();
+        if state.closed {
+            return true; // Sending reports the error at once.
+        }
+        let replies = matches!(&state.peer, Some(Peer::Socket(peer)) if std::ptr::eq(Arc::as_ptr(peer), sender));
+        if self.kind == SocketType::Datagram && !replies && state.inbox.len() >= MAX_DATAGRAM_QUEUE
+        {
+            return false;
+        }
+        state.inbox_bytes < state.receive_buffer
+    }
+
+    /// Wakes `waiter` when any of `wanted` may have happened. Room to
+    /// write is made by the peer's reader, so a writer also waits there.
+    pub fn wait(&self, waiter: &Arc<Waiter>, wanted: u32) {
+        let peer = {
+            let mut state = self.lock();
+            state.queue.add(waiter, wanted | events::ERR | events::HUP);
+            state.peer.clone()
+        };
+        if wanted & events::OUT != 0
+            && let Some(Peer::Socket(peer)) = peer
+        {
+            peer.wait_for_room(waiter);
+        }
+    }
+
+    /// Wakes `waiter` when this socket's queue has room again: for a
+    /// sender to it.
+    pub fn wait_for_room(&self, waiter: &Arc<Waiter>) {
+        self.lock().queue.add(waiter, events::OUT | events::WRNORM);
+    }
+
+    /// Closes it: its peer sees end of file and `EPIPE`, connections
+    /// waiting to be accepted are closed, and queued messages are dropped.
+    fn release(&self) {
+        let (peer, pending, inbox) = {
+            let mut state = self.lock();
+            state.closed = true;
+            state.shut_read = true;
+            state.shut_write = true;
+            state.queue.notify(u32::MAX);
+            let pending = state.listen.take().map(|listen| listen.pending);
+            (state.peer.take(), pending, std::mem::take(&mut state.inbox))
+        };
+        // Dropped with no lock held: a descriptor in the queue may be the
+        // last of another socket, which closes in turn.
+        drop(inbox);
+        for server in pending.into_iter().flatten() {
+            server.release();
+        }
+        if let Some(Peer::Socket(peer)) = peer
+            && self.kind.connection_oriented()
+        {
+            let mut theirs = peer.lock();
+            theirs.shut_read = true;
+            theirs.shut_write = true;
+            // Breaks the cycle between the two.
+            theirs.peer = None;
+            theirs.queue.notify(u32::MAX);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::EventFd;
+    use crate::wait::WaitEnd;
+
+    const CREDS: Ucred = Ucred {
+        pid: 42,
+        uid: 1000,
+        gid: 1000,
+    };
+
+    fn pair(kind: SocketType) -> (SocketHandle, SocketHandle) {
+        let (a, b) = UnixSocket::pair(kind, CREDS);
+        (SocketHandle::new(a), SocketHandle::new(b))
+    }
+
+    fn send(socket: &SocketHandle, data: &[u8]) -> Result<usize, Errno> {
+        socket.socket().send(data, Vec::new(), None)
+    }
+
+    fn recv(socket: &SocketHandle, len: usize) -> Result<Vec<u8>, Errno> {
+        socket.recv(len, false).map(|r| r.data)
+    }
+
+    fn abstract_address(name: &[u8]) -> Address {
+        let mut sun_path = vec![0];
+        sun_path.extend_from_slice(name);
+        Address {
+            name: Name::Abstract(name.to_vec()),
+            sun_path,
+        }
+    }
+
+    #[test]
+    fn streams_join_writes_and_end_when_the_peer_closes() {
+        let (a, b) = pair(SocketType::Stream);
+        assert_eq!(recv(&b, 8), Err(Errno::EAGAIN));
+        assert_eq!(send(&a, b"hel"), Ok(3));
+        assert_eq!(send(&a, b"lo"), Ok(2));
+        assert_eq!(recv(&b, 4), Ok(b"hell".to_vec()));
+        assert_eq!(recv(&b, 4), Ok(b"o".to_vec()));
+        assert_eq!(send(&b, b"back"), Ok(4), "both ways");
+        assert_eq!(recv(&a, 8), Ok(b"back".to_vec()));
+        drop(a);
+        assert_eq!(recv(&b, 4), Ok(Vec::new()), "end of file");
+        assert_eq!(send(&b, b"x"), Err(Errno::EPIPE));
+        assert_eq!(b.poll() & events::HUP, events::HUP);
+    }
+
+    #[test]
+    fn message_sockets_keep_boundaries_and_truncate() {
+        for kind in [SocketType::Datagram, SocketType::SeqPacket] {
+            let (a, b) = pair(kind);
+            assert_eq!(send(&a, b"first"), Ok(5));
+            assert_eq!(send(&a, b""), Ok(0), "empty messages count");
+            assert_eq!(send(&a, b"second"), Ok(6));
+            let got = b.recv(3, false).unwrap();
+            assert_eq!((got.data, got.size), (b"fir".to_vec(), 5), "{kind:?}");
+            assert_eq!(recv(&b, 64), Ok(Vec::new()));
+            assert_eq!(recv(&b, 64), Ok(b"second".to_vec()));
+            assert_eq!(recv(&b, 64), Err(Errno::EAGAIN));
+        }
+    }
+
+    #[test]
+    fn streams_fill_up_and_take_what_fits() {
+        let (a, b) = pair(SocketType::Stream);
+        let big = vec![1u8; DEFAULT_BUFFER + 10];
+        assert_eq!(send(&a, &big), Ok(DEFAULT_BUFFER));
+        assert_eq!(a.poll() & events::OUT, 0, "full");
+        assert_eq!(send(&a, b"x"), Err(Errno::EAGAIN));
+        let waiter = Arc::new(Waiter::new());
+        a.wait(&waiter, events::OUT);
+        assert_eq!(recv(&b, 10).unwrap().len(), 10);
+        assert_eq!(waiter.ended(), Some(WaitEnd::Woken), "reading made room");
+        assert_eq!(send(&a, &big), Ok(10));
+    }
+
+    #[test]
+    fn datagram_queues_are_short_for_strangers() {
+        let mut names = Namespace::default();
+        let server = SocketHandle::new(UnixSocket::new(SocketType::Datagram, CREDS));
+        let address = abstract_address(b"server");
+        server
+            .socket()
+            .bind(&mut names, Some(address.clone()))
+            .unwrap();
+        let client = SocketHandle::new(UnixSocket::new(SocketType::Datagram, CREDS));
+        let Lookup::Found(peer) = names.lookup(&address.name) else {
+            panic!("bound");
+        };
+        for _ in 0..MAX_DATAGRAM_QUEUE {
+            assert_eq!(
+                client.socket().send(b"m", Vec::new(), Some(peer.clone())),
+                Ok(1)
+            );
+        }
+        assert_eq!(
+            client.socket().send(b"m", Vec::new(), Some(peer.clone())),
+            Err(Errno::EAGAIN)
+        );
+        let got = server.recv(8, false).unwrap();
+        assert_eq!(got.from, None, "an unbound sender");
+        drop(server);
+        assert_eq!(
+            client.socket().send(b"m", Vec::new(), Some(peer)),
+            Err(Errno::ECONNREFUSED)
+        );
+        assert!(matches!(names.lookup(&address.name), Lookup::Closed));
+    }
+
+    #[test]
+    fn readiness_follows_linux() {
+        let out = events::OUT | events::WRNORM;
+        let lone = UnixSocket::new(SocketType::Stream, CREDS);
+        assert_eq!(lone.poll(), out | events::HUP, "an unconnected stream");
+        assert_eq!(UnixSocket::new(SocketType::Datagram, CREDS).poll(), out);
+        let (a, b) = UnixSocket::pair(SocketType::Stream, CREDS);
+        let a = SocketHandle::new(a);
+        assert_eq!(a.socket().poll(), out);
+        a.socket().send(b"x", Vec::new(), None).unwrap();
+        assert_eq!(b.poll(), out | events::IN | events::RDNORM);
+        a.socket().shutdown(Shutdown::Write);
+        let ended = events::IN | events::RDNORM | events::RDHUP;
+        assert_eq!(b.poll(), out | ended);
+        drop(a);
+        assert_eq!(b.poll(), out | ended | events::HUP);
+    }
+
+    #[test]
+    fn listeners_queue_connections_until_accepted() {
+        let mut names = Namespace::default();
+        let listener = SocketHandle::new(UnixSocket::new(SocketType::Stream, CREDS));
+        let address = abstract_address(b"listen");
+        assert_eq!(listener.listen(1), Err(Errno::EINVAL), "unbound");
+        listener
+            .socket()
+            .bind(&mut names, Some(address.clone()))
+            .unwrap();
+        assert_eq!(
+            listener.socket().bind(&mut names, Some(address.clone())),
+            Err(Errno::EINVAL),
+            "already bound"
+        );
+        let other = UnixSocket::new(SocketType::Stream, CREDS);
+        assert_eq!(
+            other.bind(&mut names, Some(address.clone())),
+            Err(Errno::EADDRINUSE)
+        );
+        let client = SocketHandle::new(UnixSocket::new(SocketType::Stream, CREDS));
+        let Lookup::Found(peer) = names.lookup(&address.name) else {
+            panic!("bound");
+        };
+        assert_eq!(
+            client.socket().connect(peer.clone(), address.clone()),
+            Err(Errno::ECONNREFUSED),
+            "not listening"
+        );
+        listener.listen(0).unwrap();
+        assert_eq!(listener.accept().map(|_| ()), Err(Errno::EAGAIN));
+        client
+            .socket()
+            .connect(peer.clone(), address.clone())
+            .unwrap();
+        assert_eq!(
+            client.socket().connect(peer.clone(), address.clone()),
+            Err(Errno::EISCONN)
+        );
+        assert_eq!(listener.poll(), events::IN | events::RDNORM);
+        // A backlog of 0 holds one connection.
+        let second = SocketHandle::new(UnixSocket::new(SocketType::Stream, CREDS));
+        assert_eq!(
+            second.socket().connect(peer.clone(), address.clone()),
+            Err(Errno::EAGAIN)
+        );
+        let server = SocketHandle::new(listener.accept().unwrap());
+        assert_eq!(
+            server.address(),
+            Some(address.clone()),
+            "the listener's address"
+        );
+        assert_eq!(client.peer_address(), Ok(Some(address)));
+        assert_eq!(
+            send(&client, b"hi"),
+            Ok(2),
+            "sent before or after accepting"
+        );
+        assert_eq!(recv(&server, 8), Ok(b"hi".to_vec()));
+        // A datagram socket cannot connect to a stream listener.
+        let datagram = UnixSocket::new(SocketType::Datagram, CREDS);
+        assert_eq!(
+            datagram.connect(peer, abstract_address(b"listen")),
+            Err(Errno::EPROTOTYPE)
+        );
+    }
+
+    #[test]
+    fn closing_a_listener_closes_its_waiting_connections() {
+        let mut names = Namespace::default();
+        let listener = SocketHandle::new(UnixSocket::new(SocketType::Stream, CREDS));
+        let address = abstract_address(b"gone");
+        listener
+            .socket()
+            .bind(&mut names, Some(address.clone()))
+            .unwrap();
+        listener.listen(4).unwrap();
+        let client = SocketHandle::new(UnixSocket::new(SocketType::Stream, CREDS));
+        let Lookup::Found(peer) = names.lookup(&address.name) else {
+            panic!("bound");
+        };
+        client.socket().connect(peer, address).unwrap();
+        drop(listener);
+        assert_eq!(recv(&client, 4), Ok(Vec::new()));
+        assert_eq!(send(&client, b"x"), Err(Errno::EPIPE));
+    }
+
+    #[test]
+    fn descriptors_travel_with_their_bytes() {
+        let (a, b) = pair(SocketType::Stream);
+        let file = Arc::new(Description::eventfd(EventFd::new(0, false), 0));
+        assert_eq!(send(&a, b"ab"), Ok(2));
+        assert_eq!(a.socket().send(b"cd", vec![Arc::clone(&file)], None), Ok(2));
+        assert_eq!(send(&a, b"ef"), Ok(2));
+        // The read stops before the message with the descriptor...
+        let got = b.recv(64, false).unwrap();
+        assert_eq!((got.data, got.rights.len()), (b"ab".to_vec(), 0));
+        // ...which comes with its first byte, and ends that read.
+        let got = b.recv(64, true).unwrap();
+        assert_eq!((got.data, got.rights.len()), (b"cd".to_vec(), 1), "peeked");
+        let got = b.recv(64, false).unwrap();
+        assert!(Arc::ptr_eq(&got.rights[0], &file));
+        assert_eq!(recv(&b, 64), Ok(b"ef".to_vec()));
+    }
+
+    #[test]
+    fn shutting_down_one_way() {
+        let (a, b) = pair(SocketType::Stream);
+        assert_eq!(send(&a, b"last"), Ok(4));
+        a.shutdown(Shutdown::Write);
+        assert_eq!(send(&a, b"x"), Err(Errno::EPIPE));
+        assert_eq!(recv(&b, 8), Ok(b"last".to_vec()), "what was sent arrives");
+        assert_eq!(recv(&b, 8), Ok(Vec::new()), "then end of file");
+        assert_ne!(b.poll() & events::RDHUP, 0);
+        assert_eq!(send(&b, b"reply"), Ok(5), "the other way stays open");
+        assert_eq!(recv(&a, 8), Ok(b"reply".to_vec()));
+    }
+
+    #[test]
+    fn credentials_come_when_asked_for() {
+        let (a, b) = pair(SocketType::Datagram);
+        b.set_pass_credentials(true);
+        send(&a, b"x").unwrap();
+        assert_eq!(b.recv(8, false).unwrap().creds, Some(CREDS));
+        assert_eq!(a.peer_creds(), Some(CREDS));
+    }
+
+    #[test]
+    fn services_take_datagrams() {
+        #[derive(Debug, Default)]
+        struct Collect(Mutex<Vec<(Vec<u8>, Ucred)>>);
+        impl DatagramService for Collect {
+            fn receive(&self, data: &[u8], sender: Ucred) {
+                self.0.lock().unwrap().push((data.to_vec(), sender));
+            }
+        }
+        let service = Arc::new(Collect::default());
+        let mut names = Namespace::default();
+        let name = Name::Path(b"/dev/socket/logdw".to_vec());
+        names.serve(name.clone(), service.clone());
+        let Lookup::Found(peer) = names.lookup(&name) else {
+            panic!("served");
+        };
+        let address = Address {
+            name,
+            sun_path: b"/dev/socket/logdw\0".to_vec(),
+        };
+        let stream = UnixSocket::new(SocketType::Stream, CREDS);
+        assert_eq!(
+            stream.connect(peer.clone(), address.clone()),
+            Err(Errno::EPROTOTYPE)
+        );
+        let socket = SocketHandle::new(UnixSocket::new(SocketType::Datagram, CREDS));
+        socket.socket().connect(peer, address).unwrap();
+        assert_eq!(send(&socket, b"log"), Ok(3));
+        assert_eq!(*service.0.lock().unwrap(), [(b"log".to_vec(), CREDS)]);
+    }
+
+    #[test]
+    fn autobound_names_are_abstract_and_distinct() {
+        let mut names = Namespace::default();
+        let a = UnixSocket::new(SocketType::Datagram, CREDS);
+        let b = UnixSocket::new(SocketType::Datagram, CREDS);
+        a.bind(&mut names, None).unwrap();
+        b.bind(&mut names, None).unwrap();
+        let (a, b) = (a.address().unwrap(), b.address().unwrap());
+        assert_ne!(a, b);
+        assert!(matches!(&a.name, Name::Abstract(name) if name.len() == 5));
+        assert_eq!(a.sockaddr().len(), 2 + 6);
+    }
+
+    #[test]
+    fn buffer_sizes_follow_linux() {
+        let socket = UnixSocket::new(SocketType::Stream, CREDS);
+        assert_eq!(socket.buffers(), (DEFAULT_BUFFER, DEFAULT_BUFFER));
+        socket.set_buffer(true, 1000);
+        socket.set_buffer(false, 1);
+        assert_eq!(socket.buffers(), (MIN_SEND_BUFFER, MIN_RECEIVE_BUFFER));
+        socket.set_buffer(true, usize::MAX);
+        assert_eq!(socket.buffers().0, 2 * DEFAULT_BUFFER);
+    }
+}

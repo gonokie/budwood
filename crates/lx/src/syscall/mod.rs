@@ -17,6 +17,7 @@ mod objects;
 mod pending;
 mod poll;
 mod signal;
+mod socket;
 pub mod table;
 mod task;
 mod thread;
@@ -129,6 +130,22 @@ impl Process {
             nr::EPOLL_PWAIT2 => {
                 return outcome(self.sys_epoll_pwait(a0, a1, a2, poll::Timeout::Timespec(a3), a4));
             }
+            nr::SOCKET => self.sys_socket(a0, a1, a2),
+            nr::SOCKETPAIR => self.sys_socketpair(a0, a1, a2, a3),
+            nr::BIND => self.sys_bind(a0, a1, a2),
+            nr::LISTEN => self.sys_listen(a0, a1),
+            nr::ACCEPT => return outcome(self.sys_accept4(a0, a1, a2, 0)),
+            nr::ACCEPT4 => return outcome(self.sys_accept4(a0, a1, a2, a3)),
+            nr::CONNECT => return outcome(self.sys_connect(a0, a1, a2)),
+            nr::GETSOCKNAME => self.sys_getname(a0, a1, a2, false),
+            nr::GETPEERNAME => self.sys_getname(a0, a1, a2, true),
+            nr::SENDTO => return outcome(self.sys_sendto(a0, a1, a2, a3, a4, a5)),
+            nr::RECVFROM => return outcome(self.sys_recvfrom(a0, a1, a2, a3, a4, a5)),
+            nr::SENDMSG => return outcome(self.sys_sendmsg(a0, a1, a2)),
+            nr::RECVMSG => return outcome(self.sys_recvmsg(a0, a1, a2)),
+            nr::SHUTDOWN => self.sys_shutdown(a0, a1),
+            nr::SETSOCKOPT => self.sys_setsockopt(a0, a1, a2, a3, a4),
+            nr::GETSOCKOPT => self.sys_getsockopt(a0, a1, a2, a3, a4),
             nr::TIMERFD_CREATE => self.sys_timerfd_create(a0, a1),
             nr::TIMERFD_SETTIME => self.sys_timerfd_settime(a0, a1, a2, a3),
             nr::TIMERFD_GETTIME => self.sys_timerfd_gettime(a0, a1),

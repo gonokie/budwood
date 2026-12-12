@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use budwood::android::{self, AreaFull, PropertyArea};
 use budwood::cli::{self, Command};
+use budwood::logd;
 use budwood::machine::{self, Launch, Outcome};
 use lx::fs::IdMap;
 use lx::process::Identity;
@@ -115,6 +116,11 @@ fn run(
         ids,
         owners,
         provided,
+        // Android's logging reaches the terminal.
+        services: vec![(
+            logd::SOCKET_PATH.to_vec(),
+            Arc::new(logd::Logd::new(std::io::stderr())),
+        )],
         random,
     };
     match machine::run(config, &launch) {

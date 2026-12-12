@@ -15,10 +15,9 @@ use std::sync::OnceLock;
 use support::{Run, run_with};
 
 /// What the Android programs here use that budwood does not provide yet,
-/// and that they cope without: `socket` (liblog's connection to logd) and
-/// `memfd_create` (the JIT's code cache, which falls back to anonymous
-/// memory). Anything else is a regression.
-const KNOWN_GAPS: [&str; 2] = ["socket", "memfd_create"];
+/// and that they cope without: `memfd_create` (the JIT's code cache, which
+/// falls back to anonymous memory). Anything else is a regression.
+const KNOWN_GAPS: [&str; 1] = ["memfd_create"];
 
 fn android_root() -> Option<PathBuf> {
     let root = std::env::var_os("BUDWOOD_ANDROID_ROOT").map(PathBuf::from);
@@ -100,6 +99,25 @@ fn dex_encodings() {
     // The examples from the dex format specification and Wikipedia.
     assert_eq!(uleb128(624_485), [0xe5, 0x8e, 0x26]);
     assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
+}
+
+/// `log` writes through liblog to logd's socket, which budwood serves.
+#[test]
+fn log_messages_reach_the_terminal() {
+    let Some(root) = android_root() else { return };
+    let r = android(
+        &root,
+        &[],
+        "/system/bin/log",
+        &["-t", "budwood", "-p", "w", "hello from liblog"],
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let line = r
+        .stderr
+        .lines()
+        .find(|line| line.starts_with("W/budwood ("))
+        .unwrap_or_else(|| panic!("no log line:\n{}", r.stderr));
+    assert!(line.ends_with("): hello from liblog"), "{line}");
 }
 
 #[test]

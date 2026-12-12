@@ -1,4 +1,5 @@
-//! Loading a static ELF executable into an address space, as `execve` does.
+//! Loading an ELF executable, and its interpreter if it names one, into an
+//! address space, as `execve` does.
 
 use core::fmt;
 
@@ -43,23 +44,34 @@ pub struct Exec<'a> {
 /// A loaded program, ready to start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Loaded {
-    /// The entry point.
+    /// Where execution starts: the interpreter's entry point if there is
+    /// one, else the program's.
     pub entry: u64,
     /// The initial stack pointer.
     pub stack_pointer: u64,
-    /// The offset added to every link-time address (0 for `ET_EXEC`).
+    /// The offset added to every link-time address of the program (0 for
+    /// `ET_EXEC`).
     pub load_bias: u64,
+    /// Where the interpreter was loaded (`AT_BASE`), if there is one.
+    pub interpreter_base: Option<u64>,
 }
+
+/// Reads the interpreter a program names in `PT_INTERP`.
+pub type ReadInterpreter<'a> = dyn FnMut(&str) -> Result<Vec<u8>, Errno> + 'a;
 
 /// Why a program could not be loaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadError {
     /// The file is not a valid executable.
     Elf(ElfError),
-    /// The executable needs a dynamic linker, which is not supported yet.
-    Dynamic {
+    /// The file could not be read.
+    Read(Errno),
+    /// The interpreter could not be loaded.
+    Interpreter {
         /// The `PT_INTERP` path.
-        interpreter: String,
+        path: String,
+        /// Why.
+        error: Box<LoadError>,
     },
     /// The executable's layout cannot be placed in the address space.
     Layout(&'static str),
@@ -73,12 +85,8 @@ impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Elf(e) => e.fmt(f),
-            Self::Dynamic { interpreter } => {
-                write!(
-                    f,
-                    "dynamically linked executables are not supported yet (interpreter {interpreter})"
-                )
-            }
+            Self::Read(errno) => write!(f, "cannot read: {errno:?}"),
+            Self::Interpreter { path, error } => write!(f, "interpreter {path}: {error}"),
             Self::Layout(why) => write!(f, "cannot place executable: {why}"),
             Self::Memory(errno) => write!(f, "cannot map executable: {errno:?}"),
             Self::Stack(e) => e.fmt(f),
@@ -184,13 +192,22 @@ fn phdr_address(elf: &Elf, bias: u64) -> u64 {
         .map_or(0, |ph| ph.vaddr + (elf.phoff - ph.offset) + bias)
 }
 
-/// Loads `exec` into `mm`, which must be empty apart from reserved regions.
-pub fn load(mm: &mut AddressSpace, exec: &Exec<'_>) -> Result<Loaded, LoadError> {
-    let elf = Elf::parse(exec.image)?;
-    if let Some(interpreter) = elf.interpreter.clone() {
-        return Err(LoadError::Dynamic { interpreter });
-    }
-    let bias = load_bias(&elf)?;
+/// An ELF image mapped into an address space.
+#[derive(Debug, Clone, Copy)]
+struct MappedImage {
+    entry: u64,
+    end: u64,
+    phdr: u64,
+    bias: u64,
+}
+
+/// Maps `elf` (whose file is `image`) at `bias` and copies in its contents.
+fn map_image(
+    mm: &mut AddressSpace,
+    elf: &Elf,
+    image: &[u8],
+    bias: u64,
+) -> Result<MappedImage, LoadError> {
     let segments = elf
         .loads()
         .map(|ph| segment_region(ph, bias))
@@ -206,7 +223,6 @@ pub fn load(mm: &mut AddressSpace, exec: &Exec<'_>) -> Result<Loaded, LoadError>
             "entry point is outside every executable segment",
         ));
     }
-
     for region in plan_regions(&segments) {
         mm.map_anonymous(
             Placement::FixedNoReplace(region.start),
@@ -218,16 +234,74 @@ pub fn load(mm: &mut AddressSpace, exec: &Exec<'_>) -> Result<Loaded, LoadError>
     }
     for ph in elf.loads().filter(|ph| ph.filesz > 0) {
         // Bounds were validated by the parser.
-        let data = &exec.image[to_usize(ph.offset)..to_usize(ph.offset + ph.filesz)];
+        let data = &image[to_usize(ph.offset)..to_usize(ph.offset + ph.filesz)];
         mm.write_loader(ph.vaddr + bias, data)
             .map_err(LoadError::Memory)?;
     }
-    let image_end = segments
+    let end = segments
         .iter()
         .map(|s| s.end)
         .max()
         .expect("validated: has PT_LOAD");
-    mm.init_brk(image_end);
+    Ok(MappedImage {
+        entry,
+        end,
+        phdr: phdr_address(elf, bias),
+        bias,
+    })
+}
+
+/// Chooses where the interpreter goes: like any other mapping, top-down
+/// below the stack, aligned to its largest segment alignment.
+fn interpreter_bias(mm: &AddressSpace, elf: &Elf) -> Result<u64, LoadError> {
+    if elf.kind == ElfType::Executable {
+        return Ok(0);
+    }
+    let align = elf.loads().map(|ph| ph.align).fold(PAGE_SIZE, u64::max);
+    let lowest = elf
+        .loads()
+        .map(|ph| align_down(ph.vaddr, PAGE_SIZE))
+        .min()
+        .expect("validated: has PT_LOAD");
+    let highest = elf
+        .loads()
+        .map(|ph| ph.vaddr.saturating_add(ph.memsz))
+        .max()
+        .and_then(|end| align_up(end, PAGE_SIZE))
+        .ok_or(LoadError::Layout("interpreter is too large"))?;
+    let start = mm
+        .find_free(highest - lowest, align)
+        .ok_or(LoadError::Layout("no room for the interpreter"))?;
+    Ok(start - lowest)
+}
+
+/// Loads `exec` into `mm`, which must be empty apart from reserved regions.
+/// If the program names an interpreter, `read_interpreter` supplies it.
+pub fn load(
+    mm: &mut AddressSpace,
+    exec: &Exec<'_>,
+    read_interpreter: &mut ReadInterpreter<'_>,
+) -> Result<Loaded, LoadError> {
+    let elf = Elf::parse(exec.image)?;
+    let program = map_image(mm, &elf, exec.image, load_bias(&elf)?)?;
+    mm.init_brk(program.end);
+
+    let interpreter = match &elf.interpreter {
+        None => None,
+        Some(path) => {
+            let wrap = |error| LoadError::Interpreter {
+                path: path.clone(),
+                error: Box::new(error),
+            };
+            let image = read_interpreter(path).map_err(|e| wrap(LoadError::Read(e)))?;
+            let interp = Elf::parse(&image).map_err(|e| wrap(e.into()))?;
+            if interp.interpreter.is_some() {
+                return Err(wrap(LoadError::Layout("it names an interpreter itself")));
+            }
+            let bias = interpreter_bias(mm, &interp).map_err(wrap)?;
+            Some(map_image(mm, &interp, &image, bias).map_err(wrap)?)
+        }
+    };
 
     let stack_base = STACK_TOP - STACK_SIZE;
     mm.map_anonymous(
@@ -238,13 +312,13 @@ pub fn load(mm: &mut AddressSpace, exec: &Exec<'_>) -> Result<Loaded, LoadError>
     )
     .map_err(LoadError::Memory)?;
     let aux = [
-        (auxv::AT_PHDR, phdr_address(&elf, bias)),
+        (auxv::AT_PHDR, program.phdr),
         (auxv::AT_PHENT, 56),
         (auxv::AT_PHNUM, elf.program_headers.len() as u64),
         (auxv::AT_PAGESZ, PAGE_SIZE),
-        (auxv::AT_BASE, 0),
+        (auxv::AT_BASE, interpreter.map_or(0, |i| i.bias)),
         (auxv::AT_FLAGS, 0),
-        (auxv::AT_ENTRY, entry),
+        (auxv::AT_ENTRY, program.entry),
         (auxv::AT_UID, exec.aux.uid.into()),
         (auxv::AT_EUID, exec.aux.uid.into()),
         (auxv::AT_GID, exec.aux.gid.into()),
@@ -266,9 +340,10 @@ pub fn load(mm: &mut AddressSpace, exec: &Exec<'_>) -> Result<Loaded, LoadError>
         .map_err(LoadError::Memory)?;
 
     Ok(Loaded {
-        entry,
+        entry: interpreter.map_or(program.entry, |i| i.entry),
         stack_pointer: initial.sp,
-        load_bias: bias,
+        load_bias: program.bias,
+        interpreter_base: interpreter.map(|i| i.bias),
     })
 }
 
@@ -277,7 +352,7 @@ mod tests {
     use super::*;
     use crate::elf::testing::{Segment, build};
     use crate::elf::{PT_INTERP, PT_LOAD};
-    use crate::layout::RAM_IPA_BASE;
+    use crate::layout::{MMAP_TOP, RAM_IPA_BASE};
     use crate::mem::GuestRam;
     use crate::vma::Vma;
 
@@ -300,6 +375,10 @@ mod tests {
             aux: AUX,
             random: [7; 16],
         }
+    }
+
+    fn no_interpreter(_: &str) -> Result<Vec<u8>, Errno> {
+        Err(Errno::ENOENT)
     }
 
     fn region(start: u64, end: u64, prot: Prot) -> Region {
@@ -373,7 +452,7 @@ mod tests {
         );
         let mut mm = space();
         let args = vec![b"/test".to_vec(), b"arg".to_vec()];
-        let loaded = load(&mut mm, &exec(&image, &args)).unwrap();
+        let loaded = load(&mut mm, &exec(&image, &args), &mut no_interpreter).unwrap();
         assert_eq!(loaded.entry, 0x40_0000);
         assert_eq!(loaded.load_bias, 0);
 
@@ -393,7 +472,7 @@ mod tests {
             "text is read-only"
         );
 
-        let vmas: Vec<Vma> = mm.vmas().copied().collect();
+        let vmas: Vec<Vma> = mm.vmas().cloned().collect();
         assert_eq!(vmas.len(), 3);
         assert_eq!(vmas[2].kind, VmaKind::Stack);
         assert_eq!(vmas[2].end, STACK_TOP);
@@ -419,7 +498,7 @@ mod tests {
             }],
         );
         let mut mm = space();
-        let loaded = load(&mut mm, &exec(&image, &[])).unwrap();
+        let loaded = load(&mut mm, &exec(&image, &[]), &mut no_interpreter).unwrap();
         assert_eq!(loaded.load_bias, ET_DYN_BASE);
         assert_eq!(loaded.entry, ET_DYN_BASE + 0x100);
     }
@@ -453,37 +532,142 @@ mod tests {
         assert_eq!(phdr_address(&covering, 0), 0x40_0000 + 64);
     }
 
-    #[test]
-    fn rejects_dynamic_executables() {
-        let code = [0; 16];
-        let image = build(
-            3,
-            0,
-            &[
-                Segment {
-                    kind: PT_LOAD,
-                    flags: PF_R | PF_X,
-                    vaddr: 0,
-                    data: &code,
-                    memsz: 16,
-                },
-                Segment {
-                    kind: PT_INTERP,
-                    flags: PF_R,
-                    vaddr: 0x1000,
-                    data: b"/system/bin/linker64\0",
-                    memsz: 21,
-                },
-            ],
-        );
-        let err = load(&mut space(), &exec(&image, &[])).unwrap_err();
-        assert_eq!(
-            err,
-            LoadError::Dynamic {
-                interpreter: "/system/bin/linker64".into()
+    /// A position-independent image with one executable segment of `code`
+    /// at `vaddr` 0, and a `PT_INTERP` naming `interpreter` if given.
+    fn pie(entry: u64, interpreter: Option<&[u8]>) -> Vec<u8> {
+        let code = [0u8; 64];
+        let mut segments = vec![Segment {
+            kind: PT_LOAD,
+            flags: PF_R | PF_X,
+            vaddr: 0,
+            data: &code,
+            memsz: 64,
+        }];
+        if let Some(path) = interpreter {
+            segments.push(Segment {
+                kind: PT_INTERP,
+                flags: PF_R,
+                vaddr: 0x1000,
+                data: path,
+                memsz: path.len() as u64,
+            });
+        }
+        build(3, entry, &segments)
+    }
+
+    /// The auxiliary vector on the initial stack at `sp`.
+    fn auxv(mm: &mut AddressSpace, sp: u64) -> Vec<(u64, u64)> {
+        let word = |mm: &mut AddressSpace, at: u64| {
+            let mut b = [0u8; 8];
+            mm.read_user(at, &mut b).unwrap();
+            u64::from_le_bytes(b)
+        };
+        let argc = word(mm, sp);
+        let mut at = sp + 8 * (argc + 2); // argc, argv..., NULL
+        while word(mm, at) != 0 {
+            at += 8; // envp
+        }
+        at += 8;
+        let mut pairs = Vec::new();
+        loop {
+            let (key, value) = (word(mm, at), word(mm, at + 8));
+            if key == auxv::AT_NULL {
+                return pairs;
             }
+            pairs.push((key, value));
+            at += 16;
+        }
+    }
+
+    fn aux_value(pairs: &[(u64, u64)], key: u64) -> u64 {
+        pairs.iter().find(|(k, _)| *k == key).unwrap().1
+    }
+
+    #[test]
+    fn loads_the_interpreter() {
+        let program = pie(0x10, Some(b"/lib/ld.so\0"));
+        let interpreter = pie(0x20, None);
+        let mut requested = Vec::new();
+        let mut read = |path: &str| {
+            requested.push(path.to_owned());
+            Ok(interpreter.clone())
+        };
+        let mut mm = space();
+        let loaded = load(&mut mm, &exec(&program, &[]), &mut read).unwrap();
+        assert_eq!(requested, ["/lib/ld.so"]);
+
+        let base = loaded.interpreter_base.unwrap();
+        assert_eq!(base % PAGE_SIZE, 0);
+        assert!(
+            base < MMAP_TOP && base > loaded.load_bias,
+            "placed top-down below the stack"
         );
-        assert!(err.to_string().contains("linker64"));
+        assert_eq!(loaded.entry, base + 0x20, "starts in the interpreter");
+        assert_eq!(loaded.load_bias, ET_DYN_BASE);
+
+        let pairs = auxv(&mut mm, loaded.stack_pointer);
+        assert_eq!(aux_value(&pairs, auxv::AT_BASE), base);
+        assert_eq!(
+            aux_value(&pairs, auxv::AT_ENTRY),
+            ET_DYN_BASE + 0x10,
+            "the program's entry"
+        );
+        assert_eq!(
+            aux_value(&pairs, auxv::AT_PHNUM),
+            2,
+            "the program's headers, not the interpreter's"
+        );
+        assert!(
+            mm.vmas()
+                .any(|v| v.start == base && v.kind == VmaKind::Image),
+            "the interpreter's first page is at AT_BASE"
+        );
+
+        // The heap follows the program, not the interpreter.
+        assert_eq!(mm.brk(0), ET_DYN_BASE + PAGE_SIZE);
+    }
+
+    #[test]
+    fn static_programs_have_no_interpreter() {
+        let mut mm = space();
+        let loaded = load(&mut mm, &exec(&pie(0x10, None), &[]), &mut no_interpreter).unwrap();
+        assert_eq!(loaded.interpreter_base, None);
+        assert_eq!(loaded.entry, ET_DYN_BASE + 0x10);
+        let pairs = auxv(&mut mm, loaded.stack_pointer);
+        assert_eq!(aux_value(&pairs, auxv::AT_BASE), 0);
+    }
+
+    #[test]
+    fn interpreter_errors() {
+        let program = pie(0x10, Some(b"/lib/ld.so\0"));
+        let interpreter_error =
+            |read: &mut ReadInterpreter<'_>| match load(&mut space(), &exec(&program, &[]), read)
+                .unwrap_err()
+            {
+                LoadError::Interpreter { path, error } => {
+                    assert_eq!(path, "/lib/ld.so");
+                    *error
+                }
+                other => panic!("unexpected {other:?}"),
+            };
+        assert_eq!(
+            interpreter_error(&mut no_interpreter),
+            LoadError::Read(Errno::ENOENT)
+        );
+        assert!(matches!(
+            interpreter_error(&mut |_: &str| Ok(b"#!/bin/sh".to_vec())),
+            LoadError::Elf(_)
+        ));
+        let nested = pie(0x10, Some(b"/lib/other.so\0"));
+        assert_eq!(
+            interpreter_error(&mut |_: &str| Ok(nested.clone())),
+            LoadError::Layout("it names an interpreter itself")
+        );
+        let err = load(&mut space(), &exec(&program, &[]), &mut no_interpreter).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "interpreter /lib/ld.so: cannot read: ENOENT"
+        );
     }
 
     #[test]
@@ -501,7 +685,7 @@ mod tests {
             }],
         );
         assert_eq!(
-            load(&mut space(), &exec(&low, &[])),
+            load(&mut space(), &exec(&low, &[]), &mut no_interpreter),
             Err(LoadError::Layout(
                 "segment below the minimum mappable address"
             ))
@@ -518,7 +702,7 @@ mod tests {
             }],
         );
         assert_eq!(
-            load(&mut space(), &exec(&outside, &[])),
+            load(&mut space(), &exec(&outside, &[]), &mut no_interpreter),
             Err(LoadError::Layout(
                 "entry point is outside every executable segment"
             ))
@@ -535,7 +719,7 @@ mod tests {
             }],
         );
         assert!(matches!(
-            load(&mut space(), &exec(&data_only, &[])),
+            load(&mut space(), &exec(&data_only, &[]), &mut no_interpreter),
             Err(LoadError::Layout(_))
         ));
     }

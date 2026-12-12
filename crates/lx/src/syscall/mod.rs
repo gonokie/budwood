@@ -2,20 +2,30 @@
 //!
 //! Only calls that the test suite exercises are implemented. Anything else is
 //! reported to the caller as [`SyscallError::Unimplemented`], and a feature of
-//! an implemented call that this runtime lacks (such as file-backed `mmap`)
-//! as [`SyscallError::Unsupported`], rather than failing quietly. The runtime
-//! decides whether to stop (strict mode) or return `ENOSYS`.
+//! an implemented call that this runtime lacks (such as writable shared
+//! mappings) as [`SyscallError::Unsupported`], rather than failing quietly.
+//! The runtime decides whether to stop (strict mode) or return `ENOSYS`.
 
+mod fs;
+mod futex;
 mod info;
 mod io;
+mod limits;
 mod memory;
+mod signal;
 pub mod table;
+mod task;
+mod trace;
 
 use core::fmt;
 
 use crate::errno::Errno;
 use crate::process::Process;
+use crate::signal::Signal;
 use table::nr;
+
+pub(crate) use limits::Limits;
+pub use signal::{SigAction, SignalState};
 
 /// What a system call did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +34,8 @@ pub enum SyscallResult {
     Return(u64),
     /// The process exited with this status.
     Exit(u8),
+    /// The process sent itself a signal that ended it.
+    Killed(Signal),
 }
 
 /// A system call the runtime cannot perform faithfully.
@@ -71,12 +83,77 @@ impl Process {
     /// Performs system call `number` with `args` (`x0`-`x5`).
     pub fn syscall(&mut self, number: u64, args: [u64; 6]) -> Result<SyscallResult, SyscallError> {
         let [a0, a1, a2, a3, a4, a5] = args;
+        let ids = self.ids();
         let result = match number {
+            nr::READ => self.sys_read(a0, a1, a2),
+            nr::PREAD64 => self.sys_pread64(a0, a1, a2, a3),
+            nr::READV => self.sys_readv(a0, a1, a2),
             nr::WRITE => self.sys_write(a0, a1, a2),
             nr::WRITEV => self.sys_writev(a0, a1, a2),
+            nr::OPENAT => self.sys_openat(a0, a1, a2, a3),
+            nr::CLOSE => self.sys_close(a0),
+            nr::LSEEK => self.sys_lseek(a0, a1, a2),
+            nr::FSTAT => self.sys_fstat(a0, a1),
+            nr::NEWFSTATAT => self.sys_newfstatat(a0, a1, a2, a3),
+            nr::FACCESSAT => self.sys_faccessat(a0, a1, a2, 0),
+            nr::FACCESSAT2 => self.sys_faccessat(a0, a1, a2, a3),
+            nr::READLINKAT => self.sys_readlinkat(a0, a1, a2, a3),
+            nr::GETDENTS64 => self.sys_getdents64(a0, a1, a2),
+            nr::DUP => self.sys_dup(a0),
+            nr::DUP3 => self.sys_dup3(a0, a1, a2),
+            nr::FCNTL => self.sys_fcntl(a0, a1, a2),
+            nr::IOCTL => self.sys_ioctl(a0, a1, a2),
+            nr::GETCWD => self.sys_getcwd(a0, a1),
+            nr::CHDIR => self.sys_chdir(a0),
+            nr::FCHDIR => self.sys_fchdir(a0),
+            nr::UMASK => self.sys_umask(a0),
+            nr::MKDIRAT => self.sys_mkdirat(a0, a1, a2),
+            nr::UNLINKAT => self.sys_unlinkat(a0, a1, a2),
+            nr::RENAMEAT => self.sys_renameat2(a0, a1, a2, a3, 0),
+            nr::RENAMEAT2 => self.sys_renameat2(a0, a1, a2, a3, a4),
+            nr::FCHMOD => self.sys_fchmod(a0, a1),
+            nr::FCHMODAT => self.sys_fchmodat(a0, a1, a2, 0),
+            nr::FCHMODAT2 => self.sys_fchmodat(a0, a1, a2, a3),
+            nr::STATFS => self.sys_statfs(a0, a1),
+            nr::FSTATFS => self.sys_fstatfs(a0, a1),
+            nr::RT_SIGACTION => self.sys_rt_sigaction(a0, a1, a2, a3),
+            nr::RT_SIGPROCMASK => self.sys_rt_sigprocmask(a0, a1, a2, a3),
+            nr::SIGALTSTACK => self.sys_sigaltstack(a0, a1),
+            nr::PRCTL => self.sys_prctl(a0, a1, a2, a3, a4),
+            nr::SCHED_GETSCHEDULER => self.sys_sched_getscheduler(a0),
+            nr::SCHED_GETPARAM => self.sys_sched_getparam(a0, a1),
+            nr::SCHED_GETAFFINITY => self.sys_sched_getaffinity(a0, a1, a2),
+            nr::GETPRIORITY => self.sys_getpriority(a0, a1),
+            nr::SETPRIORITY => self.sys_setpriority(a0, a1, a2),
+            nr::PRLIMIT64 => self.sys_prlimit64(a0, a1, a2, a3),
+            nr::GETRLIMIT => self.sys_prlimit64(0, a0, 0, a1),
+            nr::SETRLIMIT => self.sys_prlimit64(0, a0, a1, 0),
+            nr::GETTIMEOFDAY => self.sys_gettimeofday(a0, a1),
+            nr::KILL => return outcome(self.send_self(a1, self.kill_targets_self(a0))),
+            nr::TKILL => {
+                let target = self.is_own_tid(a0);
+                return outcome(
+                    target
+                        .map_err(SysError::from)
+                        .and_then(|t| self.send_self(a1, t)),
+                );
+            }
+            nr::TGKILL => {
+                let target = self
+                    .is_own_tid(a0)
+                    .and_then(|g| Ok(g && self.is_own_tid(a1)?));
+                return outcome(
+                    target
+                        .map_err(SysError::from)
+                        .and_then(|t| self.send_self(a2, t)),
+                );
+            }
+            nr::RT_TGSIGQUEUEINFO => return outcome(self.sys_rt_tgsigqueueinfo(a0, a1, a2, a3)),
             nr::EXIT | nr::EXIT_GROUP => return Ok(SyscallResult::Exit(a0.to_le_bytes()[0])),
-            nr::GETPID | nr::GETTID => Ok(self.pid().into()),
-            nr::GETPPID => Ok(self.ppid().into()),
+            nr::GETPID | nr::GETTID | nr::SET_TID_ADDRESS => Ok(ids.pid.into()),
+            nr::GETPPID => Ok(ids.ppid.into()),
+            nr::GETUID | nr::GETEUID => Ok(ids.uid.into()),
+            nr::GETGID | nr::GETEGID => Ok(ids.gid.into()),
             nr::UNAME => self.sys_uname(a0),
             nr::CLOCK_GETTIME => self.sys_clock_gettime(a0, a1),
             nr::GETRANDOM => self.sys_getrandom(a0, a1, a2),
@@ -84,27 +161,52 @@ impl Process {
             nr::MMAP => self.sys_mmap(a0, a1, a2, a3, a4, a5),
             nr::MUNMAP => self.mm.unmap(a0, a1).map(|()| 0).map_err(SysError::from),
             nr::MPROTECT => self.sys_mprotect(a0, a1, a2),
+            nr::MREMAP => self.sys_mremap(a0, a1, a2, a3, a4),
+            nr::FUTEX => self.sys_futex(a0, a1, a2, a3, a5),
+            nr::MADVISE => self.sys_madvise(a0, a1, a2),
+            nr::MEMBARRIER => self.sys_membarrier(a0, a1),
+            // What a kernel built without userfaultfd answers; ART then uses
+            // its copying collector instead.
+            nr::USERFAULTFD => Err(Errno::ENOSYS.into()),
             _ => return Err(SyscallError::Unimplemented),
         };
-        match result {
-            Ok(value) => Ok(SyscallResult::Return(value)),
-            Err(SysError::Errno(errno)) => Ok(SyscallResult::Return(errno.as_syscall_return())),
-            Err(SysError::Unsupported(what)) => Err(SyscallError::Unsupported(what)),
-        }
+        outcome(result.map(SyscallResult::Return))
+    }
+}
+
+/// Turns a handler's result into what the runtime sees.
+fn outcome(result: Result<SyscallResult, SysError>) -> Result<SyscallResult, SyscallError> {
+    match result {
+        Ok(result) => Ok(result),
+        Err(SysError::Errno(errno)) => Ok(SyscallResult::Return(errno.as_syscall_return())),
+        Err(SysError::Unsupported(what)) => Err(SyscallError::Unsupported(what)),
     }
 }
 
 #[cfg(test)]
 pub(crate) mod testing {
+    use std::sync::Arc;
+
+    use super::{SyscallError, SyscallResult};
+    use crate::errno::Errno;
+    use crate::fs::testing::TempDir;
+    use crate::fs::{OpenFile, OpenFlags, Resolved, Root};
     use crate::layout::{PAGE_SIZE, RAM_IPA_BASE};
     use crate::mem::GuestRam;
     use crate::mm::{AddressSpace, Placement};
-    use crate::process::Process;
+    use crate::process::{Identity, Process};
     use crate::vma::{Prot, VmaKind};
 
-    /// A process with 4 MiB of RAM and one read-write scratch page, whose
-    /// address is returned.
-    pub(crate) fn process() -> (Process, u64) {
+    pub(crate) const IDS: Identity = Identity {
+        pid: 4242,
+        ppid: 1,
+        uid: 501,
+        gid: 20,
+    };
+
+    /// A process with 4 MiB of RAM and a 16-page read-write scratch
+    /// mapping, whose address is returned, rooted at `root`.
+    pub(crate) fn process_in(root: &std::path::Path) -> (Process, u64) {
         let ram = GuestRam::new(RAM_IPA_BASE, 1024 * PAGE_SIZE).unwrap();
         let mut mm = AddressSpace::new(ram).unwrap();
         let scratch = mm
@@ -115,7 +217,38 @@ pub(crate) mod testing {
                 VmaKind::Anonymous,
             )
             .unwrap();
-        (Process::new(mm, 4242, 1), scratch)
+        (
+            Process::new(mm, IDS, Root::new(root), b"/").unwrap(),
+            scratch,
+        )
+    }
+
+    /// [`process_in`] the host's `/`.
+    pub(crate) fn process() -> (Process, u64) {
+        process_in(std::path::Path::new("/"))
+    }
+
+    /// A process with `contents` open read-only as the returned descriptor.
+    /// The directory must outlive the test.
+    pub(crate) fn process_with_file(contents: &[u8]) -> (Process, u64, u64, TempDir) {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("data"), contents).unwrap();
+        let (mut p, scratch) = process_in(dir.path());
+        let resolved = Resolved {
+            guest: b"/data".to_vec(),
+            host: dir.path().join("data"),
+        };
+        let file = OpenFile::open(&resolved, OpenFlags(OpenFlags::RDONLY), 0).unwrap();
+        let fd = p.fds.insert(Arc::new(file), false).unwrap();
+        (p, scratch, fd as u64, dir)
+    }
+
+    pub(crate) fn ret(value: u64) -> Result<SyscallResult, SyscallError> {
+        Ok(SyscallResult::Return(value))
+    }
+
+    pub(crate) fn err(errno: Errno) -> Result<SyscallResult, SyscallError> {
+        ret(errno.as_syscall_return())
     }
 }
 
@@ -162,15 +295,18 @@ mod tests {
 
     #[test]
     fn identity_calls() {
+        use testing::ret;
         let (mut p, _) = testing::process();
+        assert_eq!(p.syscall(nr::GETPID, [0; 6]), ret(4242));
+        assert_eq!(p.syscall(nr::GETTID, [0; 6]), ret(4242));
         assert_eq!(
-            p.syscall(nr::GETPID, [0; 6]),
-            Ok(SyscallResult::Return(4242))
+            p.syscall(nr::SET_TID_ADDRESS, [0x1000, 0, 0, 0, 0, 0]),
+            ret(4242)
         );
-        assert_eq!(
-            p.syscall(nr::GETTID, [0; 6]),
-            Ok(SyscallResult::Return(4242))
-        );
-        assert_eq!(p.syscall(nr::GETPPID, [0; 6]), Ok(SyscallResult::Return(1)));
+        assert_eq!(p.syscall(nr::GETPPID, [0; 6]), ret(1));
+        assert_eq!(p.syscall(nr::GETUID, [0; 6]), ret(501));
+        assert_eq!(p.syscall(nr::GETEUID, [0; 6]), ret(501));
+        assert_eq!(p.syscall(nr::GETGID, [0; 6]), ret(20));
+        assert_eq!(p.syscall(nr::GETEGID, [0; 6]), ret(20));
     }
 }

@@ -65,6 +65,29 @@ impl Process {
         Ok(0)
     }
 
+    pub(super) fn sys_gettimeofday(&mut self, tv: u64, tz: u64) -> SysResult {
+        if tv != 0 {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `ts` is a valid out-pointer.
+            if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) } != 0 {
+                return Err(Errno::last_host().into());
+            }
+            let mut out = [0u8; 16];
+            out[..8].copy_from_slice(&ts.tv_sec.to_le_bytes());
+            out[8..].copy_from_slice(&(ts.tv_nsec / 1000).to_le_bytes());
+            self.mm.write_user(tv, &out)?;
+        }
+        if tz != 0 {
+            // `struct timezone` is obsolete; Linux reports UTC unless told
+            // otherwise.
+            self.mm.write_user(tz, &[0u8; 8])?;
+        }
+        Ok(0)
+    }
+
     pub(super) fn sys_getrandom(&mut self, buf: u64, len: u64, flags: u64) -> SysResult {
         if flags & !(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE) != 0
             || flags & (GRND_RANDOM | GRND_INSECURE) == GRND_RANDOM | GRND_INSECURE
@@ -155,6 +178,34 @@ mod tests {
         );
         assert_eq!(
             ok(p.syscall(nr::CLOCK_GETTIME, [1, 0x10, 0, 0, 0, 0])),
+            Errno::EFAULT.as_syscall_return()
+        );
+    }
+
+    #[test]
+    fn gettimeofday_agrees_with_realtime() {
+        let (mut p, scratch) = process();
+        p.mm.write_user(scratch + 16, &[0xff; 8]).unwrap();
+        assert_eq!(
+            ok(p.syscall(nr::GETTIMEOFDAY, [scratch, scratch + 16, 0, 0, 0, 0])),
+            0
+        );
+        let mut tv = [0u8; 16];
+        p.mm.read_user(scratch, &mut tv).unwrap();
+        let sec = i64::from_le_bytes(tv[..8].try_into().unwrap());
+        let usec = i64::from_le_bytes(tv[8..].try_into().unwrap());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!((sec - i64::try_from(now).unwrap()).abs() <= 1);
+        assert!((0..1_000_000).contains(&usec));
+        let mut tz = [0xffu8; 8];
+        p.mm.read_user(scratch + 16, &mut tz).unwrap();
+        assert_eq!(tz, [0; 8]);
+        assert_eq!(ok(p.syscall(nr::GETTIMEOFDAY, [0, 0, 0, 0, 0, 0])), 0);
+        assert_eq!(
+            ok(p.syscall(nr::GETTIMEOFDAY, [0x10, 0, 0, 0, 0, 0])),
             Errno::EFAULT.as_syscall_return()
         );
     }

@@ -1,0 +1,398 @@
+//! Process attributes: `prctl` and scheduling queries.
+
+use std::sync::Arc;
+
+use super::{SysError, SysResult};
+use crate::errno::Errno;
+use crate::process::Process;
+
+const PRIO_PROCESS: u64 = 0;
+const PRIO_PGRP: u64 = 1;
+const PRIO_USER: u64 = 2;
+const PR_GET_DUMPABLE: u64 = 3;
+const PR_SET_DUMPABLE: u64 = 4;
+const PR_SET_NAME: u64 = 15;
+const PR_GET_NAME: u64 = 16;
+const PR_SET_TAGGED_ADDR_CTRL: u64 = 55;
+const PR_GET_TAGGED_ADDR_CTRL: u64 = 56;
+/// `PR_SET_VMA` ("SVMA"), for naming anonymous mappings.
+const PR_SET_VMA: u64 = 0x5356_4d41;
+const PR_SET_VMA_ANON_NAME: u64 = 0;
+/// The longest anonymous VMA name, with its NUL.
+const ANON_VMA_NAME_MAX_LEN: usize = 80;
+
+const SCHED_OTHER: u64 = 0;
+/// The guest's CPU mask is one `unsigned long`: at most 64 CPUs.
+const CPUMASK_SIZE: u64 = 8;
+
+/// The CPUs the guest may run on: as many as the host has, up to 64.
+fn cpu_mask() -> u64 {
+    let cpus = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(64);
+    u64::MAX >> (64 - cpus)
+}
+
+impl Process {
+    pub(super) fn sys_prctl(
+        &mut self,
+        option: u64,
+        arg2: u64,
+        arg3: u64,
+        arg4: u64,
+        arg5: u64,
+    ) -> SysResult {
+        match option {
+            PR_GET_DUMPABLE => Ok(1),
+            PR_SET_DUMPABLE => {
+                if arg2 > 1 {
+                    return Err(Errno::EINVAL.into());
+                }
+                Ok(0)
+            }
+            PR_SET_NAME => {
+                let mut name = [0u8; 16];
+                // Linux copies up to 16 bytes and terminates at the 16th.
+                let given = self.read_bounded_string(arg2, 15)?;
+                name[..given.len()].copy_from_slice(&given);
+                self.name = name;
+                Ok(0)
+            }
+            PR_GET_NAME => {
+                let name = self.name;
+                self.mm.write_user(arg2, &name)?;
+                Ok(0)
+            }
+            PR_SET_VMA if arg2 == PR_SET_VMA_ANON_NAME => self.set_vma_name(arg3, arg4, arg5),
+            // Other PR_SET_VMA attributes do not exist. For the tagged
+            // address calls, EINVAL is what a kernel without the tagged
+            // address ABI answers; Bionic then leaves heap pointers untagged.
+            PR_SET_VMA | PR_SET_TAGGED_ADDR_CTRL | PR_GET_TAGGED_ADDR_CTRL => {
+                Err(Errno::EINVAL.into())
+            }
+            _ => Err(SysError::Unsupported(format!("prctl option {option}"))),
+        }
+    }
+
+    fn set_vma_name(&mut self, addr: u64, len: u64, name: u64) -> SysResult {
+        let name = if name == 0 {
+            None
+        } else {
+            let bytes = self.read_bounded_string(name, ANON_VMA_NAME_MAX_LEN)?;
+            // Linux refuses names that would make /proc/self/maps ambiguous.
+            if bytes.len() == ANON_VMA_NAME_MAX_LEN
+                || bytes
+                    .iter()
+                    .any(|&b| !(0x20..0x7f).contains(&b) || b"\\`$[]".contains(&b))
+            {
+                return Err(Errno::EINVAL.into());
+            }
+            Some(Arc::<str>::from(
+                String::from_utf8(bytes).expect("printable ASCII"),
+            ))
+        };
+        self.mm.name_anonymous(addr, len, name.as_ref())?;
+        Ok(0)
+    }
+
+    /// Reads at most `max` bytes of a NUL-terminated string.
+    fn read_bounded_string(&mut self, addr: u64, max: usize) -> Result<Vec<u8>, Errno> {
+        let mut out = Vec::new();
+        for i in 0..max as u64 {
+            let mut byte = [0u8];
+            self.mm
+                .read_user(addr.checked_add(i).ok_or(Errno::EFAULT)?, &mut byte)?;
+            if byte[0] == 0 {
+                break;
+            }
+            out.push(byte[0]);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn sys_sched_getscheduler(&mut self, pid: u64) -> SysResult {
+        self.check_self(pid)?;
+        Ok(SCHED_OTHER)
+    }
+
+    pub(super) fn sys_sched_getparam(&mut self, pid: u64, param: u64) -> SysResult {
+        self.check_self(pid)?;
+        // `struct sched_param`: the priority, always 0 for SCHED_OTHER.
+        self.mm.write_user(param, &0u32.to_le_bytes())?;
+        Ok(0)
+    }
+
+    pub(super) fn sys_sched_getaffinity(&mut self, pid: u64, len: u64, mask: u64) -> SysResult {
+        self.check_self(pid)?;
+        if len < CPUMASK_SIZE || !len.is_multiple_of(CPUMASK_SIZE) {
+            return Err(Errno::EINVAL.into());
+        }
+        self.mm.write_user(mask, &cpu_mask().to_le_bytes())?;
+        // Linux copies only its own mask's size and returns that.
+        Ok(CPUMASK_SIZE)
+    }
+
+    /// Accepts 0 or this process's ID, the only process there is.
+    /// Whether `(which, who)` names this process for `getpriority(2)` and
+    /// `setpriority(2)`: the process, its group (which it leads) or its
+    /// user, 0 meaning the caller's own.
+    fn names_self(&self, which: u64, who: u64) -> Result<(), Errno> {
+        let ids = self.ids();
+        let own = match which {
+            PRIO_PROCESS | PRIO_PGRP => ids.pid,
+            PRIO_USER => ids.uid,
+            _ => return Err(Errno::EINVAL),
+        };
+        let who = (who & 0xffff_ffff) as u32;
+        if who == 0 || who == own {
+            Ok(())
+        } else {
+            Err(Errno::ESRCH)
+        }
+    }
+
+    pub(super) fn sys_getpriority(&mut self, which: u64, who: u64) -> SysResult {
+        self.names_self(which, who)?;
+        // The kernel returns 20 - nice so that the result is never negative;
+        // Bionic converts it back.
+        Ok(u64::try_from(20 - self.nice).expect("nice is at most 19"))
+    }
+
+    pub(super) fn sys_setpriority(&mut self, which: u64, who: u64, nice: u64) -> SysResult {
+        self.names_self(which, who)?;
+        let nice = ((nice & 0xffff_ffff) as u32).cast_signed().clamp(-20, 19);
+        // Lowering the nice value takes CAP_SYS_NICE (RLIMIT_NICE is 0).
+        if nice < self.nice && self.ids().uid != 0 {
+            return Err(Errno::EACCES.into());
+        }
+        self.nice = nice;
+        Ok(0)
+    }
+
+    fn check_self(&self, pid: u64) -> Result<(), Errno> {
+        let pid = ((pid & 0xffff_ffff) as u32).cast_signed();
+        if pid < 0 {
+            return Err(Errno::EINVAL);
+        }
+        if pid != 0 && pid.cast_unsigned() != self.ids().pid {
+            return Err(Errno::ESRCH);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syscall::SyscallError;
+    use crate::syscall::table::nr;
+    use crate::syscall::testing::{err, process, ret};
+
+    #[test]
+    fn names() {
+        let (mut p, scratch) = process();
+        p.mm.write_user(scratch, b"a-very-long-thread-name\0")
+            .unwrap();
+        assert_eq!(
+            p.syscall(nr::PRCTL, [PR_SET_NAME, scratch, 0, 0, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            p.syscall(nr::PRCTL, [PR_GET_NAME, scratch + 64, 0, 0, 0, 0]),
+            ret(0)
+        );
+        let mut name = [0u8; 16];
+        p.mm.read_user(scratch + 64, &mut name).unwrap();
+        assert_eq!(&name, b"a-very-long-thr\0", "truncated to 15 bytes");
+        assert_eq!(
+            p.syscall(nr::PRCTL, [PR_SET_NAME, 0x10, 0, 0, 0, 0]),
+            err(Errno::EFAULT)
+        );
+    }
+
+    #[test]
+    fn options() {
+        let (mut p, _) = process();
+        assert_eq!(
+            p.syscall(nr::PRCTL, [PR_GET_DUMPABLE, 0, 0, 0, 0, 0]),
+            ret(1)
+        );
+        assert_eq!(
+            p.syscall(nr::PRCTL, [PR_SET_DUMPABLE, 0, 0, 0, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            p.syscall(nr::PRCTL, [PR_SET_DUMPABLE, 2, 0, 0, 0, 0]),
+            err(Errno::EINVAL)
+        );
+        assert_eq!(
+            p.syscall(nr::PRCTL, [PR_SET_VMA, 1, 0x1000, 0x1000, 0, 0]),
+            err(Errno::EINVAL)
+        );
+        assert_eq!(
+            p.syscall(nr::PRCTL, [PR_SET_TAGGED_ADDR_CTRL, 1, 0, 0, 0, 0]),
+            err(Errno::EINVAL)
+        );
+        assert_eq!(
+            p.syscall(nr::PRCTL, [1, 0, 0, 0, 0, 0]),
+            Err(SyscallError::Unsupported("prctl option 1".into()))
+        );
+    }
+
+    #[test]
+    fn anonymous_vma_names() {
+        let (mut p, scratch) = process();
+        let name = |p: &Process, addr: u64| {
+            p.mm.vmas()
+                .find(|v| v.start <= addr && addr < v.end)
+                .and_then(|v| v.name.clone())
+        };
+        let set = |p: &mut Process, addr: u64, len: u64, text: u64| {
+            p.syscall(
+                nr::PRCTL,
+                [PR_SET_VMA, PR_SET_VMA_ANON_NAME, addr, len, text, 0],
+            )
+        };
+        p.mm.write_user(scratch, b"abort message\0").unwrap();
+        let page = scratch + 4096;
+        assert_eq!(
+            set(&mut p, page, 0x71, scratch),
+            ret(0),
+            "the length is rounded up"
+        );
+        assert_eq!(name(&p, page).as_deref(), Some("abort message"));
+        assert_eq!(name(&p, page + 4096), None, "only that page");
+        assert_eq!(set(&mut p, page, 4096, 0), ret(0));
+        assert_eq!(name(&p, page), None, "cleared");
+
+        p.mm.write_user(scratch + 64, b"bad[name]\0").unwrap();
+        assert_eq!(set(&mut p, page, 4096, scratch + 64), err(Errno::EINVAL));
+        p.mm.write_user(scratch + 64, &[b'x'; 100]).unwrap();
+        assert_eq!(
+            set(&mut p, page, 4096, scratch + 64),
+            err(Errno::EINVAL),
+            "too long"
+        );
+        assert_eq!(set(&mut p, page + 1, 4096, scratch), err(Errno::EINVAL));
+        assert_eq!(
+            set(&mut p, 0x1000, 4096, scratch),
+            err(Errno::ENOMEM),
+            "unmapped"
+        );
+        assert_eq!(set(&mut p, page, 4096, 0x10), err(Errno::EFAULT));
+    }
+
+    #[test]
+    fn priorities() {
+        let (mut p, _) = process();
+        assert_eq!(
+            p.syscall(nr::GETPRIORITY, [PRIO_PROCESS, 0, 0, 0, 0, 0]),
+            ret(20)
+        );
+        assert_eq!(
+            p.syscall(nr::SETPRIORITY, [PRIO_PROCESS, 4242, 10, 0, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            p.syscall(nr::GETPRIORITY, [PRIO_PGRP, 4242, 0, 0, 0, 0]),
+            ret(10)
+        );
+        assert_eq!(
+            p.syscall(nr::SETPRIORITY, [PRIO_USER, 501, 99, 0, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            p.syscall(nr::GETPRIORITY, [PRIO_USER, 0, 0, 0, 0, 0]),
+            ret(1),
+            "clamped to 19"
+        );
+        // Only root may lower the nice value; the test process is uid 501.
+        let minus_five = (-5i32).cast_unsigned().into();
+        assert_eq!(
+            p.syscall(nr::SETPRIORITY, [PRIO_PROCESS, 0, minus_five, 0, 0, 0]),
+            err(Errno::EACCES)
+        );
+        p.set_ids_for_test(0);
+        assert_eq!(
+            p.syscall(nr::SETPRIORITY, [PRIO_PROCESS, 0, minus_five, 0, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            p.syscall(nr::GETPRIORITY, [PRIO_PROCESS, 0, 0, 0, 0, 0]),
+            ret(25)
+        );
+        assert_eq!(
+            p.syscall(nr::GETPRIORITY, [PRIO_PROCESS, 7, 0, 0, 0, 0]),
+            err(Errno::ESRCH)
+        );
+        assert_eq!(
+            p.syscall(nr::GETPRIORITY, [3, 0, 0, 0, 0, 0]),
+            err(Errno::EINVAL)
+        );
+    }
+
+    #[test]
+    fn scheduling() {
+        let (mut p, scratch) = process();
+        assert_eq!(
+            p.syscall(nr::SCHED_GETSCHEDULER, [0, 0, 0, 0, 0, 0]),
+            ret(SCHED_OTHER)
+        );
+        assert_eq!(
+            p.syscall(nr::SCHED_GETSCHEDULER, [4242, 0, 0, 0, 0, 0]),
+            ret(SCHED_OTHER)
+        );
+        assert_eq!(
+            p.syscall(nr::SCHED_GETSCHEDULER, [7, 0, 0, 0, 0, 0]),
+            err(Errno::ESRCH)
+        );
+        assert_eq!(
+            p.syscall(nr::SCHED_GETSCHEDULER, [u64::MAX, 0, 0, 0, 0, 0]),
+            err(Errno::EINVAL)
+        );
+        p.mm.write_user(scratch, &[0xff; 4]).unwrap();
+        assert_eq!(
+            p.syscall(nr::SCHED_GETPARAM, [0, scratch, 0, 0, 0, 0]),
+            ret(0)
+        );
+        let mut priority = [0xffu8; 4];
+        p.mm.read_user(scratch, &mut priority).unwrap();
+        assert_eq!(priority, [0; 4]);
+    }
+
+    #[test]
+    fn affinity() {
+        let (mut p, scratch) = process();
+        p.mm.write_user(scratch, &[0xaa; 16]).unwrap();
+        assert_eq!(
+            p.syscall(nr::SCHED_GETAFFINITY, [0, 128, scratch, 0, 0, 0]),
+            ret(8)
+        );
+        let mut mask = [0u8; 16];
+        p.mm.read_user(scratch, &mut mask).unwrap();
+        let cpus = u64::from_le_bytes(mask[..8].try_into().unwrap());
+        assert_eq!(cpus, cpu_mask());
+        assert!(cpus & 1 == 1 && (cpus + 1).is_power_of_two() || cpus == u64::MAX);
+        assert_eq!(
+            mask[8..],
+            [0xaa; 8],
+            "only the kernel's mask size is written"
+        );
+        assert_eq!(
+            p.syscall(nr::SCHED_GETAFFINITY, [0, 4, scratch, 0, 0, 0]),
+            err(Errno::EINVAL)
+        );
+        assert_eq!(
+            p.syscall(nr::SCHED_GETAFFINITY, [0, 12, scratch, 0, 0, 0]),
+            err(Errno::EINVAL)
+        );
+        assert_eq!(
+            p.syscall(nr::SCHED_GETAFFINITY, [9, 8, scratch, 0, 0, 0]),
+            err(Errno::ESRCH)
+        );
+        assert_eq!(
+            p.syscall(nr::SCHED_GETAFFINITY, [0, 8, 0x10, 0, 0, 0]),
+            err(Errno::EFAULT)
+        );
+    }
+}

@@ -5,16 +5,18 @@
 use core::fmt;
 use std::collections::HashSet;
 use std::io::{self, Write as _};
+use std::sync::Arc;
 
 use hvf::{MemFlags, Reg, SysReg, Vcpu, VcpuExit, Vm};
 use lx::arch::{esr, sysreg};
 use lx::errno::Errno;
 use lx::exception::{self, Trap};
+use lx::fs::{IdMap, Root};
 use lx::layout::{HOST_PAGE_SIZE, KERNEL_BASE, KERNEL_SIZE, RAM_IPA_BASE};
-use lx::loader::{self, Exec, LoadError};
+use lx::loader::LoadError;
 use lx::mem::{GuestRam, OutOfMemory};
 use lx::mm::{AddressSpace, FaultOutcome};
-use lx::process::Process;
+use lx::process::{ExecArgs, Identity, Process};
 use lx::signal::Signal;
 use lx::syscall::{self, SyscallError, SyscallResult};
 
@@ -31,6 +33,33 @@ pub struct Config {
     pub permissive: bool,
 }
 
+/// `AT_HWCAP` bits for FP and Advanced SIMD, which every Apple Silicon CPU
+/// has. Finer feature reporting comes later.
+const HWCAP_FP_ASIMD: u64 = 0b11;
+
+/// What to run, and where.
+#[derive(Debug)]
+pub struct Launch<'a> {
+    /// The host directory that is the guest's `/`.
+    pub root: &'a std::path::Path,
+    /// The guest's starting directory.
+    pub cwd: &'a [u8],
+    /// The program's guest path.
+    pub program: &'a [u8],
+    /// `argv`, including `argv[0]`.
+    pub args: &'a [Vec<u8>],
+    /// `envp`.
+    pub env: &'a [Vec<u8>],
+    /// Process and user IDs.
+    pub ids: Identity,
+    /// How host file owners appear in the guest.
+    pub owners: IdMap,
+    /// Read-only files to provide at these guest paths.
+    pub provided: Vec<(Vec<u8>, Arc<[u8]>)>,
+    /// The bytes `AT_RANDOM` points to.
+    pub random: [u8; 16],
+}
+
 /// How the program ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -42,7 +71,20 @@ pub enum Outcome {
         signal: Signal,
         /// What caused it, with addresses.
         detail: String,
+        /// The message the program recorded before aborting, if any.
+        abort_message: Option<String>,
     },
+}
+
+impl Outcome {
+    /// Killed by `signal`; the abort message is filled in on the way out.
+    fn signaled(signal: Signal, detail: String) -> Self {
+        Self::Signaled {
+            signal,
+            detail,
+            abort_message: None,
+        }
+    }
 }
 
 /// Why the runtime could not run the program to completion.
@@ -50,8 +92,15 @@ pub enum Outcome {
 pub enum RunError {
     /// Setting up guest memory failed.
     Memory(io::Error),
+    /// The root or working directory is unusable.
+    Root(Errno),
     /// The program could not be loaded.
-    Load(LoadError),
+    Load {
+        /// Its guest path.
+        program: String,
+        /// Why.
+        error: LoadError,
+    },
     /// Hypervisor.framework refused an operation.
     Hypervisor(hvf::Error),
     /// The program made a system call the runtime cannot perform (strict
@@ -76,7 +125,8 @@ impl fmt::Display for RunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Memory(e) => write!(f, "cannot allocate guest memory: {e}"),
-            Self::Load(e) => write!(f, "cannot load program: {e}"),
+            Self::Root(errno) => write!(f, "cannot use the root or working directory: {errno:?}"),
+            Self::Load { program, error } => write!(f, "cannot load {program}: {error}"),
             Self::Hypervisor(e) => write!(f, "hypervisor: {e}"),
             Self::Syscall {
                 number,
@@ -111,8 +161,8 @@ impl From<OutOfMemory> for RunError {
     }
 }
 
-/// Loads `exec` and runs it to completion.
-pub fn run(config: &Config, exec: &Exec<'_>) -> Result<Outcome, RunError> {
+/// Loads the program and runs it to completion.
+pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     // Declaration order is drop order in reverse: the vCPU and VM are
     // destroyed before the memory they map is released.
     let mut shim_memory = GuestRam::new(KERNEL_BASE, KERNEL_SIZE).map_err(RunError::Memory)?;
@@ -123,8 +173,23 @@ pub fn run(config: &Config, exec: &Exec<'_>) -> Result<Outcome, RunError> {
     let shim_code_len = HOST_PAGE_SIZE;
     mm.map_reserved(KERNEL_BASE, shim_code_len, KERNEL_SIZE - shim_code_len)
         .map_err(|e| RunError::Internal(format!("cannot map the shim: {e:?}")))?;
-    let loaded = loader::load(&mut mm, exec).map_err(RunError::Load)?;
-    let mut process = Process::new(mm, std::process::id(), parent_pid());
+    let root = Root::new(launch.root).with_ids(launch.owners);
+    let mut process = Process::new(mm, launch.ids, root, launch.cwd).map_err(RunError::Root)?;
+    for (path, contents) in &launch.provided {
+        process.provide_file(path, Arc::clone(contents));
+    }
+    let exec = ExecArgs {
+        args: launch.args,
+        env: launch.env,
+        hwcap: HWCAP_FP_ASIMD,
+        random: launch.random,
+    };
+    let loaded = process
+        .execve(launch.program, &exec)
+        .map_err(|error| RunError::Load {
+            program: String::from_utf8_lossy(launch.program).into_owned(),
+            error,
+        })?;
 
     let vm = Vm::new()?;
     map_guest_memory(&vm, process.mm.ram(), &shim_memory)?;
@@ -140,12 +205,6 @@ pub fn run(config: &Config, exec: &Exec<'_>) -> Result<Outcome, RunError> {
         warned: HashSet::new(),
     }
     .run()
-}
-
-fn parent_pid() -> u32 {
-    // SAFETY: getppid has no preconditions.
-    let ppid = unsafe { libc::getppid() };
-    u32::try_from(ppid).unwrap_or(0)
 }
 
 fn map_guest_memory(vm: &Vm, ram: &GuestRam, shim: &GuestRam) -> Result<(), RunError> {
@@ -213,7 +272,10 @@ enum Next {
 impl ExitLoop<'_, '_> {
     fn run(mut self) -> Result<Outcome, RunError> {
         loop {
-            if let Next::Stop(outcome) = self.handle_exit()? {
+            if let Next::Stop(mut outcome) = self.handle_exit()? {
+                if let Outcome::Signaled { abort_message, .. } = &mut outcome {
+                    *abort_message = self.process.abort_message();
+                }
                 return Ok(outcome);
             }
             if self.process.mm.take_flush_request() {
@@ -263,18 +325,27 @@ impl ExitLoop<'_, '_> {
                 FaultOutcome::Resolved => Ok(Next::Resume),
                 FaultOutcome::Segv(code) => {
                     let pc = self.vcpu.sys_reg(SysReg::ELR_EL1)?;
-                    Ok(Next::Stop(Outcome::Signaled {
-                        signal: Signal::SIGSEGV,
-                        detail: format!("{access:?} access to {addr:#x} at pc {pc:#x} ({code:?})"),
-                    }))
+                    Ok(Next::Stop(Outcome::signaled(
+                        Signal::SIGSEGV,
+                        format!("{access:?} access to {addr:#x} at pc {pc:#x} ({code:?})"),
+                    )))
+                }
+                FaultOutcome::Bus => {
+                    let pc = self.vcpu.sys_reg(SysReg::ELR_EL1)?;
+                    Ok(Next::Stop(Outcome::signaled(
+                        Signal::SIGBUS,
+                        format!(
+                            "{access:?} access to {addr:#x} at pc {pc:#x}, past the end of the mapped file"
+                        ),
+                    )))
                 }
             },
             Trap::Signal { signal, cause } => {
                 let pc = self.vcpu.sys_reg(SysReg::ELR_EL1)?;
-                Ok(Next::Stop(Outcome::Signaled {
+                Ok(Next::Stop(Outcome::signaled(
                     signal,
-                    detail: format!("{cause} at pc {pc:#x}"),
-                }))
+                    format!("{cause} at pc {pc:#x}"),
+                )))
             }
         }
     }
@@ -285,13 +356,24 @@ impl ExitLoop<'_, '_> {
         for (n, arg) in (0u8..).zip(args.iter_mut()) {
             *arg = self.vcpu.reg(Reg::x(n))?;
         }
+        let call = self
+            .config
+            .trace
+            .then(|| self.process.describe_call(number, &args));
         let result = self.process.syscall(number, args);
-        if self.config.trace {
-            trace(number, &args, &result);
+        if let Some(call) = call {
+            trace(&call, &result);
         }
         let value = match result {
             Ok(SyscallResult::Return(value)) => value,
             Ok(SyscallResult::Exit(status)) => return Ok(Next::Stop(Outcome::Exited(status))),
+            Ok(SyscallResult::Killed(signal)) => {
+                let pc = self.vcpu.sys_reg(SysReg::ELR_EL1)?;
+                return Ok(Next::Stop(Outcome::signaled(
+                    signal,
+                    format!("sent by the program itself at pc {pc:#x}"),
+                )));
+            }
             Err(error) if self.config.permissive => {
                 if self.warned.insert(number) {
                     let name = syscall::name(number).unwrap_or("unknown");
@@ -319,39 +401,24 @@ impl ExitLoop<'_, '_> {
 }
 
 /// Formats one system call for `--trace`, strace style.
-fn format_trace(
-    number: u64,
-    args: &[u64; 6],
-    result: &Result<SyscallResult, SyscallError>,
-) -> String {
-    let name = syscall::name(number).map_or_else(|| format!("syscall_{number}"), str::to_owned);
-    let args = args
-        .iter()
-        .map(|a| format!("{a:#x}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+/// Formats a call, as [`Process::describe_call`] described it, and its
+/// result.
+fn format_trace(call: &str, result: &Result<SyscallResult, SyscallError>) -> String {
     let outcome = match result {
-        Ok(SyscallResult::Return(value)) => {
-            let signed = value.cast_signed();
-            if (-4095..0).contains(&signed) {
-                format!("-{}", -signed)
-            } else {
-                format!("{value:#x}")
-            }
-        }
+        Ok(SyscallResult::Return(value)) => match Errno::from_syscall_return(*value) {
+            Some(errno) => format!("-{} {errno:?}", -value.cast_signed()),
+            None => format!("{value:#x}"),
+        },
         Ok(SyscallResult::Exit(status)) => format!("exit {status}"),
+        Ok(SyscallResult::Killed(signal)) => format!("killed by {signal}"),
         Err(error) => error.to_string(),
     };
-    format!("{name}({args}) = {outcome}")
+    format!("{call} = {outcome}")
 }
 
-fn trace(number: u64, args: &[u64; 6], result: &Result<SyscallResult, SyscallError>) {
+fn trace(call: &str, result: &Result<SyscallResult, SyscallError>) {
     // Tracing is best effort: a closed stderr must not stop the guest.
-    let _ = writeln!(
-        io::stderr(),
-        "[budwood] {}",
-        format_trace(number, args, result)
-    );
+    let _ = writeln!(io::stderr(), "[budwood] {}", format_trace(call, result));
 }
 
 #[cfg(test)]
@@ -360,31 +427,30 @@ mod tests {
     use lx::syscall::table::nr;
 
     #[test]
-    fn trace_formats_values_and_errors() {
-        let args = [1, 0x1000, 5, 0, 0, 0];
+    fn trace_formats_results() {
+        let call = "write(0x1, 0x1000, 0x5, 0x0, 0x0, 0x0)";
         assert_eq!(
-            format_trace(nr::WRITE, &args, &Ok(SyscallResult::Return(5))),
-            "write(0x1, 0x1000, 0x5, 0x0, 0x0, 0x0) = 0x5"
+            format_trace(call, &Ok(SyscallResult::Return(5))),
+            format!("{call} = 0x5")
         );
         assert_eq!(
             format_trace(
-                nr::WRITE,
-                &args,
+                call,
                 &Ok(SyscallResult::Return(Errno::EFAULT.as_syscall_return()))
             ),
-            "write(0x1, 0x1000, 0x5, 0x0, 0x0, 0x0) = -14"
+            format!("{call} = -14 EFAULT")
         );
         assert_eq!(
-            format_trace(9999, &[0; 6], &Err(SyscallError::Unimplemented)),
-            "syscall_9999(0x0, 0x0, 0x0, 0x0, 0x0, 0x0) = not implemented"
+            format_trace(call, &Ok(SyscallResult::Killed(Signal::SIGABRT))),
+            format!("{call} = killed by SIGABRT (6)")
         );
-        assert!(
-            format_trace(
-                nr::EXIT_GROUP,
-                &[3, 0, 0, 0, 0, 0],
-                &Ok(SyscallResult::Exit(3))
-            )
-            .ends_with("= exit 3")
+        assert_eq!(
+            format_trace(call, &Err(SyscallError::Unimplemented)),
+            format!("{call} = not implemented")
+        );
+        assert_eq!(
+            format_trace(call, &Ok(SyscallResult::Exit(3))),
+            format!("{call} = exit 3")
         );
     }
 

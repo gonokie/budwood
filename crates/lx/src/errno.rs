@@ -9,15 +9,32 @@ pub struct Errno(i32);
 #[allow(missing_docs)] // The names are the standard errno names.
 impl Errno {
     pub const EPERM: Self = Self(1);
+    pub const ENOENT: Self = Self(2);
+    pub const ESRCH: Self = Self(3);
+    pub const EINTR: Self = Self(4);
     pub const EIO: Self = Self(5);
     pub const EBADF: Self = Self(9);
     pub const EAGAIN: Self = Self(11);
     pub const ENOMEM: Self = Self(12);
+    pub const EACCES: Self = Self(13);
     pub const EFAULT: Self = Self(14);
     pub const EEXIST: Self = Self(17);
+    pub const ENODEV: Self = Self(19);
+    pub const ENOTDIR: Self = Self(20);
+    pub const EISDIR: Self = Self(21);
     pub const EINVAL: Self = Self(22);
+    pub const EMFILE: Self = Self(24);
+    pub const ENOTTY: Self = Self(25);
+    pub const ESPIPE: Self = Self(29);
+    pub const ERANGE: Self = Self(34);
     pub const EDEADLK: Self = Self(35);
+    pub const ENAMETOOLONG: Self = Self(36);
     pub const ENOSYS: Self = Self(38);
+    pub const ENOTEMPTY: Self = Self(39);
+    pub const ELOOP: Self = Self(40);
+    pub const EOVERFLOW: Self = Self(75);
+    pub const EOPNOTSUPP: Self = Self(95);
+    pub const ETIMEDOUT: Self = Self(110);
     pub const EDQUOT: Self = Self(122);
 }
 
@@ -32,6 +49,15 @@ impl Errno {
         (-(self.0 as i64)).cast_unsigned()
     }
 
+    /// The error a system call's return value reports, if it is one: Linux
+    /// returns `-errno` for errors, which are 1 to 4095.
+    pub fn from_syscall_return(value: u64) -> Option<Self> {
+        let negated = value.cast_signed().checked_neg()?;
+        (1..=4095)
+            .contains(&negated)
+            .then(|| Self(i32::try_from(negated).expect("at most 4095")))
+    }
+
     /// Translates a macOS `errno` from a host call to its Linux equivalent.
     ///
     /// Values 1-34 share their meaning on both systems except 11. Errors that
@@ -40,10 +66,22 @@ impl Errno {
         match host {
             libc::EDEADLK => Self::EDEADLK,
             libc::EAGAIN => Self::EAGAIN,
-            libc::EDQUOT => Self::EDQUOT,
             1..=34 => Self(host),
+            libc::ENAMETOOLONG => Self::ENAMETOOLONG,
+            libc::ELOOP => Self::ELOOP,
+            libc::ENOTEMPTY => Self::ENOTEMPTY,
+            libc::ENOSYS => Self::ENOSYS,
+            libc::EOVERFLOW => Self::EOVERFLOW,
+            libc::ENOTSUP | libc::EOPNOTSUPP => Self::EOPNOTSUPP,
+            libc::ETIMEDOUT => Self::ETIMEDOUT,
+            libc::EDQUOT => Self::EDQUOT,
             _ => Self::EIO,
         }
+    }
+
+    /// Translates the host error behind an I/O error.
+    pub fn from_io(error: &std::io::Error) -> Self {
+        error.raw_os_error().map_or(Self::EIO, Self::from_host)
     }
 
     /// The current thread's host `errno`, translated to Linux.
@@ -52,9 +90,49 @@ impl Errno {
     }
 }
 
+impl Errno {
+    /// The symbolic name, such as `"ENOENT"`, if this crate defines it.
+    pub const fn name(self) -> Option<&'static str> {
+        Some(match self.0 {
+            1 => "EPERM",
+            2 => "ENOENT",
+            3 => "ESRCH",
+            4 => "EINTR",
+            5 => "EIO",
+            9 => "EBADF",
+            11 => "EAGAIN",
+            12 => "ENOMEM",
+            13 => "EACCES",
+            14 => "EFAULT",
+            17 => "EEXIST",
+            19 => "ENODEV",
+            20 => "ENOTDIR",
+            21 => "EISDIR",
+            22 => "EINVAL",
+            24 => "EMFILE",
+            25 => "ENOTTY",
+            29 => "ESPIPE",
+            34 => "ERANGE",
+            35 => "EDEADLK",
+            36 => "ENAMETOOLONG",
+            38 => "ENOSYS",
+            39 => "ENOTEMPTY",
+            40 => "ELOOP",
+            75 => "EOVERFLOW",
+            95 => "EOPNOTSUPP",
+            110 => "ETIMEDOUT",
+            122 => "EDQUOT",
+            _ => return None,
+        })
+    }
+}
+
 impl fmt::Debug for Errno {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Errno({})", self.0)
+        match self.name() {
+            Some(name) => f.write_str(name),
+            None => write!(f, "Errno({})", self.0),
+        }
     }
 }
 
@@ -76,7 +154,38 @@ mod tests {
         assert_eq!(Errno::from_host(libc::EAGAIN), Errno::EAGAIN);
         assert_eq!(Errno::from_host(libc::EDEADLK), Errno::EDEADLK);
         assert_eq!(Errno::from_host(libc::EDQUOT), Errno::EDQUOT);
-        assert_eq!(Errno::from_host(libc::ENOTSUP), Errno::EIO);
+        // macOS numbers these differently.
+        assert_eq!(Errno::from_host(libc::ELOOP), Errno(40));
+        assert_eq!(Errno::from_host(libc::ENAMETOOLONG), Errno(36));
+        assert_eq!(Errno::from_host(libc::ENOTEMPTY), Errno(39));
+        assert_eq!(Errno::from_host(libc::ENOTSUP), Errno(95));
+        assert_eq!(Errno::from_host(libc::EOPNOTSUPP), Errno(95));
+        assert_eq!(
+            Errno::from_host(libc::EAUTH),
+            Errno::EIO,
+            "no Linux counterpart"
+        );
         assert_eq!(Errno::from_host(0), Errno::EIO);
+        assert_eq!(
+            Errno::from_syscall_return(Errno::ENOENT.as_syscall_return()),
+            Some(Errno::ENOENT)
+        );
+        assert_eq!(
+            Errno::from_syscall_return((-4095i64).cast_unsigned()),
+            Some(Errno(4095))
+        );
+        assert_eq!(Errno::from_syscall_return((-4096i64).cast_unsigned()), None);
+        assert_eq!(Errno::from_syscall_return(0), None);
+        assert_eq!(Errno::from_syscall_return(5), None);
+        assert_eq!(Errno::from_syscall_return(i64::MIN.cast_unsigned()), None);
+        let io = std::io::Error::from_raw_os_error(libc::ENOENT);
+        assert_eq!(Errno::from_io(&io), Errno::ENOENT);
+        assert_eq!(Errno::from_io(&std::io::Error::other("x")), Errno::EIO);
+    }
+
+    #[test]
+    fn debug_uses_names() {
+        assert_eq!(format!("{:?}", Errno::ENOENT), "ENOENT");
+        assert_eq!(format!("{:?}", Errno(200)), "Errno(200)");
     }
 }

@@ -1,0 +1,760 @@
+//! Open files.
+
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::unix::fs::{DirEntryExt as _, FileTypeExt as _, MetadataExt as _};
+use std::path::Path;
+use std::sync::Mutex;
+
+use super::ids::IdMap;
+use super::path::Resolved;
+use crate::errno::Errno;
+use crate::vma::FileContents;
+
+/// `open(2)` flags, with Linux's arm64 values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenFlags(pub u32);
+
+impl OpenFlags {
+    /// Mask of the access mode bits.
+    pub const ACCMODE: u32 = 0o3;
+    /// Read-only access.
+    pub const RDONLY: u32 = 0o0;
+    /// Write-only access.
+    pub const WRONLY: u32 = 0o1;
+    /// Read-write access.
+    pub const RDWR: u32 = 0o2;
+    /// Create the file if missing.
+    pub const CREAT: u32 = 0o100;
+    /// With `CREAT`, fail if the file exists.
+    pub const EXCL: u32 = 0o200;
+    /// Do not become the controlling terminal.
+    pub const NOCTTY: u32 = 0o400;
+    /// Truncate to zero length.
+    pub const TRUNC: u32 = 0o1000;
+    /// Append on every write.
+    pub const APPEND: u32 = 0o2000;
+    /// Non-blocking I/O.
+    pub const NONBLOCK: u32 = 0o4000;
+    /// Synchronized data writes.
+    pub const DSYNC: u32 = 0o1_0000;
+    /// Signal-driven I/O.
+    pub const ASYNC: u32 = 0o2_0000;
+    /// Fail unless the path is a directory.
+    pub const DIRECTORY: u32 = 0o4_0000;
+    /// Do not follow a symbolic link in the last component.
+    pub const NOFOLLOW: u32 = 0o10_0000;
+    /// Bypass the page cache (a hint).
+    pub const DIRECT: u32 = 0o20_0000;
+    /// Large file support (always on for 64-bit processes).
+    pub const LARGEFILE: u32 = 0o40_0000;
+    /// Do not update access times (a hint).
+    pub const NOATIME: u32 = 0o100_0000;
+    /// Close on `execve`.
+    pub const CLOEXEC: u32 = 0o200_0000;
+    /// Synchronized writes (with `DSYNC`).
+    pub const SYNC: u32 = 0o400_0000;
+    /// A handle for path operations only.
+    pub const PATH: u32 = 0o1000_0000;
+    /// An unnamed temporary file (with `DIRECTORY`).
+    pub const TMPFILE: u32 = 0o2000_0000;
+
+    /// Flags kept as the open file's status (`F_GETFL`), as Linux keeps them.
+    const STATUS: u32 = Self::ACCMODE
+        | Self::APPEND
+        | Self::NONBLOCK
+        | Self::DSYNC
+        | Self::ASYNC
+        | Self::DIRECT
+        | Self::NOATIME
+        | Self::SYNC
+        | Self::PATH;
+    /// Status flags `F_SETFL` may change.
+    pub const SETTABLE: u32 =
+        Self::APPEND | Self::NONBLOCK | Self::ASYNC | Self::DIRECT | Self::NOATIME;
+
+    /// Whether every bit of `flag` is set.
+    pub const fn has(self, flag: u32) -> bool {
+        self.0 & flag == flag && flag != 0
+    }
+
+    /// The access mode.
+    pub const fn access(self) -> u32 {
+        self.0 & Self::ACCMODE
+    }
+
+    /// The host `open(2)` flags. Links are resolved in guest terms before
+    /// the host opens the result, so the host never follows one.
+    fn host(self) -> libc::c_int {
+        let mut host = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NOCTTY;
+        host |= match self.access() {
+            Self::WRONLY => libc::O_WRONLY,
+            Self::RDWR => libc::O_RDWR,
+            _ => libc::O_RDONLY,
+        };
+        let pairs = [
+            (Self::CREAT, libc::O_CREAT),
+            (Self::EXCL, libc::O_EXCL),
+            (Self::TRUNC, libc::O_TRUNC),
+            (Self::APPEND, libc::O_APPEND),
+            (Self::NONBLOCK, libc::O_NONBLOCK),
+            (Self::DSYNC, libc::O_DSYNC),
+            (Self::SYNC, libc::O_SYNC),
+            (Self::DIRECTORY, libc::O_DIRECTORY),
+        ];
+        for (linux, mac) in pairs {
+            if self.has(linux) {
+                host |= mac;
+            }
+        }
+        if self.has(Self::PATH) {
+            // A path handle cannot read or write; opening it read-only is
+            // the closest host equivalent.
+            host &= !(libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC);
+        }
+        host
+    }
+}
+
+/// A snapshot of a directory's entries, for `getdents64`.
+#[derive(Debug, Default)]
+struct Directory {
+    entries: Vec<DirEntry>,
+    position: usize,
+    loaded: bool,
+}
+
+#[derive(Debug)]
+struct DirEntry {
+    ino: u64,
+    kind: u8,
+    name: Vec<u8>,
+}
+
+/// `d_type` values (the same on Linux and macOS).
+fn dirent_type(file_type: std::fs::FileType) -> u8 {
+    if file_type.is_dir() {
+        libc::DT_DIR
+    } else if file_type.is_file() {
+        libc::DT_REG
+    } else if file_type.is_symlink() {
+        libc::DT_LNK
+    } else if file_type.is_char_device() {
+        libc::DT_CHR
+    } else if file_type.is_block_device() {
+        libc::DT_BLK
+    } else if file_type.is_fifo() {
+        libc::DT_FIFO
+    } else if file_type.is_socket() {
+        libc::DT_SOCK
+    } else {
+        libc::DT_UNKNOWN
+    }
+}
+
+/// Size of a `linux_dirent64` record with a `name_len`-byte name: the fixed
+/// 19-byte header, the name and its NUL, rounded up to 8 bytes.
+const fn dirent_size(name_len: usize) -> usize {
+    (19 + name_len + 1).next_multiple_of(8)
+}
+
+impl Directory {
+    fn load(&mut self, host: &Path) -> Result<(), Errno> {
+        let io = |e: std::io::Error| Errno::from_io(&e);
+        let this = std::fs::metadata(host).map_err(io)?;
+        let parent = std::fs::metadata(host.join("..")).map_or(this.ino(), |m| m.ino());
+        let mut entries = vec![
+            DirEntry {
+                ino: this.ino(),
+                kind: libc::DT_DIR,
+                name: b".".to_vec(),
+            },
+            DirEntry {
+                ino: parent,
+                kind: libc::DT_DIR,
+                name: b"..".to_vec(),
+            },
+        ];
+        for entry in std::fs::read_dir(host).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let kind = entry.file_type().map_or(libc::DT_UNKNOWN, dirent_type);
+            entries.push(DirEntry {
+                ino: entry.ino(),
+                kind,
+                name: entry.file_name().as_bytes().to_vec(),
+            });
+        }
+        self.entries = entries;
+        self.loaded = true;
+        Ok(())
+    }
+
+    /// Encodes as many entries as fit in `capacity` bytes as
+    /// `linux_dirent64` records, advancing the position. An empty result
+    /// means the end of the directory.
+    fn read(&mut self, host: &Path, capacity: usize) -> Result<Vec<u8>, Errno> {
+        if !self.loaded {
+            self.load(host)?;
+        }
+        let mut out = Vec::new();
+        while let Some(entry) = self.entries.get(self.position) {
+            let size = dirent_size(entry.name.len());
+            if out.len() + size > capacity {
+                if out.is_empty() {
+                    return Err(Errno::EINVAL);
+                }
+                break;
+            }
+            let next = self.position as u64 + 1;
+            out.extend_from_slice(&entry.ino.to_le_bytes());
+            out.extend_from_slice(&next.to_le_bytes()); // d_off: cookie for the next entry
+            out.extend_from_slice(&u16::try_from(size).expect("names are short").to_le_bytes());
+            out.push(entry.kind);
+            out.extend_from_slice(&entry.name);
+            out.resize(out.len() + size - 19 - entry.name.len(), 0);
+            self.position += 1;
+        }
+        Ok(out)
+    }
+
+    /// Moves to the entry after cookie `cookie` (0 rewinds), as `lseek` on a
+    /// directory does.
+    fn seek(&mut self, cookie: u64) -> Result<u64, Errno> {
+        self.position = usize::try_from(cookie).map_err(|_| Errno::EINVAL)?;
+        if cookie == 0 {
+            self.loaded = false; // rewinddir sees new entries
+        }
+        Ok(cookie)
+    }
+}
+
+/// Size of Linux's arm64 `struct stat`.
+pub const STAT_SIZE: usize = 128;
+
+/// Encodes host metadata as Linux's arm64 (asm-generic) `struct stat`, with
+/// owners shown through `ids`. File type and permission bits have the same
+/// values on both systems.
+pub fn linux_stat(st: &libc::stat, ids: IdMap) -> [u8; STAT_SIZE] {
+    let mut out = [0u8; STAT_SIZE];
+    let mut put =
+        |offset: usize, bytes: &[u8]| out[offset..offset + bytes.len()].copy_from_slice(bytes);
+    put(0, &u64::from(st.st_dev.cast_unsigned()).to_le_bytes());
+    put(8, &st.st_ino.to_le_bytes());
+    put(16, &u32::from(st.st_mode).to_le_bytes());
+    put(20, &u32::from(st.st_nlink).to_le_bytes());
+    put(24, &ids.uid(st.st_uid).to_le_bytes());
+    put(28, &ids.gid(st.st_gid).to_le_bytes());
+    put(32, &u64::from(st.st_rdev.cast_unsigned()).to_le_bytes());
+    put(48, &st.st_size.to_le_bytes());
+    put(56, &st.st_blksize.to_le_bytes());
+    put(64, &st.st_blocks.to_le_bytes());
+    put(72, &st.st_atime.to_le_bytes());
+    put(80, &st.st_atime_nsec.to_le_bytes());
+    put(88, &st.st_mtime.to_le_bytes());
+    put(96, &st.st_mtime_nsec.to_le_bytes());
+    put(104, &st.st_ctime.to_le_bytes());
+    put(112, &st.st_ctime_nsec.to_le_bytes());
+    out
+}
+
+/// The host `stat` of `path`, following a final link if `follow`.
+pub fn host_stat(path: &Path, follow: bool) -> Result<libc::stat, Errno> {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
+    // SAFETY: an all-zero `stat` is a valid value of this plain C struct.
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    let result = if follow {
+        // SAFETY: `c_path` is NUL-terminated and `st` is a valid out-pointer.
+        unsafe { libc::stat(c_path.as_ptr(), &raw mut st) }
+    } else {
+        // SAFETY: as above.
+        unsafe { libc::lstat(c_path.as_ptr(), &raw mut st) }
+    };
+    if result != 0 {
+        return Err(Errno::last_host());
+    }
+    Ok(st)
+}
+
+/// Converts a host call's `ssize_t` result.
+fn host_result(n: isize) -> Result<usize, Errno> {
+    usize::try_from(n).map_err(|_| Errno::last_host())
+}
+
+/// An open file description, shared by duplicated descriptors (so they
+/// share the file offset, as on Linux).
+#[derive(Debug)]
+pub struct OpenFile {
+    host: OwnedFd,
+    host_path: std::path::PathBuf,
+    path: Vec<u8>,
+    status: Mutex<u32>,
+    directory: Mutex<Directory>,
+}
+
+impl OpenFile {
+    /// Opens a resolved path. `mode` is the permission for a created file.
+    pub fn open(resolved: &Resolved, flags: OpenFlags, mode: u32) -> Result<Self, Errno> {
+        let c_path = std::ffi::CString::new(resolved.host.as_os_str().as_bytes())
+            .map_err(|_| Errno::EINVAL)?;
+        let mode = libc::c_uint::from(u16::try_from(mode & 0o7777).expect("masked"));
+        // SAFETY: `c_path` is NUL-terminated; open has no other preconditions.
+        let fd = unsafe { libc::open(c_path.as_ptr(), flags.host(), mode) };
+        if fd < 0 {
+            return Err(Errno::last_host());
+        }
+        // SAFETY: `fd` was just opened and is owned by nothing else.
+        let host = unsafe { OwnedFd::from_raw_fd(fd) };
+        Ok(Self {
+            host,
+            host_path: resolved.host.clone(),
+            path: resolved.guest.clone(),
+            status: Mutex::new(flags.0 & OpenFlags::STATUS | OpenFlags::LARGEFILE),
+            directory: Mutex::new(Directory::default()),
+        })
+    }
+
+    /// A read-only file holding `contents`, for files the kernel generates
+    /// (such as `/proc/self/maps`). It lives in an unlinked host temporary
+    /// file, so every file operation, `mmap` included, works on it.
+    pub fn from_contents(path: &[u8], contents: &[u8]) -> Result<Self, Errno> {
+        let mut template = std::env::temp_dir()
+            .join("budwood-XXXXXX")
+            .into_os_string()
+            .into_vec();
+        template.push(0);
+        // SAFETY: `template` is a writable, NUL-terminated buffer ending in
+        // the six X's mkstemp replaces.
+        let fd = unsafe { libc::mkstemp(template.as_mut_ptr().cast()) };
+        if fd < 0 {
+            return Err(Errno::last_host());
+        }
+        // SAFETY: `fd` was just created and is owned by nothing else.
+        let host = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: `template` now holds the NUL-terminated name mkstemp chose.
+        if unsafe { libc::unlink(template.as_ptr().cast()) } != 0 {
+            return Err(Errno::last_host());
+        }
+        // SAFETY: F_SETFD has no memory-safety preconditions.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(Errno::last_host());
+        }
+        // SAFETY: fchmod has no memory-safety preconditions.
+        if unsafe { libc::fchmod(fd, 0o444) } != 0 {
+            return Err(Errno::last_host());
+        }
+        let mut file = std::fs::File::from(host);
+        std::io::Write::write_all(&mut file, contents).map_err(|e| Errno::from_io(&e))?;
+        std::io::Seek::rewind(&mut file).map_err(|e| Errno::from_io(&e))?;
+        let host = OwnedFd::from(file);
+        Ok(Self {
+            host_path: format!("/dev/fd/{}", host.as_raw_fd()).into(),
+            host,
+            path: path.to_vec(),
+            status: Mutex::new(OpenFlags::RDONLY | OpenFlags::LARGEFILE),
+            directory: Mutex::new(Directory::default()),
+        })
+    }
+
+    /// Wraps a duplicate of the runtime's own descriptor `fd` (a standard
+    /// stream), or `None` if it is not open.
+    pub fn from_host_stdio(fd: RawFd, path: &[u8]) -> Option<Self> {
+        // SAFETY: F_DUPFD_CLOEXEC has no memory-safety preconditions.
+        let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return None;
+        }
+        // SAFETY: as F_GETFL has no preconditions.
+        let host_flags = unsafe { libc::fcntl(dup, libc::F_GETFL) };
+        let access = match host_flags & libc::O_ACCMODE {
+            libc::O_WRONLY => OpenFlags::WRONLY,
+            libc::O_RDWR => OpenFlags::RDWR,
+            _ => OpenFlags::RDONLY,
+        };
+        Some(Self {
+            // SAFETY: `dup` is a fresh descriptor owned by nothing else.
+            host: unsafe { OwnedFd::from_raw_fd(dup) },
+            // macOS's own magic link to the descriptor.
+            host_path: format!("/dev/fd/{dup}").into(),
+            path: path.to_vec(),
+            status: Mutex::new(access | OpenFlags::LARGEFILE),
+            directory: Mutex::new(Directory::default()),
+        })
+    }
+
+    /// The canonical guest path it was opened by.
+    pub fn path(&self) -> &[u8] {
+        &self.path
+    }
+
+    /// Where it was on the host when it was opened.
+    pub fn host_path(&self) -> &Path {
+        &self.host_path
+    }
+
+    fn is_path_only(&self) -> bool {
+        OpenFlags(self.status_flags()).has(OpenFlags::PATH)
+    }
+
+    /// Changes the file's permission bits, as `fchmod(2)`.
+    pub fn chmod(&self, mode: u32) -> Result<(), Errno> {
+        if self.is_path_only() {
+            return Err(Errno::EBADF);
+        }
+        let mode = libc::mode_t::try_from(mode & 0o7777).expect("masked");
+        // SAFETY: fchmod has no memory-safety preconditions.
+        if unsafe { libc::fchmod(self.host_fd(), mode) } != 0 {
+            return Err(Errno::last_host());
+        }
+        Ok(())
+    }
+
+    /// The host descriptor.
+    pub fn host_fd(&self) -> RawFd {
+        self.host.as_raw_fd()
+    }
+
+    /// The Linux status flags (`F_GETFL`).
+    pub fn status_flags(&self) -> u32 {
+        *self.status.lock().expect("not poisoned")
+    }
+
+    /// Changes the settable status flags (`F_SETFL`).
+    pub fn set_status_flags(&self, flags: u32) -> Result<(), Errno> {
+        let new = OpenFlags(flags);
+        let mut host = 0;
+        if new.has(OpenFlags::APPEND) {
+            host |= libc::O_APPEND;
+        }
+        if new.has(OpenFlags::NONBLOCK) {
+            host |= libc::O_NONBLOCK;
+        }
+        // SAFETY: F_SETFL has no memory-safety preconditions.
+        if unsafe { libc::fcntl(self.host_fd(), libc::F_SETFL, host) } != 0 {
+            return Err(Errno::last_host());
+        }
+        let mut status = self.status.lock().expect("not poisoned");
+        *status = *status & !OpenFlags::SETTABLE | flags & OpenFlags::SETTABLE;
+        Ok(())
+    }
+
+    fn check_access(&self, write: bool) -> Result<(), Errno> {
+        let flags = OpenFlags(self.status_flags());
+        let allowed = match flags.access() {
+            _ if flags.has(OpenFlags::PATH) => false,
+            OpenFlags::RDONLY => !write,
+            OpenFlags::WRONLY => write,
+            _ => true,
+        };
+        if allowed { Ok(()) } else { Err(Errno::EBADF) }
+    }
+
+    /// Whether the file was opened for reading.
+    pub fn is_readable(&self) -> bool {
+        self.check_access(false).is_ok()
+    }
+
+    /// Reads at the file offset.
+    pub fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
+        self.check_access(false)?;
+        // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
+        host_result(unsafe { libc::read(self.host_fd(), buf.as_mut_ptr().cast(), buf.len()) })
+    }
+
+    /// Reads at `offset` without moving the file offset.
+    pub fn pread(&self, buf: &mut [u8], offset: u64) -> Result<usize, Errno> {
+        self.check_access(false)?;
+        let offset = i64::try_from(offset).map_err(|_| Errno::EINVAL)?;
+        // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
+        host_result(unsafe {
+            libc::pread(self.host_fd(), buf.as_mut_ptr().cast(), buf.len(), offset)
+        })
+    }
+
+    /// Writes at the file offset (or the end, with `O_APPEND`).
+    pub fn write(&self, data: &[u8]) -> Result<usize, Errno> {
+        self.check_access(true)?;
+        // SAFETY: `data` is valid for reads of `data.len()` bytes.
+        host_result(unsafe { libc::write(self.host_fd(), data.as_ptr().cast(), data.len()) })
+    }
+
+    /// Moves the file offset, as `lseek(2)`; on a directory, positions the
+    /// `getdents64` stream.
+    pub fn seek(&self, offset: i64, whence: u32) -> Result<u64, Errno> {
+        if self.is_path_only() {
+            return Err(Errno::EBADF);
+        }
+        let host_whence = match whence {
+            0 => libc::SEEK_SET,
+            1 => libc::SEEK_CUR,
+            2 => libc::SEEK_END,
+            3 => libc::SEEK_DATA,
+            4 => libc::SEEK_HOLE,
+            _ => return Err(Errno::EINVAL),
+        };
+        if self.is_directory() {
+            if host_whence != libc::SEEK_SET {
+                return Err(Errno::EINVAL);
+            }
+            let cookie = u64::try_from(offset).map_err(|_| Errno::EINVAL)?;
+            return self.directory.lock().expect("not poisoned").seek(cookie);
+        }
+        // SAFETY: lseek has no memory-safety preconditions.
+        let position = unsafe { libc::lseek(self.host_fd(), offset, host_whence) };
+        u64::try_from(position).map_err(|_| Errno::last_host())
+    }
+
+    /// The file's metadata as a Linux `struct stat`, with owners shown
+    /// through `ids`.
+    pub fn stat(&self, ids: IdMap) -> Result<[u8; STAT_SIZE], Errno> {
+        // SAFETY: an all-zero `stat` is a valid value of this plain C struct.
+        let mut st: libc::stat = unsafe { core::mem::zeroed() };
+        // SAFETY: `st` is a valid out-pointer.
+        if unsafe { libc::fstat(self.host_fd(), &raw mut st) } != 0 {
+            return Err(Errno::last_host());
+        }
+        Ok(linux_stat(&st, ids))
+    }
+
+    /// Whether this is a directory.
+    pub fn is_directory(&self) -> bool {
+        // SAFETY: an all-zero `stat` is a valid value of this plain C struct.
+        let mut st: libc::stat = unsafe { core::mem::zeroed() };
+        // SAFETY: `st` is a valid out-pointer.
+        let ok = unsafe { libc::fstat(self.host_fd(), &raw mut st) } == 0;
+        ok && st.st_mode & libc::S_IFMT == libc::S_IFDIR
+    }
+
+    /// The next directory entries as `linux_dirent64` records, at most
+    /// `capacity` bytes.
+    pub fn read_directory(&self, capacity: usize) -> Result<Vec<u8>, Errno> {
+        if self.is_path_only() {
+            return Err(Errno::EBADF);
+        }
+        if !self.is_directory() {
+            return Err(Errno::ENOTDIR);
+        }
+        self.directory
+            .lock()
+            .expect("not poisoned")
+            .read(&self.host_path, capacity)
+    }
+}
+
+impl FileContents for OpenFile {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let offset =
+            i64::try_from(offset).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        // SAFETY: `buf` is valid for writes of `buf.len()` bytes. Mappings
+        // read even if the descriptor was later closed, so this bypasses the
+        // access-mode check (mmap checked readability).
+        let n = unsafe { libc::pread(self.host_fd(), buf.as_mut_ptr().cast(), buf.len(), offset) };
+        usize::try_from(n).map_err(|_| std::io::Error::last_os_error())
+    }
+
+    fn name(&self) -> &[u8] {
+        self.path()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::testing::TempDir;
+
+    fn resolved(dir: &TempDir, name: &str) -> Resolved {
+        Resolved {
+            guest: format!("/{name}").into_bytes(),
+            host: dir.path().join(name),
+        }
+    }
+
+    #[test]
+    fn generated_files_read_like_files() {
+        let file = OpenFile::from_contents(b"/proc/self/cmdline", b"a\0b\0").unwrap();
+        assert_eq!(file.path(), b"/proc/self/cmdline");
+        let mut buf = [0u8; 16];
+        assert_eq!(file.read(&mut buf), Ok(4));
+        assert_eq!(&buf[..4], b"a\0b\0");
+        assert_eq!(file.read(&mut buf), Ok(0), "then end of file");
+        assert_eq!(file.pread(&mut buf[..1], 2), Ok(1));
+        assert_eq!(buf[0], b'b');
+        assert_eq!(file.write(b"x"), Err(Errno::EBADF), "read-only");
+        assert_eq!(
+            FileContents::read_at(&file, 0, &mut buf).unwrap(),
+            4,
+            "mappable"
+        );
+        assert_eq!(file.seek(0, 0), Ok(0));
+        let stat = file.stat(IdMap::Identity).unwrap();
+        assert_eq!(u64::from_le_bytes(stat[48..56].try_into().unwrap()), 4);
+        let mode = u32::from_le_bytes(stat[16..20].try_into().unwrap());
+        assert_eq!(mode, 0o100_444, "a read-only regular file");
+        // SAFETY: F_GETFD has no preconditions.
+        let fd_flags = unsafe { libc::fcntl(file.host_fd(), libc::F_GETFD) };
+        assert_eq!(fd_flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+        // The host file has no name; it is reachable only through the
+        // descriptor.
+        assert!(file.host_path().starts_with("/dev/fd"));
+        assert_eq!(host_stat(file.host_path(), true).unwrap().st_nlink, 0);
+    }
+
+    #[test]
+    fn flags_translate_to_host() {
+        let host =
+            OpenFlags(OpenFlags::WRONLY | OpenFlags::CREAT | OpenFlags::TRUNC | OpenFlags::CLOEXEC)
+                .host();
+        assert_eq!(host & libc::O_ACCMODE, libc::O_WRONLY);
+        assert_ne!(host & libc::O_CREAT, 0);
+        assert_ne!(host & libc::O_TRUNC, 0);
+        assert_ne!(host & libc::O_NOFOLLOW, 0, "the host never follows links");
+        assert_ne!(host & libc::O_CLOEXEC, 0, "host descriptors never leak");
+        let dir = OpenFlags(OpenFlags::DIRECTORY).host();
+        assert_ne!(dir & libc::O_DIRECTORY, 0);
+        let path = OpenFlags(OpenFlags::PATH | OpenFlags::RDWR).host();
+        assert_eq!(path & libc::O_ACCMODE, libc::O_RDONLY);
+    }
+
+    #[test]
+    fn read_write_seek_and_status() {
+        let dir = TempDir::new();
+        let rw = OpenFlags(OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL);
+        let file = OpenFile::open(&resolved(&dir, "f"), rw, 0o600).unwrap();
+        assert_eq!(file.write(b"hello world").unwrap(), 11);
+        assert_eq!(file.seek(0, 0).unwrap(), 0);
+        let mut buf = [0u8; 5];
+        assert_eq!(file.read(&mut buf).unwrap(), 5);
+        assert_eq!(&buf, b"hello");
+        assert_eq!(file.pread(&mut buf, 6).unwrap(), 5);
+        assert_eq!(&buf, b"world");
+        assert_eq!(
+            file.seek(0, 1).unwrap(),
+            5,
+            "pread does not move the offset"
+        );
+        assert_eq!(file.seek(-1, 2).unwrap(), 10);
+        assert_eq!(file.seek(0, 9), Err(Errno::EINVAL));
+        assert_eq!(file.status_flags(), OpenFlags::RDWR | OpenFlags::LARGEFILE);
+        file.set_status_flags(OpenFlags::APPEND | OpenFlags::CREAT)
+            .unwrap();
+        assert_eq!(
+            file.status_flags(),
+            OpenFlags::RDWR | OpenFlags::LARGEFILE | OpenFlags::APPEND
+        );
+        assert_eq!(file.path(), b"/f");
+        assert_eq!(
+            OpenFile::open(&resolved(&dir, "f"), rw, 0o600).unwrap_err(),
+            Errno::EEXIST
+        );
+
+        let ro = OpenFile::open(&resolved(&dir, "f"), OpenFlags(OpenFlags::RDONLY), 0).unwrap();
+        assert_eq!(ro.write(b"x"), Err(Errno::EBADF));
+        let wo = OpenFile::open(&resolved(&dir, "f"), OpenFlags(OpenFlags::WRONLY), 0).unwrap();
+        assert_eq!(wo.read(&mut buf), Err(Errno::EBADF));
+        assert!(!wo.is_readable());
+        let path = OpenFile::open(&resolved(&dir, "f"), OpenFlags(OpenFlags::PATH), 0).unwrap();
+        assert_eq!(path.read(&mut buf), Err(Errno::EBADF));
+        assert_eq!(path.seek(0, 0), Err(Errno::EBADF));
+    }
+
+    #[test]
+    fn stat_layout() {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("f"), b"12345").unwrap();
+        let file = OpenFile::open(&resolved(&dir, "f"), OpenFlags(OpenFlags::RDONLY), 0).unwrap();
+        let st = file.stat(IdMap::Identity).unwrap();
+        let u32_at = |o: usize| u32::from_le_bytes(st[o..o + 4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(st[o..o + 8].try_into().unwrap());
+        let meta = std::fs::metadata(dir.path().join("f")).unwrap();
+        assert_eq!(u64_at(8), meta.ino());
+        assert_eq!(
+            u32_at(16),
+            0o100_000 | 0o644 & meta.mode(),
+            "S_IFREG and permissions"
+        );
+        assert_eq!(u32_at(20), 1, "st_nlink");
+        assert_eq!(u64_at(48), 5, "st_size");
+        assert_eq!(u64_at(88), meta.mtime().cast_unsigned(), "st_mtime");
+        assert_eq!(u64_at(120), 0, "unused tail");
+    }
+
+    #[test]
+    fn directory_entries() {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("file"), b"").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let root = Resolved {
+            guest: b"/".to_vec(),
+            host: dir.path().to_path_buf(),
+        };
+        let d = OpenFile::open(&root, OpenFlags(OpenFlags::DIRECTORY), 0).unwrap();
+        assert!(d.is_directory());
+
+        let parse = |records: &[u8]| {
+            let mut names = Vec::new();
+            let mut at = 0;
+            while at < records.len() {
+                let reclen = usize::from(u16::from_le_bytes([records[at + 16], records[at + 17]]));
+                assert_eq!(reclen % 8, 0);
+                let name = &records[at + 19..at + reclen];
+                let name = &name[..name.iter().position(|&b| b == 0).unwrap()];
+                names.push((String::from_utf8(name.to_vec()).unwrap(), records[at + 18]));
+                at += reclen;
+            }
+            names
+        };
+        // One record at a time, then a too-small buffer.
+        let first = d.read_directory(24).unwrap();
+        assert_eq!(parse(&first), [(".".to_string(), libc::DT_DIR)]);
+        assert_eq!(d.read_directory(8), Err(Errno::EINVAL));
+        let mut rest = parse(&d.read_directory(4096).unwrap());
+        rest.sort();
+        assert_eq!(
+            rest,
+            [
+                ("..".into(), libc::DT_DIR),
+                ("file".into(), libc::DT_REG),
+                ("sub".into(), libc::DT_DIR)
+            ]
+        );
+        assert!(
+            d.read_directory(4096).unwrap().is_empty(),
+            "end of directory"
+        );
+        assert_eq!(d.seek(0, 0), Ok(0));
+        assert_eq!(parse(&d.read_directory(4096).unwrap()).len(), 4, "rewound");
+        assert_eq!(d.seek(0, 1), Err(Errno::EINVAL));
+
+        let file =
+            OpenFile::open(&resolved(&dir, "file"), OpenFlags(OpenFlags::RDONLY), 0).unwrap();
+        assert_eq!(file.read_directory(4096), Err(Errno::ENOTDIR));
+        assert_eq!(dirent_size(1), 24);
+        assert_eq!(dirent_size(4), 24);
+        assert_eq!(dirent_size(5), 32);
+    }
+
+    #[test]
+    fn mapped_reads_ignore_offset_and_mode() {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("f"), b"abcdef").unwrap();
+        let file = OpenFile::open(&resolved(&dir, "f"), OpenFlags(OpenFlags::RDONLY), 0).unwrap();
+        let mut buf = [0u8; 4];
+        assert_eq!(file.read_at(2, &mut buf).unwrap(), 4);
+        assert_eq!(&buf, b"cdef");
+        assert_eq!(file.read_at(6, &mut buf).unwrap(), 0);
+        assert_eq!(file.seek(0, 1).unwrap(), 0);
+    }
+
+    #[test]
+    fn stdio_wrapping() {
+        let stdin = OpenFile::from_host_stdio(0, b"/dev/stdin");
+        if let Some(stdin) = stdin {
+            assert_eq!(stdin.path(), b"/dev/stdin");
+            assert_ne!(
+                stdin.host_fd(),
+                0,
+                "a duplicate, so closing it keeps the runtime's"
+            );
+        }
+        assert!(OpenFile::from_host_stdio(-1, b"x").is_none());
+    }
+}

@@ -4,27 +4,27 @@
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use budwood::cli::{self, Command};
-use budwood::machine::{self, Outcome};
-use lx::loader::{AuxInfo, Exec};
+use budwood::machine::{self, Launch, Outcome};
+use lx::fs::IdMap;
+use lx::process::Identity;
 
 /// Exit status when budwood itself fails, as `env` and `timeout` use.
 const EXIT_RUNTIME_ERROR: u8 = 125;
 /// Exit status for usage errors.
 const EXIT_USAGE: u8 = 2;
-/// `AT_HWCAP` bits for FP and Advanced SIMD, which every Apple Silicon CPU
-/// has. Finer feature reporting arrives with dynamically linked programs.
-const HWCAP_FP_ASIMD: u64 = 0b11;
 
 fn main() -> ExitCode {
     match cli::parse(std::env::args_os().skip(1)) {
         Ok(Command::Run {
             config,
+            root,
             program,
             args,
-        }) => run(&config, &program, &args),
+        }) => run(&config, root.as_deref(), &program, &args),
         Ok(Command::Help) => {
             println!("{}", cli::USAGE);
             ExitCode::SUCCESS
@@ -40,14 +40,28 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(config: &machine::Config, program: &OsString, args: &[OsString]) -> ExitCode {
-    let image = match std::fs::read(program) {
-        Ok(image) => image,
-        Err(e) => {
-            eprintln!("budwood: cannot read {}: {e}", program.to_string_lossy());
-            return ExitCode::from(EXIT_RUNTIME_ERROR);
-        }
+fn run(
+    config: &machine::Config,
+    root: Option<&Path>,
+    program: &OsString,
+    args: &[OsString],
+) -> ExitCode {
+    let fail = |message: String| {
+        eprintln!("budwood: {message}");
+        ExitCode::from(EXIT_RUNTIME_ERROR)
     };
+    // With the host's own root, start in the host's working directory, so
+    // relative program paths work as in a shell.
+    let (root, cwd) = match root {
+        Some(root) => (root.to_path_buf(), b"/".to_vec()),
+        None => match std::env::current_dir() {
+            Ok(cwd) => (PathBuf::from("/"), cwd.as_os_str().as_bytes().to_vec()),
+            Err(e) => return fail(format!("cannot read the working directory: {e}")),
+        },
+    };
+    if !root.is_dir() {
+        return fail(format!("root {} is not a directory", root.display()));
+    }
     let args: Vec<Vec<u8>> = args.iter().map(|a| a.as_bytes().to_vec()).collect();
     let env: Vec<Vec<u8>> = std::env::vars_os()
         .map(|(key, value)| [key.as_bytes(), b"=", value.as_bytes()].concat())
@@ -55,37 +69,61 @@ fn run(config: &machine::Config, program: &OsString, args: &[OsString]) -> ExitC
     let mut random = [0u8; 16];
     // SAFETY: `random` is valid for 16 bytes, within getentropy's limit.
     if unsafe { libc::getentropy(random.as_mut_ptr().cast(), random.len()) } != 0 {
-        eprintln!(
-            "budwood: getentropy failed: {}",
+        return fail(format!(
+            "getentropy failed: {}",
             std::io::Error::last_os_error()
-        );
-        return ExitCode::from(EXIT_RUNTIME_ERROR);
+        ));
     }
+    let mut ids = host_identity();
+    let mut owners = IdMap::Identity;
+    let provided = Vec::new();
+    if root != Path::new("/") {
+        // A separate root is a system image: run as its root user, with
+        // the extracted files (owned by the host user) as root's, the way a
+        // user namespace maps them.
+        (ids.uid, ids.gid) = (0, 0);
+        owners = IdMap::current_user_as(0, 0);
+    }
+    let launch = Launch {
+        root: &root,
+        cwd: &cwd,
+        program: program.as_bytes(),
+        args: &args,
+        env: &env,
+        ids,
+        owners,
+        provided,
+        random,
+    };
+    match machine::run(config, &launch) {
+        Ok(Outcome::Exited(status)) => ExitCode::from(status),
+        Ok(Outcome::Signaled {
+            signal,
+            detail,
+            abort_message,
+        }) => {
+            eprintln!("budwood: program killed by {signal}: {detail}");
+            if let Some(message) = abort_message {
+                eprintln!("budwood: abort message: {message}");
+            }
+            ExitCode::from(128 + signal.number())
+        }
+        Err(e) => fail(e.to_string()),
+    }
+}
+
+/// The runtime's own IDs, which the guest reports as its own.
+fn host_identity() -> Identity {
+    // SAFETY: getppid has no preconditions.
+    let ppid = unsafe { libc::getppid() };
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
     // SAFETY: getgid has no preconditions.
     let gid = unsafe { libc::getgid() };
-    let exec = Exec {
-        image: &image,
-        path: program.as_bytes(),
-        args: &args,
-        env: &env,
-        aux: AuxInfo {
-            uid,
-            gid,
-            hwcap: HWCAP_FP_ASIMD,
-        },
-        random,
-    };
-    match machine::run(config, &exec) {
-        Ok(Outcome::Exited(status)) => ExitCode::from(status),
-        Ok(Outcome::Signaled { signal, detail }) => {
-            eprintln!("budwood: program killed by {signal}: {detail}");
-            ExitCode::from(128 + signal.number())
-        }
-        Err(e) => {
-            eprintln!("budwood: {e}");
-            ExitCode::from(EXIT_RUNTIME_ERROR)
-        }
+    Identity {
+        pid: std::process::id(),
+        ppid: u32::try_from(ppid).unwrap_or(0),
+        uid,
+        gid,
     }
 }

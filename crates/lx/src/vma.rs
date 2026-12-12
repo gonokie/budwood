@@ -6,7 +6,9 @@
 //! merging only saves memory, and its absence never changes behavior.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::ops::Bound;
+use std::sync::Arc;
 
 /// Memory protection, as in `mmap(2)` and `mprotect(2)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -106,12 +108,68 @@ pub enum VmaKind {
     Stack,
     /// An anonymous `mmap`.
     Anonymous,
+    /// A file `mmap`.
+    File,
     /// The runtime's EL1 region, reserved so programs cannot map over it.
     Reserved,
 }
 
+/// The contents of a mapped file, as the address space needs them: pages
+/// are copied in when first touched.
+pub trait FileContents: fmt::Debug + Send + Sync {
+    /// Reads into `buf` from `offset`, returning the number of bytes read (0
+    /// at or past the end of the file).
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize>;
+
+    /// The path `/proc/self/maps` shows for the mapping.
+    fn name(&self) -> &[u8];
+}
+
+/// Where a VMA's pages come from when first touched.
+#[derive(Debug, Clone, Default)]
+pub enum Backing {
+    /// Zero-filled memory.
+    #[default]
+    Anonymous,
+    /// A private copy of a file's contents. Pages past the end of the file
+    /// raise `SIGBUS`, as on Linux.
+    File {
+        /// The file.
+        file: Arc<dyn FileContents>,
+        /// The file offset of the VMA's first page.
+        offset: u64,
+    },
+}
+
+impl Backing {
+    /// The backing of the part of a VMA that starts `bytes` further in.
+    pub fn advanced(&self, bytes: u64) -> Self {
+        match self {
+            Self::Anonymous => Self::Anonymous,
+            Self::File { file, offset } => Self::File {
+                file: Arc::clone(file),
+                offset: offset + bytes,
+            },
+        }
+    }
+}
+
+impl PartialEq for Backing {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Anonymous, Self::Anonymous) => true,
+            (Self::File { file: a, offset: x }, Self::File { file: b, offset: y }) => {
+                Arc::ptr_eq(a, b) && x == y
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Backing {}
+
 /// One mapped range, `start..end`, both page aligned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Vma {
     /// First address.
     pub start: u64,
@@ -121,6 +179,10 @@ pub struct Vma {
     pub prot: Prot,
     /// What the range holds.
     pub kind: VmaKind,
+    /// Where its pages come from.
+    pub backing: Backing,
+    /// The name given to anonymous memory with `PR_SET_VMA_ANON_NAME`.
+    pub name: Option<Arc<str>>,
 }
 
 /// The range overlaps an existing VMA.
@@ -130,6 +192,15 @@ pub struct Overlap;
 /// Part of the range is not mapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotMapped;
+
+/// Why [`VmaSet::set_name`] failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameError {
+    /// Part of the range is not mapped.
+    NotMapped,
+    /// Part of the range maps a file.
+    FileBacked,
+}
 
 /// A set of non-overlapping VMAs, keyed by start address.
 #[derive(Debug, Default)]
@@ -175,21 +246,72 @@ impl VmaSet {
         if !self.is_free(vma.start, vma.end) {
             return Err(Overlap);
         }
-        self.vmas.insert(vma.start, vma);
+        let (start, end) = (vma.start, vma.end);
+        self.vmas.insert(start, vma);
+        self.merge(start, end);
         Ok(())
+    }
+
+    /// Whether `upper`, which must start where `lower` ends, can join it:
+    /// Linux merges such neighbors when nothing distinguishes them, so
+    /// toggling a page's protection back and forth leaves one VMA.
+    fn mergeable(lower: &Vma, upper: &Vma) -> bool {
+        debug_assert_eq!(lower.end, upper.start);
+        let continuous = match (&lower.backing, &upper.backing) {
+            (Backing::Anonymous, Backing::Anonymous) => true,
+            (Backing::File { file: a, offset: x }, Backing::File { file: b, offset: y }) => {
+                Arc::ptr_eq(a, b) && x + (lower.end - lower.start) == *y
+            }
+            _ => false,
+        };
+        continuous
+            && lower.prot == upper.prot
+            && lower.kind == upper.kind
+            && lower.kind != VmaKind::Reserved
+            && lower.name == upper.name
+    }
+
+    /// Merges what can be merged among the VMAs in `start..end` and the
+    /// neighbors touching that range.
+    fn merge(&mut self, start: u64, end: u64) {
+        let first = self
+            .vmas
+            .range(..start)
+            .next_back()
+            .filter(|(_, v)| v.end == start)
+            .map_or(start, |(&s, _)| s);
+        let starts: Vec<u64> = self.vmas.range(first..=end).map(|(&s, _)| s).collect();
+        let mut lower = starts[0];
+        for upper in starts.into_iter().skip(1) {
+            let (Some(a), Some(b)) = (self.vmas.get(&lower), self.vmas.get(&upper)) else {
+                unreachable!("both were just listed");
+            };
+            if a.end == b.start && Self::mergeable(a, b) {
+                let end = b.end;
+                self.vmas.remove(&upper);
+                self.vmas.get_mut(&lower).expect("listed").end = end;
+            } else {
+                lower = upper;
+            }
+        }
     }
 
     /// Splits the VMA containing `addr`, if any, so that a VMA starts at
     /// `addr`.
     fn split_at(&mut self, addr: u64) {
-        let Some(vma) = self.find(addr).copied() else {
+        let Some(vma) = self.find(addr).cloned() else {
             return;
         };
         if vma.start == addr {
             return;
         }
+        let upper = Vma {
+            start: addr,
+            backing: vma.backing.advanced(addr - vma.start),
+            ..vma.clone()
+        };
         self.vmas.insert(vma.start, Vma { end: addr, ..vma });
-        self.vmas.insert(addr, Vma { start: addr, ..vma });
+        self.vmas.insert(addr, upper);
     }
 
     /// Removes everything in `start..end`, splitting VMAs that straddle the
@@ -214,10 +336,39 @@ impl VmaSet {
         self.split_at(end);
         let mut old = Vec::new();
         for (_, vma) in self.vmas.range_mut(start..end) {
-            old.push(*vma);
+            old.push(vma.clone());
             vma.prot = prot;
         }
+        self.merge(start, end);
         Ok(old)
+    }
+
+    /// Names the anonymous VMAs in `start..end`, which must be fully mapped
+    /// (`None` clears the name). Fails without changing anything if a VMA
+    /// in the range is file-backed.
+    pub fn set_name(
+        &mut self,
+        start: u64,
+        end: u64,
+        name: Option<&Arc<str>>,
+    ) -> Result<(), NameError> {
+        if !self.is_fully_mapped(start, end) {
+            return Err(NameError::NotMapped);
+        }
+        if self
+            .vmas
+            .values()
+            .any(|v| v.start < end && start < v.end && matches!(v.backing, Backing::File { .. }))
+        {
+            return Err(NameError::FileBacked);
+        }
+        self.split_at(start);
+        self.split_at(end);
+        for (_, vma) in self.vmas.range_mut(start..end) {
+            vma.name = name.cloned();
+        }
+        self.merge(start, end);
+        Ok(())
     }
 
     /// Whether every address in `start..end` belongs to some VMA.
@@ -269,6 +420,8 @@ mod tests {
             end,
             prot,
             kind: VmaKind::Anonymous,
+            backing: Backing::Anonymous,
+            name: None,
         }
     }
 
@@ -293,6 +446,147 @@ mod tests {
         assert!(!Prot::RW.allows(Access::Exec));
         assert!(!Prot::NONE.allows(Access::Read));
         assert_eq!(Prot::R.union(Prot::RX), Prot::RX);
+    }
+
+    #[test]
+    fn compatible_neighbors_merge() {
+        let mut set = VmaSet::new();
+        set.insert(vma(0x1000, 0x2000, Prot::RW)).unwrap();
+        set.insert(vma(0x3000, 0x4000, Prot::RW)).unwrap();
+        set.insert(vma(0x2000, 0x3000, Prot::RW)).unwrap();
+        assert_eq!(
+            ranges(&set),
+            [(0x1000, 0x4000)],
+            "filling the gap joins all three"
+        );
+
+        // Toggling a page's protection splits and then rejoins, which is
+        // what lets Bionic's atexit array grow with mremap afterwards.
+        set.protect(0x2000, 0x3000, Prot::R).unwrap();
+        assert_eq!(
+            ranges(&set),
+            [(0x1000, 0x2000), (0x2000, 0x3000), (0x3000, 0x4000)]
+        );
+        set.protect(0x2000, 0x3000, Prot::RW).unwrap();
+        assert_eq!(ranges(&set), [(0x1000, 0x4000)]);
+
+        // A different protection, kind or backing keeps neighbors apart.
+        set.insert(vma(0x4000, 0x5000, Prot::R)).unwrap();
+        set.insert(Vma {
+            kind: VmaKind::Heap,
+            ..vma(0x5000, 0x6000, Prot::R)
+        })
+        .unwrap();
+        set.insert(Vma {
+            kind: VmaKind::Reserved,
+            ..vma(0x6000, 0x7000, Prot::R)
+        })
+        .unwrap();
+        set.insert(Vma {
+            kind: VmaKind::Reserved,
+            ..vma(0x7000, 0x8000, Prot::R)
+        })
+        .unwrap();
+        assert_eq!(
+            ranges(&set),
+            [
+                (0x1000, 0x4000),
+                (0x4000, 0x5000),
+                (0x5000, 0x6000),
+                (0x6000, 0x7000),
+                (0x7000, 0x8000)
+            ]
+        );
+    }
+
+    #[test]
+    fn file_neighbors_merge_only_when_their_offsets_continue() {
+        #[derive(Debug)]
+        struct Empty;
+        impl FileContents for Empty {
+            fn read_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+            fn name(&self) -> &[u8] {
+                b"/empty"
+            }
+        }
+        let file: Arc<dyn FileContents> = Arc::new(Empty);
+        let mapping = |start, end, offset| Vma {
+            kind: VmaKind::File,
+            backing: Backing::File {
+                file: Arc::clone(&file),
+                offset,
+            },
+            ..vma(start, end, Prot::R)
+        };
+        let mut set = VmaSet::new();
+        set.insert(mapping(0x1000, 0x2000, 0)).unwrap();
+        set.insert(mapping(0x2000, 0x3000, 0x1000)).unwrap();
+        set.insert(mapping(0x3000, 0x4000, 0x5000)).unwrap();
+        let other: Arc<dyn FileContents> = Arc::new(Empty);
+        set.insert(Vma {
+            backing: Backing::File {
+                file: other,
+                offset: 0x6000,
+            },
+            ..mapping(0x4000, 0x5000, 0)
+        })
+        .unwrap();
+        assert_eq!(
+            ranges(&set),
+            [(0x1000, 0x3000), (0x3000, 0x4000), (0x4000, 0x5000)]
+        );
+        // The merged VMA still reads the right part of the file when split.
+        set.protect(0x2000, 0x3000, Prot::RW).unwrap();
+        assert_eq!(
+            set.find(0x2000).unwrap().backing,
+            mapping(0x2000, 0x3000, 0x1000).backing
+        );
+    }
+
+    #[test]
+    fn names_split_and_skip_files() {
+        let mut set = VmaSet::new();
+        set.insert(vma(0x1000, 0x4000, Prot::RW)).unwrap();
+        let name: Arc<str> = Arc::from("scudo:primary");
+        set.set_name(0x2000, 0x3000, Some(&name)).unwrap();
+        let names: Vec<_> = set.iter().map(|v| v.name.as_deref()).collect();
+        assert_eq!(names, [None, Some("scudo:primary"), None]);
+        set.set_name(0x2000, 0x3000, None).unwrap();
+        assert!(set.iter().all(|v| v.name.is_none()));
+        assert_eq!(
+            ranges(&set),
+            [(0x1000, 0x4000)],
+            "unnamed again, the pieces merge"
+        );
+        assert_eq!(
+            set.set_name(0x3000, 0x5000, Some(&name)),
+            Err(NameError::NotMapped)
+        );
+        #[derive(Debug)]
+        struct Empty;
+        impl FileContents for Empty {
+            fn read_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+            fn name(&self) -> &[u8] {
+                b"/empty"
+            }
+        }
+        set.insert(Vma {
+            backing: Backing::File {
+                file: Arc::new(Empty),
+                offset: 0,
+            },
+            ..vma(0x4000, 0x5000, Prot::R)
+        })
+        .unwrap();
+        assert_eq!(
+            set.set_name(0x1000, 0x5000, Some(&name)),
+            Err(NameError::FileBacked)
+        );
+        assert!(set.iter().all(|v| v.name.is_none()), "nothing changed");
     }
 
     #[test]

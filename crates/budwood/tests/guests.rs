@@ -196,7 +196,8 @@ fn runtime_errors_use_status_125() {
     let r = run(&[], missing, &[]);
     assert_eq!(r.code, RUNTIME_ERROR);
     assert!(
-        r.stderr.contains("cannot read /nonexistent/program"),
+        r.stderr
+            .contains("cannot load /nonexistent/program: cannot read: ENOENT"),
         "{}",
         r.stderr
     );
@@ -204,7 +205,16 @@ fn runtime_errors_use_status_125() {
     // A host (Mach-O) binary is not a Linux program.
     let r = run(&[], std::path::Path::new(support::budwood()), &[]);
     assert_eq!(r.code, RUNTIME_ERROR);
-    assert!(r.stderr.contains("cannot load program"), "{}", r.stderr);
+    assert!(r.stderr.contains("not an ELF file"), "{}", r.stderr);
+
+    // The root must be a directory.
+    let r = run(&["--root", "/nonexistent"], missing, &[]);
+    assert_eq!(r.code, RUNTIME_ERROR);
+    assert!(
+        r.stderr.contains("root /nonexistent is not a directory"),
+        "{}",
+        r.stderr
+    );
 
     // The bench guest touches one fresh page per iteration: 40 MiB here.
     let r = run(

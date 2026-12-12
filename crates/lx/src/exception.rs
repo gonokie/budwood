@@ -26,6 +26,14 @@ pub enum Trap {
     },
 }
 
+/// Removes the tag from an address. With top-byte-ignore enabled, as it is
+/// for every Linux process, programs may store a tag in bits 63:56 of a
+/// pointer (Android does for heap pointers), and `FAR_EL1` reports it. Like
+/// Linux's `untagged_addr`, this sign-extends bit 55 over the top byte.
+pub const fn untagged(addr: u64) -> u64 {
+    ((addr << 8).cast_signed() >> 8).cast_unsigned()
+}
+
 /// Classifies an exception from EL0 given `ESR_EL1` and `FAR_EL1`.
 pub fn classify(esr: u64, far: u64) -> Trap {
     let signal = |signal, cause| Trap::Signal { signal, cause };
@@ -44,7 +52,10 @@ pub fn classify(esr: u64, far: u64) -> Trap {
                     signal(Signal::SIGBUS, "abort with unknown address")
                 }
                 FaultKind::Translation | FaultKind::AccessFlag | FaultKind::Permission => {
-                    Trap::PageFault { addr: far, access }
+                    Trap::PageFault {
+                        addr: untagged(far),
+                        access,
+                    }
                 }
                 FaultKind::Alignment => signal(Signal::SIGBUS, "misaligned access"),
                 FaultKind::Other => signal(Signal::SIGBUS, "external abort"),
@@ -100,6 +111,25 @@ mod tests {
                 addr: 0x40_0000,
                 access: Access::Exec
             }
+        );
+    }
+
+    #[test]
+    fn page_fault_addresses_are_untagged() {
+        let dabt_translation = esr(esr::EC_DABT_LOWER, 0b00_0111);
+        assert_eq!(
+            classify(dabt_translation, 0x0200_ffff_da11_d880),
+            Trap::PageFault {
+                addr: 0xffff_da11_d880,
+                access: Access::Read
+            }
+        );
+        assert_eq!(untagged(0xb400_0071_2345_6789), 0x71_2345_6789);
+        assert_eq!(untagged(0x1234), 0x1234);
+        assert_eq!(
+            untagged(0x0080_0000_0000_0000),
+            0xff80_0000_0000_0000,
+            "bit 55 extends"
         );
     }
 

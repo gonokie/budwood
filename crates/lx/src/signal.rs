@@ -1,8 +1,8 @@
-//! Linux signal numbers.
+//! Linux signal numbers and their default actions.
 
 use core::fmt;
 
-/// A Linux signal number.
+/// A Linux signal number, 1 to 64.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Signal(u8);
 
@@ -10,26 +10,101 @@ pub struct Signal(u8);
 impl Signal {
     pub const SIGILL: Self = Self(4);
     pub const SIGTRAP: Self = Self(5);
+    pub const SIGABRT: Self = Self(6);
     pub const SIGBUS: Self = Self(7);
     pub const SIGFPE: Self = Self(8);
+    pub const SIGKILL: Self = Self(9);
     pub const SIGSEGV: Self = Self(11);
+    pub const SIGSTOP: Self = Self(19);
 }
 
+/// What a signal does when its disposition is `SIG_DFL`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DefaultAction {
+    /// End the process (with or without a core dump).
+    Terminate,
+    /// Nothing.
+    Ignore,
+    /// Stop the process until `SIGCONT`.
+    Stop,
+    /// Resume a stopped process; otherwise nothing.
+    Continue,
+}
+
+/// Names of signals 1 to 31, in order.
+const NAMES: [&str; 31] = [
+    "SIGHUP",
+    "SIGINT",
+    "SIGQUIT",
+    "SIGILL",
+    "SIGTRAP",
+    "SIGABRT",
+    "SIGBUS",
+    "SIGFPE",
+    "SIGKILL",
+    "SIGUSR1",
+    "SIGSEGV",
+    "SIGUSR2",
+    "SIGPIPE",
+    "SIGALRM",
+    "SIGTERM",
+    "SIGSTKFLT",
+    "SIGCHLD",
+    "SIGCONT",
+    "SIGSTOP",
+    "SIGTSTP",
+    "SIGTTIN",
+    "SIGTTOU",
+    "SIGURG",
+    "SIGXCPU",
+    "SIGXFSZ",
+    "SIGVTALRM",
+    "SIGPROF",
+    "SIGWINCH",
+    "SIGIO",
+    "SIGPWR",
+    "SIGSYS",
+];
+
 impl Signal {
+    /// The highest signal number (`_NSIG`).
+    pub const MAX: u8 = 64;
+
+    /// The signal numbered `number`, if it is one.
+    pub fn from_number(number: u64) -> Option<Self> {
+        u8::try_from(number)
+            .ok()
+            .filter(|n| (1..=Self::MAX).contains(n))
+            .map(Self)
+    }
+
     /// The signal number.
     pub const fn number(self) -> u8 {
         self.0
     }
 
-    /// The conventional name, such as `SIGSEGV`.
+    /// Its bit in a signal mask.
+    pub const fn mask_bit(self) -> u64 {
+        1 << (self.0 - 1)
+    }
+
+    /// The conventional name, such as `SIGSEGV`. Real-time signals (32 and
+    /// up) have none.
     pub const fn name(self) -> &'static str {
+        if self.0 as usize <= NAMES.len() {
+            NAMES[self.0 as usize - 1]
+        } else {
+            "real-time signal"
+        }
+    }
+
+    /// What `SIG_DFL` means for this signal (`signal(7)`).
+    pub const fn default_action(self) -> DefaultAction {
         match self.0 {
-            4 => "SIGILL",
-            5 => "SIGTRAP",
-            7 => "SIGBUS",
-            8 => "SIGFPE",
-            11 => "SIGSEGV",
-            _ => "signal",
+            17 | 23 | 28 => DefaultAction::Ignore, // SIGCHLD, SIGURG, SIGWINCH
+            18 => DefaultAction::Continue,         // SIGCONT
+            19..=22 => DefaultAction::Stop,        // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU
+            _ => DefaultAction::Terminate,
         }
     }
 }
@@ -48,5 +123,27 @@ mod tests {
     fn display_includes_name_and_number() {
         assert_eq!(Signal::SIGSEGV.to_string(), "SIGSEGV (11)");
         assert_eq!(Signal::SIGBUS.number(), 7);
+        assert_eq!(Signal(1).name(), "SIGHUP");
+        assert_eq!(Signal(31).name(), "SIGSYS");
+        assert_eq!(Signal(34).to_string(), "real-time signal (34)");
+    }
+
+    #[test]
+    fn numbers_and_masks() {
+        assert_eq!(Signal::from_number(0), None);
+        assert_eq!(Signal::from_number(65), None);
+        assert_eq!(Signal::from_number(1 << 32 | 6), None);
+        assert_eq!(Signal::from_number(6), Some(Signal::SIGABRT));
+        assert_eq!(Signal::SIGKILL.mask_bit(), 1 << 8);
+        assert_eq!(Signal(64).mask_bit(), 1 << 63);
+    }
+
+    #[test]
+    fn default_actions() {
+        assert_eq!(Signal::SIGABRT.default_action(), DefaultAction::Terminate);
+        assert_eq!(Signal(17).default_action(), DefaultAction::Ignore);
+        assert_eq!(Signal(18).default_action(), DefaultAction::Continue);
+        assert_eq!(Signal::SIGSTOP.default_action(), DefaultAction::Stop);
+        assert_eq!(Signal(40).default_action(), DefaultAction::Terminate);
     }
 }

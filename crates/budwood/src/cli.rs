@@ -1,6 +1,7 @@
 //! Command-line parsing.
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 use lx::layout::{HOST_PAGE_SIZE, RAM_MAX_SIZE};
 
@@ -17,7 +18,10 @@ Run an AArch64 Linux program on macOS.
 
 Usage: budwood [OPTIONS] <PROGRAM> [ARGS...]
 
+PROGRAM is a path in the guest's file system: under --root if given.
+
 Options:
+      --root <DIR>     Use DIR as the guest's root directory [default: /]
       --trace          Print every system call to stderr
       --permissive     Return ENOSYS for unimplemented system calls instead of stopping
       --memory <MIB>   Guest RAM in MiB [default: 4096]
@@ -34,7 +38,9 @@ pub enum Command {
     Run {
         /// Runtime options.
         config: Config,
-        /// Path to the program.
+        /// The host directory to use as the guest's `/`, if not the host's.
+        root: Option<PathBuf>,
+        /// The program's guest path.
         program: OsString,
         /// Its arguments, including `argv[0]`.
         args: Vec<OsString>,
@@ -54,6 +60,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
         trace: false,
         permissive: false,
     };
+    let mut root = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(Command::Help),
@@ -64,23 +71,32 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
                 let value = args.next().ok_or("--memory needs a value")?;
                 config.ram_size = parse_memory(&value)?;
             }
+            Some("--root") => {
+                root = Some(PathBuf::from(args.next().ok_or("--root needs a value")?));
+            }
             Some("--") => {
                 let program = args.next().ok_or("missing program")?;
-                return Ok(run(config, program, args));
+                return Ok(run(config, root, program, args));
             }
             Some(option) if option.starts_with('-') => {
                 return Err(format!("unknown option {option}"));
             }
-            _ => return Ok(run(config, arg, args)),
+            _ => return Ok(run(config, root, arg, args)),
         }
     }
     Err("missing program".into())
 }
 
-fn run(config: Config, program: OsString, rest: impl Iterator<Item = OsString>) -> Command {
+fn run(
+    config: Config,
+    root: Option<PathBuf>,
+    program: OsString,
+    rest: impl Iterator<Item = OsString>,
+) -> Command {
     let args = core::iter::once(program.clone()).chain(rest).collect();
     Command::Run {
         config,
+        root,
         program,
         args,
     }
@@ -113,6 +129,7 @@ mod tests {
     fn program_and_arguments() {
         let Command::Run {
             config,
+            root,
             program,
             args,
         } = parse_strs(&["--trace", "./hello", "--trace", "x"]).unwrap()
@@ -120,6 +137,7 @@ mod tests {
             panic!("expected Run");
         };
         assert!(config.trace && !config.permissive);
+        assert_eq!(root, None);
         assert_eq!(program, "./hello");
         assert_eq!(
             args,
@@ -144,6 +162,13 @@ mod tests {
             panic!("expected Run")
         };
         assert_eq!(program, "-dash");
+        let Command::Run { root, program, .. } =
+            parse_strs(&["--root", "/tmp/android", "/system/bin/sh"]).unwrap()
+        else {
+            panic!("expected Run")
+        };
+        assert_eq!(root, Some(PathBuf::from("/tmp/android")));
+        assert_eq!(program, "/system/bin/sh");
     }
 
     #[test]
@@ -157,6 +182,7 @@ mod tests {
             parse_strs(&["--memory"]),
             Err("--memory needs a value".into())
         );
+        assert_eq!(parse_strs(&["--root"]), Err("--root needs a value".into()));
         assert!(
             parse_strs(&["--memory", "lots", "p"])
                 .unwrap_err()

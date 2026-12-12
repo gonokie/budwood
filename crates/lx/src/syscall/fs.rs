@@ -1,0 +1,1283 @@
+//! File system calls: opening, inspecting and navigating files.
+
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt as _;
+use std::sync::Arc;
+
+use super::{SysError, SysResult};
+use crate::errno::Errno;
+use crate::fs::{
+    Follow, OpenFile, OpenFlags, PATH_MAX, Resolved, STAT_SIZE, fd_arg, host_stat, linux_stat,
+};
+use crate::layout::{PAGE_SIZE, align_down, to_usize};
+use crate::process::Process;
+
+/// `dirfd` meaning the working directory.
+const AT_FDCWD: i32 = -100;
+/// `AT_FDCWD` as a raw argument.
+const CWD: u64 = (AT_FDCWD as i64).cast_unsigned();
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+const AT_EACCESS: u64 = 0x200;
+const AT_NO_AUTOMOUNT: u64 = 0x800;
+const AT_EMPTY_PATH: u64 = 0x1000;
+const AT_REMOVEDIR: u64 = 0x200;
+
+const RENAME_NOREPLACE: u64 = 1;
+const RENAME_EXCHANGE: u64 = 2;
+const RENAME_WHITEOUT: u64 = 4;
+
+const F_DUPFD: u64 = 0;
+const F_GETFD: u64 = 1;
+const F_SETFD: u64 = 2;
+const F_GETFL: u64 = 3;
+const F_SETFL: u64 = 4;
+const F_DUPFD_CLOEXEC: u64 = 1030;
+const FD_CLOEXEC: u64 = 1;
+
+/// Size of the arm64 `struct statfs`.
+const STATFS_SIZE: usize = 120;
+/// The file system type reported for every file: the Android images that
+/// roots come from are ext4.
+const EXT4_SUPER_MAGIC: u64 = 0xef53;
+const ST_RDONLY: u64 = 0x1;
+const ST_NOSUID: u64 = 0x2;
+const ST_NODEV: u64 = 0x4;
+const ST_NOEXEC: u64 = 0x8;
+/// Set in every `f_flags` that Linux reports.
+const ST_VALID: u64 = 0x20;
+const NAME_MAX: u64 = 255;
+
+/// A `/proc/self` entry the runtime emulates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcEntry {
+    /// `/proc/self/exe`.
+    Exe,
+    /// `/proc/self/fd/N`.
+    Fd(usize),
+}
+
+/// A host path as a C string.
+fn c_path(path: &std::path::Path) -> Result<CString, Errno> {
+    CString::new(path.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)
+}
+
+/// Turns a host call's -1 into the guest's error.
+fn host_ok(result: libc::c_int) -> Result<(), Errno> {
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(Errno::last_host())
+    }
+}
+
+/// Sets the mode of a host path without following a final host link (the
+/// guest's links were resolved already).
+fn chmod_host(path: &std::path::Path, mode: u32) -> Result<(), Errno> {
+    let mode = libc::mode_t::try_from(mode).expect("at most 0o7777");
+    let path = c_path(path)?;
+    // SAFETY: the path is NUL-terminated.
+    host_ok(unsafe {
+        libc::fchmodat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            mode,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    })
+}
+
+/// Converts a host `statfs` into the guest's layout.
+fn linux_statfs(host: &libc::statfs) -> [u8; STATFS_SIZE] {
+    let mut flags = ST_VALID;
+    for (mnt, st) in [
+        (libc::MNT_RDONLY, ST_RDONLY),
+        (libc::MNT_NOSUID, ST_NOSUID),
+        (libc::MNT_NODEV, ST_NODEV),
+        (libc::MNT_NOEXEC, ST_NOEXEC),
+    ] {
+        if host.f_flags & u32::try_from(mnt).expect("flag fits") != 0 {
+            flags |= st;
+        }
+    }
+    // SAFETY: `fsid_t` is `struct { int32_t val[2]; }`, whose field the
+    // libc crate keeps private.
+    let [fsid0, fsid1]: [i32; 2] = unsafe { core::mem::transmute(host.f_fsid) };
+    let fsid = u64::from(fsid0.cast_unsigned()) | u64::from(fsid1.cast_unsigned()) << 32;
+    let words = [
+        EXT4_SUPER_MAGIC,
+        u64::from(host.f_bsize),
+        host.f_blocks,
+        host.f_bfree,
+        host.f_bavail,
+        host.f_files,
+        host.f_ffree,
+        fsid,
+        NAME_MAX,
+        u64::from(host.f_bsize), // f_frsize
+        flags,
+    ];
+    let mut out = [0u8; STATFS_SIZE];
+    for (slot, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+        *slot = word.to_le_bytes();
+    }
+    out
+}
+
+const TCGETS: u64 = 0x5401;
+const TIOCGWINSZ: u64 = 0x5413;
+const FIONCLEX: u64 = 0x5450;
+const FIOCLEX: u64 = 0x5451;
+
+/// A `dirfd` argument: a C `int`.
+fn dirfd_arg(arg: u64) -> i32 {
+    ((arg & 0xffff_ffff) as u32).cast_signed()
+}
+
+impl Process {
+    /// Copies a NUL-terminated path from the guest. Reads stop at page
+    /// boundaries, so a path ending just before unmapped memory is fine.
+    pub(super) fn read_path(&mut self, addr: u64) -> Result<Vec<u8>, Errno> {
+        let mut path = Vec::new();
+        let mut cursor = addr;
+        loop {
+            let page_end = align_down(cursor, PAGE_SIZE)
+                .checked_add(PAGE_SIZE)
+                .ok_or(Errno::EFAULT)?;
+            let mut chunk = vec![0u8; to_usize(page_end - cursor)];
+            self.mm.read_user(cursor, &mut chunk)?;
+            if let Some(nul) = chunk.iter().position(|&b| b == 0) {
+                path.extend_from_slice(&chunk[..nul]);
+                return if path.len() < PATH_MAX {
+                    Ok(path)
+                } else {
+                    Err(Errno::ENAMETOOLONG)
+                };
+            }
+            path.extend_from_slice(&chunk);
+            if path.len() >= PATH_MAX {
+                return Err(Errno::ENAMETOOLONG);
+            }
+            cursor = page_end;
+        }
+    }
+
+    /// The directory a `*at` call resolves `path` against: irrelevant for an
+    /// absolute path, the working directory for `AT_FDCWD`, else `dirfd`,
+    /// which must be a directory.
+    fn at_base(&self, dirfd: u64, path: &[u8]) -> Result<Vec<u8>, Errno> {
+        // Linux rejects an empty path before looking at the descriptor.
+        if path.is_empty() {
+            return Err(Errno::ENOENT);
+        }
+        if path.starts_with(b"/") {
+            return Ok(b"/".to_vec());
+        }
+        let dirfd = dirfd_arg(dirfd);
+        if dirfd == AT_FDCWD {
+            return Ok(self.cwd().to_vec());
+        }
+        let file = self
+            .fds
+            .get(usize::try_from(dirfd).map_err(|_| Errno::EBADF)?)?;
+        if !file.is_directory() {
+            return Err(Errno::ENOTDIR);
+        }
+        Ok(file.path().to_vec())
+    }
+
+    /// Resolves `path` relative to `dirfd`, as the `*at` calls do. A
+    /// followed `/proc/self` link leads to what it names, as on Linux, even
+    /// if that has been renamed.
+    fn resolve_at(&self, dirfd: u64, path: &[u8], follow: Follow) -> Result<Resolved, Errno> {
+        let base = self.at_base(dirfd, path)?;
+        if follow == Follow::Yes
+            && let Some(entry) = self.proc_entry(path)
+        {
+            return match entry {
+                ProcEntry::Exe => self.root().resolve(b"/", self.exe(), Follow::Yes),
+                ProcEntry::Fd(fd) => {
+                    let file = self.fds.get(fd)?;
+                    Ok(Resolved {
+                        guest: file.path().to_vec(),
+                        host: file.host_path().to_path_buf(),
+                    })
+                }
+            };
+        }
+        self.root().resolve(&base, path, follow)
+    }
+
+    pub(super) fn sys_openat(&mut self, dirfd: u64, path: u64, flags: u64, mode: u64) -> SysResult {
+        let path = self.read_path(path)?;
+        let flags = OpenFlags((flags & 0xffff_ffff) as u32);
+        if flags.has(OpenFlags::TMPFILE) {
+            return Err(SysError::Unsupported("O_TMPFILE".into()));
+        }
+        // An exclusive create must not follow a link to an existing file.
+        let follow =
+            if flags.has(OpenFlags::NOFOLLOW) || flags.has(OpenFlags::CREAT | OpenFlags::EXCL) {
+                Follow::No
+            } else {
+                Follow::Yes
+            };
+        if path.starts_with(b"/")
+            && let Some(contents) = self.generated_file(&path)
+        {
+            if flags.access() != OpenFlags::RDONLY || flags.has(OpenFlags::CREAT) {
+                return Err(Errno::EACCES.into());
+            }
+            if flags.has(OpenFlags::DIRECTORY) {
+                return Err(Errno::ENOTDIR.into());
+            }
+            let file = OpenFile::from_contents(&path, &contents)?;
+            let fd = self
+                .fds
+                .insert(Arc::new(file), flags.has(OpenFlags::CLOEXEC))?;
+            return Ok(fd as u64);
+        }
+        let resolved = self.resolve_at(dirfd, &path, follow)?;
+        // The host applies its own umask too; it is normally no stricter.
+        let mode = u32::try_from(mode & 0o7777).expect("masked") & !self.umask;
+        let file = OpenFile::open(&resolved, flags, mode)?;
+        let fd = self
+            .fds
+            .insert(Arc::new(file), flags.has(OpenFlags::CLOEXEC))?;
+        Ok(fd as u64)
+    }
+
+    pub(super) fn sys_close(&mut self, fd: u64) -> SysResult {
+        self.fds.close(fd_arg(fd)?)?;
+        Ok(0)
+    }
+
+    pub(super) fn sys_lseek(&mut self, fd: u64, offset: u64, whence: u64) -> SysResult {
+        let file = self.fds.get(fd_arg(fd)?)?;
+        let whence = u32::try_from(whence).map_err(|_| Errno::EINVAL)?;
+        Ok(file.seek(offset.cast_signed(), whence)?)
+    }
+
+    pub(super) fn sys_fstat(&mut self, fd: u64, buf: u64) -> SysResult {
+        let stat = self.fds.get(fd_arg(fd)?)?.stat(self.root().ids())?;
+        self.mm.write_user(buf, &stat)?;
+        Ok(0)
+    }
+
+    pub(super) fn sys_fchmod(&mut self, fd: u64, mode: u64) -> SysResult {
+        let mode = u32::try_from(mode & 0o7777).expect("masked");
+        self.fds.get(fd_arg(fd)?)?.chmod(mode)?;
+        Ok(0)
+    }
+
+    pub(super) fn sys_fchmodat(
+        &mut self,
+        dirfd: u64,
+        path: u64,
+        mode: u64,
+        flags: u64,
+    ) -> SysResult {
+        if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+            return Err(Errno::EINVAL.into());
+        }
+        let mode = u32::try_from(mode & 0o7777).expect("masked");
+        let path = self.read_path(path)?;
+        if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+            // The descriptor's file itself, which works even through an
+            // O_PATH descriptor (unlike fchmod).
+            let host = if dirfd_arg(dirfd) == AT_FDCWD {
+                self.root().resolve(b"/", self.cwd(), Follow::Yes)?.host
+            } else {
+                self.fds.get(fd_arg(dirfd)?)?.host_path().to_path_buf()
+            };
+            chmod_host(&host, mode)?;
+            return Ok(0);
+        }
+        let follow = if flags & AT_SYMLINK_NOFOLLOW == 0 {
+            Follow::Yes
+        } else {
+            Follow::No
+        };
+        let resolved = self.resolve_at(dirfd, &path, follow)?;
+        let meta = std::fs::symlink_metadata(&resolved.host).map_err(|e| Errno::from_io(&e))?;
+        if meta.file_type().is_symlink() {
+            // Linux cannot change a link's own mode.
+            return Err(Errno::EOPNOTSUPP.into());
+        }
+        chmod_host(&resolved.host, mode)?;
+        Ok(0)
+    }
+
+    pub(super) fn sys_mkdirat(&mut self, dirfd: u64, path: u64, mode: u64) -> SysResult {
+        let path = self.read_path(path)?;
+        let resolved = self.resolve_at(dirfd, &path, Follow::No)?;
+        let mode = libc::mode_t::try_from(mode & 0o7777 & !u64::from(self.umask)).expect("masked");
+        // SAFETY: the path is NUL-terminated.
+        host_ok(unsafe { libc::mkdir(c_path(&resolved.host)?.as_ptr(), mode) })?;
+        Ok(0)
+    }
+
+    pub(super) fn sys_unlinkat(&mut self, dirfd: u64, path: u64, flags: u64) -> SysResult {
+        if flags & !AT_REMOVEDIR != 0 {
+            return Err(Errno::EINVAL.into());
+        }
+        let path = self.read_path(path)?;
+        let resolved = self.resolve_at(dirfd, &path, Follow::No)?;
+        let host = c_path(&resolved.host)?;
+        if flags & AT_REMOVEDIR != 0 {
+            // SAFETY: the path is NUL-terminated.
+            host_ok(unsafe { libc::rmdir(host.as_ptr()) })?;
+        } else {
+            // macOS says EPERM for a directory, Linux EISDIR.
+            if host_stat(&resolved.host, false)?.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                return Err(Errno::EISDIR.into());
+            }
+            // SAFETY: the path is NUL-terminated.
+            host_ok(unsafe { libc::unlink(host.as_ptr()) })?;
+        }
+        Ok(0)
+    }
+
+    pub(super) fn sys_renameat2(
+        &mut self,
+        old_dirfd: u64,
+        old: u64,
+        new_dirfd: u64,
+        new: u64,
+        flags: u64,
+    ) -> SysResult {
+        if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT) != 0
+            || flags & RENAME_NOREPLACE != 0 && flags & RENAME_EXCHANGE != 0
+        {
+            return Err(Errno::EINVAL.into());
+        }
+        if flags & RENAME_WHITEOUT != 0 {
+            return Err(SysError::Unsupported("RENAME_WHITEOUT".into()));
+        }
+        let old = self.read_path(old)?;
+        let new = self.read_path(new)?;
+        let from = c_path(&self.resolve_at(old_dirfd, &old, Follow::No)?.host)?;
+        let to = c_path(&self.resolve_at(new_dirfd, &new, Follow::No)?.host)?;
+        let host_flags = match flags {
+            RENAME_NOREPLACE => libc::RENAME_EXCL,
+            RENAME_EXCHANGE => libc::RENAME_SWAP,
+            _ => 0,
+        };
+        // SAFETY: both paths are NUL-terminated.
+        host_ok(unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), host_flags) })?;
+        Ok(0)
+    }
+
+    pub(super) fn sys_umask(&mut self, mask: u64) -> SysResult {
+        let old = self.umask;
+        self.umask = u32::try_from(mask & 0o777).expect("masked");
+        Ok(old.into())
+    }
+
+    pub(super) fn sys_statfs(&mut self, path: u64, buf: u64) -> SysResult {
+        let path = self.read_path(path)?;
+        let resolved = self.resolve_at(CWD, &path, Follow::Yes)?;
+        let host = CString::new(resolved.host.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
+        // SAFETY: an all-zero statfs is a valid value to overwrite.
+        let mut stat: libc::statfs = unsafe { core::mem::zeroed() };
+        // SAFETY: `host` is NUL-terminated and `stat` is a valid out-pointer.
+        if unsafe { libc::statfs(host.as_ptr(), &mut stat) } != 0 {
+            return Err(Errno::last_host().into());
+        }
+        self.mm.write_user(buf, &linux_statfs(&stat))?;
+        Ok(0)
+    }
+
+    pub(super) fn sys_fstatfs(&mut self, fd: u64, buf: u64) -> SysResult {
+        let file = self.fds.get(fd_arg(fd)?)?;
+        // SAFETY: an all-zero statfs is a valid value to overwrite.
+        let mut stat: libc::statfs = unsafe { core::mem::zeroed() };
+        // SAFETY: the descriptor is open for as long as `file` lives, and
+        // `stat` is a valid out-pointer.
+        if unsafe { libc::fstatfs(file.host_fd(), &mut stat) } != 0 {
+            return Err(Errno::last_host().into());
+        }
+        self.mm.write_user(buf, &linux_statfs(&stat))?;
+        Ok(0)
+    }
+
+    pub(super) fn sys_newfstatat(
+        &mut self,
+        dirfd: u64,
+        path: u64,
+        buf: u64,
+        flags: u64,
+    ) -> SysResult {
+        if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH) != 0 {
+            return Err(Errno::EINVAL.into());
+        }
+        let path = self.read_path(path)?;
+        let stat: [u8; STAT_SIZE] = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+            if dirfd_arg(dirfd) == AT_FDCWD {
+                let cwd = self.root().resolve(b"/", self.cwd(), Follow::Yes)?;
+                linux_stat(&host_stat(&cwd.host, true)?, self.root().ids())
+            } else {
+                self.fds.get(fd_arg(dirfd)?)?.stat(self.root().ids())?
+            }
+        } else if path.starts_with(b"/")
+            && let Some(contents) = self.generated_file(&path)
+        {
+            OpenFile::from_contents(&path, &contents)?.stat(self.root().ids())?
+        } else {
+            let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+            let resolved =
+                self.resolve_at(dirfd, &path, if follow { Follow::Yes } else { Follow::No })?;
+            linux_stat(&host_stat(&resolved.host, follow)?, self.root().ids())
+        };
+        self.mm.write_user(buf, &stat)?;
+        Ok(0)
+    }
+
+    pub(super) fn sys_faccessat(
+        &mut self,
+        dirfd: u64,
+        path: u64,
+        mode: u64,
+        flags: u64,
+    ) -> SysResult {
+        if mode & !0o7 != 0 || flags & !(AT_SYMLINK_NOFOLLOW | AT_EACCESS | AT_EMPTY_PATH) != 0 {
+            return Err(Errno::EINVAL.into());
+        }
+        let path = self.read_path(path)?;
+        let follow = if flags & AT_SYMLINK_NOFOLLOW == 0 {
+            Follow::Yes
+        } else {
+            Follow::No
+        };
+        let resolved = self.resolve_at(dirfd, &path, follow)?;
+        let c_path =
+            CString::new(resolved.host.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
+        // R_OK, W_OK and X_OK have the same values on both systems.
+        let host_mode = i32::try_from(mode).expect("masked");
+        // SAFETY: `c_path` is NUL-terminated.
+        if unsafe { libc::access(c_path.as_ptr(), host_mode) } != 0 {
+            return Err(Errno::last_host().into());
+        }
+        Ok(0)
+    }
+
+    /// Which of the `/proc/self` links the runtime emulates `path` is, if
+    /// any. Only absolute paths spelled this way are recognized.
+    fn proc_entry(&self, path: &[u8]) -> Option<ProcEntry> {
+        let pid = self.ids().pid.to_string();
+        let rest = path
+            .strip_prefix(b"/proc/self/")
+            .or_else(|| path.strip_prefix(format!("/proc/{pid}/").as_bytes()))?;
+        if rest == b"exe" {
+            return Some(ProcEntry::Exe);
+        }
+        let fd = rest.strip_prefix(b"fd/")?;
+        // Digits only: `parse` would also accept a leading `+`.
+        if fd.is_empty() || !fd.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(fd)
+            .ok()?
+            .parse()
+            .ok()
+            .map(ProcEntry::Fd)
+    }
+
+    /// The target of one of the `/proc/self` links the runtime emulates.
+    fn proc_link(&self, path: &[u8]) -> Option<Result<Vec<u8>, Errno>> {
+        Some(match self.proc_entry(path)? {
+            ProcEntry::Exe => Ok(self.exe().to_vec()),
+            ProcEntry::Fd(fd) => self.fds.get(fd).map(|f| f.path().to_vec()),
+        })
+    }
+
+    pub(super) fn sys_readlinkat(
+        &mut self,
+        dirfd: u64,
+        path: u64,
+        buf: u64,
+        size: u64,
+    ) -> SysResult {
+        let size = i32::try_from(size)
+            .ok()
+            .filter(|&s| s > 0)
+            .ok_or(Errno::EINVAL)?;
+        let path = self.read_path(path)?;
+        let target = match self.proc_link(&path) {
+            Some(target) => target?,
+            None => {
+                let resolved = self.resolve_at(dirfd, &path, Follow::No)?;
+                let target =
+                    std::fs::read_link(&resolved.host).map_err(|e| match e.raw_os_error() {
+                        Some(libc::EINVAL) => Errno::EINVAL, // not a link
+                        _ => Errno::from_io(&e),
+                    })?;
+                std::os::unix::ffi::OsStrExt::as_bytes(target.as_os_str()).to_vec()
+            }
+        };
+        let n = target.len().min(size.unsigned_abs() as usize);
+        self.mm.write_user(buf, &target[..n])?;
+        Ok(n as u64)
+    }
+
+    pub(super) fn sys_getdents64(&mut self, fd: u64, buf: u64, count: u64) -> SysResult {
+        let file = Arc::clone(self.fds.get(fd_arg(fd)?)?);
+        let capacity = to_usize(count.min(u64::from(u32::MAX)));
+        self.mm
+            .check_user(buf, capacity as u64, crate::vma::Access::Write)?;
+        let records = file.read_directory(capacity)?;
+        self.mm.write_user(buf, &records)?;
+        Ok(records.len() as u64)
+    }
+
+    pub(super) fn sys_dup(&mut self, fd: u64) -> SysResult {
+        let file = Arc::clone(self.fds.get(fd_arg(fd)?)?);
+        Ok(self.fds.insert(file, false)? as u64)
+    }
+
+    pub(super) fn sys_dup3(&mut self, old: u64, new: u64, flags: u64) -> SysResult {
+        if flags & !u64::from(OpenFlags::CLOEXEC) != 0 {
+            return Err(Errno::EINVAL.into());
+        }
+        let (old, new) = (fd_arg(old)?, fd_arg(new)?);
+        if old == new {
+            return Err(Errno::EINVAL.into());
+        }
+        let file = Arc::clone(self.fds.get(old)?);
+        self.fds.insert_at(new, file, flags != 0)?;
+        Ok(new as u64)
+    }
+
+    pub(super) fn sys_fcntl(&mut self, fd: u64, cmd: u64, arg: u64) -> SysResult {
+        let fd = fd_arg(fd)?;
+        let file = Arc::clone(self.fds.get(fd)?);
+        match cmd {
+            F_DUPFD | F_DUPFD_CLOEXEC => {
+                let min = fd_arg(arg).map_err(|_| Errno::EINVAL)?;
+                Ok(self.fds.insert_from(min, file, cmd == F_DUPFD_CLOEXEC)? as u64)
+            }
+            F_GETFD => Ok(u64::from(self.fds.cloexec(fd)?)),
+            F_SETFD => {
+                self.fds.set_cloexec(fd, arg & FD_CLOEXEC != 0)?;
+                Ok(0)
+            }
+            F_GETFL => Ok(u64::from(file.status_flags())),
+            F_SETFL => {
+                file.set_status_flags((arg & 0xffff_ffff) as u32)?;
+                Ok(0)
+            }
+            _ => Err(SysError::Unsupported(format!("fcntl command {cmd}"))),
+        }
+    }
+
+    pub(super) fn sys_ioctl(&mut self, fd: u64, request: u64, _arg: u64) -> SysResult {
+        let fd = fd_arg(fd)?;
+        self.fds.get(fd)?;
+        match request & 0xffff_ffff {
+            // Terminals are not emulated yet: report "not a terminal", which
+            // every program must handle.
+            TCGETS | TIOCGWINSZ => Err(Errno::ENOTTY.into()),
+            FIOCLEX | FIONCLEX => {
+                self.fds.set_cloexec(fd, request == FIOCLEX)?;
+                Ok(0)
+            }
+            other => Err(SysError::Unsupported(format!("ioctl request {other:#x}"))),
+        }
+    }
+
+    pub(super) fn sys_getcwd(&mut self, buf: u64, size: u64) -> SysResult {
+        let mut cwd = self.cwd().to_vec();
+        cwd.push(0);
+        if (cwd.len() as u64) > size {
+            return Err(Errno::ERANGE.into());
+        }
+        self.mm.write_user(buf, &cwd)?;
+        Ok(cwd.len() as u64)
+    }
+
+    pub(super) fn sys_chdir(&mut self, path: u64) -> SysResult {
+        let path = self.read_path(path)?;
+        let resolved = self.resolve_at(CWD, &path, Follow::Yes)?;
+        let metadata = std::fs::metadata(&resolved.host).map_err(|e| Errno::from_io(&e))?;
+        if !metadata.is_dir() {
+            return Err(Errno::ENOTDIR.into());
+        }
+        self.set_cwd(resolved.guest);
+        Ok(0)
+    }
+
+    pub(super) fn sys_fchdir(&mut self, fd: u64) -> SysResult {
+        let file = self.fds.get(fd_arg(fd)?)?;
+        if !file.is_directory() {
+            return Err(Errno::ENOTDIR.into());
+        }
+        let path = file.path().to_vec();
+        self.set_cwd(path);
+        Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+    use crate::fs::testing::TempDir;
+    use crate::syscall::table::nr;
+    use crate::syscall::testing::{err, process_in, ret};
+    use crate::syscall::{SyscallError, SyscallResult};
+
+    const CWD: u64 = (-100i64).cast_unsigned();
+
+    /// A root with `/etc/hosts`, `/lib -> /usr/lib` and `/usr/lib/libc.so`.
+    fn root() -> TempDir {
+        let dir = TempDir::new();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("etc")).unwrap();
+        std::fs::write(p.join("etc/hosts"), b"127.0.0.1 localhost\n").unwrap();
+        std::fs::create_dir_all(p.join("usr/lib")).unwrap();
+        std::fs::write(p.join("usr/lib/libc.so"), b"\x7fELF").unwrap();
+        symlink("/usr/lib", p.join("lib")).unwrap();
+        dir
+    }
+
+    struct Guest {
+        p: Process,
+        scratch: u64,
+        _dir: TempDir,
+    }
+
+    impl Guest {
+        fn new() -> Self {
+            let dir = root();
+            let (p, scratch) = process_in(dir.path());
+            Self {
+                p,
+                scratch,
+                _dir: dir,
+            }
+        }
+
+        /// Places a NUL-terminated string in scratch memory at `slot`.
+        fn string(&mut self, slot: u64, s: &str) -> u64 {
+            let addr = self.scratch + slot * 512;
+            let mut bytes = s.as_bytes().to_vec();
+            bytes.push(0);
+            self.p.mm.write_user(addr, &bytes).unwrap();
+            addr
+        }
+
+        fn call(&mut self, number: u64, args: [u64; 6]) -> Result<SyscallResult, SyscallError> {
+            self.p.syscall(number, args)
+        }
+
+        fn value(&mut self, number: u64, args: [u64; 6]) -> u64 {
+            match self.call(number, args) {
+                Ok(SyscallResult::Return(v)) if v.cast_signed() >= 0 => v,
+                other => panic!("syscall {number} failed: {other:?}"),
+            }
+        }
+
+        fn open(&mut self, path: &str, flags: u64) -> u64 {
+            let path = self.string(0, path);
+            self.value(nr::OPENAT, [CWD, path, flags, 0o644, 0, 0])
+        }
+
+        fn read_bytes(&mut self, addr: u64, len: usize) -> Vec<u8> {
+            let mut buf = vec![0u8; len];
+            self.p.mm.read_user(addr, &mut buf).unwrap();
+            buf
+        }
+    }
+
+    #[test]
+    fn open_resolves_inside_the_root() {
+        let mut g = Guest::new();
+        let fd = g.open("/lib/libc.so", 0);
+        assert_eq!(fd, 3, "after the standard streams");
+        let buf = g.scratch + 4096;
+        assert_eq!(g.call(nr::READ, [fd, buf, 16, 0, 0, 0]), ret(4));
+        assert_eq!(g.read_bytes(buf, 4), b"\x7fELF");
+        // Relative to a directory descriptor, and with `..` at the root.
+        let etc = g.open("/etc", u64::from(OpenFlags::DIRECTORY));
+        let name = g.string(1, "../../etc/hosts");
+        let hosts = g.value(nr::OPENAT, [etc, name, 0, 0, 0, 0]);
+        assert_eq!(hosts, 5);
+        // Errors.
+        let missing = g.string(2, "/etc/nope");
+        assert_eq!(
+            g.call(nr::OPENAT, [CWD, missing, 0, 0, 0, 0]),
+            err(Errno::ENOENT)
+        );
+        let not_dir = g.string(3, "hosts");
+        assert_eq!(
+            g.call(nr::OPENAT, [hosts, not_dir, 0, 0, 0, 0]),
+            err(Errno::ENOTDIR)
+        );
+        let link = g.string(4, "/lib");
+        assert_eq!(
+            g.call(
+                nr::OPENAT,
+                [CWD, link, u64::from(OpenFlags::NOFOLLOW), 0, 0, 0]
+            ),
+            err(Errno::ELOOP)
+        );
+        assert_eq!(
+            g.call(
+                nr::OPENAT,
+                [CWD, missing, u64::from(OpenFlags::TMPFILE), 0, 0, 0]
+            ),
+            Err(SyscallError::Unsupported("O_TMPFILE".into()))
+        );
+        assert_eq!(
+            g.call(nr::OPENAT, [CWD, 0x10, 0, 0, 0, 0]),
+            err(Errno::EFAULT)
+        );
+    }
+
+    #[test]
+    fn create_write_and_reopen() {
+        let mut g = Guest::new();
+        let flags = OpenFlags::WRONLY | OpenFlags::CREAT | OpenFlags::EXCL | OpenFlags::CLOEXEC;
+        let fd = g.open("/etc/new", u64::from(flags));
+        assert_eq!(
+            g.call(nr::FCNTL, [fd, F_GETFD, 0, 0, 0, 0]),
+            ret(FD_CLOEXEC)
+        );
+        let data = g.string(1, "written");
+        assert_eq!(g.call(nr::WRITE, [fd, data, 7, 0, 0, 0]), ret(7));
+        let path = g.string(0, "/etc/new");
+        assert_eq!(
+            g.call(nr::OPENAT, [CWD, path, u64::from(flags), 0, 0, 0]),
+            err(Errno::EEXIST)
+        );
+        let r = g.open("/etc/new", 0);
+        let buf = g.scratch + 4096;
+        assert_eq!(g.call(nr::READ, [r, buf, 100, 0, 0, 0]), ret(7));
+        assert_eq!(g.read_bytes(buf, 7), b"written");
+        assert_eq!(
+            std::fs::read(g._dir.path().join("etc/new")).unwrap(),
+            b"written"
+        );
+    }
+
+    #[test]
+    fn umask_applies_to_new_files() {
+        let mut g = Guest::new();
+        assert_eq!(
+            g.call(nr::UMASK, [0o077 | 0o7000, 0, 0, 0, 0, 0]),
+            ret(0o022)
+        );
+        assert_eq!(
+            g.call(nr::UMASK, [0o027, 0, 0, 0, 0, 0]),
+            ret(0o077),
+            "only the permission bits"
+        );
+        let flags = OpenFlags::WRONLY | OpenFlags::CREAT;
+        let path = g.string(0, "/etc/masked");
+        assert_eq!(
+            g.call(nr::OPENAT, [CWD, path, u64::from(flags), 0o777, 0, 0]),
+            ret(3)
+        );
+        let meta = std::fs::metadata(g._dir.path().join("etc/masked")).unwrap();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777,
+            0o750
+        );
+    }
+
+    #[test]
+    fn directories_and_unlinking() {
+        let mut g = Guest::new();
+        let dir = g.string(0, "/etc/sub");
+        assert_eq!(g.call(nr::MKDIRAT, [CWD, dir, 0o777, 0, 0, 0]), ret(0));
+        assert_eq!(mode_of(&g, "etc/sub"), 0o755, "the umask applies");
+        assert_eq!(
+            g.call(nr::MKDIRAT, [CWD, dir, 0o777, 0, 0, 0]),
+            err(Errno::EEXIST)
+        );
+        let link = g.string(1, "/lib");
+        assert_eq!(
+            g.call(nr::MKDIRAT, [CWD, link, 0o777, 0, 0, 0]),
+            err(Errno::EEXIST),
+            "a link is there"
+        );
+        assert_eq!(
+            g.call(nr::UNLINKAT, [CWD, dir, 0, 0, 0, 0]),
+            err(Errno::EISDIR)
+        );
+        let file = g.string(2, "/etc/sub/f");
+        let create = u64::from(OpenFlags::CREAT);
+        g.value(nr::OPENAT, [CWD, file, create, 0o644, 0, 0]);
+        assert_eq!(
+            g.call(nr::UNLINKAT, [CWD, dir, AT_REMOVEDIR, 0, 0, 0]),
+            err(Errno::ENOTEMPTY)
+        );
+        assert_eq!(
+            g.call(nr::UNLINKAT, [CWD, file, AT_REMOVEDIR, 0, 0, 0]),
+            err(Errno::ENOTDIR)
+        );
+        assert_eq!(g.call(nr::UNLINKAT, [CWD, file, 0, 0, 0, 0]), ret(0));
+        assert_eq!(
+            g.call(nr::UNLINKAT, [CWD, file, 0, 0, 0, 0]),
+            err(Errno::ENOENT)
+        );
+        assert_eq!(
+            g.call(nr::UNLINKAT, [CWD, dir, AT_REMOVEDIR, 0, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            g.call(nr::UNLINKAT, [CWD, dir, 1, 0, 0, 0]),
+            err(Errno::EINVAL)
+        );
+        // Unlinking a link removes the link, not its target.
+        assert_eq!(g.call(nr::UNLINKAT, [CWD, link, 0, 0, 0, 0]), ret(0));
+        assert!(g._dir.path().join("usr/lib/libc.so").exists());
+        assert!(g._dir.path().join("lib").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn renames() {
+        let mut g = Guest::new();
+        let hosts = g.string(0, "/etc/hosts");
+        let moved = g.string(1, "/etc/moved");
+        let libc = g.string(2, "/usr/lib/libc.so");
+        assert_eq!(g.call(nr::RENAMEAT, [CWD, hosts, CWD, moved, 0, 0]), ret(0));
+        assert!(g._dir.path().join("etc/moved").exists());
+        assert_eq!(
+            g.call(nr::RENAMEAT2, [CWD, moved, CWD, libc, RENAME_NOREPLACE, 0]),
+            err(Errno::EEXIST)
+        );
+        assert_eq!(
+            g.call(nr::RENAMEAT2, [CWD, moved, CWD, libc, RENAME_EXCHANGE, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            std::fs::read(g._dir.path().join("etc/moved")).unwrap(),
+            b"\x7fELF",
+            "swapped"
+        );
+        assert_eq!(
+            g.call(nr::RENAMEAT2, [CWD, moved, CWD, hosts, 3, 0]),
+            err(Errno::EINVAL)
+        );
+        assert_eq!(
+            g.call(nr::RENAMEAT2, [CWD, moved, CWD, hosts, RENAME_WHITEOUT, 0]),
+            Err(SyscallError::Unsupported("RENAME_WHITEOUT".into()))
+        );
+        assert_eq!(
+            g.call(nr::RENAMEAT2, [CWD, hosts, CWD, moved, 0, 0]),
+            err(Errno::ENOENT)
+        );
+        // A link is renamed itself.
+        let link = g.string(3, "/lib");
+        let renamed = g.string(4, "/lib2");
+        assert_eq!(
+            g.call(nr::RENAMEAT, [CWD, link, CWD, renamed, 0, 0]),
+            ret(0)
+        );
+        let meta = g._dir.path().join("lib2").symlink_metadata().unwrap();
+        assert!(meta.file_type().is_symlink());
+    }
+
+    #[test]
+    fn stat_family() {
+        let mut g = Guest::new();
+        let buf = g.scratch + 4096;
+        let mode =
+            |g: &mut Guest| u32::from_le_bytes(g.read_bytes(buf + 16, 4).try_into().unwrap());
+        let size =
+            |g: &mut Guest| u64::from_le_bytes(g.read_bytes(buf + 48, 8).try_into().unwrap());
+
+        let lib = g.string(0, "/lib");
+        assert_eq!(g.call(nr::NEWFSTATAT, [CWD, lib, buf, 0, 0, 0]), ret(0));
+        assert_eq!(
+            mode(&mut g) & 0o170_000,
+            0o040_000,
+            "followed to a directory"
+        );
+        assert_eq!(
+            g.call(nr::NEWFSTATAT, [CWD, lib, buf, AT_SYMLINK_NOFOLLOW, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(mode(&mut g) & 0o170_000, 0o120_000, "the link itself");
+
+        let fd = g.open("/etc/hosts", 0);
+        assert_eq!(g.call(nr::FSTAT, [fd, buf, 0, 0, 0, 0]), ret(0));
+        assert_eq!(size(&mut g), 20);
+        let empty = g.string(1, "");
+        assert_eq!(
+            g.call(nr::NEWFSTATAT, [fd, empty, buf, AT_EMPTY_PATH, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(size(&mut g), 20);
+        assert_eq!(
+            g.call(nr::NEWFSTATAT, [fd, empty, buf, 0, 0, 0]),
+            err(Errno::ENOENT)
+        );
+        assert_eq!(
+            g.call(nr::NEWFSTATAT, [CWD, lib, buf, 0x4, 0, 0]),
+            err(Errno::EINVAL)
+        );
+        assert_eq!(
+            g.call(nr::FSTAT, [fd, 0x10, 0, 0, 0, 0]),
+            err(Errno::EFAULT)
+        );
+
+        let hosts = g.string(2, "/etc/hosts");
+        assert_eq!(g.call(nr::FACCESSAT, [CWD, hosts, 4, 0, 0, 0]), ret(0));
+        let missing = g.string(3, "/etc/missing");
+        assert_eq!(
+            g.call(nr::FACCESSAT, [CWD, missing, 0, 0, 0, 0]),
+            err(Errno::ENOENT)
+        );
+        assert_eq!(
+            g.call(nr::FACCESSAT2, [CWD, hosts, 8, 0, 0, 0]),
+            err(Errno::EINVAL)
+        );
+    }
+
+    #[test]
+    fn statfs() {
+        let mut g = Guest::new();
+        let buf = g.scratch + 4096;
+        let word = |g: &mut Guest, i: u64| {
+            u64::from_le_bytes(g.read_bytes(buf + i * 8, 8).try_into().unwrap())
+        };
+        let hosts = g.string(0, "/etc/hosts");
+        assert_eq!(g.call(nr::STATFS, [hosts, buf, 0, 0, 0, 0]), ret(0));
+        assert_eq!(word(&mut g, 0), EXT4_SUPER_MAGIC);
+        assert!(word(&mut g, 1).is_power_of_two(), "block size");
+        assert_eq!(word(&mut g, 8), NAME_MAX);
+        assert_ne!(word(&mut g, 10) & ST_VALID, 0);
+        let fsid = word(&mut g, 7);
+        let fd = g.open("/etc/hosts", 0);
+        g.p.mm.write_user(buf, &[0; STATFS_SIZE]).unwrap();
+        assert_eq!(g.call(nr::FSTATFS, [fd, buf, 0, 0, 0, 0]), ret(0));
+        assert_eq!(word(&mut g, 7), fsid, "the same file system");
+        let missing = g.string(1, "/etc/missing");
+        assert_eq!(
+            g.call(nr::STATFS, [missing, buf, 0, 0, 0, 0]),
+            err(Errno::ENOENT)
+        );
+        let empty = g.string(2, "");
+        assert_eq!(
+            g.call(nr::STATFS, [empty, buf, 0, 0, 0, 0]),
+            err(Errno::ENOENT)
+        );
+        assert_eq!(
+            g.call(nr::FSTATFS, [99, buf, 0, 0, 0, 0]),
+            err(Errno::EBADF)
+        );
+        assert_eq!(
+            g.call(nr::FSTATFS, [fd, 0x10, 0, 0, 0, 0]),
+            err(Errno::EFAULT)
+        );
+    }
+
+    fn mode_of(g: &Guest, guest_path: &str) -> u32 {
+        let meta = std::fs::metadata(g._dir.path().join(guest_path)).unwrap();
+        std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o7777
+    }
+
+    #[test]
+    fn chmod_family() {
+        let mut g = Guest::new();
+        let fd = g.open("/etc/hosts", u64::from(OpenFlags::RDWR));
+        assert_eq!(g.call(nr::FCHMOD, [fd, 0o600, 0, 0, 0, 0]), ret(0));
+        assert_eq!(mode_of(&g, "etc/hosts"), 0o600);
+        let hosts = g.string(0, "/etc/hosts");
+        assert_eq!(g.call(nr::FCHMODAT, [CWD, hosts, 0o640, 0, 0, 0]), ret(0));
+        assert_eq!(mode_of(&g, "etc/hosts"), 0o640);
+        // Through a guest link, which leads to the target.
+        let via_link = g.string(1, "/lib/libc.so");
+        assert_eq!(
+            g.call(nr::FCHMODAT, [CWD, via_link, 0o700, 0, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(mode_of(&g, "usr/lib/libc.so"), 0o700);
+        let link = g.string(2, "/lib");
+        assert_eq!(
+            g.call(nr::FCHMODAT2, [CWD, link, 0o700, AT_SYMLINK_NOFOLLOW, 0, 0]),
+            err(Errno::EOPNOTSUPP)
+        );
+        assert_eq!(
+            g.call(nr::FCHMODAT2, [CWD, hosts, 0o700, 1, 0, 0]),
+            err(Errno::EINVAL)
+        );
+        let missing = g.string(3, "/etc/missing");
+        assert_eq!(
+            g.call(nr::FCHMODAT, [CWD, missing, 0o700, 0, 0, 0]),
+            err(Errno::ENOENT)
+        );
+        assert_eq!(
+            g.call(nr::FCHMOD, [99, 0o700, 0, 0, 0, 0]),
+            err(Errno::EBADF)
+        );
+    }
+
+    #[test]
+    fn o_path_descriptors_chmod_through_proc_self() {
+        // Bionic's fchmod falls back to this when the kernel says EBADF.
+        let mut g = Guest::new();
+        let flags = OpenFlags::PATH | OpenFlags::NOFOLLOW | OpenFlags::CLOEXEC;
+        let fd = g.open("/etc/hosts", u64::from(flags));
+        assert_eq!(
+            g.call(nr::FCHMOD, [fd, 0o644, 0, 0, 0, 0]),
+            err(Errno::EBADF)
+        );
+        let magic = g.string(1, &format!("/proc/self/fd/{fd}"));
+        assert_eq!(g.call(nr::FCHMODAT, [CWD, magic, 0o604, 0, 0, 0]), ret(0));
+        assert_eq!(mode_of(&g, "etc/hosts"), 0o604);
+        let empty = g.string(2, "");
+        assert_eq!(
+            g.call(nr::FCHMODAT2, [fd, empty, 0o614, AT_EMPTY_PATH, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(mode_of(&g, "etc/hosts"), 0o614);
+    }
+
+    #[test]
+    fn proc_self_links_resolve_to_their_files() {
+        let mut g = Guest::new();
+        let fd = g.open("/lib/libc.so", 0);
+        // Opened through the /lib link; the magic link leads to the file.
+        let buf = g.scratch + 4096;
+        let magic = g.string(1, &format!("/proc/4242/fd/{fd}"));
+        assert_eq!(g.call(nr::NEWFSTATAT, [CWD, magic, buf, 0, 0, 0]), ret(0));
+        let size = u64::from_le_bytes(g.read_bytes(buf + 48, 8).try_into().unwrap());
+        assert_eq!(size, 4);
+        let again = g.value(nr::OPENAT, [CWD, magic, 0, 0, 0, 0]);
+        assert_eq!(g.call(nr::READ, [again, buf, 4, 0, 0, 0]), ret(4));
+        assert_eq!(g.read_bytes(buf, 4), b"\x7fELF");
+        for bad in ["/proc/self/fd/+3", "/proc/self/fd/", "/proc/self/fd/99"] {
+            let path = g.string(2, bad);
+            let result = g.call(nr::NEWFSTATAT, [CWD, path, buf, 0, 0, 0]);
+            assert!(
+                matches!(result, Ok(SyscallResult::Return(v)) if v.cast_signed() < 0),
+                "{bad}"
+            );
+        }
+        // Nothing to follow when the link itself is asked about.
+        let exe = g.string(3, "/proc/self/exe");
+        assert_eq!(
+            g.call(nr::FACCESSAT, [CWD, exe, 0, AT_SYMLINK_NOFOLLOW, 0, 0]),
+            err(Errno::ENOENT)
+        );
+    }
+
+    #[test]
+    fn generated_files_open_read_only() {
+        let mut g = Guest::new();
+        let fd = g.open("/proc/self/maps", u64::from(OpenFlags::CLOEXEC));
+        let buf = g.scratch + 4096;
+        let n = g.value(nr::READ, [fd, buf, 4096, 0, 0, 0]);
+        let maps = g.read_bytes(buf, usize::try_from(n).unwrap());
+        assert!(maps.ends_with(b"\n") && maps.contains(&b'-'));
+        let path = g.string(0, "/proc/self/maps");
+        let write = u64::from(OpenFlags::WRONLY);
+        assert_eq!(
+            g.call(nr::OPENAT, [CWD, path, write, 0, 0, 0]),
+            err(Errno::EACCES)
+        );
+        let dir = u64::from(OpenFlags::DIRECTORY);
+        assert_eq!(
+            g.call(nr::OPENAT, [CWD, path, dir, 0, 0, 0]),
+            err(Errno::ENOTDIR)
+        );
+        let link = g.string(1, &format!("/proc/self/fd/{fd}"));
+        assert_eq!(g.call(nr::READLINKAT, [CWD, link, buf, 100, 0, 0]), ret(15));
+        assert_eq!(g.read_bytes(buf, 15), b"/proc/self/maps");
+    }
+
+    #[test]
+    fn provided_files_replace_the_root() {
+        let mut g = Guest::new();
+        g.p.provide_file(b"/etc/hosts", Arc::from(&b"provided"[..]));
+        let buf = g.scratch + 4096;
+        let hosts = g.string(0, "/etc/hosts");
+        assert_eq!(g.call(nr::NEWFSTATAT, [CWD, hosts, buf, 0, 0, 0]), ret(0));
+        let mode = u32::from_le_bytes(g.read_bytes(buf + 16, 4).try_into().unwrap());
+        assert_eq!(mode, 0o100_444);
+        let size = u64::from_le_bytes(g.read_bytes(buf + 48, 8).try_into().unwrap());
+        assert_eq!(size, 8);
+        let fd = g.open("/etc/hosts", 0);
+        assert_eq!(g.call(nr::READ, [fd, buf, 100, 0, 0, 0]), ret(8));
+        assert_eq!(g.read_bytes(buf, 8), b"provided");
+    }
+
+    #[test]
+    fn readlink_and_proc_self() {
+        let mut g = Guest::new();
+        let buf = g.scratch + 4096;
+        let lib = g.string(0, "/lib");
+        assert_eq!(g.call(nr::READLINKAT, [CWD, lib, buf, 100, 0, 0]), ret(8));
+        assert_eq!(
+            g.read_bytes(buf, 8),
+            b"/usr/lib",
+            "the guest-visible target"
+        );
+        assert_eq!(
+            g.call(nr::READLINKAT, [CWD, lib, buf, 3, 0, 0]),
+            ret(3),
+            "truncated"
+        );
+        let hosts = g.string(1, "/etc/hosts");
+        assert_eq!(
+            g.call(nr::READLINKAT, [CWD, hosts, buf, 100, 0, 0]),
+            err(Errno::EINVAL)
+        );
+        assert_eq!(
+            g.call(nr::READLINKAT, [CWD, lib, buf, 0, 0, 0]),
+            err(Errno::EINVAL)
+        );
+
+        let fd = g.open("/lib/libc.so", 0);
+        let link = g.string(2, &format!("/proc/self/fd/{fd}"));
+        assert_eq!(g.call(nr::READLINKAT, [CWD, link, buf, 100, 0, 0]), ret(16));
+        assert_eq!(
+            g.read_bytes(buf, 16),
+            b"/usr/lib/libc.so",
+            "the canonical path"
+        );
+        let stale = g.string(3, "/proc/4242/fd/99");
+        assert_eq!(
+            g.call(nr::READLINKAT, [CWD, stale, buf, 100, 0, 0]),
+            err(Errno::EBADF)
+        );
+    }
+
+    #[test]
+    fn directory_listing() {
+        let mut g = Guest::new();
+        let fd = g.open("/usr/lib", u64::from(OpenFlags::DIRECTORY));
+        let buf = g.scratch + 4096;
+        let n = g.value(nr::GETDENTS64, [fd, buf, 4096, 0, 0, 0]);
+        let records = g.read_bytes(buf, usize::try_from(n).unwrap());
+        assert!(records.windows(8).any(|w| w == b"libc.so\0"));
+        assert_eq!(g.call(nr::GETDENTS64, [fd, buf, 4096, 0, 0, 0]), ret(0));
+        assert_eq!(g.call(nr::LSEEK, [fd, 0, 0, 0, 0, 0]), ret(0));
+        assert_eq!(
+            g.call(nr::GETDENTS64, [fd, buf, 4096, 0, 0, 0]),
+            ret(n),
+            "rewound"
+        );
+        let file = g.open("/etc/hosts", 0);
+        assert_eq!(
+            g.call(nr::GETDENTS64, [file, buf, 4096, 0, 0, 0]),
+            err(Errno::ENOTDIR)
+        );
+    }
+
+    #[test]
+    fn descriptors() {
+        let mut g = Guest::new();
+        let fd = g.open("/etc/hosts", 0);
+        let dup = g.value(nr::DUP, [fd, 0, 0, 0, 0, 0]);
+        assert_eq!(dup, fd + 1);
+        assert_eq!(
+            g.call(nr::DUP3, [fd, 10, u64::from(OpenFlags::CLOEXEC), 0, 0, 0]),
+            ret(10)
+        );
+        assert_eq!(
+            g.call(nr::FCNTL, [10, F_GETFD, 0, 0, 0, 0]),
+            ret(FD_CLOEXEC)
+        );
+        assert_eq!(g.call(nr::DUP3, [fd, fd, 0, 0, 0, 0]), err(Errno::EINVAL));
+        assert_eq!(g.call(nr::DUP3, [fd, 11, 1, 0, 0, 0]), err(Errno::EINVAL));
+        assert_eq!(g.call(nr::FCNTL, [fd, F_DUPFD, 20, 0, 0, 0]), ret(20));
+        assert_eq!(
+            g.call(nr::FCNTL, [fd, F_DUPFD_CLOEXEC, 20, 0, 0, 0]),
+            ret(21)
+        );
+        assert_eq!(g.call(nr::FCNTL, [21, F_SETFD, 0, 0, 0, 0]), ret(0));
+        assert_eq!(g.call(nr::FCNTL, [21, F_GETFD, 0, 0, 0, 0]), ret(0));
+        let status = u64::from(OpenFlags::LARGEFILE);
+        assert_eq!(g.call(nr::FCNTL, [fd, F_GETFL, 0, 0, 0, 0]), ret(status));
+        assert_eq!(
+            g.call(
+                nr::FCNTL,
+                [fd, F_SETFL, u64::from(OpenFlags::NONBLOCK), 0, 0, 0]
+            ),
+            ret(0)
+        );
+        assert_eq!(
+            g.call(nr::FCNTL, [dup, F_GETFL, 0, 0, 0, 0]),
+            ret(status | u64::from(OpenFlags::NONBLOCK)),
+            "status flags are shared by duplicates"
+        );
+        assert_eq!(
+            g.call(nr::FCNTL, [fd, 99, 0, 0, 0, 0]),
+            Err(SyscallError::Unsupported("fcntl command 99".into()))
+        );
+        assert_eq!(
+            g.call(nr::IOCTL, [fd, TCGETS, 0, 0, 0, 0]),
+            err(Errno::ENOTTY)
+        );
+        assert_eq!(g.call(nr::IOCTL, [fd, FIOCLEX, 0, 0, 0, 0]), ret(0));
+        assert_eq!(
+            g.call(nr::FCNTL, [fd, F_GETFD, 0, 0, 0, 0]),
+            ret(FD_CLOEXEC)
+        );
+        assert_eq!(
+            g.call(nr::IOCTL, [99, TCGETS, 0, 0, 0, 0]),
+            err(Errno::EBADF)
+        );
+        assert_eq!(g.call(nr::CLOSE, [fd, 0, 0, 0, 0, 0]), ret(0));
+        assert_eq!(g.call(nr::CLOSE, [fd, 0, 0, 0, 0, 0]), err(Errno::EBADF));
+        let buf = g.scratch + 4096;
+        assert_eq!(
+            g.call(nr::READ, [dup, buf, 4, 0, 0, 0]),
+            ret(4),
+            "the duplicate survives"
+        );
+    }
+
+    #[test]
+    fn working_directory() {
+        let mut g = Guest::new();
+        let buf = g.scratch + 4096;
+        assert_eq!(g.call(nr::GETCWD, [buf, 100, 0, 0, 0, 0]), ret(2));
+        assert_eq!(g.read_bytes(buf, 2), b"/\0");
+        let lib = g.string(0, "lib");
+        assert_eq!(g.call(nr::CHDIR, [lib, 0, 0, 0, 0, 0]), ret(0));
+        assert_eq!(g.call(nr::GETCWD, [buf, 100, 0, 0, 0, 0]), ret(9));
+        assert_eq!(g.read_bytes(buf, 9), b"/usr/lib\0", "canonical");
+        assert_eq!(g.call(nr::GETCWD, [buf, 5, 0, 0, 0, 0]), err(Errno::ERANGE));
+        let libc = g.string(1, "libc.so");
+        assert_eq!(
+            g.call(nr::FACCESSAT, [CWD, libc, 0, 0, 0, 0]),
+            ret(0),
+            "relative to the new cwd"
+        );
+        assert_eq!(
+            g.call(nr::CHDIR, [libc, 0, 0, 0, 0, 0]),
+            err(Errno::ENOTDIR)
+        );
+        let etc = g.open("/etc", u64::from(OpenFlags::DIRECTORY));
+        assert_eq!(g.call(nr::FCHDIR, [etc, 0, 0, 0, 0, 0]), ret(0));
+        assert_eq!(g.call(nr::GETCWD, [buf, 100, 0, 0, 0, 0]), ret(5));
+        let file = g.open("hosts", 0);
+        assert_eq!(
+            g.call(nr::FCHDIR, [file, 0, 0, 0, 0, 0]),
+            err(Errno::ENOTDIR)
+        );
+    }
+
+    #[test]
+    fn paths_are_bounded() {
+        let mut g = Guest::new();
+        // A path ending exactly at the end of the mapping is fine.
+        let end = g.scratch + 16 * 4096;
+        g.p.mm.write_user(end - 5, b"/etc\0").unwrap();
+        assert_eq!(g.p.read_path(end - 5), Ok(b"/etc".to_vec()));
+        // Without a NUL before the end of the mapping: EFAULT.
+        g.p.mm.write_user(end - 3, b"abc").unwrap();
+        assert_eq!(g.p.read_path(end - 3), Err(Errno::EFAULT));
+        // Too long.
+        let long = vec![b'a'; PATH_MAX];
+        g.p.mm.write_user(g.scratch, &long).unwrap();
+        g.p.mm
+            .write_user(g.scratch + PATH_MAX as u64, &[0])
+            .unwrap();
+        assert_eq!(g.p.read_path(g.scratch), Err(Errno::ENAMETOOLONG));
+    }
+}

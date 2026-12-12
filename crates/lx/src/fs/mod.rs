@@ -1,0 +1,48 @@
+//! Files: guest path resolution, open files and the descriptor table.
+
+mod file;
+mod ids;
+mod path;
+mod table;
+
+pub use file::{OpenFile, OpenFlags, STAT_SIZE, host_stat, linux_stat};
+pub use ids::{IdMap, OVERFLOW_ID};
+pub use path::{Follow, PATH_MAX, Resolved, Root};
+pub use table::{FdTable, MAX_FDS, fd_arg};
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A uniquely named directory under the system temporary directory,
+    /// removed with its contents on drop.
+    #[derive(Debug)]
+    pub(crate) struct TempDir(PathBuf);
+
+    impl TempDir {
+        pub(crate) fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let name = format!(
+                "lx-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let path = std::env::temp_dir().join(name);
+            std::fs::create_dir(&path).unwrap();
+            // Canonical, so tests can compare against resolved host paths.
+            Self(path.canonicalize().unwrap())
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            // Best effort: a leftover directory must not fail a test.
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}

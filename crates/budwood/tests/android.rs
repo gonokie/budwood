@@ -149,6 +149,12 @@ fn art_reports_a_missing_class() {
         "{}",
         r.stderr
     );
+    // ART finds what budwood provides for apexd.
+    assert!(
+        !r.stderr.contains("Failed to read /apex/apex-info-list.xml"),
+        "{}",
+        r.stderr
+    );
 }
 
 #[test]

@@ -459,6 +459,16 @@ impl Process {
             return Err(Errno::EINVAL.into());
         }
         let path = self.read_path(path)?;
+        // Generated files are read-only, as `openat` opens them.
+        if path.starts_with(b"/") && self.generated_file(&path).is_some() {
+            const W_OK: u64 = 2;
+            const X_OK: u64 = 1;
+            return if mode & (W_OK | X_OK) == 0 {
+                Ok(0)
+            } else {
+                Err(Errno::EACCES.into())
+            };
+        }
         let follow = if flags & AT_SYMLINK_NOFOLLOW == 0 {
             Follow::Yes
         } else {
@@ -1115,6 +1125,25 @@ mod tests {
         let fd = g.open("/etc/hosts", 0);
         assert_eq!(g.call(nr::READ, [fd, buf, 100, 0, 0, 0]), ret(8));
         assert_eq!(g.read_bytes(buf, 8), b"provided");
+        // access agrees: there and readable, but not writable or executable.
+        let missing = g.string(1, "/apex/apex-info-list.xml");
+        assert_eq!(
+            g.call(nr::FACCESSAT, [CWD, missing, 4, 0, 0, 0]),
+            err(Errno::ENOENT)
+        );
+        g.p.provide_file(b"/apex/apex-info-list.xml", Arc::from(&b"<x/>"[..]));
+        for (mode, result) in [
+            (0, ret(0)),
+            (4, ret(0)),
+            (2, err(Errno::EACCES)),
+            (1, err(Errno::EACCES)),
+        ] {
+            assert_eq!(
+                g.call(nr::FACCESSAT, [CWD, missing, mode, 0, 0, 0]),
+                result,
+                "mode {mode}"
+            );
+        }
     }
 
     #[test]

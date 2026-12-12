@@ -7,6 +7,8 @@
     reason = "each test target uses a different subset"
 )]
 
+pub mod dex;
+
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};

@@ -1,0 +1,160 @@
+//! Unmodified Android userspace, run from an Android root filesystem: the
+//! dynamic linker, a toybox command, and the ART runtime running Java code.
+//!
+//! The root is not part of the repository. Point `BUDWOOD_ANDROID_ROOT` at
+//! one (an arm64 system image with its APEXes unpacked under `/apex`, and
+//! `/apex/apex-info-list.xml`); without it these tests pass without
+//! running, and say so on stderr.
+
+mod support;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use support::{Run, run_with};
+
+/// What the Android programs here use that budwood does not provide yet,
+/// and that they cope without: `socket` (liblog's connection to logd) and
+/// `memfd_create` (the JIT's code cache, which falls back to anonymous
+/// memory). Anything else is a regression.
+const KNOWN_GAPS: [&str; 2] = ["socket", "memfd_create"];
+
+fn android_root() -> Option<PathBuf> {
+    let root = std::env::var_os("BUDWOOD_ANDROID_ROOT").map(PathBuf::from);
+    if root.is_none() {
+        eprintln!("BUDWOOD_ANDROID_ROOT is not set; skipping");
+    }
+    root
+}
+
+/// The environment init gives every program: `init.environ.rc`'s exports,
+/// and the classpaths `derive_classpath` derives from the APEXes (run once,
+/// as init runs it at boot).
+fn environment(root: &Path) -> &'static [(String, String)] {
+    static ENVIRONMENT: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    ENVIRONMENT.get_or_init(|| {
+        let classpath = "/data/system/environ/classpath";
+        // Run as init's service runs it, writing its default output file.
+        let r = android(
+            root,
+            &[],
+            "/apex/com.android.sdkext/bin/derive_classpath",
+            &[],
+        );
+        assert_eq!(r.code, 0, "derive_classpath failed: {}", r.stderr);
+        let mut variables = exports(&root.join("init.environ.rc"));
+        variables.extend(exports(&root.join(classpath.trim_start_matches('/'))));
+        variables.push(("PATH".into(), "/system/bin".into()));
+        variables
+    })
+}
+
+/// The `export NAME VALUE` lines of an init script or environment file.
+fn exports(file: &Path) -> Vec<(String, String)> {
+    let text =
+        std::fs::read_to_string(file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix("export "))
+        .filter_map(|rest| rest.split_once(' '))
+        .map(|(name, value)| (name.into(), value.trim().into()))
+        .collect()
+}
+
+/// Runs `program` from the root with `environment`, checking that it needed
+/// nothing budwood lacks beyond [`KNOWN_GAPS`].
+fn android(root: &Path, environment: &[(String, String)], program: &str, args: &[&str]) -> Run {
+    let root = root.to_str().expect("a UTF-8 root path");
+    let r = run_with(
+        &["--root", root, "--permissive"],
+        Path::new(program),
+        args,
+        |command| {
+            command
+                .env_clear()
+                .envs(environment.iter().map(|(k, v)| (k, v)));
+        },
+    );
+    let missing: BTreeSet<&str> = r
+        .stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("budwood: warning: system call "))
+        .filter_map(|rest| rest.split_once(' ').map(|(name, _)| name))
+        .filter(|name| !KNOWN_GAPS.contains(name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{program} needed {missing:?}:\n{}",
+        r.stderr
+    );
+    r
+}
+
+/// The dex writer's encodings; this needs no Android root.
+#[test]
+fn dex_encodings() {
+    use support::dex::{adler32, uleb128};
+    assert_eq!(uleb128(0), [0]);
+    assert_eq!(uleb128(0x7f), [0x7f]);
+    assert_eq!(uleb128(0x80), [0x80, 0x01]);
+    // The examples from the dex format specification and Wikipedia.
+    assert_eq!(uleb128(624_485), [0xe5, 0x8e, 0x26]);
+    assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
+}
+
+#[test]
+fn toybox_runs_through_the_dynamic_linker() {
+    let Some(root) = android_root() else { return };
+    let r = android(
+        &root,
+        environment(&root),
+        "/system/bin/toybox",
+        &["echo", "hello", "android"],
+    )
+    .success();
+    assert_eq!(r.stdout, "hello android\n");
+}
+
+#[test]
+fn art_reports_a_missing_class() {
+    let Some(root) = android_root() else { return };
+    let r = android(
+        &root,
+        environment(&root),
+        "/apex/com.android.art/bin/dalvikvm64",
+        &["-Xint", "NoSuchClass"],
+    );
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(
+        r.stderr
+            .contains("java.lang.ClassNotFoundException: NoSuchClass"),
+        "{}",
+        r.stderr
+    );
+}
+
+#[test]
+fn art_runs_java() {
+    let Some(root) = android_root() else { return };
+    let dir = root.join("data/local/tmp/budwood-tests");
+    std::fs::create_dir_all(&dir).expect("create the test directory in the root");
+    std::fs::write(dir.join("hello.dex"), support::dex::hello("hello from dex"))
+        .expect("write hello.dex");
+    let classpath = "/data/local/tmp/budwood-tests/hello.dex";
+    // Interpreted, then with the JIT as ART runs by default.
+    for mode in [&["-Xint"][..], &[]] {
+        let args: Vec<&str> = mode
+            .iter()
+            .copied()
+            .chain(["-cp", classpath, "Hello"])
+            .collect();
+        let r = android(
+            &root,
+            environment(&root),
+            "/apex/com.android.art/bin/dalvikvm64",
+            &args,
+        )
+        .success();
+        assert_eq!(r.stdout, "hello from dex\n", "{mode:?}");
+    }
+}

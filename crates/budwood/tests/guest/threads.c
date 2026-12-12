@@ -1,0 +1,432 @@
+/*
+ * Threads made the way Bionic and glibc make them: raw clone with the
+ * pthread flags, a stack of their own, and CLONE_CHILD_CLEARTID plus a futex
+ * to join. argv[1] picks the scenario.
+ */
+#include "rt.h"
+
+#define NR_futex 98
+#define NR_exit 93
+#define NR_tgkill 131
+#define NR_clone 220
+#define NR_sched_yield 124
+#define NR_kill 129
+#define NR_rt_sigprocmask 135
+#define NR_rt_sigtimedwait 137
+
+#define FUTEX_WAIT 0
+#define FUTEX_WAKE 1
+#define FUTEX_CMP_REQUEUE 4
+#define FUTEX_PRIVATE 128
+
+#define CLONE_VM 0x100
+#define CLONE_FS 0x200
+#define CLONE_FILES 0x400
+#define CLONE_SIGHAND 0x800
+#define CLONE_THREAD 0x10000
+#define CLONE_SYSVSEM 0x40000
+#define CLONE_SETTLS 0x80000
+#define CLONE_PARENT_SETTID 0x100000
+#define CLONE_CHILD_CLEARTID 0x200000
+#define THREAD_FLAGS                                                                      \
+    (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM |  \
+     CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID)
+
+#define STACK_SIZE (64 * 1024)
+
+typedef int (*thread_fn)(void *);
+
+/* One thread: its ID word, which the kernel clears when it exits. */
+struct thread {
+    volatile u32 tid;
+};
+
+static void *new_stack(void) {
+    i64 stack = sys_mmap(0, STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    CHECK(stack > 0);
+    return (char *)stack + STACK_SIZE;
+}
+
+/*
+ * clone, then in the child call fn(arg) on the new stack and exit with its
+ * result. The child finds fn and arg in x5 and x6, which it inherits.
+ */
+static void spawn(struct thread *t, thread_fn fn, void *arg) {
+    register i64 x8 __asm__("x8") = NR_clone;
+    register i64 x0 __asm__("x0") = THREAD_FLAGS;
+    register i64 x1 __asm__("x1") = (i64)new_stack();
+    register i64 x2 __asm__("x2") = (i64)&t->tid;
+    register i64 x3 __asm__("x3") = 0; /* TLS */
+    register i64 x4 __asm__("x4") = (i64)&t->tid;
+    register i64 x5 __asm__("x5") = (i64)fn;
+    register i64 x6 __asm__("x6") = (i64)arg;
+    __asm__ volatile("svc #0\n"
+                     "cbnz x0, 1f\n"
+                     "mov x0, x6\n"
+                     "blr x5\n"
+                     "mov x8, #93\n" /* exit */
+                     "svc #0\n"
+                     "1:\n"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x6)
+                     : "memory", "x30");
+    CHECK(x0 > 0);
+    /* CLONE_PARENT_SETTID, unless the thread has already exited. */
+    CHECK(t->tid == (u32)x0 || t->tid == 0);
+}
+
+static i64 futex(volatile u32 *addr, int op, u32 val) {
+    return syscall6(NR_futex, (i64)addr, op | FUTEX_PRIVATE, val, 0, 0, 0);
+}
+
+static void join(struct thread *t) {
+    u32 tid;
+    while ((tid = t->tid) != 0) futex(&t->tid, FUTEX_WAIT, tid);
+}
+
+/* Shared counters and IDs, checked by the main thread. */
+
+#define WORKERS 8
+#define ROUNDS 20000
+
+static volatile u64 counter;
+static volatile u32 ids[WORKERS];
+
+static int count(void *arg) {
+    u64 index = (u64)arg;
+    ids[index] = (u32)syscall0(NR_gettid);
+    CHECK(syscall0(NR_getpid) != (i64)ids[index]);
+    for (int i = 0; i < ROUNDS; i++) __atomic_fetch_add(&counter, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+static int counting(void) {
+    struct thread threads[WORKERS] = {0};
+    for (u64 i = 0; i < WORKERS; i++) spawn(&threads[i], count, (void *)i);
+    for (int i = 0; i < WORKERS; i++) join(&threads[i]);
+    CHECK(counter == (u64)WORKERS * ROUNDS);
+    i64 pid = syscall0(NR_getpid);
+    CHECK(syscall0(NR_gettid) == pid);
+    for (int i = 0; i < WORKERS; i++) {
+        CHECK(ids[i] != 0 && ids[i] != (u32)pid);
+        for (int j = 0; j < i; j++) CHECK(ids[i] != ids[j]);
+    }
+    put("counted ");
+    put_dec((i64)counter);
+    put("\n");
+    return 0;
+}
+
+/* Two threads take turns through a futex word: 1000 round trips that each
+ * need a real sleep and a real wake. */
+
+#define TURNS 1000
+
+static volatile u32 turn;
+
+static void wait_for_turn(u32 mine) {
+    u32 now;
+    while ((now = __atomic_load_n(&turn, __ATOMIC_ACQUIRE)) != mine) futex(&turn, FUTEX_WAIT, now);
+}
+
+static void pass_turn(u32 next) {
+    __atomic_store_n(&turn, next, __ATOMIC_RELEASE);
+    futex(&turn, FUTEX_WAKE, 1);
+}
+
+static int pong(void *arg) {
+    (void)arg;
+    for (int i = 0; i < TURNS; i++) {
+        wait_for_turn(1);
+        pass_turn(0);
+    }
+    return 0;
+}
+
+static int ping_pong(void) {
+    struct thread t = {0};
+    spawn(&t, pong, 0);
+    for (int i = 0; i < TURNS; i++) {
+        pass_turn(1);
+        wait_for_turn(0);
+    }
+    join(&t);
+    put("ping-pong done\n");
+    return 0;
+}
+
+/* A new thread starts with its creator's registers: callee-saved general
+ * and SIMD registers and FPCR here, and the TLS pointer CLONE_SETTLS gave. */
+
+static volatile u64 seen[4];
+
+static int registers(void) {
+    struct thread t = {0};
+    register i64 x8 __asm__("x8") = NR_clone;
+    register i64 x0 __asm__("x0") = THREAD_FLAGS;
+    register i64 x1 __asm__("x1") = (i64)new_stack();
+    register i64 x2 __asm__("x2") = (i64)&t.tid;
+    register i64 x3 __asm__("x3") = 0x12345000; /* TLS */
+    register i64 x4 __asm__("x4") = (i64)&t.tid;
+    register i64 x6 __asm__("x6") = (i64)seen;
+    __asm__ volatile("mov x19, #0x1919\n"
+                     "movk x19, #0x1919, lsl #48\n"
+                     "mov x9, #0x0808\n"
+                     "movk x9, #0x0808, lsl #48\n"
+                     "fmov d8, x9\n"
+                     "mov x9, #0x400000\n" /* FPCR.RMode = round towards +infinity */
+                     "msr fpcr, x9\n"
+                     "svc #0\n"
+                     "cbnz x0, 1f\n"
+                     "str x19, [x6]\n"
+                     "fmov x9, d8\n"
+                     "str x9, [x6, #8]\n"
+                     "mrs x9, fpcr\n"
+                     "str x9, [x6, #16]\n"
+                     "mrs x9, tpidr_el0\n"
+                     "str x9, [x6, #24]\n"
+                     "mov x0, #0\n"
+                     "mov x8, #93\n"
+                     "svc #0\n"
+                     "1:\n"
+                     "msr fpcr, xzr\n"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x6)
+                     : "memory", "x9", "x19", "v8");
+    CHECK(x0 > 0);
+    join(&t);
+    CHECK(seen[0] == 0x1919000000001919UL);
+    CHECK(seen[1] == 0x0808000000000808UL);
+    CHECK(seen[2] == 0x400000);
+    CHECK(seen[3] == 0x12345000);
+    put("registers copied\n");
+    return 0;
+}
+
+/* exit_group ends the process while one thread spins without making system
+ * calls and another sleeps on a futex nobody will wake. */
+
+static volatile u32 started;
+static volatile u32 never;
+
+static int spin(void *arg) {
+    (void)arg;
+    __atomic_fetch_add(&started, 1, __ATOMIC_RELEASE);
+    for (;;) __asm__ volatile("");
+}
+
+static int sleep_forever(void *arg) {
+    (void)arg;
+    __atomic_fetch_add(&started, 1, __ATOMIC_RELEASE);
+    for (;;) futex(&never, FUTEX_WAIT, 0);
+}
+
+static void await_started(u32 n) {
+    while (__atomic_load_n(&started, __ATOMIC_ACQUIRE) < n) syscall0(NR_sched_yield);
+}
+
+static int exit_group_stops_everyone(void) {
+    struct thread a = {0}, b = {0};
+    spawn(&a, spin, 0);
+    spawn(&b, sleep_forever, 0);
+    await_started(2);
+    exit_group(7);
+}
+
+/* A fatal signal sent to another thread ends the whole process. */
+
+static int kill_thread(void) {
+    struct thread t = {0};
+    spawn(&t, sleep_forever, 0);
+    await_started(1);
+    syscall3(NR_tgkill, syscall0(NR_getpid), t.tid, 15 /* SIGTERM */);
+    return 1; /* not reached */
+}
+
+/* The process outlives its main thread, and reports the main thread's
+ * status when its last thread exits. */
+
+static volatile u32 leader_gone;
+
+static int outlive(void *arg) {
+    (void)arg;
+    while (!__atomic_load_n(&leader_gone, __ATOMIC_ACQUIRE)) syscall0(NR_sched_yield);
+    put("worker outlived main\n");
+    return 9;
+}
+
+static int main_thread_exits_first(void) {
+    static struct thread t;
+    spawn(&t, outlive, 0);
+    __atomic_store_n(&leader_gone, 1, __ATOMIC_RELEASE);
+    syscall1(NR_exit, 5);
+    return 1; /* not reached */
+}
+
+/* One thread keeps writing a page while another discards it with
+ * MADV_DONTNEED and maps fresh pages: page faults, discards and TLB
+ * invalidations racing across vCPUs. Linux lets the writes go to the page
+ * (or a new zero page after the discard), never anywhere else, so fresh
+ * pages must read as zeros. (Keeping a discarded frame from reuse until the
+ * invalidation has run is checked directly by the lx unit tests; the window
+ * here is too narrow to catch a regression reliably.) */
+
+#define NR_madvise 233
+#define MADV_DONTNEED 4
+#define DISCARD_ROUNDS 20000
+#define PATTERN 0x5a5a5a5a5a5a5a5aUL
+
+static volatile u32 discarding = 1;
+
+static int write_constantly(void *page) {
+    volatile u64 *words = page;
+    __atomic_fetch_add(&started, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&discarding, __ATOMIC_ACQUIRE))
+        for (u64 i = 0; i < PAGE / 8; i++) words[i] = PATTERN;
+    return 0;
+}
+
+static int discard_race(void) {
+    i64 page = sys_mmap(0, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    CHECK(page > 0);
+    struct thread writer = {0};
+    spawn(&writer, write_constantly, (void *)page);
+    await_started(1);
+    for (int round = 0; round < DISCARD_ROUNDS; round++) {
+        CHECK(syscall3(NR_madvise, page, PAGE, MADV_DONTNEED) == 0);
+        volatile u64 *fresh = (u64 *)sys_mmap(0, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+        CHECK((i64)fresh > 0);
+        fresh[0] = 1; /* gives it a frame */
+        for (u64 i = 1; i < PAGE / 8; i++) CHECK(fresh[i] == 0);
+        CHECK(syscall2(NR_munmap, fresh, PAGE) == 0);
+    }
+    __atomic_store_n(&discarding, 0, __ATOMIC_RELEASE);
+    join(&writer);
+    put("discard race done\n");
+    return 0;
+}
+
+/* A signal catcher, as ART runs one: every thread blocks SIGQUIT, and one
+ * thread takes it with rt_sigtimedwait. Each SIGQUIT is acknowledged before
+ * the next is sent, as standard signals do not queue; three real-time
+ * signals sent before the catcher looks all queue. */
+
+#define SIGQUIT 3
+#define SIGUSR1 10
+#define SIGRTMIN 32
+#define SIG(n) (1UL << ((n) - 1))
+#define QUITS 100
+
+static volatile u32 caught;
+static volatile i32 sender_pid;
+
+static int catch_signals(void *arg) {
+    (void)arg;
+    u64 set = SIG(SIGQUIT) | SIG(SIGUSR1);
+    u8 info[128];
+    for (;;) {
+        i64 sig = syscall4(NR_rt_sigtimedwait, (i64)&set, (i64)info, 0, 8);
+        if (sig == SIGUSR1) break;
+        CHECK(sig == SIGQUIT);
+        sender_pid = *(i32 *)(info + 16);
+        __atomic_fetch_add(&caught, 1, __ATOMIC_RELEASE);
+        futex(&caught, FUTEX_WAKE, 1);
+    }
+    /* The real-time signals sent while it was busy wait, each one. */
+    u64 rt = SIG(SIGRTMIN);
+    for (int i = 0; i < 3; i++) {
+        CHECK(syscall4(NR_rt_sigtimedwait, (i64)&rt, 0, 0, 8) == SIGRTMIN);
+    }
+    struct { i64 sec, nsec; } now = {0, 0};
+    CHECK(syscall4(NR_rt_sigtimedwait, (i64)&rt, 0, (i64)&now, 8) == -11 /* EAGAIN */);
+    return 0;
+}
+
+static int signal_catcher(void) {
+    u64 blocked = SIG(SIGQUIT) | SIG(SIGUSR1) | SIG(SIGRTMIN);
+    CHECK(syscall4(NR_rt_sigprocmask, 0 /* SIG_BLOCK */, (i64)&blocked, 0, 8) == 0);
+    i64 pid = syscall0(NR_getpid);
+    struct thread t = {0};
+    /* Queued for the process before the catcher exists. */
+    for (int i = 0; i < 3; i++) CHECK(syscall2(NR_kill, pid, SIGRTMIN) == 0);
+    spawn(&t, catch_signals, 0);
+    for (u32 i = 0; i < QUITS; i++) {
+        CHECK(syscall2(NR_kill, pid, SIGQUIT) == 0);
+        u32 now;
+        while ((now = __atomic_load_n(&caught, __ATOMIC_ACQUIRE)) == i) {
+            futex(&caught, FUTEX_WAIT, now);
+        }
+    }
+    CHECK(sender_pid == pid);
+    CHECK(syscall3(NR_tgkill, pid, t.tid, SIGUSR1) == 0);
+    join(&t);
+    put("caught 100\n");
+    return 0;
+}
+
+/* A condition-variable broadcast as ART does it: wake one waiter and move
+ * the rest onto the mutex, so they wake one at a time as it is released. */
+
+#define CONDITION_WAITERS 4
+#define BROADCASTS 200
+
+static volatile u32 cond, mutex, waiting, done;
+
+static void lock(void) {
+    u32 unlocked;
+    while (!__atomic_compare_exchange_n(&mutex, (unlocked = 0, &unlocked), 1, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        futex(&mutex, FUTEX_WAIT, 1);
+    }
+}
+
+static void unlock(void) {
+    __atomic_store_n(&mutex, 0, __ATOMIC_RELEASE);
+    futex(&mutex, FUTEX_WAKE, 1);
+}
+
+static int wait_for_broadcast(void *arg) {
+    u32 seen = (u32)(u64)arg;
+    __atomic_fetch_add(&waiting, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&cond, __ATOMIC_ACQUIRE) == seen) futex(&cond, FUTEX_WAIT, seen);
+    lock();
+    done++;
+    unlock();
+    return 0;
+}
+
+static int requeue(void) {
+    for (u32 round = 0; round < BROADCASTS; round++) {
+        struct thread t[CONDITION_WAITERS] = {0};
+        waiting = 0;
+        lock();
+        for (int i = 0; i < CONDITION_WAITERS; i++) spawn(&t[i], wait_for_broadcast, (void *)(u64)cond);
+        while (__atomic_load_n(&waiting, __ATOMIC_ACQUIRE) < CONDITION_WAITERS) syscall0(NR_sched_yield);
+        u32 next = __atomic_add_fetch(&cond, 1, __ATOMIC_RELEASE);
+        i64 moved = syscall6(NR_futex, (i64)&cond, FUTEX_CMP_REQUEUE | FUTEX_PRIVATE, 1,
+                             0x7fffffff, (i64)&mutex, next);
+        CHECK(moved >= 0 && moved <= CONDITION_WAITERS);
+        unlock();
+        for (int i = 0; i < CONDITION_WAITERS; i++) join(&t[i]);
+    }
+    CHECK(done == CONDITION_WAITERS * BROADCASTS);
+    put("requeue done\n");
+    return 0;
+}
+
+int main(int argc, char **argv, char **envp) {
+    (void)envp;
+    CHECK(argc == 2);
+    const char *what = argv[1];
+    if (str_eq(what, "counting")) return counting();
+    if (str_eq(what, "ping-pong")) return ping_pong();
+    if (str_eq(what, "registers")) return registers();
+    if (str_eq(what, "exit-group")) return exit_group_stops_everyone();
+    if (str_eq(what, "kill-thread")) return kill_thread();
+    if (str_eq(what, "main-exits-first")) return main_thread_exits_first();
+    if (str_eq(what, "discard-race")) return discard_race();
+    if (str_eq(what, "signal-catcher")) return signal_catcher();
+    if (str_eq(what, "requeue")) return requeue();
+    put_fd(2, "unknown scenario\n");
+    return 2;
+}

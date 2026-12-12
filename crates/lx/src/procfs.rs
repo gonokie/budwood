@@ -99,12 +99,9 @@ impl Process {
     /// as Linux shows fields a reader may not see.
     fn stat_line(&self) -> String {
         let ids = self.ids();
-        let comm_len = self
-            .name
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(self.name.len());
-        let comm = String::from_utf8_lossy(&self.name[..comm_len]);
+        let name = self.leader_name();
+        let comm_len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        let comm = String::from_utf8_lossy(&name[..comm_len]);
         let vsize: u64 = self
             .mm
             .vmas()
@@ -112,6 +109,7 @@ impl Process {
             .map(|v| v.end - v.start)
             .sum();
         let signals = &self.signals;
+        let pending = self.thread().signals.pending.set() | signals.pending.set();
         let fields: [String; 50] = [
             "R".into(),           // 3 state
             ids.ppid.to_string(), // 4 ppid
@@ -127,22 +125,22 @@ impl Process {
             "0".into(),
             "0".into(),
             "0".into(),
-            "0".into(),           // 14-17 CPU times
-            "20".into(),          // 18 priority
-            "0".into(),           // 19 nice
-            "1".into(),           // 20 num_threads
-            "0".into(),           // 21 itrealvalue
-            "0".into(),           // 22 starttime
-            vsize.to_string(),    // 23 vsize
-            "0".into(),           // 24 rss
-            u64::MAX.to_string(), // 25 rsslim
+            "0".into(),                      // 14-17 CPU times
+            "20".into(),                     // 18 priority
+            "0".into(),                      // 19 nice
+            self.thread_count().to_string(), // 20 num_threads
+            "0".into(),                      // 21 itrealvalue
+            "0".into(),                      // 22 starttime
+            vsize.to_string(),               // 23 vsize
+            "0".into(),                      // 24 rss
+            u64::MAX.to_string(),            // 25 rsslim
             "0".into(),
             "0".into(),                     // 26-27 startcode, endcode
             self.start_stack().to_string(), // 28 startstack
             "0".into(),
             "0".into(),                                // 29-30 kstkesp, kstkeip
-            "0".into(),                                // 31 pending signals
-            signals.mask().to_string(),                // 32 blocked
+            pending.to_string(),                       // 31 pending signals
+            self.thread().signals.mask.to_string(),    // 32 blocked
             signals.with_handler(Some(1)).to_string(), // 33 sigignore
             signals.with_handler(None).to_string(),    // 34 sigcatch
             "0".into(),

@@ -1,0 +1,489 @@
+//! Threads: `clone` for new threads, `exit`, `set_tid_address`, and the
+//! calls that sleep.
+//!
+//! The runtime does what only it can: a new thread needs a vCPU and a host
+//! thread, so `clone` records the thread and returns [`SyscallResult::Spawn`]
+//! for the runtime to start it; a call that sleeps returns
+//! [`SyscallResult::Block`] for the runtime to wait on with the process
+//! unlocked.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Instant;
+
+use super::{SysError, SyscallResult};
+use crate::errno::Errno;
+use crate::layout::to_usize;
+use crate::process::{Process, Tid};
+use crate::wait::{WaitEnd, Waiter};
+
+const CLONE_VM: u64 = 0x100;
+const CLONE_FS: u64 = 0x200;
+const CLONE_FILES: u64 = 0x400;
+const CLONE_SIGHAND: u64 = 0x800;
+const CLONE_PIDFD: u64 = 0x1000;
+const CLONE_THREAD: u64 = 0x1_0000;
+const CLONE_NEWNS: u64 = 0x2_0000;
+const CLONE_SYSVSEM: u64 = 0x4_0000;
+const CLONE_SETTLS: u64 = 0x8_0000;
+const CLONE_PARENT_SETTID: u64 = 0x10_0000;
+const CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
+const CLONE_DETACHED: u64 = 0x40_0000;
+const CLONE_CHILD_SETTID: u64 = 0x100_0000;
+const CLONE_NEWUSER: u64 = 0x1000_0000;
+/// The low byte: the signal a child process sends its parent on exit,
+/// which threads ignore.
+const CSIGNAL: u64 = 0xff;
+
+/// What makes a thread rather than a process: everything shared.
+const THREAD_FLAGS: u64 = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+/// Flags a new thread may also carry. `CLONE_SYSVSEM` needs nothing while
+/// System V semaphores do not exist, and `CLONE_DETACHED` is ignored, as on
+/// Linux.
+const THREAD_EXTRAS: u64 = CLONE_SYSVSEM
+    | CLONE_SETTLS
+    | CLONE_PARENT_SETTID
+    | CLONE_CHILD_CLEARTID
+    | CLONE_CHILD_SETTID
+    | CLONE_DETACHED;
+
+/// A thread `clone` created, for the runtime to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewThread {
+    /// Its ID.
+    pub tid: Tid,
+    /// Its stack pointer, or `None` to start on the creator's.
+    pub stack: Option<u64>,
+    /// Its `TPIDR_EL0`, or `None` to copy the creator's.
+    pub tls: Option<u64>,
+}
+
+/// A sleep for the runtime to wait out with the process unlocked, then hand
+/// back to [`Process::finish_block`].
+#[derive(Debug, Clone)]
+pub struct Block {
+    waiter: Arc<Waiter>,
+    deadline: Option<Instant>,
+    on: BlockOn,
+}
+
+/// What a blocked call waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockOn {
+    /// A futex wake.
+    Futex,
+    /// One of these signals, for `rt_sigtimedwait`, which stores its
+    /// `siginfo_t` at `info`.
+    Signals { set: u64, info: u64 },
+}
+
+impl Block {
+    /// An `rt_sigtimedwait` for one of `set`.
+    pub(super) fn for_signals(
+        waiter: Arc<Waiter>,
+        deadline: Option<Instant>,
+        set: u64,
+        info: u64,
+    ) -> Self {
+        Self {
+            waiter,
+            deadline,
+            on: BlockOn::Signals { set, info },
+        }
+    }
+
+    /// What to sleep on.
+    pub fn waiter(&self) -> &Waiter {
+        &self.waiter
+    }
+
+    /// When to stop sleeping, if ever.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+}
+
+impl PartialEq for Block {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.waiter, &other.waiter)
+            && self.deadline == other.deadline
+            && self.on == other.on
+    }
+}
+
+impl Eq for Block {}
+
+impl Process {
+    /// `clone(flags, stack, parent_tid, tls, child_tid)`, in arm64's
+    /// argument order.
+    pub(super) fn sys_clone(
+        &mut self,
+        flags: u64,
+        stack: u64,
+        parent_tid: u64,
+        tls: u64,
+        child_tid: u64,
+    ) -> Result<SyscallResult, SysError> {
+        // Linux's consistency checks, in its order.
+        if flags & (CLONE_NEWNS | CLONE_FS) == CLONE_NEWNS | CLONE_FS
+            || flags & (CLONE_NEWUSER | CLONE_FS) == CLONE_NEWUSER | CLONE_FS
+            || flags & CLONE_THREAD != 0 && flags & CLONE_SIGHAND == 0
+            || flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0
+            || flags & (CLONE_PIDFD | CLONE_THREAD) == CLONE_PIDFD | CLONE_THREAD
+        {
+            return Err(Errno::EINVAL.into());
+        }
+        if flags & THREAD_FLAGS != THREAD_FLAGS {
+            return Err(SysError::Unsupported(format!(
+                "clone with flags {flags:#x}: only threads (CLONE_VM | CLONE_FS | CLONE_FILES | \
+                 CLONE_SIGHAND | CLONE_THREAD) can be created"
+            )));
+        }
+        let unknown = flags & !(THREAD_FLAGS | THREAD_EXTRAS | CSIGNAL);
+        if unknown != 0 {
+            return Err(SysError::Unsupported(format!(
+                "clone flags {unknown:#x} for a thread"
+            )));
+        }
+        let clear_child_tid = if flags & CLONE_CHILD_CLEARTID != 0 {
+            child_tid
+        } else {
+            0
+        };
+        let tid = self.add_thread(clear_child_tid);
+        // Linux ignores failures to store the ID, as here: the thread
+        // exists either way.
+        let id = tid.to_le_bytes();
+        if flags & CLONE_PARENT_SETTID != 0 {
+            let _ = self.mm.write_user(parent_tid, &id);
+        }
+        if flags & CLONE_CHILD_SETTID != 0 {
+            let _ = self.mm.write_user(child_tid, &id);
+        }
+        Ok(SyscallResult::Spawn(NewThread {
+            tid,
+            stack: (stack != 0).then_some(stack),
+            tls: (flags & CLONE_SETTLS != 0).then_some(tls),
+        }))
+    }
+
+    /// `exit`: ends the calling thread. The process ends with its last
+    /// thread, with the main thread's status, as a parent's `wait` reports.
+    pub(super) fn sys_exit(&mut self, status: u64) -> SyscallResult {
+        let status = status.to_le_bytes()[0];
+        if self.current_tid() == self.ids().pid {
+            self.leader_status = Some(status);
+        }
+        let clear = self.thread().clear_child_tid;
+        self.remove_current_thread();
+        if self.thread_count() == 0 {
+            return SyscallResult::Exit(self.leader_status.unwrap_or(status));
+        }
+        // What `pthread_join` waits for. Linux does it only while other
+        // threads share the address space, and ignores a bad address.
+        if clear != 0 && self.mm.write_user(clear, &0u32.to_le_bytes()).is_ok() {
+            self.futex_wake(clear, 1, u32::MAX);
+        }
+        SyscallResult::ThreadExit
+    }
+
+    pub(super) fn sys_set_tid_address(&mut self, addr: u64) -> u64 {
+        self.thread_mut().clear_child_tid = addr;
+        self.current_tid().into()
+    }
+
+    /// Blocks the current thread on a futex at `addr`, to be woken by a
+    /// wake whose bitset shares a bit with `bitset`.
+    pub(super) fn block_on_futex(
+        &mut self,
+        addr: u64,
+        bitset: u32,
+        deadline: Option<Instant>,
+    ) -> SyscallResult {
+        let waiter = Arc::new(Waiter::new());
+        self.futexes
+            .entry(addr)
+            .or_default()
+            .push_back((Arc::clone(&waiter), bitset));
+        self.block_on(&waiter);
+        SyscallResult::Block(Block {
+            waiter,
+            deadline,
+            on: BlockOn::Futex,
+        })
+    }
+
+    /// Wakes up to `count` waiters on the futex at `addr` whose bitsets
+    /// share a bit with `bitset`, oldest first, and returns how many woke.
+    /// Like Linux, a count below 1 still wakes one.
+    pub(crate) fn futex_wake(&mut self, addr: u64, count: i32, bitset: u32) -> u64 {
+        let Some(queue) = self.futexes.get_mut(&addr) else {
+            return 0;
+        };
+        let mut woken = 0;
+        let mut index = 0;
+        while index < queue.len() {
+            let (waiter, wanted) = &queue[index];
+            if wanted & bitset == 0 {
+                index += 1;
+                continue;
+            }
+            // A waiter that timed out or was interrupted leaves the queue
+            // without counting.
+            let was_waiting = waiter.wake();
+            queue.remove(index);
+            if was_waiting {
+                woken += 1;
+                if woken >= count {
+                    break;
+                }
+            }
+        }
+        if queue.is_empty() {
+            self.futexes.remove(&addr);
+        }
+        u64::try_from(woken).expect("positive")
+    }
+
+    /// `FUTEX_REQUEUE`: wakes up to `wake` waiters on the futex at `from`,
+    /// oldest first and whatever their bitsets, then moves up to `requeue`
+    /// of the rest to the futex at `to`, keeping their order. Returns how
+    /// many were woken or moved.
+    pub(crate) fn futex_requeue(&mut self, from: u64, to: u64, wake: u32, requeue: u32) -> u64 {
+        let Some(mut queue) = self.futexes.remove(&from) else {
+            return 0;
+        };
+        let (mut woken, mut moved) = (0, VecDeque::new());
+        while let Some((waiter, bitset)) = queue.pop_front() {
+            // A waiter that timed out or was interrupted is gone already.
+            if waiter.ended().is_some() {
+                continue;
+            }
+            if woken < wake {
+                if waiter.wake() {
+                    woken += 1;
+                }
+            } else if moved.len() < to_usize(requeue.into()) {
+                moved.push_back((waiter, bitset));
+            } else {
+                queue.push_front((waiter, bitset));
+                break;
+            }
+        }
+        let count = u64::from(woken) + moved.len() as u64;
+        if !queue.is_empty() {
+            self.futexes.insert(from, queue);
+        }
+        if !moved.is_empty() {
+            self.futexes.entry(to).or_default().extend(moved);
+        }
+        count
+    }
+
+    /// Completes a call that blocked, once the runtime's wait on it ended,
+    /// on behalf of the current thread (which must be the one that blocked).
+    pub fn finish_block(&mut self, block: &Block, end: WaitEnd) -> SyscallResult {
+        self.unblock();
+        if let BlockOn::Signals { set, info } = block.on {
+            return self.finish_signal_wait(set, info, end);
+        }
+        if end != WaitEnd::Woken {
+            // Requeueing may have moved the waiter to another futex.
+            self.futexes.retain(|_, queue| {
+                queue.retain(|(waiter, _)| !Arc::ptr_eq(waiter, &block.waiter));
+                !queue.is_empty()
+            });
+        }
+        let errno = match end {
+            WaitEnd::Woken => return SyscallResult::Return(0),
+            WaitEnd::TimedOut => Errno::ETIMEDOUT,
+            WaitEnd::Interrupted => Errno::EINTR,
+        };
+        SyscallResult::Return(errno.as_syscall_return())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syscall::SyscallError;
+    use crate::syscall::table::nr;
+    use crate::syscall::testing::{IDS, err, process, ret};
+
+    /// The flags Bionic's `pthread_create` passes.
+    const PTHREAD_FLAGS: u64 = 0x3d_0f00;
+
+    fn spawn(p: &mut Process, flags: u64, args: [u64; 4]) -> NewThread {
+        let [stack, ptid, tls, ctid] = args;
+        match p.syscall(nr::CLONE, [flags, stack, ptid, tls, ctid, 0]) {
+            Ok(SyscallResult::Spawn(thread)) => thread,
+            other => panic!("expected a new thread, got {other:?}"),
+        }
+    }
+
+    fn read_u32(p: &mut Process, addr: u64) -> u32 {
+        let mut bytes = [0u8; 4];
+        p.mm.read_user(addr, &mut bytes).unwrap();
+        u32::from_le_bytes(bytes)
+    }
+
+    #[test]
+    fn pthread_create_flags_make_a_thread() {
+        let (mut p, scratch) = process();
+        let ptid = scratch + 0x100;
+        let thread = spawn(
+            &mut p,
+            PTHREAD_FLAGS,
+            [scratch + 0x1000, ptid, 0x7000, ptid],
+        );
+        assert_eq!(
+            thread,
+            NewThread {
+                tid: IDS.pid + 1,
+                stack: Some(scratch + 0x1000),
+                tls: Some(0x7000),
+            }
+        );
+        assert_eq!(read_u32(&mut p, ptid), thread.tid, "CLONE_PARENT_SETTID");
+        assert_eq!(p.thread_count(), 2);
+
+        // The new thread has its own ID and inherits the name.
+        p.switch_to(thread.tid);
+        assert_eq!(p.syscall(nr::GETTID, [0; 6]), ret(thread.tid.into()));
+        assert_eq!(p.syscall(nr::GETPID, [0; 6]), ret(IDS.pid.into()));
+
+        // Without CLONE_SETTLS or a stack, both come from the creator.
+        let flags = THREAD_FLAGS | CLONE_CHILD_SETTID;
+        let ctid = scratch + 0x200;
+        let second = spawn(&mut p, flags, [0, 0, 0x9999, ctid]);
+        assert_eq!(second.stack, None);
+        assert_eq!(second.tls, None);
+        assert_eq!(read_u32(&mut p, ctid), second.tid, "CLONE_CHILD_SETTID");
+        assert_eq!(second.tid, IDS.pid + 2);
+    }
+
+    #[test]
+    fn clone_validation() {
+        let (mut p, _) = process();
+        for flags in [
+            CLONE_THREAD | CLONE_VM,
+            CLONE_SIGHAND,
+            CLONE_NEWNS | CLONE_FS,
+            PTHREAD_FLAGS | CLONE_PIDFD,
+        ] {
+            assert_eq!(
+                p.syscall(nr::CLONE, [flags, 0, 0, 0, 0, 0]),
+                err(Errno::EINVAL),
+                "{flags:#x}"
+            );
+        }
+        // fork, and threads with flags not handled yet, are reported.
+        assert!(matches!(
+            p.syscall(nr::CLONE, [17, 0, 0, 0, 0, 0]),
+            Err(SyscallError::Unsupported(_))
+        ));
+        assert_eq!(
+            p.syscall(nr::CLONE, [THREAD_FLAGS | 0x8000_0000, 0, 0, 0, 0, 0]),
+            Err(SyscallError::Unsupported(
+                "clone flags 0x80000000 for a thread".into()
+            ))
+        );
+        assert_eq!(p.thread_count(), 1, "nothing was created");
+    }
+
+    #[test]
+    fn thread_ids_skip_live_threads_and_zero() {
+        let (mut p, _) = process();
+        p.next_tid_for_test(u32::MAX);
+        assert_eq!(spawn(&mut p, THREAD_FLAGS, [0; 4]).tid, u32::MAX);
+        assert_eq!(
+            spawn(&mut p, THREAD_FLAGS, [0; 4]).tid,
+            1,
+            "0 is never a thread ID"
+        );
+        p.next_tid_for_test(IDS.pid);
+        assert_eq!(
+            spawn(&mut p, THREAD_FLAGS, [0; 4]).tid,
+            IDS.pid + 1,
+            "the main thread's ID is taken"
+        );
+    }
+
+    #[test]
+    fn exiting_threads_wake_their_joiners() {
+        let (mut p, scratch) = process();
+        let ctid = scratch + 0x10;
+        let thread = spawn(&mut p, PTHREAD_FLAGS, [0, ctid, 0, ctid]);
+        // The main thread joins: it waits on the thread's ID word.
+        let joining = match p.syscall(nr::FUTEX, [ctid, 0, thread.tid.into(), 0, 0, 0]) {
+            Ok(SyscallResult::Block(block)) => block,
+            other => panic!("expected the join to block, got {other:?}"),
+        };
+        p.switch_to(thread.tid);
+        assert_eq!(
+            p.syscall(nr::EXIT, [5, 0, 0, 0, 0, 0]),
+            Ok(SyscallResult::ThreadExit)
+        );
+        assert_eq!(read_u32(&mut p, ctid), 0, "CLONE_CHILD_CLEARTID");
+        assert_eq!(joining.waiter().ended(), Some(WaitEnd::Woken));
+        p.switch_to(IDS.pid);
+        assert_eq!(
+            p.finish_block(&joining, WaitEnd::Woken),
+            SyscallResult::Return(0)
+        );
+        assert_eq!(p.thread_count(), 1);
+    }
+
+    #[test]
+    fn the_process_ends_with_its_last_thread_and_the_leaders_status() {
+        let (mut p, scratch) = process();
+        let thread = spawn(&mut p, THREAD_FLAGS, [0; 4]);
+        assert_eq!(
+            p.syscall(nr::SET_TID_ADDRESS, [scratch, 0, 0, 0, 0, 0]),
+            ret(IDS.pid.into())
+        );
+        p.mm.write_user(scratch, &[1; 4]).unwrap();
+        assert_eq!(
+            p.syscall(nr::EXIT, [3, 0, 0, 0, 0, 0]),
+            Ok(SyscallResult::ThreadExit)
+        );
+        assert_eq!(read_u32(&mut p, scratch), 0, "set_tid_address");
+        p.switch_to(thread.tid);
+        assert_eq!(
+            p.syscall(nr::EXIT, [9, 0, 0, 0, 0, 0]),
+            Ok(SyscallResult::Exit(3))
+        );
+
+        // exit_group ends everything at once, with its own status.
+        let (mut p, _) = process();
+        spawn(&mut p, THREAD_FLAGS, [0; 4]);
+        assert_eq!(
+            p.syscall(nr::EXIT_GROUP, [4, 0, 0, 0, 0, 0]),
+            Ok(SyscallResult::Exit(4))
+        );
+    }
+
+    #[test]
+    fn signals_for_other_threads() {
+        let (mut p, _) = process();
+        let thread = spawn(&mut p, THREAD_FLAGS, [0; 4]);
+        let tid = u64::from(thread.tid);
+        let pid = u64::from(IDS.pid);
+        assert_eq!(p.syscall(nr::TGKILL, [pid, tid, 0, 0, 0, 0]), ret(0));
+        assert_eq!(
+            p.syscall(nr::TKILL, [tid + 1, 0, 0, 0, 0, 0]),
+            err(Errno::ESRCH)
+        );
+        assert_eq!(
+            p.syscall(nr::TGKILL, [pid + 7, tid, 0, 0, 0, 0]),
+            err(Errno::ESRCH)
+        );
+        // A fatal signal for any thread ends the process.
+        assert_eq!(
+            p.syscall(nr::TGKILL, [pid, tid, 15, 0, 0, 0]),
+            Ok(SyscallResult::Killed(
+                crate::signal::Signal::from_number(15).unwrap()
+            ))
+        );
+    }
+}

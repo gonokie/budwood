@@ -25,3 +25,4 @@ pub mod signal;
 pub mod stack;
 pub mod syscall;
 pub mod vma;
+pub mod wait;

@@ -11,6 +11,7 @@
 
 use std::io;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::layout::{HOST_PAGE_SIZE, PAGE_SIZE, to_usize};
 
@@ -206,18 +207,37 @@ impl GuestRam {
         unsafe { core::ptr::write_bytes(dst, byte, to_usize(len)) };
     }
 
-    /// Reads a little-endian `u64` at an 8-byte aligned `ipa`.
-    pub fn read_u64(&self, ipa: u64) -> u64 {
-        let mut bytes = [0; 8];
-        self.read(ipa, &mut bytes);
-        u64::from_le_bytes(bytes)
+    /// The `u64` at an 8-byte aligned `ipa`, as one atomic access.
+    fn atomic_u64(&self, ipa: u64) -> &AtomicU64 {
+        assert!(ipa.is_multiple_of(8), "unaligned u64 at {ipa:#x}");
+        let ptr = self.host_ptr(ipa, 8).cast::<u64>();
+        // SAFETY: `ptr` is valid for 8 bytes for as long as `self` lives,
+        // 8-byte aligned (the mapping is page aligned and `ipa` is
+        // aligned), and only ever accessed through raw pointers or atomics.
+        unsafe { AtomicU64::from_ptr(ptr) }
     }
 
-    /// Writes a little-endian `u64` at an 8-byte aligned `ipa`.
+    /// Reads a little-endian `u64` at an 8-byte aligned `ipa` in one access,
+    /// as a translation table walker would.
+    pub fn read_u64(&self, ipa: u64) -> u64 {
+        self.atomic_u64(ipa).load(Ordering::Acquire)
+    }
+
+    /// Writes a little-endian `u64` at an 8-byte aligned `ipa` in one
+    /// access, so that a table walker on another vCPU sees either the old
+    /// descriptor or the new one, never a mix, and sees everything written
+    /// before it (such as a zeroed table it points to).
     pub fn write_u64(&mut self, ipa: u64, value: u64) {
-        self.write(ipa, &value.to_le_bytes());
+        self.atomic_u64(ipa).store(value, Ordering::Release);
     }
 }
+
+// SAFETY: `GuestRam` owns its private mapping outright; the pointer is never
+// shared with other Rust values, and every access goes through raw-pointer
+// copies or atomics, which are valid from any thread. (vCPUs access the
+// memory concurrently, as hardware shared with another agent; the runtime
+// never forms references to it.)
+unsafe impl Send for GuestRam {}
 
 impl Drop for GuestRam {
     fn drop(&mut self) {

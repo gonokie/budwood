@@ -16,6 +16,8 @@ impl Signal {
     pub const SIGKILL: Self = Self(9);
     pub const SIGSEGV: Self = Self(11);
     pub const SIGSTOP: Self = Self(19);
+    /// The first real-time signal number (`SIGRTMIN` as the kernel counts).
+    pub const FIRST_REALTIME: u8 = 32;
 }
 
 /// What a signal does when its disposition is `SIG_DFL`.

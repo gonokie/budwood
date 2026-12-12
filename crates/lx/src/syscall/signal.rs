@@ -3,26 +3,49 @@
 //!
 //! The runtime records dispositions exactly as Linux validates them, so
 //! programs that install handlers (as Bionic and ART do at startup) see
-//! consistent state. Running handlers is not implemented yet: a fault still
-//! terminates the process, and a signal that would run a handler or stay
-//! pending is reported as unsupported.
+//! consistent state. Blocked signals wait (see [`super::pending`]). Running
+//! handlers is not implemented yet: a fault still terminates the process,
+//! and a signal that would run a handler is reported as unsupported.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use super::pending::{Pending, Sender};
 use super::{SysError, SysResult, SyscallResult};
 use crate::errno::Errno;
-use crate::process::Process;
+use crate::process::{Process, Tid};
 use crate::signal::{DefaultAction, Signal};
+use crate::wait::Waiter;
 
 const NSIG: usize = Signal::MAX as usize;
 /// Size of the kernel's `sigset_t`.
-const SIGSET_SIZE: u64 = 8;
+pub(super) const SIGSET_SIZE: u64 = 8;
 /// SIGKILL and SIGSTOP can be neither caught nor blocked.
-const UNBLOCKABLE: u64 = Signal::SIGKILL.mask_bit() | Signal::SIGSTOP.mask_bit();
-const SIG_DFL: u64 = 0;
-const SIG_IGN: u64 = 1;
+pub(super) const UNBLOCKABLE: u64 = Signal::SIGKILL.mask_bit() | Signal::SIGSTOP.mask_bit();
+pub(super) const SIG_DFL: u64 = 0;
+pub(super) const SIG_IGN: u64 = 1;
 
 const SIG_BLOCK: u64 = 0;
 const SIG_UNBLOCK: u64 = 1;
 const SIG_SETMASK: u64 = 2;
+
+/// Who a signal is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Target {
+    /// The whole process.
+    Process,
+    /// One thread.
+    Thread(Tid),
+}
+
+/// A process or thread ID argument, which must be positive.
+fn positive_id(id: u64) -> Result<Tid, Errno> {
+    let id = ((id & 0xffff_ffff) as u32).cast_signed();
+    if id <= 0 {
+        return Err(Errno::EINVAL);
+    }
+    Ok(id.cast_unsigned())
+}
 
 const SS_ONSTACK: u32 = 1;
 const SS_DISABLE: u32 = 2;
@@ -98,20 +121,45 @@ impl AltStack {
     }
 }
 
-/// A process's signal state.
+/// What a process's threads share about signals: dispositions, signals
+/// pending for the whole process, and who waits in `rt_sigtimedwait`.
 #[derive(Debug, Clone)]
 pub struct SignalState {
     actions: [SigAction; NSIG],
-    mask: u64,
-    altstack: AltStack,
+    pub(crate) pending: Pending,
+    /// Threads in `rt_sigtimedwait`, with the signals they wait for.
+    pub(crate) waiters: BTreeMap<Tid, (u64, Arc<Waiter>)>,
 }
 
 impl Default for SignalState {
     fn default() -> Self {
         Self {
             actions: [SigAction::default(); NSIG],
-            mask: 0,
+            pending: Pending::default(),
+            waiters: BTreeMap::new(),
+        }
+    }
+}
+
+/// A thread's own signal state.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ThreadSignals {
+    /// The blocked-signal mask.
+    pub(crate) mask: u64,
+    altstack: AltStack,
+    /// Signals sent to this thread that wait for it to take them.
+    pub(crate) pending: Pending,
+}
+
+impl ThreadSignals {
+    /// A new thread's: its creator's mask, and no alternate stack (Linux
+    /// clears it for a thread that shares the address space, which must not
+    /// share its creator's stack).
+    pub(crate) fn inherit(&self) -> Self {
+        Self {
+            mask: self.mask,
             altstack: AltStack::default(),
+            pending: Pending::default(),
         }
     }
 }
@@ -120,11 +168,6 @@ impl SignalState {
     /// The disposition of `signal`.
     pub fn action(&self, signal: Signal) -> SigAction {
         self.actions[usize::from(signal.number() - 1)]
-    }
-
-    /// The blocked-signal mask.
-    pub fn mask(&self) -> u64 {
-        self.mask
     }
 
     /// The signals whose disposition is `handler` (`SIG_DFL`, `SIG_IGN`) or,
@@ -184,7 +227,7 @@ impl Process {
         set: u64,
         old: u64,
         setsize: u64,
-    ) -> SysResult {
+    ) -> Result<SyscallResult, SysError> {
         if setsize != SIGSET_SIZE {
             return Err(Errno::EINVAL.into());
         }
@@ -199,42 +242,48 @@ impl Process {
             return Err(Errno::EINVAL.into());
         }
         if old != 0 {
-            self.mm.write_user(old, &self.signals.mask.to_le_bytes())?;
+            self.mm
+                .write_user(old, &self.thread().signals.mask.to_le_bytes())?;
         }
         if let Some(set) = new {
             let mask = match how {
-                SIG_BLOCK => self.signals.mask | set,
-                SIG_UNBLOCK => self.signals.mask & !set,
+                SIG_BLOCK => self.thread().signals.mask | set,
+                SIG_UNBLOCK => self.thread().signals.mask & !set,
                 _ => set,
             };
-            self.signals.mask = mask & !UNBLOCKABLE;
+            self.thread_mut().signals.mask = mask & !UNBLOCKABLE;
+            return self.deliver_unblocked();
         }
-        Ok(0)
+        Ok(SyscallResult::Return(0))
     }
 
     /// `kill`, `tkill`, `tgkill` and `rt_tgsigqueueinfo` aimed at this
-    /// process (its only thread shares its ID). `target` is whether the
-    /// call names this process; Linux looks for the target before it checks
-    /// the signal number.
+    /// process or one of its threads. Linux looks for the target before it
+    /// checks the signal number.
     pub(super) fn send_self(
         &mut self,
         signal: u64,
-        target: bool,
+        target: Option<Target>,
+        sender: Sender,
     ) -> Result<SyscallResult, SysError> {
-        if !target {
+        let Some(target) = target else {
             return Err(Errno::ESRCH.into());
-        }
+        };
         if signal == 0 {
             // Only checks that the target exists.
             return Ok(SyscallResult::Return(0));
         }
         let signal = Signal::from_number(signal).ok_or(Errno::EINVAL)?;
-        let action = self.signals.action(signal);
-        let blocked = self.signals.mask & signal.mask_bit() != 0;
-        match action.handler {
-            _ if blocked => Err(SysError::Unsupported(format!("pending {}", signal.name()))),
+        let info = self.siginfo(signal, sender);
+        // A blocked signal waits, even one that would be ignored: the
+        // disposition may change before it is unblocked.
+        if self.queue_if_blocked(target, info) {
+            return Ok(SyscallResult::Return(0));
+        }
+        match self.signals.action(signal).handler {
             SIG_IGN => Ok(SyscallResult::Return(0)),
             SIG_DFL => match signal.default_action() {
+                // Whichever thread receives it, the whole process dies.
                 DefaultAction::Terminate => Ok(SyscallResult::Killed(signal)),
                 DefaultAction::Ignore | DefaultAction::Continue => Ok(SyscallResult::Return(0)),
                 DefaultAction::Stop => Err(SysError::Unsupported(format!(
@@ -256,30 +305,33 @@ impl Process {
         signal: u64,
         info: u64,
     ) -> Result<SyscallResult, SysError> {
-        let target = self.is_own_tid(tgid)? && self.is_own_tid(tid)?;
-        // A `siginfo_t`; a process may queue any contents to itself, so only
-        // its readability matters.
+        let target = self.tgkill_target(tgid, tid)?;
+        // A process may queue any `siginfo_t` contents to itself.
         let mut siginfo = [0u8; 128];
         self.mm.read_user(info, &mut siginfo)?;
-        self.send_self(signal, target)
+        self.send_self(signal, target, Sender::Queue(Box::new(siginfo)))
     }
 
-    /// Whether `pid`, as `kill` reads it, includes this process: itself, its
+    /// The target of `kill(pid)`, if it includes this process: itself, its
     /// process group (0 or its negated ID, as it leads its own group), or
     /// every process (-1).
-    pub(super) fn kill_targets_self(&self, pid: u64) -> bool {
+    pub(super) fn kill_target(&self, pid: u64) -> Option<Target> {
         let pid = i64::from(((pid & 0xffff_ffff) as u32).cast_signed());
         let own = i64::from(self.ids().pid);
-        pid == own || pid == 0 || pid == -1 || pid == -own
+        (pid == own || pid == 0 || pid == -1 || pid == -own).then_some(Target::Process)
     }
 
-    /// Whether a thread ID names this process's only thread.
-    pub(super) fn is_own_tid(&self, tid: u64) -> Result<bool, Errno> {
-        let tid = ((tid & 0xffff_ffff) as u32).cast_signed();
-        if tid <= 0 {
-            return Err(Errno::EINVAL);
-        }
-        Ok(tid.cast_unsigned() == self.ids().pid)
+    /// The target of `tkill(tid)`: one of this process's threads.
+    pub(super) fn tkill_target(&self, tid: u64) -> Result<Option<Target>, Errno> {
+        let tid = positive_id(tid)?;
+        Ok(self.has_thread(tid).then_some(Target::Thread(tid)))
+    }
+
+    /// The target of `tgkill(tgid, tid)`: a thread of this process.
+    pub(super) fn tgkill_target(&self, tgid: u64, tid: u64) -> Result<Option<Target>, Errno> {
+        let tgid = positive_id(tgid)?;
+        let target = self.tkill_target(tid)?;
+        Ok(target.filter(|_| tgid == self.ids().pid))
     }
 
     pub(super) fn sys_sigaltstack(&mut self, new: u64, old: u64) -> SysResult {
@@ -299,13 +351,14 @@ impl Process {
             }
         };
         if old != 0 {
-            self.mm.write_user(old, &self.signals.altstack.encode())?;
+            self.mm
+                .write_user(old, &self.thread().signals.altstack.encode())?;
         }
         if let Some(stack) = replacement {
             // No handler ever runs yet, so the stack is never in use
             // (SS_ONSTACK) and may always be replaced.
-            debug_assert_eq!(self.signals.altstack.flags & SS_ONSTACK, 0);
-            self.signals.altstack = stack;
+            debug_assert_eq!(self.thread().signals.altstack.flags & SS_ONSTACK, 0);
+            self.thread_mut().signals.altstack = stack;
         }
         Ok(0)
     }
@@ -424,8 +477,10 @@ mod tests {
         );
         assert_eq!(
             p.syscall(nr::KILL, [0, 6, 0, 0, 0, 0]),
-            Err(SyscallError::Unsupported("pending SIGABRT".into()))
+            ret(0),
+            "blocked, so it waits"
         );
+        assert_eq!(p.signals.pending.set(), Signal::SIGABRT.mask_bit());
         assert_eq!(
             p.syscall(nr::KILL, [pid, 19, 0, 0, 0, 0]),
             Err(SyscallError::Unsupported("stopping on SIGSTOP".into()))
@@ -502,7 +557,7 @@ mod tests {
             ),
             ret(0)
         );
-        assert_eq!(p.signals.mask(), 0b1000);
+        assert_eq!(p.thread().signals.mask, 0b1000);
         let mut old = [0u8; 8];
         p.mm.read_user(scratch + 8, &mut old).unwrap();
         assert_eq!(
@@ -515,7 +570,7 @@ mod tests {
             p.syscall(nr::RT_SIGPROCMASK, [SIG_SETMASK, scratch, 0, 8, 0, 0]),
             ret(0)
         );
-        assert_eq!(p.signals.mask(), !UNBLOCKABLE);
+        assert_eq!(p.thread().signals.mask, !UNBLOCKABLE);
         assert_eq!(
             p.syscall(nr::RT_SIGPROCMASK, [7, scratch, 0, 8, 0, 0]),
             err(Errno::EINVAL)
@@ -550,7 +605,7 @@ mod tests {
             p.syscall(nr::SIGALTSTACK, [scratch, scratch + 32, 0, 0, 0, 0]),
             ret(0)
         );
-        assert_eq!(p.signals.altstack, stack);
+        assert_eq!(p.thread().signals.altstack, stack);
         let small = AltStack {
             size: 1024,
             ..stack
@@ -569,6 +624,6 @@ mod tests {
         p.mm.write_user(scratch, &AltStack::default().encode())
             .unwrap();
         assert_eq!(p.syscall(nr::SIGALTSTACK, [scratch, 0, 0, 0, 0, 0]), ret(0));
-        assert_eq!(p.signals.altstack, AltStack::default());
+        assert_eq!(p.thread().signals.altstack, AltStack::default());
     }
 }

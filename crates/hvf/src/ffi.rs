@@ -5,6 +5,12 @@
 
 use core::ffi::c_void;
 
+/// `hv_simd_fp_uchar16_t`, a 16-byte vector, as memory: same size and
+/// alignment.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SimdFp(pub(crate) [u8; 16]);
+
 /// `hv_return_t` (a `mach_error_t`).
 pub(crate) type HvReturn = i32;
 
@@ -50,4 +56,27 @@ unsafe extern "C" {
     pub(crate) fn hv_vcpu_set_reg(vcpu: u64, reg: u32, value: u64) -> HvReturn;
     pub(crate) fn hv_vcpu_get_sys_reg(vcpu: u64, reg: u16, value: *mut u64) -> HvReturn;
     pub(crate) fn hv_vcpu_set_sys_reg(vcpu: u64, reg: u16, value: u64) -> HvReturn;
+    pub(crate) fn hv_vcpu_get_simd_fp_reg(vcpu: u64, reg: u32, value: *mut SimdFp) -> HvReturn;
+    pub(crate) fn hv_vcpus_exit(vcpus: *const u64, vcpu_count: u32) -> HvReturn;
+}
+
+// `hv_vcpu_set_simd_fp_reg` takes its value as a vector, passed in `v0`
+// (AAPCS64), which stable Rust cannot pass through FFI. This shim takes a
+// pointer to the 16 bytes instead, loads them into `q0` and tail-calls the
+// framework with `x0` (vCPU) and `w1` (register) untouched.
+core::arch::global_asm!(
+    ".p2align 2",
+    ".globl _budwood_hv_vcpu_set_simd_fp_reg",
+    "_budwood_hv_vcpu_set_simd_fp_reg:",
+    "ldr q0, [x2]",
+    "b _hv_vcpu_set_simd_fp_reg",
+);
+
+unsafe extern "C" {
+    /// `hv_vcpu_set_simd_fp_reg(vcpu, reg, *value)`.
+    pub(crate) fn budwood_hv_vcpu_set_simd_fp_reg(
+        vcpu: u64,
+        reg: u32,
+        value: *const SimdFp,
+    ) -> HvReturn;
 }

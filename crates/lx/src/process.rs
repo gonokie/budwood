@@ -1,19 +1,25 @@
-//! A guest process: its address space, files and identity.
+//! A guest process: its address space, files, identity and threads.
+//!
+//! The runtime runs each thread on its own vCPU and host thread, and
+//! serializes system calls and faults by locking the whole process: one
+//! handler runs at a time, as under a big kernel lock. Before each one it
+//! names the calling thread with [`Process::switch_to`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::errno::Errno;
 use crate::fs::{FdTable, Follow, OpenFile, Root};
 use crate::loader::{self, AuxInfo, Exec, LoadError, Loaded};
 use crate::mm::AddressSpace;
-use crate::syscall::{Limits, SignalState};
+use crate::syscall::{Limits, SignalState, ThreadSignals};
+use crate::wait::Waiter;
 
 /// Who a process is. The runtime reports its own host IDs, so tools such as
 /// `ps` agree with the guest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Identity {
-    /// Process ID (also the thread ID of its only thread).
+    /// Process ID, which is also the main thread's ID.
     pub pid: u32,
     /// Parent process ID.
     pub ppid: u32,
@@ -36,7 +42,22 @@ pub struct ExecArgs<'a> {
     pub random: [u8; 16],
 }
 
-/// A single-threaded guest process.
+/// A thread ID.
+pub type Tid = u32;
+
+/// What belongs to one thread rather than the whole process.
+#[derive(Debug, Clone)]
+pub(crate) struct Thread {
+    /// The blocked-signal mask and alternate signal stack.
+    pub(crate) signals: ThreadSignals,
+    /// The thread name (`PR_SET_NAME`), NUL-padded.
+    pub(crate) name: [u8; 16],
+    /// Where to store 0 and wake a futex when the thread exits
+    /// (`CLONE_CHILD_CLEARTID`, `set_tid_address`).
+    pub(crate) clear_child_tid: u64,
+}
+
+/// A guest process.
 #[derive(Debug)]
 pub struct Process {
     /// The address space.
@@ -45,9 +66,20 @@ pub struct Process {
     root: Root,
     cwd: Vec<u8>,
     pub(crate) fds: FdTable,
+    /// Signal dispositions, shared by every thread.
     pub(crate) signals: SignalState,
-    /// The thread name (`PR_SET_NAME`), NUL-padded.
-    pub(crate) name: [u8; 16],
+    /// The live threads.
+    threads: BTreeMap<Tid, Thread>,
+    /// The thread whose call is being handled.
+    current: Tid,
+    /// The ID the next thread gets, unless it is taken.
+    next_tid: Tid,
+    /// Futex waiters by address, in arrival order, with their wake bitsets.
+    pub(crate) futexes: HashMap<u64, VecDeque<(Arc<Waiter>, u32)>>,
+    /// Every thread blocked in a call, so the runtime can interrupt them.
+    blocked: BTreeMap<Tid, Arc<Waiter>>,
+    /// The main thread's exit status, once it has exited.
+    pub(crate) leader_status: Option<u8>,
     /// The file mode creation mask.
     pub(crate) umask: u32,
     /// Resource limits.
@@ -86,7 +118,19 @@ impl Process {
             cwd: cwd.guest,
             fds,
             signals: SignalState::default(),
-            name: [0; 16],
+            threads: BTreeMap::from([(
+                ids.pid,
+                Thread {
+                    signals: ThreadSignals::default(),
+                    name: [0; 16],
+                    clear_child_tid: 0,
+                },
+            )]),
+            current: ids.pid,
+            next_tid: ids.pid.wrapping_add(1),
+            futexes: HashMap::new(),
+            blocked: BTreeMap::new(),
+            leader_status: None,
             umask: 0o022,
             limits: Limits::default(),
             nice: 0,
@@ -102,6 +146,112 @@ impl Process {
         self.ids
     }
 
+    /// Makes `tid` the thread whose calls and faults are handled next.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no such thread is alive: the runtime only runs live ones.
+    pub fn switch_to(&mut self, tid: Tid) {
+        assert!(self.threads.contains_key(&tid), "no thread {tid}");
+        self.current = tid;
+    }
+
+    /// The thread whose call is being handled.
+    pub fn current_tid(&self) -> Tid {
+        self.current
+    }
+
+    /// The number of live threads.
+    pub fn thread_count(&self) -> usize {
+        self.threads.len()
+    }
+
+    pub(crate) fn thread(&self) -> &Thread {
+        &self.threads[&self.current]
+    }
+
+    pub(crate) fn thread_mut(&mut self) -> &mut Thread {
+        self.threads
+            .get_mut(&self.current)
+            .expect("the current thread is alive")
+    }
+
+    /// The live threads.
+    pub(crate) fn threads(&self) -> impl Iterator<Item = &Thread> {
+        self.threads.values()
+    }
+
+    /// A live thread.
+    pub(crate) fn thread_by_tid(&self, tid: Tid) -> &Thread {
+        &self.threads[&tid]
+    }
+
+    /// A live thread, to change.
+    pub(crate) fn thread_by_tid_mut(&mut self, tid: Tid) -> &mut Thread {
+        self.threads.get_mut(&tid).expect("a live thread")
+    }
+
+    /// Whether `tid` is one of this process's live threads.
+    pub(crate) fn has_thread(&self, tid: Tid) -> bool {
+        self.threads.contains_key(&tid)
+    }
+
+    /// The name `/proc/self/stat` shows: the main thread's, or the current
+    /// thread's once the main thread has exited.
+    pub(crate) fn leader_name(&self) -> [u8; 16] {
+        self.threads
+            .get(&self.ids.pid)
+            .unwrap_or_else(|| self.thread())
+            .name
+    }
+
+    /// Adds a thread that starts with a copy of the current thread's
+    /// signal mask and name, and returns its ID.
+    pub(crate) fn add_thread(&mut self, clear_child_tid: u64) -> Tid {
+        while self.next_tid == 0 || self.threads.contains_key(&self.next_tid) {
+            self.next_tid = self.next_tid.wrapping_add(1);
+        }
+        let tid = self.next_tid;
+        self.next_tid = tid.wrapping_add(1);
+        let parent = self.thread();
+        let thread = Thread {
+            signals: parent.signals.inherit(),
+            name: parent.name,
+            clear_child_tid,
+        };
+        self.threads.insert(tid, thread);
+        tid
+    }
+
+    /// Forgets a thread `clone` created that the runtime could not start,
+    /// before it ran: the creator's call then fails.
+    pub fn abandon_thread(&mut self, tid: Tid) {
+        assert_ne!(tid, self.current, "a running thread cannot be abandoned");
+        self.threads.remove(&tid);
+    }
+
+    /// Removes the current thread, which has exited.
+    pub(crate) fn remove_current_thread(&mut self) {
+        self.threads.remove(&self.current);
+        self.blocked.remove(&self.current);
+    }
+
+    /// Records that the current thread sleeps on `waiter`.
+    pub(crate) fn block_on(&mut self, waiter: &Arc<Waiter>) {
+        self.blocked.insert(self.current, Arc::clone(waiter));
+    }
+
+    /// Records that the current thread's sleep is over.
+    pub(crate) fn unblock(&mut self) {
+        self.blocked.remove(&self.current);
+    }
+
+    /// Interrupts every blocked thread, as when the process exits.
+    pub fn interrupt_all(&mut self) {
+        for waiter in self.blocked.values() {
+            waiter.interrupt();
+        }
+    }
     /// The file system root.
     pub fn root(&self) -> &Root {
         &self.root
@@ -137,6 +287,12 @@ impl Process {
     /// The initial stack pointer, as `/proc/self/stat` reports it.
     pub fn start_stack(&self) -> u64 {
         self.start_stack
+    }
+
+    /// Sets the next thread ID to try, for tests of ID allocation.
+    #[cfg(test)]
+    pub(crate) fn next_tid_for_test(&mut self, tid: Tid) {
+        self.next_tid = tid;
     }
 
     /// Changes the user and group IDs, for tests of root-only behavior.
@@ -186,9 +342,10 @@ impl Process {
             .rsplit(|&b| b == b'/')
             .next()
             .unwrap_or_default();
-        self.name = [0; 16];
         let len = base.len().min(15);
-        self.name[..len].copy_from_slice(&base[..len]);
+        let mut name = [0; 16];
+        name[..len].copy_from_slice(&base[..len]);
+        self.thread_mut().name = name;
         self.exe = resolved.guest;
         self.cmdline = exec
             .args

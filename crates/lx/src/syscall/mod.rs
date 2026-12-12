@@ -12,9 +12,11 @@ mod info;
 mod io;
 mod limits;
 mod memory;
+mod pending;
 mod signal;
 pub mod table;
 mod task;
+mod thread;
 mod trace;
 
 use core::fmt;
@@ -22,20 +24,31 @@ use core::fmt;
 use crate::errno::Errno;
 use crate::process::Process;
 use crate::signal::Signal;
+use pending::Sender;
 use table::nr;
 
 pub(crate) use limits::Limits;
+pub(crate) use signal::ThreadSignals;
 pub use signal::{SigAction, SignalState};
+pub use thread::{Block, NewThread};
 
 /// What a system call did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyscallResult {
     /// Resume the guest with this value in `x0`.
     Return(u64),
     /// The process exited with this status.
     Exit(u8),
+    /// The calling thread exited; the others go on.
+    ThreadExit,
     /// The process sent itself a signal that ended it.
     Killed(Signal),
+    /// The calling thread created this thread, whose ID it gets in `x0`;
+    /// the runtime starts it.
+    Spawn(NewThread),
+    /// The calling thread sleeps: the runtime waits on this with the
+    /// process unlocked, then passes it to [`Process::finish_block`].
+    Block(Block),
 }
 
 /// A system call the runtime cannot perform faithfully.
@@ -117,40 +130,48 @@ impl Process {
             nr::STATFS => self.sys_statfs(a0, a1),
             nr::FSTATFS => self.sys_fstatfs(a0, a1),
             nr::RT_SIGACTION => self.sys_rt_sigaction(a0, a1, a2, a3),
-            nr::RT_SIGPROCMASK => self.sys_rt_sigprocmask(a0, a1, a2, a3),
+            nr::RT_SIGPROCMASK => return outcome(self.sys_rt_sigprocmask(a0, a1, a2, a3)),
+            nr::RT_SIGTIMEDWAIT => return outcome(self.sys_rt_sigtimedwait(a0, a1, a2, a3)),
             nr::SIGALTSTACK => self.sys_sigaltstack(a0, a1),
             nr::PRCTL => self.sys_prctl(a0, a1, a2, a3, a4),
             nr::SCHED_GETSCHEDULER => self.sys_sched_getscheduler(a0),
             nr::SCHED_GETPARAM => self.sys_sched_getparam(a0, a1),
             nr::SCHED_GETAFFINITY => self.sys_sched_getaffinity(a0, a1, a2),
+            // Each guest thread has a host thread of its own, so yielding
+            // never keeps another guest thread from running.
+            nr::SCHED_YIELD => Ok(0),
             nr::GETPRIORITY => self.sys_getpriority(a0, a1),
             nr::SETPRIORITY => self.sys_setpriority(a0, a1, a2),
             nr::PRLIMIT64 => self.sys_prlimit64(a0, a1, a2, a3),
             nr::GETRLIMIT => self.sys_prlimit64(0, a0, 0, a1),
             nr::SETRLIMIT => self.sys_prlimit64(0, a0, a1, 0),
             nr::GETTIMEOFDAY => self.sys_gettimeofday(a0, a1),
-            nr::KILL => return outcome(self.send_self(a1, self.kill_targets_self(a0))),
+            nr::KILL => {
+                return outcome(self.send_self(a1, self.kill_target(a0), Sender::Kill));
+            }
             nr::TKILL => {
-                let target = self.is_own_tid(a0);
+                let target = self.tkill_target(a0);
                 return outcome(
                     target
                         .map_err(SysError::from)
-                        .and_then(|t| self.send_self(a1, t)),
+                        .and_then(|t| self.send_self(a1, t, Sender::Tkill)),
                 );
             }
             nr::TGKILL => {
-                let target = self
-                    .is_own_tid(a0)
-                    .and_then(|g| Ok(g && self.is_own_tid(a1)?));
+                let target = self.tgkill_target(a0, a1);
                 return outcome(
                     target
                         .map_err(SysError::from)
-                        .and_then(|t| self.send_self(a2, t)),
+                        .and_then(|t| self.send_self(a2, t, Sender::Tkill)),
                 );
             }
             nr::RT_TGSIGQUEUEINFO => return outcome(self.sys_rt_tgsigqueueinfo(a0, a1, a2, a3)),
-            nr::EXIT | nr::EXIT_GROUP => return Ok(SyscallResult::Exit(a0.to_le_bytes()[0])),
-            nr::GETPID | nr::GETTID | nr::SET_TID_ADDRESS => Ok(ids.pid.into()),
+            nr::EXIT => return Ok(self.sys_exit(a0)),
+            nr::EXIT_GROUP => return Ok(SyscallResult::Exit(a0.to_le_bytes()[0])),
+            nr::CLONE => return outcome(self.sys_clone(a0, a1, a2, a3, a4)),
+            nr::GETPID => Ok(ids.pid.into()),
+            nr::GETTID => Ok(self.current_tid().into()),
+            nr::SET_TID_ADDRESS => Ok(self.sys_set_tid_address(a0)),
             nr::GETPPID => Ok(ids.ppid.into()),
             nr::GETUID | nr::GETEUID => Ok(ids.uid.into()),
             nr::GETGID | nr::GETEGID => Ok(ids.gid.into()),
@@ -162,7 +183,7 @@ impl Process {
             nr::MUNMAP => self.mm.unmap(a0, a1).map(|()| 0).map_err(SysError::from),
             nr::MPROTECT => self.sys_mprotect(a0, a1, a2),
             nr::MREMAP => self.sys_mremap(a0, a1, a2, a3, a4),
-            nr::FUTEX => self.sys_futex(a0, a1, a2, a3, a5),
+            nr::FUTEX => return outcome(self.sys_futex(a0, a1, a2, a3, a4, a5)),
             nr::MADVISE => self.sys_madvise(a0, a1, a2),
             nr::MEMBARRIER => self.sys_membarrier(a0, a1),
             // What a kernel built without userfaultfd answers; ART then uses
@@ -308,5 +329,6 @@ mod tests {
         assert_eq!(p.syscall(nr::GETEUID, [0; 6]), ret(501));
         assert_eq!(p.syscall(nr::GETGID, [0; 6]), ret(20));
         assert_eq!(p.syscall(nr::GETEGID, [0; 6]), ret(20));
+        assert_eq!(p.syscall(nr::SCHED_YIELD, [0; 6]), ret(0));
     }
 }

@@ -3,7 +3,7 @@
 //! The framework allows one VM per process. [`Vm`] owns it, and each [`Vcpu`]
 //! borrows the [`Vm`], so vCPUs are always destroyed before the VM. A vCPU may
 //! only be used from the thread that created it, so [`Vcpu`] is neither `Send`
-//! nor `Sync`.
+//! nor `Sync`; other threads stop it through its [`VcpuHandle`].
 //!
 //! The calling binary must be signed with the `com.apple.security.hypervisor`
 //! entitlement, otherwise [`Vm::new`] fails with [`HvError::Denied`].
@@ -163,6 +163,23 @@ impl Vm {
         })
     }
 
+    /// Makes each of `vcpus` stop running guest code: [`Vcpu::run`] returns
+    /// [`VcpuExit::Canceled`] now if the vCPU is running, or at once the
+    /// next time it is run otherwise. Callable from any thread.
+    ///
+    /// The vCPUs must still exist: a handle outlives its vCPU.
+    pub fn exit_vcpus(&self, vcpus: &[VcpuHandle]) -> Result<()> {
+        let count = u32::try_from(vcpus.len()).map_err(|_| Error {
+            call: "hv_vcpus_exit",
+            code: HvError::BadArgument,
+        })?;
+        // SAFETY: `VcpuHandle` is a transparent `hv_vcpu_t`, so the slice is
+        // a valid array of `count` IDs for the duration of the call.
+        check("hv_vcpus_exit", unsafe {
+            ffi::hv_vcpus_exit(vcpus.as_ptr().cast(), count)
+        })
+    }
+
     /// Removes the guest physical mapping at `ipa..ipa + size`.
     pub fn unmap(&self, ipa: u64, size: usize) -> Result<()> {
         // SAFETY: unmapping only removes guest access; it cannot invalidate
@@ -186,6 +203,10 @@ pub struct Reg(u32);
 impl Reg {
     /// The program counter.
     pub const PC: Self = Self(31);
+    /// The floating-point control register.
+    pub const FPCR: Self = Self(32);
+    /// The floating-point status register.
+    pub const FPSR: Self = Self(33);
     /// The current program status register.
     pub const CPSR: Self = Self(34);
 
@@ -243,6 +264,14 @@ pub enum VcpuExit {
     Unknown(u32),
 }
 
+/// A vCPU's ID, usable from any thread to stop it with [`Vm::exit_vcpus`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct VcpuHandle(u64);
+
+/// Number of SIMD and floating-point registers (`V0`-`V31`).
+pub const SIMD_FP_REGS: u8 = 32;
+
 /// A virtual CPU, usable only on the thread that created it.
 #[derive(Debug)]
 pub struct Vcpu<'vm> {
@@ -272,6 +301,11 @@ impl<'vm> Vcpu<'vm> {
             _vm: PhantomData,
             _thread_bound: PhantomData,
         })
+    }
+
+    /// A handle for stopping this vCPU from another thread.
+    pub fn handle(&self) -> VcpuHandle {
+        VcpuHandle(self.id)
     }
 
     /// Runs the guest until it exits to the host.
@@ -321,6 +355,37 @@ impl<'vm> Vcpu<'vm> {
         Ok(value)
     }
 
+    /// Reads SIMD and floating-point register `Vn`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n` is not below [`SIMD_FP_REGS`].
+    pub fn simd_fp_reg(&self, n: u8) -> Result<u128> {
+        assert!(n < SIMD_FP_REGS, "AArch64 has V0-V31");
+        let mut value = ffi::SimdFp::default();
+        // SAFETY: `value` is a valid out-pointer with the vector's size and
+        // alignment; called on the owning thread.
+        check("hv_vcpu_get_simd_fp_reg", unsafe {
+            ffi::hv_vcpu_get_simd_fp_reg(self.id, n.into(), &mut value)
+        })?;
+        Ok(u128::from_le_bytes(value.0))
+    }
+
+    /// Writes SIMD and floating-point register `Vn`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n` is not below [`SIMD_FP_REGS`].
+    pub fn set_simd_fp_reg(&mut self, n: u8, value: u128) -> Result<()> {
+        assert!(n < SIMD_FP_REGS, "AArch64 has V0-V31");
+        let value = ffi::SimdFp(value.to_le_bytes());
+        // SAFETY: `value` is valid for the duration of the call; called on
+        // the owning thread.
+        check("hv_vcpu_set_simd_fp_reg", unsafe {
+            ffi::budwood_hv_vcpu_set_simd_fp_reg(self.id, n.into(), &value)
+        })
+    }
+
     /// Writes a system register.
     pub fn set_sys_reg(&mut self, reg: SysReg, value: u64) -> Result<()> {
         // SAFETY: called on the owning thread.
@@ -367,6 +432,13 @@ mod tests {
             message.contains("com.apple.security.hypervisor"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn handles_are_plain_vcpu_ids() {
+        // `exit_vcpus` passes a slice of handles as an array of IDs.
+        assert_eq!(size_of::<VcpuHandle>(), size_of::<u64>());
+        assert_eq!(align_of::<VcpuHandle>(), align_of::<u64>());
     }
 
     #[test]

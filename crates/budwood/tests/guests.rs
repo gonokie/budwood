@@ -116,6 +116,56 @@ fn faults_become_signals() {
 }
 
 #[test]
+fn threads_share_memory_and_join() {
+    let exe = guest("threads", Link::Static);
+    let r = run(&[], &exe, &["counting"]).success();
+    assert_eq!(r.stdout, "counted 160000\n");
+    let r = run(&[], &exe, &["ping-pong"]).success();
+    assert_eq!(r.stdout, "ping-pong done\n");
+}
+
+#[test]
+fn a_thread_takes_blocked_signals_with_sigtimedwait() {
+    let r = run(&[], &guest("threads", Link::Static), &["signal-catcher"]).success();
+    assert_eq!(r.stdout, "caught 100\n");
+}
+
+#[test]
+fn condition_broadcasts_requeue_waiters_onto_the_mutex() {
+    let r = run(&[], &guest("threads", Link::Static), &["requeue"]).success();
+    assert_eq!(r.stdout, "requeue done\n");
+}
+
+#[test]
+fn new_threads_copy_their_creators_registers() {
+    let r = run(&[], &guest("threads", Link::Static), &["registers"]).success();
+    assert_eq!(r.stdout, "registers copied\n");
+}
+
+#[test]
+fn the_process_ends_for_every_thread() {
+    let exe = guest("threads", Link::Static);
+    // One thread spins and another sleeps; exit_group stops both.
+    let r = run(&[], &exe, &["exit-group"]);
+    assert_eq!(r.code, 7, "{}", r.stderr);
+    // A fatal signal sent to another thread kills the process.
+    let r = run(&[], &exe, &["kill-thread"]);
+    assert_eq!(r.code, 128 + 15, "{}", r.stderr);
+    assert!(r.stderr.contains("killed by SIGTERM"), "{}", r.stderr);
+    // Without exit_group, the process lasts until its last thread exits and
+    // reports the main thread's status.
+    let r = run(&[], &exe, &["main-exits-first"]);
+    assert_eq!(r.code, 5, "{}", r.stderr);
+    assert_eq!(r.stdout, "worker outlived main\n");
+}
+
+#[test]
+fn discards_race_safely_with_writers_on_other_vcpus() {
+    let r = run(&[], &guest("threads", Link::Static), &["discard-race"]).success();
+    assert_eq!(r.stdout, "discard race done\n");
+}
+
+#[test]
 fn info_syscalls() {
     let r = run(&[], &guest("syscalls", Link::Static), &["info"]).success();
     assert_eq!(r.stdout, "info ok\n");

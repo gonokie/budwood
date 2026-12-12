@@ -55,11 +55,11 @@ impl Process {
                 // Linux copies up to 16 bytes and terminates at the 16th.
                 let given = self.read_bounded_string(arg2, 15)?;
                 name[..given.len()].copy_from_slice(&given);
-                self.name = name;
+                self.thread_mut().name = name;
                 Ok(0)
             }
             PR_GET_NAME => {
-                let name = self.name;
+                let name = self.thread().name;
                 self.mm.write_user(arg2, &name)?;
                 Ok(0)
             }

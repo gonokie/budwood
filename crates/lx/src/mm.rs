@@ -12,6 +12,11 @@
 //! executable), the address space records it, and the caller must have the
 //! guest invalidate both before it resumes (see
 //! [`AddressSpace::take_flush_request`]).
+//!
+//! With several vCPUs, another one may still hold a stale translation to a
+//! frame that was just unmapped until the broadcast invalidation runs, so
+//! unmapped frames are not reused until then: they travel in the [`Flush`]
+//! and return to the allocator through [`AddressSpace::finish_flush`].
 
 use std::sync::Arc;
 
@@ -119,6 +124,16 @@ pub struct AddressSpace {
     brk_start: u64,
     brk: u64,
     needs_flush: bool,
+    /// Frames unmapped since the last flush request, not yet reusable.
+    retired: Vec<u64>,
+}
+
+/// A TLB and I-cache invalidation the guest must perform before it resumes,
+/// with the frames that become free once it has.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "the frames return to the allocator only through finish_flush"]
+pub struct Flush {
+    frames: Vec<u64>,
 }
 
 impl AddressSpace {
@@ -132,6 +147,7 @@ impl AddressSpace {
             brk_start: 0,
             brk: 0,
             needs_flush: false,
+            retired: Vec::new(),
         })
     }
 
@@ -150,10 +166,22 @@ impl AddressSpace {
         self.vmas.iter()
     }
 
-    /// Returns whether the guest must invalidate its TLBs and I-cache before
-    /// resuming, and clears the request.
-    pub fn take_flush_request(&mut self) -> bool {
-        core::mem::take(&mut self.needs_flush)
+    /// Returns the invalidation the guest must perform before it resumes,
+    /// if any, and clears the request. Once the guest has performed it (the
+    /// vCPU that ran the flush exits again), pass it to
+    /// [`AddressSpace::finish_flush`].
+    pub fn take_flush_request(&mut self) -> Option<Flush> {
+        debug_assert!(self.needs_flush || self.retired.is_empty());
+        core::mem::take(&mut self.needs_flush).then(|| Flush {
+            frames: core::mem::take(&mut self.retired),
+        })
+    }
+
+    /// Frees the frames of a flush the guest has performed.
+    pub fn finish_flush(&mut self, flush: Flush) {
+        for frame in flush.frames {
+            self.ram.free_frame(frame);
+        }
     }
 
     /// Identity-maps runtime memory at guest physical address `base`
@@ -299,7 +327,7 @@ impl AddressSpace {
     fn drop_pages(&mut self, start: u64, end: u64) {
         for page in (start..end).step_by(to_usize(PAGE_SIZE)) {
             if let Some(old) = self.tables.unmap(&mut self.ram, page) {
-                self.ram.free_frame(old.ipa);
+                self.retired.push(old.ipa);
                 self.needs_flush = true;
             }
         }
@@ -743,6 +771,16 @@ mod tests {
         AddressSpace::new(GuestRam::new(RAM_IPA_BASE, 1024 * PAGE_SIZE).unwrap()).unwrap()
     }
 
+    /// Whether a flush was requested, completing it as the guest would.
+    fn flushed(mm: &mut AddressSpace) -> bool {
+        let flush = mm.take_flush_request();
+        let requested = flush.is_some();
+        if let Some(flush) = flush {
+            mm.finish_flush(flush);
+        }
+        requested
+    }
+
     fn translation(mm: &AddressSpace, va: u64) -> Option<Translation> {
         mm.tables.translate(&mm.ram, va)
     }
@@ -816,7 +854,7 @@ mod tests {
             }
         );
         assert!(
-            !mm.take_flush_request(),
+            !flushed(&mut mm),
             "a new non-executable page needs no flush"
         );
     }
@@ -922,10 +960,7 @@ mod tests {
         let mut back = [0xff; 3];
         mm.read_user(addr, &mut back).unwrap();
         assert_eq!(back, [0; 3], "MAP_FIXED replaced the old contents");
-        assert!(
-            mm.take_flush_request(),
-            "replacing a populated page needs a flush"
-        );
+        assert!(flushed(&mut mm), "replacing a populated page needs a flush");
     }
 
     #[test]
@@ -970,8 +1005,10 @@ mod tests {
         mm.write_user(addr, &[1; 2 * to_usize(PAGE_SIZE)]).unwrap();
         let frames = mm.ram.allocated_frames();
         mm.unmap(addr, 2 * PAGE_SIZE).unwrap();
+        // Another vCPU may still translate to the frames until the flush.
+        assert_eq!(mm.ram.allocated_frames(), frames, "not reusable yet");
+        assert!(flushed(&mut mm));
         assert_eq!(mm.ram.allocated_frames(), frames - 2);
-        assert!(mm.take_flush_request());
         assert_eq!(
             mm.handle_fault(addr, Access::Read),
             Ok(FaultOutcome::Segv(SegvCode::MapErr))
@@ -993,7 +1030,7 @@ mod tests {
             .unwrap();
         mm.write_user(addr, b"keep").unwrap();
         mm.protect(addr, PAGE_SIZE, Prot::NONE).unwrap();
-        assert!(mm.take_flush_request());
+        assert!(flushed(&mut mm));
         let mut back = [0; 4];
         assert_eq!(mm.read_user(addr, &mut back), Err(Errno::EFAULT));
         assert_eq!(
@@ -1027,10 +1064,10 @@ mod tests {
             .map_anonymous(Placement::Hint(0), PAGE_SIZE, Prot::RW, VmaKind::Anonymous)
             .unwrap();
         mm.write_user(addr, &[0; 4]).unwrap();
-        mm.take_flush_request();
+        flushed(&mut mm);
         mm.protect(addr, PAGE_SIZE, Prot::RX).unwrap();
         assert!(
-            mm.take_flush_request(),
+            flushed(&mut mm),
             "new code must not be served from a stale I-cache"
         );
     }
@@ -1043,13 +1080,13 @@ mod tests {
             .unwrap();
         mm.handle_fault(addr, Access::Read).unwrap();
         mm.protect(addr, PAGE_SIZE, Prot::RW).unwrap();
-        assert!(!mm.take_flush_request(), "upgrades need no immediate flush");
+        assert!(!flushed(&mut mm), "upgrades need no immediate flush");
         // A stale read-only TLB entry may still fault the write.
         assert_eq!(
             mm.handle_fault(addr, Access::Write),
             Ok(FaultOutcome::Resolved)
         );
-        assert!(mm.take_flush_request());
+        assert!(flushed(&mut mm));
     }
 
     #[test]
@@ -1205,7 +1242,7 @@ mod tests {
         mm.write_user(addr + PAGE_SIZE, b"second").unwrap();
         let frame = translation(&mm, addr).unwrap().ipa;
         let frames = mm.ram.allocated_frames();
-        mm.take_flush_request();
+        flushed(&mut mm);
 
         assert_eq!(
             mm.remap(addr, 2 * PAGE_SIZE, 4 * PAGE_SIZE, Remap::InPlace),
@@ -1215,7 +1252,7 @@ mod tests {
             .remap(addr, 2 * PAGE_SIZE, 4 * PAGE_SIZE, Remap::MayMove)
             .unwrap();
         assert_ne!(new, addr);
-        assert!(mm.take_flush_request(), "old translations must go");
+        assert!(flushed(&mut mm), "old translations must go");
         assert_eq!(translation(&mm, new).unwrap().ipa, frame, "the same frame");
         assert!(
             mm.ram.allocated_frames() <= frames + 3,
@@ -1246,6 +1283,7 @@ mod tests {
             mm.remap(addr, 3 * PAGE_SIZE, PAGE_SIZE + 1, Remap::InPlace),
             Ok(addr)
         );
+        assert!(flushed(&mut mm));
         assert_eq!(
             mm.ram.allocated_frames(),
             frames - 1,
@@ -1447,10 +1485,10 @@ mod tests {
         let file = map_pattern(&mut mm, PAGE_SIZE, 0, 1, Prot::RW);
         mm.write_user(file + 1, &[0xaa]).unwrap();
         let frames = mm.ram.allocated_frames();
-        mm.take_flush_request();
+        flushed(&mut mm);
 
         mm.discard(anon, 1).unwrap();
-        assert!(mm.take_flush_request());
+        assert!(flushed(&mut mm));
         assert_eq!(mm.ram.allocated_frames(), frames - 1, "the frame is freed");
         let mut byte = [0xff];
         mm.read_user(anon, &mut byte).unwrap();
@@ -1466,6 +1504,7 @@ mod tests {
         let frames = mm.ram.allocated_frames();
         mm.discard(anon, 2 * PAGE_SIZE).unwrap();
         assert_eq!(mm.discard(anon, 0), Ok(()));
+        assert!(flushed(&mut mm));
         assert!(mm.ram.allocated_frames() < frames);
     }
 

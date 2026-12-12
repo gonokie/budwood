@@ -448,6 +448,32 @@ impl OpenFile {
         if allowed { Ok(()) } else { Err(Errno::EBADF) }
     }
 
+    /// The readiness, as Linux's `poll` reports it, asking the host without
+    /// waiting. Regular files are always ready.
+    pub fn poll(&self) -> u32 {
+        use crate::wait::events;
+        let mut pollfd = libc::pollfd {
+            fd: self.host_fd(),
+            events: libc::POLLIN | libc::POLLPRI | libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: `pollfd` is one valid entry; a zero timeout never waits.
+        if unsafe { libc::poll(&raw mut pollfd, 1, 0) } < 0 {
+            return events::ERR;
+        }
+        // The basic bits have the same values on both systems; the normal
+        // data bits do not, so they are derived, as Linux sets them.
+        let host = u32::from(pollfd.revents.cast_unsigned());
+        let mut ready = host & (events::IN | events::PRI | events::OUT | events::ERR | events::HUP);
+        if ready & events::IN != 0 {
+            ready |= events::RDNORM;
+        }
+        if ready & events::OUT != 0 {
+            ready |= events::WRNORM;
+        }
+        ready
+    }
+
     /// Whether the file was opened for reading.
     pub fn is_readable(&self) -> bool {
         self.check_access(false).is_ok()
@@ -513,6 +539,16 @@ impl OpenFile {
             return Err(Errno::last_host());
         }
         Ok(linux_stat(&st, ids))
+    }
+
+    /// Whether this is a regular file or a directory: what `poll` always
+    /// reports ready.
+    pub fn is_regular_or_directory(&self) -> bool {
+        // SAFETY: an all-zero `stat` is a valid value of this plain C struct.
+        let mut st: libc::stat = unsafe { core::mem::zeroed() };
+        // SAFETY: `st` is a valid out-pointer.
+        let ok = unsafe { libc::fstat(self.host_fd(), &raw mut st) } == 0;
+        ok && matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR)
     }
 
     /// Whether this is a directory.

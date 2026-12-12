@@ -1,7 +1,7 @@
 //! `uname`, `clock_gettime` and `getrandom`.
 
-use super::time::host_clock;
 use super::{SysError, SysResult};
+use crate::clock::host_clock;
 use crate::errno::Errno;
 use crate::layout::to_usize;
 use crate::process::Process;

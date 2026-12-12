@@ -546,6 +546,165 @@ static int sleeps(void) {
     return 0;
 }
 
+/* Pipes, eventfds, timerfds and the waits on them, between threads:
+ * blocking on both ends of a pipe, and an epoll loop woken by an eventfd
+ * and a timerfd, the way Android's Looper is. */
+
+#define NR_eventfd2 19
+#define NR_epoll_create1 20
+#define NR_epoll_ctl 21
+#define NR_epoll_pwait 22
+#define NR_close 57
+#define NR_pipe2 59
+#define NR_read 63
+#define NR_ppoll 73
+#define NR_timerfd_create 85
+#define NR_timerfd_settime 86
+#define EPOLL_CTL_ADD 1
+#define EPOLLIN 1
+#define POLLIN 1
+#define POLLHUP 0x10
+#define EPIPE 32
+#define SIGPIPE 13
+#define SIG_IGN 1
+
+#define STREAM (1024 * 1024)
+
+static u8 stream_data[STREAM];
+
+/* Writes the stream in uneven pieces, each past the pipe's capacity. */
+static int stream_out(void *arg) {
+    int fd = (int)(i64)arg;
+    u64 sent = 0, piece = 100 * 1000;
+    while (sent < STREAM) {
+        u64 len = STREAM - sent < piece ? STREAM - sent : piece;
+        i64 n = syscall3(NR_write, fd, stream_data + sent, len);
+        CHECK(n == (i64)len); /* a blocking write writes it all */
+        sent += (u64)n;
+    }
+    CHECK(syscall1(NR_close, fd) == 0);
+    return 0;
+}
+
+static int pipes(void) {
+    for (u64 i = 0; i < STREAM; i++) stream_data[i] = (u8)(i * 7 + i / 251);
+    int fds[2];
+    CHECK(syscall2(NR_pipe2, (i64)fds, 0) == 0);
+    struct thread writer = {0};
+    spawn(&writer, stream_out, (void *)(i64)fds[1]);
+    static u8 got[STREAM];
+    u64 total = 0;
+    for (;;) {
+        u64 room = STREAM - total;
+        i64 n = syscall3(NR_read, fds[0], got + total, room < 4096 * 3 ? room : 4096 * 3);
+        CHECK(n >= 0);
+        if (n == 0) break; /* the writer closed its end */
+        total += (u64)n;
+        if (total == STREAM) {
+            CHECK(syscall3(NR_read, fds[0], got, 1) == 0); /* then end of file */
+            break;
+        }
+    }
+    join(&writer);
+    CHECK(total == STREAM);
+    for (u64 i = 0; i < STREAM; i++) CHECK(got[i] == stream_data[i]);
+    put("piped ");
+    put_dec((i64)total);
+    put("\n");
+    return 0;
+}
+
+struct epoll_event {
+    u32 events;
+    u64 data;
+};
+
+struct itimerspec {
+    struct timespec interval, value;
+};
+
+static int wake_after_20ms(void *arg) {
+    int efd = (int)(i64)arg;
+    struct timespec pause = {0, 20 * 1000 * 1000};
+    CHECK(syscall2(NR_nanosleep, (i64)&pause, 0) == 0);
+    u64 one = 1;
+    CHECK(syscall3(NR_write, efd, &one, 8) == 8);
+    return 0;
+}
+
+static int write_after_20ms(void *arg) {
+    int fd = (int)(i64)arg;
+    struct timespec pause = {0, 20 * 1000 * 1000};
+    CHECK(syscall2(NR_nanosleep, (i64)&pause, 0) == 0);
+    CHECK(syscall3(NR_write, fd, "!", 1) == 1);
+    CHECK(syscall1(NR_close, fd) == 0);
+    return 0;
+}
+
+static int looper(void) {
+    int epfd = (int)syscall1(NR_epoll_create1, 0);
+    int efd = (int)syscall2(NR_eventfd2, 0, 0);
+    int tfd = (int)syscall2(NR_timerfd_create, CLOCK_MONOTONIC, 0);
+    CHECK(epfd >= 0 && efd >= 0 && tfd >= 0);
+    struct epoll_event wake = {EPOLLIN, 0xe}, timer = {EPOLLIN, 0x7};
+    CHECK(syscall4(NR_epoll_ctl, epfd, EPOLL_CTL_ADD, efd, (i64)&wake) == 0);
+    CHECK(syscall4(NR_epoll_ctl, epfd, EPOLL_CTL_ADD, tfd, (i64)&timer) == 0);
+
+    /* Another thread wakes the loop. */
+    struct thread t = {0};
+    i64 start = monotonic_ns();
+    spawn(&t, wake_after_20ms, (void *)(i64)efd);
+    struct epoll_event got[4];
+    CHECK(syscall6(NR_epoll_pwait, epfd, (i64)got, 4, -1, 0, 8) == 1);
+    CHECK(got[0].events == EPOLLIN && got[0].data == 0xe);
+    CHECK(monotonic_ns() - start >= 20 * 1000 * 1000);
+    u64 count;
+    CHECK(syscall3(NR_read, efd, &count, 8) == 8 && count == 1);
+    join(&t);
+
+    /* The timer ends the next wait; a short timeout ends one before it. */
+    struct itimerspec in_30ms = {{0, 0}, {0, 30 * 1000 * 1000}};
+    CHECK(syscall4(NR_timerfd_settime, tfd, 0, (i64)&in_30ms, 0) == 0);
+    start = monotonic_ns();
+    CHECK(syscall6(NR_epoll_pwait, epfd, (i64)got, 4, 5, 0, 8) == 0);
+    CHECK(syscall6(NR_epoll_pwait, epfd, (i64)got, 4, -1, 0, 8) == 1);
+    CHECK(got[0].data == 0x7);
+    CHECK(monotonic_ns() - start >= 30 * 1000 * 1000);
+    CHECK(syscall3(NR_read, tfd, &count, 8) == 8 && count == 1);
+
+    /* ppoll sees a pipe's data, then its hang-up. */
+    int fds[2];
+    CHECK(syscall2(NR_pipe2, (i64)fds, 0) == 0);
+    spawn(&t, write_after_20ms, (void *)(i64)fds[1]);
+    struct { int fd; short events, revents; } entry = {fds[0], POLLIN, 0};
+    CHECK(syscall4(NR_ppoll, (i64)&entry, 1, 0, 0) == 1);
+    CHECK(entry.revents & POLLIN);
+    char c;
+    CHECK(syscall3(NR_read, fds[0], &c, 1) == 1 && c == '!');
+    join(&t);
+    CHECK(syscall4(NR_ppoll, (i64)&entry, 1, 0, 0) == 1);
+    CHECK(entry.revents == POLLHUP);
+    put("looped\n");
+    return 0;
+}
+
+/* Writing to a pipe nobody reads fails with EPIPE when SIGPIPE is ignored,
+ * and otherwise kills the process with SIGPIPE. */
+static int broken_pipe(void) {
+    int fds[2];
+    CHECK(syscall2(NR_pipe2, (i64)fds, 0) == 0);
+    CHECK(syscall1(NR_close, fds[0]) == 0);
+    struct { u64 handler, flags, restorer, mask; } ignore = {SIG_IGN, 0, 0, 0};
+    CHECK(syscall4(NR_rt_sigaction, SIGPIPE, (i64)&ignore, 0, 8) == 0);
+    CHECK(syscall3(NR_write, fds[1], "x", 1) == -EPIPE);
+    put("EPIPE\n");
+    struct { u64 handler, flags, restorer, mask; } dfl = {0, 0, 0, 0};
+    CHECK(syscall4(NR_rt_sigaction, SIGPIPE, (i64)&dfl, 0, 8) == 0);
+    syscall3(NR_write, fds[1], "x", 1);
+    put("survived SIGPIPE\n");
+    return 1;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc == 2);
@@ -561,6 +720,9 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "requeue")) return requeue();
     if (str_eq(what, "signal-threads")) return signal_threads();
     if (str_eq(what, "sleeps")) return sleeps();
+    if (str_eq(what, "pipes")) return pipes();
+    if (str_eq(what, "looper")) return looper();
+    if (str_eq(what, "broken-pipe")) return broken_pipe();
     put_fd(2, "unknown scenario\n");
     return 2;
 }

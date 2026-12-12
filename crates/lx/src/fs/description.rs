@@ -1,0 +1,281 @@
+//! What a file descriptor refers to: an open host file, or an object the
+//! runtime implements itself (a pipe end, an eventfd, a timerfd, an epoll
+//! instance).
+//!
+//! Runtime objects never block: an operation that would reports `EAGAIN`,
+//! and the system call layer either returns that (`O_NONBLOCK`) or waits on
+//! the object with [`Description::wait`] and tries again.
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
+
+use super::epoll::Epoll;
+use super::eventfd::EventFd;
+use super::file::{OpenFile, OpenFlags, STAT_SIZE};
+use super::ids::IdMap;
+use super::pipe::PipeEnd;
+use super::timerfd::TimerFd;
+use crate::errno::Errno;
+use crate::wait::Waiter;
+
+/// An open file description, shared by duplicated descriptors.
+#[derive(Debug)]
+pub enum Description {
+    /// A host file.
+    Host(Arc<OpenFile>),
+    /// An object the runtime implements.
+    Object {
+        /// The object.
+        object: Object,
+        /// Its status flags (`F_GETFL`).
+        status: Mutex<u32>,
+    },
+}
+
+/// The objects the runtime implements.
+#[derive(Debug)]
+pub enum Object {
+    /// One end of a pipe.
+    Pipe(PipeEnd),
+    /// An eventfd.
+    EventFd(EventFd),
+    /// A timerfd.
+    Timer(TimerFd),
+    /// An epoll instance.
+    Epoll(Epoll),
+}
+
+/// `S_IFIFO`.
+const S_IFIFO: u32 = 0o010_000;
+
+impl From<OpenFile> for Description {
+    fn from(file: OpenFile) -> Self {
+        Self::Host(Arc::new(file))
+    }
+}
+
+impl Description {
+    /// A pipe end, open for reading or writing as the end is, with
+    /// `O_NONBLOCK` from `flags`.
+    pub fn pipe(end: PipeEnd, flags: u32) -> Self {
+        let access = if end.is_write_end() {
+            OpenFlags::WRONLY
+        } else {
+            OpenFlags::RDONLY
+        };
+        Self::object(Object::Pipe(end), access | flags & OpenFlags::NONBLOCK)
+    }
+
+    /// An eventfd, with `O_NONBLOCK` from `flags`.
+    pub fn eventfd(eventfd: EventFd, flags: u32) -> Self {
+        Self::object(
+            Object::EventFd(eventfd),
+            OpenFlags::RDWR | flags & OpenFlags::NONBLOCK,
+        )
+    }
+
+    /// A timerfd, with `O_NONBLOCK` from `flags`.
+    pub fn timer(timer: TimerFd, flags: u32) -> Self {
+        Self::object(
+            Object::Timer(timer),
+            OpenFlags::RDWR | flags & OpenFlags::NONBLOCK,
+        )
+    }
+
+    /// An epoll instance.
+    pub fn epoll(epoll: Epoll) -> Self {
+        Self::object(Object::Epoll(epoll), OpenFlags::RDWR)
+    }
+
+    /// The runtime object, if it is one.
+    pub fn object_ref(&self) -> Option<&Object> {
+        match self {
+            Self::Host(_) => None,
+            Self::Object { object, .. } => Some(object),
+        }
+    }
+
+    fn object(object: Object, status: u32) -> Self {
+        Self::Object {
+            object,
+            status: Mutex::new(status),
+        }
+    }
+
+    /// The host file, if it is one.
+    pub fn host(&self) -> Option<&Arc<OpenFile>> {
+        match self {
+            Self::Host(file) => Some(file),
+            Self::Object { .. } => None,
+        }
+    }
+
+    /// The host file, or `errno` for a runtime object.
+    pub fn host_or(&self, errno: Errno) -> Result<&Arc<OpenFile>, Errno> {
+        self.host().ok_or(errno)
+    }
+
+    /// What `/proc/self/fd/N` links to: the path, or Linux's name for an
+    /// object without one.
+    pub fn path(&self) -> Vec<u8> {
+        match self {
+            Self::Host(file) => file.path().to_vec(),
+            Self::Object { object, .. } => match object {
+                Object::Pipe(end) => format!("pipe:[{}]", end.ino()).into_bytes(),
+                Object::EventFd(_) => b"anon_inode:[eventfd]".to_vec(),
+                Object::Timer(_) => b"anon_inode:[timerfd]".to_vec(),
+                Object::Epoll(_) => b"anon_inode:[eventpoll]".to_vec(),
+            },
+        }
+    }
+
+    fn status(status: &Mutex<u32>) -> MutexGuard<'_, u32> {
+        // A plain value, valid even if a holder panicked.
+        status.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The Linux status flags (`F_GETFL`).
+    pub fn status_flags(&self) -> u32 {
+        match self {
+            Self::Host(file) => file.status_flags(),
+            Self::Object { status, .. } => *Self::status(status),
+        }
+    }
+
+    /// Changes the settable status flags (`F_SETFL`).
+    pub fn set_status_flags(&self, flags: u32) -> Result<(), Errno> {
+        match self {
+            Self::Host(file) => file.set_status_flags(flags),
+            Self::Object { status, .. } => {
+                let mut status = Self::status(status);
+                *status = *status & !OpenFlags::SETTABLE | flags & OpenFlags::SETTABLE;
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether operations that would block fail with `EAGAIN` instead.
+    pub fn is_nonblocking(&self) -> bool {
+        OpenFlags(self.status_flags()).has(OpenFlags::NONBLOCK)
+    }
+
+    /// The metadata as a Linux `struct stat`, with owners shown through
+    /// `ids`. Runtime objects belong to the user running the runtime.
+    pub fn stat(&self, ids: IdMap) -> Result<[u8; STAT_SIZE], Errno> {
+        let object = match self {
+            Self::Host(file) => return file.stat(ids),
+            Self::Object { object, .. } => object,
+        };
+        // SAFETY: an all-zero `stat` is a valid value of this plain C struct.
+        let mut st: libc::stat = unsafe { core::mem::zeroed() };
+        (st.st_mode, st.st_ino) = match object {
+            Object::Pipe(end) => (u16::try_from(S_IFIFO | 0o600).expect("fits"), end.ino()),
+            // An anonymous inode has no file type bits.
+            Object::EventFd(_) | Object::Timer(_) | Object::Epoll(_) => (0o600, 0),
+        };
+        st.st_nlink = 1;
+        // SAFETY: getuid cannot fail.
+        st.st_uid = unsafe { libc::getuid() };
+        // SAFETY: getgid cannot fail.
+        st.st_gid = unsafe { libc::getgid() };
+        st.st_blksize = 4096;
+        Ok(super::file::linux_stat(&st, ids))
+    }
+
+    /// Reads into `buf`, from the file offset for a host file.
+    pub fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
+        self.check_access(false)?;
+        match self {
+            Self::Host(file) => file.read(buf),
+            Self::Object { object, .. } => match object {
+                Object::Pipe(end) => end.read(buf),
+                Object::EventFd(eventfd) => eventfd.read(buf),
+                Object::Timer(timer) => timer.read(buf),
+                Object::Epoll(_) => Err(Errno::EINVAL),
+            },
+        }
+    }
+
+    /// Writes from `data`. An `atomic` write to a pipe goes in whole or not
+    /// at all.
+    pub fn write(&self, data: &[u8], atomic: bool) -> Result<usize, Errno> {
+        self.check_access(true)?;
+        match self {
+            Self::Host(file) => file.write(data),
+            Self::Object { object, .. } => match object {
+                Object::Pipe(end) => end.write(data, atomic),
+                Object::EventFd(eventfd) => eventfd.write(data),
+                Object::Timer(_) | Object::Epoll(_) => Err(Errno::EINVAL),
+            },
+        }
+    }
+
+    /// Whether it was opened for reading.
+    pub fn is_readable(&self) -> bool {
+        match self {
+            Self::Host(file) => file.is_readable(),
+            Self::Object { .. } => self.check_access(false).is_ok(),
+        }
+    }
+
+    fn check_access(&self, write: bool) -> Result<(), Errno> {
+        if self.host().is_some() {
+            // The host file checks its own access mode.
+            return Ok(());
+        }
+        let allowed = match self.status_flags() & OpenFlags::ACCMODE {
+            OpenFlags::RDONLY => !write,
+            OpenFlags::WRONLY => write,
+            _ => true,
+        };
+        if allowed { Ok(()) } else { Err(Errno::EBADF) }
+    }
+
+    /// The readiness, as `poll` reports it. An epoll instance is readable
+    /// when one of its entries is ready.
+    pub fn poll(&self) -> u32 {
+        match self {
+            Self::Host(file) => file.poll(),
+            Self::Object { object, .. } => match object {
+                Object::Pipe(end) => end.poll(),
+                Object::EventFd(eventfd) => eventfd.poll(),
+                Object::Timer(timer) => timer.poll(),
+                Object::Epoll(epoll) => epoll.poll(),
+            },
+        }
+    }
+
+    /// Wakes `waiter` when any of `events` may have happened, for the
+    /// runtime's objects other than epoll instances. Nothing reports
+    /// changes to host files or to what an epoll instance watches: see
+    /// [`Description::changes_unseen`].
+    pub fn wait(&self, waiter: &Arc<Waiter>, events: u32) {
+        match self.object_ref() {
+            Some(Object::Pipe(end)) => end.wait(waiter, events),
+            Some(Object::EventFd(eventfd)) => eventfd.wait(waiter, events),
+            Some(Object::Timer(timer)) => timer.wait(waiter, events),
+            Some(Object::Epoll(_)) | None => {}
+        }
+    }
+
+    /// Whether its readiness can change without [`Description::wait`]
+    /// hearing of it, so that a waiter must look again from time to time:
+    /// true of an epoll instance (polled itself, not through
+    /// `epoll_wait`) and of host files other than regular files and
+    /// directories, which are always ready.
+    pub fn changes_unseen(&self) -> bool {
+        match self {
+            Self::Host(file) => !file.is_regular_or_directory(),
+            Self::Object { object, .. } => matches!(object, Object::Epoll(_)),
+        }
+    }
+
+    /// When a waiter must look again even if nothing woke it: when a timer
+    /// next expires.
+    pub fn next_instant(&self) -> Option<Instant> {
+        match self.object_ref() {
+            Some(Object::Timer(timer)) => timer.next_instant(),
+            _ => None,
+        }
+    }
+}

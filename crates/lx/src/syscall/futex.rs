@@ -6,8 +6,8 @@
 //! Futexes are keyed by address: a process's threads share one address
 //! space, and shared futexes between processes do not exist yet.
 
-use super::time::Deadline;
 use super::{SysError, SyscallResult};
+use crate::clock::Deadline;
 use crate::errno::Errno;
 use crate::process::Process;
 
@@ -125,9 +125,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::clock;
     use crate::syscall::table::nr;
     use crate::syscall::testing::{err, process, ret, run_blocking};
-    use crate::syscall::time;
     use crate::syscall::{Block, SyscallError};
     use crate::wait::WaitEnd;
 
@@ -218,7 +218,7 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_millis(20));
 
         // Absolute deadlines: one in the past returns at once.
-        let now = time::now(libc::CLOCK_UPTIME_RAW);
+        let now = clock::now(libc::CLOCK_UPTIME_RAW);
         write_ts(&mut p, i64::try_from(now.as_secs()).unwrap() - 1, 0);
         let start = Instant::now();
         let bitset = FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG;
@@ -228,7 +228,7 @@ mod tests {
         );
         assert!(start.elapsed() < Duration::from_secs(1));
         let realtime = bitset | FUTEX_CLOCK_REALTIME;
-        let soon = time::now(libc::CLOCK_REALTIME) + Duration::from_millis(20);
+        let soon = clock::now(libc::CLOCK_REALTIME) + Duration::from_millis(20);
         write_ts(
             &mut p,
             i64::try_from(soon.as_secs()).unwrap(),

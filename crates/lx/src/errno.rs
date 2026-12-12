@@ -13,6 +13,7 @@ impl Errno {
     pub const ESRCH: Self = Self(3);
     pub const EINTR: Self = Self(4);
     pub const EIO: Self = Self(5);
+    pub const ENXIO: Self = Self(6);
     pub const EBADF: Self = Self(9);
     pub const EAGAIN: Self = Self(11);
     pub const ENOMEM: Self = Self(12);
@@ -26,6 +27,7 @@ impl Errno {
     pub const EMFILE: Self = Self(24);
     pub const ENOTTY: Self = Self(25);
     pub const ESPIPE: Self = Self(29);
+    pub const EPIPE: Self = Self(32);
     pub const ERANGE: Self = Self(34);
     pub const EDEADLK: Self = Self(35);
     pub const ENAMETOOLONG: Self = Self(36);
@@ -99,6 +101,7 @@ impl Errno {
             3 => "ESRCH",
             4 => "EINTR",
             5 => "EIO",
+            6 => "ENXIO",
             9 => "EBADF",
             11 => "EAGAIN",
             12 => "ENOMEM",
@@ -112,6 +115,7 @@ impl Errno {
             24 => "EMFILE",
             25 => "ENOTTY",
             29 => "ESPIPE",
+            32 => "EPIPE",
             34 => "ERANGE",
             35 => "EDEADLK",
             36 => "ENAMETOOLONG",

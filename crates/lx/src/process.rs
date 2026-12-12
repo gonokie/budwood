@@ -113,7 +113,7 @@ impl Process {
         let mut fds = FdTable::new();
         for (fd, name) in [(0, "stdin"), (1, "stdout"), (2, "stderr")] {
             if let Some(file) = OpenFile::from_host_stdio(fd, format!("/dev/{name}").as_bytes()) {
-                fds.insert_at(fd.try_into().expect("small"), Arc::new(file), false)?;
+                fds.insert_at(fd.try_into().expect("small"), Arc::new(file.into()), false)?;
             }
         }
         Ok(Self {

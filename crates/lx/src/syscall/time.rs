@@ -1,16 +1,14 @@
-//! Clocks, deadlines and sleeping: `nanosleep` and `clock_nanosleep`, and
-//! the deadlines futex waits and `rt_sigtimedwait` share with them.
+//! Sleeping: `nanosleep` and `clock_nanosleep`, on the clocks and deadlines
+//! of [`crate::clock`], and reading and writing `struct timespec`.
 //!
-//! Every Linux clock reads a host clock ([`host_clock`]), and deadlines on a
-//! clock are measured on that same host clock, so a program that reads
-//! `CLOCK_MONOTONIC` and sleeps until a time on it wakes when that clock
-//! says. A sleep is a [`Block`] with nothing to wake it: it ends at its
-//! deadline, or early (`EINTR`) when a signal handler is due to run.
+//! A sleep is a [`Block`] with nothing to wake it: it ends at its deadline,
+//! or early (`EINTR`) when a signal handler is due to run.
 
 use std::time::{Duration, Instant};
 
 use super::thread::Block;
 use super::{SysError, SyscallResult};
+use crate::clock::{Deadline, host_clock};
 use crate::errno::Errno;
 use crate::process::Process;
 use crate::wait::{WaitEnd, Waiter};
@@ -18,66 +16,6 @@ use crate::wait::{WaitEnd, Waiter};
 const NSEC_PER_SEC: u64 = 1_000_000_000;
 /// `clock_nanosleep` flag: the time is absolute, not relative.
 const TIMER_ABSTIME: u64 = 1;
-
-/// The host clock that implements a Linux clock ID.
-///
-/// Linux's `CLOCK_MONOTONIC` and `CLOCK_MONOTONIC_RAW` stop during suspend, as
-/// macOS's `CLOCK_UPTIME_RAW` does; `CLOCK_BOOTTIME` keeps counting, as
-/// macOS's `CLOCK_MONOTONIC` does. The coarse clocks use the precise ones.
-pub(super) fn host_clock(linux: u64) -> Option<libc::clockid_t> {
-    Some(match linux {
-        0 | 5 => libc::CLOCK_REALTIME,       // REALTIME, REALTIME_COARSE
-        1 | 4 | 6 => libc::CLOCK_UPTIME_RAW, // MONOTONIC, MONOTONIC_RAW, MONOTONIC_COARSE
-        2 => libc::CLOCK_PROCESS_CPUTIME_ID, // PROCESS_CPUTIME_ID
-        3 => libc::CLOCK_THREAD_CPUTIME_ID,  // THREAD_CPUTIME_ID
-        7 => libc::CLOCK_MONOTONIC,          // BOOTTIME
-        _ => return None,
-    })
-}
-
-/// The time on a host clock.
-pub(super) fn now(clock: libc::clockid_t) -> Duration {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid out-pointer, and `host_clock` only names
-    // clocks macOS has.
-    let status = unsafe { libc::clock_gettime(clock, &mut ts) };
-    debug_assert_eq!(status, 0, "clock {clock} exists");
-    Duration::new(
-        u64::try_from(ts.tv_sec).unwrap_or(0),
-        u32::try_from(ts.tv_nsec).unwrap_or(0),
-    )
-}
-
-/// When a wait ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Deadline {
-    /// After this long.
-    After(Duration),
-    /// When this host clock reads `time`.
-    At {
-        clock: libc::clockid_t,
-        time: Duration,
-    },
-}
-
-impl Deadline {
-    /// The deadline as an instant on the host's monotonic clock, or `None`
-    /// if it is too far away to represent and so never comes.
-    pub(super) fn instant(self) -> Option<Instant> {
-        Instant::now().checked_add(self.remaining())
-    }
-
-    /// How long from now until the deadline.
-    fn remaining(self) -> Duration {
-        match self {
-            Self::After(duration) => duration,
-            Self::At { clock, time } => time.saturating_sub(now(clock)),
-        }
-    }
-}
 
 impl Process {
     /// Reads a `struct timespec`, which must be valid and not negative.
@@ -94,7 +32,7 @@ impl Process {
         Ok(Duration::from_secs(sec) + Duration::from_nanos(nsec))
     }
 
-    fn write_timespec(&mut self, addr: u64, duration: Duration) -> Result<(), Errno> {
+    pub(super) fn write_timespec(&mut self, addr: u64, duration: Duration) -> Result<(), Errno> {
         let sec = i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
         let mut ts = [0u8; 16];
         ts[..8].copy_from_slice(&sec.to_le_bytes());
@@ -185,6 +123,7 @@ impl Process {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::now;
     use crate::syscall::SyscallError;
     use crate::syscall::table::nr;
     use crate::syscall::testing::{IDS, err, process, ret, run_blocking};

@@ -7,7 +7,8 @@ use std::sync::Arc;
 use super::{SysError, SysResult};
 use crate::errno::Errno;
 use crate::fs::{
-    Follow, OpenFile, OpenFlags, PATH_MAX, Resolved, STAT_SIZE, fd_arg, host_stat, linux_stat,
+    Description, Follow, OpenFile, OpenFlags, PATH_MAX, Resolved, STAT_SIZE, fd_arg, host_stat,
+    linux_stat,
 };
 use crate::layout::{PAGE_SIZE, align_down, to_usize};
 use crate::process::Process;
@@ -133,7 +134,24 @@ fn dirfd_arg(arg: u64) -> i32 {
     ((arg & 0xffff_ffff) as u32).cast_signed()
 }
 
+/// The directory `file` is, or `ENOTDIR`.
+fn directory(file: &Description) -> Result<&Arc<OpenFile>, Errno> {
+    file.host()
+        .filter(|file| file.is_directory())
+        .ok_or(Errno::ENOTDIR)
+}
+
 impl Process {
+    /// The host file behind `fd`, for a `call` that pipes and eventfds do
+    /// not support here.
+    fn host_file(&self, fd: u64, call: &str) -> Result<Arc<OpenFile>, SysError> {
+        let file = self.fds.get(fd_arg(fd)?)?;
+        let host = file
+            .host()
+            .ok_or_else(|| SysError::Unsupported(format!("{call} on a pipe or eventfd")))?;
+        Ok(Arc::clone(host))
+    }
+
     /// Copies a NUL-terminated path from the guest. Reads stop at page
     /// boundaries, so a path ending just before unmapped memory is fine.
     pub(super) fn read_path(&mut self, addr: u64) -> Result<Vec<u8>, Errno> {
@@ -179,10 +197,7 @@ impl Process {
         let file = self
             .fds
             .get(usize::try_from(dirfd).map_err(|_| Errno::EBADF)?)?;
-        if !file.is_directory() {
-            return Err(Errno::ENOTDIR);
-        }
-        Ok(file.path().to_vec())
+        Ok(directory(file)?.path().to_vec())
     }
 
     /// Resolves `path` relative to `dirfd`, as the `*at` calls do. A
@@ -196,7 +211,9 @@ impl Process {
             return match entry {
                 ProcEntry::Exe => self.root().resolve(b"/", self.exe(), Follow::Yes),
                 ProcEntry::Fd(fd) => {
-                    let file = self.fds.get(fd)?;
+                    // Linux reopens a pipe through its link; that, and
+                    // anything else without a path, is not supported.
+                    let file = self.fds.get(fd)?.host_or(Errno::ENXIO)?;
                     Ok(Resolved {
                         guest: file.path().to_vec(),
                         host: file.host_path().to_path_buf(),
@@ -232,7 +249,7 @@ impl Process {
             let file = OpenFile::from_contents(&path, &contents)?;
             let fd = self
                 .fds
-                .insert(Arc::new(file), flags.has(OpenFlags::CLOEXEC))?;
+                .insert(Arc::new(file.into()), flags.has(OpenFlags::CLOEXEC))?;
             return Ok(fd as u64);
         }
         let resolved = self.resolve_at(dirfd, &path, follow)?;
@@ -241,7 +258,7 @@ impl Process {
         let file = OpenFile::open(&resolved, flags, mode)?;
         let fd = self
             .fds
-            .insert(Arc::new(file), flags.has(OpenFlags::CLOEXEC))?;
+            .insert(Arc::new(file.into()), flags.has(OpenFlags::CLOEXEC))?;
         Ok(fd as u64)
     }
 
@@ -251,7 +268,7 @@ impl Process {
     }
 
     pub(super) fn sys_lseek(&mut self, fd: u64, offset: u64, whence: u64) -> SysResult {
-        let file = self.fds.get(fd_arg(fd)?)?;
+        let file = self.fds.get(fd_arg(fd)?)?.host_or(Errno::ESPIPE)?;
         let whence = u32::try_from(whence).map_err(|_| Errno::EINVAL)?;
         Ok(file.seek(offset.cast_signed(), whence)?)
     }
@@ -264,7 +281,7 @@ impl Process {
 
     pub(super) fn sys_fchmod(&mut self, fd: u64, mode: u64) -> SysResult {
         let mode = u32::try_from(mode & 0o7777).expect("masked");
-        self.fds.get(fd_arg(fd)?)?.chmod(mode)?;
+        self.host_file(fd, "fchmod")?.chmod(mode)?;
         Ok(0)
     }
 
@@ -286,7 +303,7 @@ impl Process {
             let host = if dirfd_arg(dirfd) == AT_FDCWD {
                 self.root().resolve(b"/", self.cwd(), Follow::Yes)?.host
             } else {
-                self.fds.get(fd_arg(dirfd)?)?.host_path().to_path_buf()
+                self.host_file(dirfd, "fchmodat")?.host_path().to_path_buf()
             };
             chmod_host(&host, mode)?;
             return Ok(0);
@@ -387,7 +404,7 @@ impl Process {
     }
 
     pub(super) fn sys_fstatfs(&mut self, fd: u64, buf: u64) -> SysResult {
-        let file = self.fds.get(fd_arg(fd)?)?;
+        let file = self.host_file(fd, "fstatfs")?;
         // SAFETY: an all-zero statfs is a valid value to overwrite.
         let mut stat: libc::statfs = unsafe { core::mem::zeroed() };
         // SAFETY: the descriptor is open for as long as `file` lives, and
@@ -485,7 +502,7 @@ impl Process {
     fn proc_link(&self, path: &[u8]) -> Option<Result<Vec<u8>, Errno>> {
         Some(match self.proc_entry(path)? {
             ProcEntry::Exe => Ok(self.exe().to_vec()),
-            ProcEntry::Fd(fd) => self.fds.get(fd).map(|f| f.path().to_vec()),
+            ProcEntry::Fd(fd) => self.fds.get(fd).map(|f| f.path()),
         })
     }
 
@@ -519,7 +536,7 @@ impl Process {
     }
 
     pub(super) fn sys_getdents64(&mut self, fd: u64, buf: u64, count: u64) -> SysResult {
-        let file = Arc::clone(self.fds.get(fd_arg(fd)?)?);
+        let file = Arc::clone(directory(self.fds.get(fd_arg(fd)?)?)?);
         let capacity = to_usize(count.min(u64::from(u32::MAX)));
         self.mm
             .check_user(buf, capacity as u64, crate::vma::Access::Write)?;
@@ -605,11 +622,7 @@ impl Process {
     }
 
     pub(super) fn sys_fchdir(&mut self, fd: u64) -> SysResult {
-        let file = self.fds.get(fd_arg(fd)?)?;
-        if !file.is_directory() {
-            return Err(Errno::ENOTDIR.into());
-        }
-        let path = file.path().to_vec();
+        let path = directory(self.fds.get(fd_arg(fd)?)?)?.path().to_vec();
         self.set_cwd(path);
         Ok(0)
     }

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::file::OpenFile;
+use super::description::Description;
 use crate::errno::Errno;
 
 /// The `RLIMIT_NOFILE` limit: Android raises the soft limit to this for app
@@ -11,7 +11,7 @@ pub const MAX_FDS: usize = 32768;
 
 #[derive(Debug, Clone)]
 struct Entry {
-    file: Arc<OpenFile>,
+    file: Arc<Description>,
     cloexec: bool,
 }
 
@@ -37,7 +37,7 @@ impl FdTable {
     }
 
     /// The open file behind `fd`.
-    pub fn get(&self, fd: usize) -> Result<&Arc<OpenFile>, Errno> {
+    pub fn get(&self, fd: usize) -> Result<&Arc<Description>, Errno> {
         self.entries
             .get(fd)
             .and_then(Option::as_ref)
@@ -49,7 +49,7 @@ impl FdTable {
     pub fn insert_from(
         &mut self,
         min: usize,
-        file: Arc<OpenFile>,
+        file: Arc<Description>,
         cloexec: bool,
     ) -> Result<usize, Errno> {
         if min >= MAX_FDS {
@@ -63,7 +63,7 @@ impl FdTable {
     }
 
     /// Installs `file` at the lowest free descriptor.
-    pub fn insert(&mut self, file: Arc<OpenFile>, cloexec: bool) -> Result<usize, Errno> {
+    pub fn insert(&mut self, file: Arc<Description>, cloexec: bool) -> Result<usize, Errno> {
         self.insert_from(0, file, cloexec)
     }
 
@@ -71,7 +71,7 @@ impl FdTable {
     pub fn insert_at(
         &mut self,
         fd: usize,
-        file: Arc<OpenFile>,
+        file: Arc<Description>,
         cloexec: bool,
     ) -> Result<(), Errno> {
         if fd >= MAX_FDS {
@@ -123,15 +123,19 @@ impl FdTable {
 mod tests {
     use super::*;
     use crate::fs::testing::TempDir;
-    use crate::fs::{OpenFlags, Resolved};
+    use crate::fs::{OpenFile, OpenFlags, Resolved};
 
-    fn file(dir: &TempDir) -> Arc<OpenFile> {
+    fn file(dir: &TempDir) -> Arc<Description> {
         std::fs::write(dir.path().join("f"), b"0123456789").unwrap();
         let resolved = Resolved {
             guest: b"/f".to_vec(),
             host: dir.path().join("f"),
         };
-        Arc::new(OpenFile::open(&resolved, OpenFlags(OpenFlags::RDONLY), 0).unwrap())
+        Arc::new(
+            OpenFile::open(&resolved, OpenFlags(OpenFlags::RDONLY), 0)
+                .unwrap()
+                .into(),
+        )
     }
 
     #[test]

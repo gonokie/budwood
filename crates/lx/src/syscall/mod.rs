@@ -13,7 +13,9 @@ mod info;
 mod io;
 mod limits;
 mod memory;
+mod objects;
 mod pending;
+mod poll;
 mod signal;
 pub mod table;
 mod task;
@@ -110,12 +112,26 @@ impl Process {
         let [a0, a1, a2, a3, a4, a5] = args;
         let ids = self.ids();
         let result = match number {
-            nr::READ => self.sys_read(a0, a1, a2),
+            nr::READ => return outcome(self.sys_read(a0, a1, a2)),
             nr::PREAD64 => self.sys_pread64(a0, a1, a2, a3),
-            nr::READV => self.sys_readv(a0, a1, a2),
-            nr::WRITE => self.sys_write(a0, a1, a2),
-            nr::WRITEV => self.sys_writev(a0, a1, a2),
+            nr::READV => return outcome(self.sys_readv(a0, a1, a2)),
+            nr::WRITE => return outcome(self.sys_write(a0, a1, a2)),
+            nr::WRITEV => return outcome(self.sys_writev(a0, a1, a2)),
             nr::OPENAT => self.sys_openat(a0, a1, a2, a3),
+            nr::PIPE2 => self.sys_pipe2(a0, a1),
+            nr::EVENTFD2 => self.sys_eventfd2(a0, a1),
+            nr::PPOLL => return outcome(self.sys_ppoll(a0, a1, a2, a3)),
+            nr::EPOLL_CREATE1 => self.sys_epoll_create1(a0),
+            nr::EPOLL_CTL => self.sys_epoll_ctl(a0, a1, a2, a3),
+            nr::EPOLL_PWAIT => {
+                return outcome(self.sys_epoll_pwait(a0, a1, a2, poll::Timeout::Millis(a3), a4));
+            }
+            nr::EPOLL_PWAIT2 => {
+                return outcome(self.sys_epoll_pwait(a0, a1, a2, poll::Timeout::Timespec(a3), a4));
+            }
+            nr::TIMERFD_CREATE => self.sys_timerfd_create(a0, a1),
+            nr::TIMERFD_SETTIME => self.sys_timerfd_settime(a0, a1, a2, a3),
+            nr::TIMERFD_GETTIME => self.sys_timerfd_gettime(a0, a1),
             nr::CLOSE => self.sys_close(a0),
             nr::LSEEK => self.sys_lseek(a0, a1, a2),
             nr::FSTAT => self.sys_fstat(a0, a1),
@@ -252,13 +268,13 @@ pub(crate) mod testing {
         number: u64,
         args: [u64; 6],
     ) -> Result<SyscallResult, SyscallError> {
-        match p.syscall(number, args) {
-            Ok(SyscallResult::Block(block)) => {
-                let end = block.waiter().wait(block.deadline());
-                Ok(p.finish_block(&block, end))
-            }
-            other => other,
+        let mut result = p.syscall(number, args);
+        // A wait that looks again may sleep again.
+        while let Ok(SyscallResult::Block(block)) = result {
+            let end = block.waiter().wait(block.deadline());
+            result = Ok(p.finish_block(&block, end));
         }
+        result
     }
 
     pub(crate) const IDS: Identity = Identity {
@@ -303,7 +319,7 @@ pub(crate) mod testing {
             host: dir.path().join("data"),
         };
         let file = OpenFile::open(&resolved, OpenFlags(OpenFlags::RDONLY), 0).unwrap();
-        let fd = p.fds.insert(Arc::new(file), false).unwrap();
+        let fd = p.fds.insert(Arc::new(file.into()), false).unwrap();
         (p, scratch, fd as u64, dir)
     }
 

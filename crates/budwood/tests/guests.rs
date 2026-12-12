@@ -149,6 +149,25 @@ fn sleeps_keep_time_and_end_early_for_handlers() {
 }
 
 #[test]
+fn pipes_stream_between_blocked_threads() {
+    let r = run(&[], &guest("threads", Link::Static), &["pipes"]).success();
+    assert_eq!(r.stdout, "piped 1048576\n");
+}
+
+#[test]
+fn epoll_eventfd_timerfd_and_ppoll_wake_a_loop() {
+    let r = run(&[], &guest("threads", Link::Static), &["looper"]).success();
+    assert_eq!(r.stdout, "looped\n");
+}
+
+#[test]
+fn broken_pipes_fail_or_raise_sigpipe() {
+    let r = run(&[], &guest("threads", Link::Static), &["broken-pipe"]);
+    assert_eq!(r.code, 128 + 13, "{}", r.stderr);
+    assert_eq!(r.stdout, "EPIPE\n");
+}
+
+#[test]
 fn handlers_run_and_return_with_every_register() {
     let r = run(&[], &guest("signals", Link::Static), &["handler"]).success();
     assert_eq!(r.stdout, "handled\n");

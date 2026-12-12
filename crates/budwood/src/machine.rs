@@ -737,7 +737,9 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
             .then(|| process.describe_call(number, &args));
         let sp = self.vcpu.sys_reg(SysReg::SP_EL0)?;
         let mut result = process.syscall_at(sp, number, args);
-        if let Ok(SyscallResult::Block(block)) = &result {
+        // A finished sleep may start another: a write that filled the pipe
+        // again, or a wait woken spuriously.
+        while let Ok(SyscallResult::Block(block)) = &result {
             // Sleep with the process unlocked. The call registered the
             // sleep while locked, before `finish` could interrupt it, or
             // after `finish` set the flag checked here.
@@ -773,7 +775,7 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
                 )));
             }
             Ok(SyscallResult::Spawn(thread)) => self.spawn(&mut process, thread)?,
-            Ok(SyscallResult::Block(_)) => unreachable!("blocks are finished above"),
+            Ok(SyscallResult::Block(_)) => unreachable!("sleeps are finished above"),
             Ok(SyscallResult::SigReturn) => {
                 let mut regs = read_user_regs(self.vcpu)?;
                 let delivery = process.sigreturn(&mut regs);

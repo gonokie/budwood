@@ -1,14 +1,24 @@
 //! Files: guest path resolution, open files and the descriptor table.
 
+mod description;
+mod epoll;
+mod eventfd;
 mod file;
 mod ids;
 mod path;
+mod pipe;
 mod table;
+mod timerfd;
 
+pub use description::{Description, Object};
+pub use epoll::{EPOLLONESHOT, Epoll, earliest};
+pub use eventfd::EventFd;
 pub use file::{OpenFile, OpenFlags, STAT_SIZE, host_stat, linux_stat};
 pub use ids::{IdMap, OVERFLOW_ID};
 pub use path::{Follow, PATH_MAX, Resolved, Root};
+pub use pipe::{PIPE_BUF, PipeEnd, pipe};
 pub use table::{FdTable, MAX_FDS, fd_arg};
+pub use timerfd::{TimerFd, TimerSetting};
 
 #[cfg(test)]
 pub(crate) mod testing {

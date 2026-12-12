@@ -10,7 +10,7 @@
 //! others see that it has ended and do nothing, so a wake never counts a
 //! waiter that already timed out.
 
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 /// How a wait ended.
@@ -95,6 +95,53 @@ impl Waiter {
                 }
             };
         }
+    }
+}
+
+/// Readiness events, as `poll` and `epoll` number them.
+pub mod events {
+    /// Data to read.
+    pub const IN: u32 = 0x001;
+    /// Urgent data to read.
+    pub const PRI: u32 = 0x002;
+    /// Room to write.
+    pub const OUT: u32 = 0x004;
+    /// An error (for a pipe's write end: no readers left).
+    pub const ERR: u32 = 0x008;
+    /// Hang-up (for a pipe's read end: no writers left).
+    pub const HUP: u32 = 0x010;
+    /// The descriptor is not open (`poll` only).
+    pub const NVAL: u32 = 0x020;
+    /// Normal data to read: reported with `IN`.
+    pub const RDNORM: u32 = 0x040;
+    /// Room to write normal data: reported with `OUT`.
+    pub const WRNORM: u32 = 0x100;
+}
+
+/// The threads waiting for something to happen to one object (a pipe, an
+/// eventfd), each for some [`events`]. The object notifies it on every
+/// change; a waiter whose events occurred is woken.
+#[derive(Debug, Default)]
+pub struct WaitQueue(Vec<(Arc<Waiter>, u32)>);
+
+impl WaitQueue {
+    /// Adds `waiter` for `events`. Waiters that have ended (timed out, or
+    /// woken by another object) are dropped, so the queue holds only live
+    /// ones.
+    pub fn add(&mut self, waiter: &Arc<Waiter>, events: u32) {
+        self.0.retain(|(w, _)| w.ended().is_none());
+        self.0.push((Arc::clone(waiter), events));
+    }
+
+    /// Wakes the waiters for any of `events`, and forgets them.
+    pub fn notify(&mut self, events: u32) {
+        self.0.retain(|(waiter, wanted)| {
+            if wanted & events == 0 {
+                return waiter.ended().is_none();
+            }
+            waiter.wake();
+            false
+        });
     }
 }
 

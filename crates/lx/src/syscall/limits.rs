@@ -76,6 +76,13 @@ impl Default for Limits {
     }
 }
 
+impl Limits {
+    /// The soft `RLIMIT_NOFILE`: how many descriptors may be open.
+    pub(crate) fn open_files(&self) -> u64 {
+        self.0[RLIMIT_NOFILE].soft
+    }
+}
+
 impl Process {
     pub(super) fn sys_prlimit64(
         &mut self,

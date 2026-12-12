@@ -11,6 +11,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::io::Io;
+use super::poll::Poll;
 use super::{SysError, SyscallResult};
 use crate::errno::Errno;
 use crate::layout::to_usize;
@@ -68,7 +70,7 @@ pub struct Block {
 }
 
 /// What a blocked call waits for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum BlockOn {
     /// A futex wake.
     Futex,
@@ -78,6 +80,10 @@ enum BlockOn {
     /// Nothing: a sleep, which reports the time left at `rem` (unless null)
     /// if cut short. `remaining` is what was left when it started.
     Sleep { rem: u64, remaining: Duration },
+    /// A pipe, eventfd or timerfd to become ready for this read or write.
+    Io(Io),
+    /// A `ppoll` or epoll wait.
+    Poll(Poll),
 }
 
 impl Block {
@@ -106,6 +112,25 @@ impl Block {
             waiter,
             deadline,
             on: BlockOn::Sleep { rem, remaining },
+        }
+    }
+
+    /// A read or write waiting for its pipe or eventfd.
+    /// It sleeps no later than `deadline`, when a timerfd expires.
+    pub(super) fn for_io(waiter: Arc<Waiter>, deadline: Option<Instant>, io: Io) -> Self {
+        Self {
+            waiter,
+            deadline,
+            on: BlockOn::Io(io),
+        }
+    }
+
+    /// A `ppoll` or epoll wait, which looks again at `deadline`.
+    pub(super) fn for_poll(waiter: Arc<Waiter>, deadline: Option<Instant>, poll: Poll) -> Self {
+        Self {
+            waiter,
+            deadline,
+            on: BlockOn::Poll(poll),
         }
     }
 
@@ -305,11 +330,13 @@ impl Process {
     /// on behalf of the current thread (which must be the one that blocked).
     pub fn finish_block(&mut self, block: &Block, end: WaitEnd) -> SyscallResult {
         self.unblock();
-        match block.on {
-            BlockOn::Signals { set, info } => return self.finish_signal_wait(set, info, end),
-            BlockOn::Sleep { rem, remaining } => {
+        match &block.on {
+            &BlockOn::Signals { set, info } => return self.finish_signal_wait(set, info, end),
+            &BlockOn::Sleep { rem, remaining } => {
                 return self.finish_sleep(rem, block.deadline, remaining, end);
             }
+            BlockOn::Io(io) => return self.finish_io(io.clone(), end),
+            BlockOn::Poll(poll) => return self.finish_poll(poll.clone(), end),
             BlockOn::Futex => {}
         }
         if end != WaitEnd::Woken {

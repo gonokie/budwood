@@ -117,10 +117,12 @@ impl Process {
                 .map_anonymous(placement, len, prot, VmaKind::Anonymous)?);
         }
 
-        let file = Arc::clone(self.fds.get(fd_arg(fd)?)?);
-        if !file.is_readable() {
+        let description = self.fds.get(fd_arg(fd)?)?;
+        if !description.is_readable() {
             return Err(Errno::EACCES.into());
         }
+        // Pipes and eventfds cannot be mapped.
+        let file = Arc::clone(description.host_or(Errno::ENODEV)?);
         if file.is_directory() {
             return Err(Errno::ENODEV.into());
         }

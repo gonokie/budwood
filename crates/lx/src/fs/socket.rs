@@ -12,14 +12,17 @@
 //! Names live in a [`Namespace`], which can also hold the runtime's own
 //! datagram services (such as Android's `logd`; see [`DatagramService`]).
 //! Binding a path makes a socket file there, which names the socket by its
-//! inode, as on Linux. There is no Linux's
-//! collector for descriptors in flight: a socket whose own descriptor waits
-//! unread in a queue that only it reaches stays open until the process ends.
+//! inode, as on Linux.
+//!
+//! Descriptors in queued messages can make cycles no descriptor reaches: a
+//! socket sent to itself, or two sent to each other, and never received.
+//! [`Namespace::collect`] finds and closes them as Linux's `unix_gc` does,
+//! when a socket's descriptor closes.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -157,19 +160,23 @@ pub enum Lookup {
     Missing,
 }
 
-/// The names sockets are bound to.
+/// The names sockets are bound to, and the sockets sent in messages.
 #[derive(Debug, Default)]
-pub struct Namespace(HashMap<Name, Endpoint>);
+pub struct Namespace {
+    names: HashMap<Name, Endpoint>,
+    /// Sockets that may be in queued messages, for [`Namespace::collect`].
+    in_flight: Vec<Weak<Description>>,
+}
 
 impl Namespace {
     /// Makes `service` reachable at `name`.
     pub fn serve(&mut self, name: Name, service: Arc<dyn DatagramService>) {
-        self.0.insert(name, Endpoint::Service(service));
+        self.names.insert(name, Endpoint::Service(service));
     }
 
     /// What `name` leads to.
     pub fn lookup(&self, name: &Name) -> Lookup {
-        match self.0.get(name) {
+        match self.names.get(name) {
             None => Lookup::Missing,
             Some(Endpoint::Service(service)) => Lookup::Found(Peer::Service(Arc::clone(service))),
             Some(Endpoint::Socket(socket)) => match socket.upgrade() {
@@ -183,9 +190,83 @@ impl Namespace {
         if let Lookup::Found(_) = self.lookup(name) {
             return Err(Errno::EADDRINUSE);
         }
-        self.0
+        self.names
             .insert(name.clone(), Endpoint::Socket(Arc::downgrade(socket)));
         Ok(())
+    }
+
+    /// Records that `file`, if it is a socket, is being sent in a message.
+    pub fn note_in_flight(&mut self, file: &Arc<Description>) {
+        if file.as_socket().is_some() {
+            self.in_flight.push(Arc::downgrade(file));
+        }
+    }
+
+    /// Closes the sockets that only queued messages refer to, in queues of
+    /// sockets that only queued messages refer to, and so on: nothing can
+    /// receive them. This is Linux's `unix_gc`.
+    ///
+    /// A socket sent in a message whose only references are messages is a
+    /// candidate. One a message in a queue outside the candidates refers
+    /// to is alive, and so is everything in the queues of a live one. The
+    /// rest are garbage, and closing them empties their queues, which
+    /// breaks the cycles.
+    pub fn collect(&mut self) {
+        // The sockets still in flight, once each; `files` holds one
+        // reference to each.
+        let mut files: Vec<Arc<Description>> = Vec::new();
+        for file in self.in_flight.drain(..).filter_map(|weak| weak.upgrade()) {
+            if socket_of(&file).in_flight.load(Ordering::Relaxed) > 0
+                && !files.iter().any(|f| Arc::ptr_eq(f, &file))
+            {
+                files.push(file);
+            }
+        }
+        self.in_flight = files.iter().map(Arc::downgrade).collect();
+        let in_flight = |file: &Arc<Description>| socket_of(file).in_flight.load(Ordering::Relaxed);
+        let candidates: HashMap<*const Description, usize> = files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| Arc::strong_count(file) - 1 == in_flight(file))
+            .map(|(i, file)| (Arc::as_ptr(file), i))
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        // The candidates each candidate's queues refer to.
+        let children: HashMap<usize, Vec<usize>> = candidates
+            .values()
+            .map(|&i| {
+                let kids = socket_of(&files[i])
+                    .queued_files()
+                    .into_iter()
+                    .filter_map(|file| candidates.get(&file).copied())
+                    .collect();
+                (i, kids)
+            })
+            .collect();
+        let mut from_candidates = vec![0; files.len()];
+        for &kid in children.values().flatten() {
+            from_candidates[kid] += 1;
+        }
+        let mut alive: Vec<bool> = vec![false; files.len()];
+        let mut reached: Vec<usize> = candidates
+            .values()
+            .copied()
+            .filter(|&i| in_flight(&files[i]) > from_candidates[i])
+            .collect();
+        while let Some(i) = reached.pop() {
+            if !std::mem::replace(&mut alive[i], true) {
+                reached.extend(&children[&i]);
+            }
+        }
+        for &i in candidates.values() {
+            if !alive[i] {
+                socket_of(&files[i]).release();
+            }
+        }
+        drop(files);
+        self.in_flight.retain(|file| file.strong_count() > 0);
     }
 
     /// An unused abstract name for an unbound socket that needs one, as
@@ -208,13 +289,45 @@ impl Namespace {
     }
 }
 
+/// The socket of a description known to be one.
+fn socket_of(file: &Description) -> &Arc<UnixSocket> {
+    file.as_socket().expect("only sockets are in flight")
+}
+
+/// A descriptor in a queued message, counted on its socket (if it is one)
+/// for [`Namespace::collect`].
+#[derive(Debug)]
+struct InFlight(Arc<Description>);
+
+impl InFlight {
+    fn new(file: Arc<Description>) -> Self {
+        if let Some(socket) = file.as_socket() {
+            socket.in_flight.fetch_add(1, Ordering::Relaxed);
+        }
+        Self(file)
+    }
+
+    /// The descriptor, received.
+    fn into_file(self) -> Arc<Description> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some(socket) = self.0.as_socket() {
+            socket.in_flight.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// A message in a receive queue.
 #[derive(Debug)]
 struct Message {
     data: Vec<u8>,
     /// How much of a stream message has been read.
     read: usize,
-    rights: Vec<Arc<Description>>,
+    rights: Vec<InFlight>,
     creds: Ucred,
     from: Option<Address>,
 }
@@ -299,6 +412,8 @@ pub struct UnixSocket {
     creds: Ucred,
     /// The inode number `fstat` and `/proc/self/fd` show.
     ino: u64,
+    /// How many queued messages carry this socket.
+    in_flight: AtomicUsize,
     state: Mutex<State>,
 }
 
@@ -362,6 +477,7 @@ impl UnixSocket {
             kind,
             creds,
             ino: NEXT_INO.fetch_add(1, Ordering::Relaxed),
+            in_flight: AtomicUsize::new(0),
             state: Mutex::new(State::default()),
         })
     }
@@ -695,7 +811,7 @@ impl UnixSocket {
         state.inbox.push_back(Message {
             data: data[..len].to_vec(),
             read: 0,
-            rights,
+            rights: rights.into_iter().map(InFlight::new).collect(),
             creds: sender.creds,
             from,
         });
@@ -735,11 +851,15 @@ impl UnixSocket {
                 ..Received::default()
             };
             if peek {
-                received.rights.clone_from(&message.rights);
+                received.rights = message.rights.iter().map(|r| Arc::clone(&r.0)).collect();
             } else {
                 let message = state.inbox.pop_front().expect("not empty");
                 state.inbox_bytes -= message.data.len();
-                received.rights = message.rights;
+                received.rights = message
+                    .rights
+                    .into_iter()
+                    .map(InFlight::into_file)
+                    .collect();
             }
             received
         };
@@ -771,10 +891,14 @@ impl UnixSocket {
                 .extend_from_slice(&message.data[message.read..message.read + take]);
             let with_rights = !message.rights.is_empty();
             if peek {
-                received.rights.extend(message.rights.iter().cloned());
+                received
+                    .rights
+                    .extend(message.rights.iter().map(|r| Arc::clone(&r.0)));
                 index += 1;
             } else {
-                received.rights.append(&mut message.rights);
+                received
+                    .rights
+                    .extend(message.rights.drain(..).map(InFlight::into_file));
                 message.read += take;
                 if message.read == message.data.len() {
                     state.inbox.pop_front();
@@ -888,6 +1012,34 @@ impl UnixSocket {
 
     /// Closes it: its peer sees end of file and `EPIPE`, connections
     /// waiting to be accepted are closed, and queued messages are dropped.
+    /// The descriptions in this socket's queue, and in the queues of the
+    /// connections waiting for it to accept them.
+    fn queued_files(&self) -> Vec<*const Description> {
+        let (mut files, pending) = {
+            let state = self.lock();
+            let files = Self::files_in(&state);
+            let pending: Vec<_> = state
+                .listen
+                .iter()
+                .flat_map(|listen| listen.pending.iter().cloned())
+                .collect();
+            (files, pending)
+        };
+        for server in pending {
+            files.extend(Self::files_in(&server.lock()));
+        }
+        files
+    }
+
+    fn files_in(state: &State) -> Vec<*const Description> {
+        state
+            .inbox
+            .iter()
+            .flat_map(|message| &message.rights)
+            .map(|right| Arc::as_ptr(&right.0))
+            .collect()
+    }
+
     fn release(&self) {
         let (peer, pending, inbox) = {
             let mut state = self.lock();
@@ -1150,6 +1302,109 @@ mod tests {
         let got = b.recv(64, false).unwrap();
         assert!(Arc::ptr_eq(&got.rights[0], &file));
         assert_eq!(recv(&b, 64), Ok(b"ef".to_vec()));
+    }
+
+    /// Two connected sockets, as descriptions.
+    fn described_pair(kind: SocketType) -> (Arc<Description>, Arc<Description>) {
+        let (a, b) = UnixSocket::pair(kind, CREDS);
+        (
+            Arc::new(Description::socket(a, 0)),
+            Arc::new(Description::socket(b, 0)),
+        )
+    }
+
+    /// Sends `file` from `from` to its peer, noting it for the collector.
+    fn pass(names: &mut Namespace, from: &Description, file: &Arc<Description>) {
+        names.note_in_flight(file);
+        let sent = from
+            .as_socket()
+            .unwrap()
+            .send(b"x", vec![Arc::clone(file)], None);
+        assert_eq!(sent, Ok(1));
+    }
+
+    #[test]
+    fn sockets_only_their_own_queues_hold_are_collected() {
+        let mut names = Namespace::default();
+        // A socket in its own queue: sent to b, through a.
+        let (a, b) = described_pair(SocketType::Stream);
+        pass(&mut names, &a, &b);
+        let b_weak = Arc::downgrade(&b);
+        drop((a, b));
+        assert!(b_weak.upgrade().is_some(), "leaked until collected");
+        names.collect();
+        assert!(b_weak.upgrade().is_none());
+        // Two sockets, each in the other's queue.
+        let (a1, b1) = described_pair(SocketType::Datagram);
+        let (a2, b2) = described_pair(SocketType::SeqPacket);
+        pass(&mut names, &a1, &b2);
+        pass(&mut names, &a2, &b1);
+        let weak = [Arc::downgrade(&b1), Arc::downgrade(&b2)];
+        drop((a1, b1, a2, b2));
+        assert!(weak.iter().all(|w| w.upgrade().is_some()));
+        names.collect();
+        assert!(weak.iter().all(|w| w.upgrade().is_none()));
+        assert!(names.in_flight.is_empty(), "nothing left to look at");
+    }
+
+    #[test]
+    fn sockets_a_descriptor_reaches_are_not_collected() {
+        let mut names = Namespace::default();
+        // b is in its own queue, but a descriptor still refers to it.
+        let (a, b) = described_pair(SocketType::Stream);
+        pass(&mut names, &a, &b);
+        drop(a);
+        names.collect();
+        assert!(!b.as_socket().unwrap().lock().closed);
+        assert_eq!(
+            b.as_socket().unwrap().recv(8, false).unwrap().rights.len(),
+            1
+        );
+        // A held socket's queue reaches x, x's queue reaches y, and y's
+        // reaches x: all alive, y only through x.
+        let (holder_end, held) = described_pair(SocketType::Stream);
+        let (x_end, x) = described_pair(SocketType::Stream);
+        let (y_end, y) = described_pair(SocketType::Stream);
+        pass(&mut names, &holder_end, &x);
+        pass(&mut names, &x_end, &y);
+        pass(&mut names, &y_end, &x);
+        let (x_weak, y_weak) = (Arc::downgrade(&x), Arc::downgrade(&y));
+        drop((holder_end, x_end, y_end, x, y));
+        names.collect();
+        let y = y_weak.upgrade().expect("reached through x");
+        assert!(!y.as_socket().unwrap().lock().closed);
+        drop(y);
+        // Once the holder goes, the rest is garbage.
+        drop(held);
+        names.collect();
+        assert!(x_weak.upgrade().is_none() && y_weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_listener_in_its_own_waiting_connection_is_collected() {
+        let mut names = Namespace::default();
+        let listener = UnixSocket::new(SocketType::Stream, CREDS);
+        let address = abstract_address(b"gc");
+        listener.bind(&mut names, Some(address.clone())).unwrap();
+        listener.listen(1).unwrap();
+        let listener = Arc::new(Description::socket(listener, 0));
+        let client = Arc::new(Description::socket(
+            UnixSocket::new(SocketType::Stream, CREDS),
+            0,
+        ));
+        let target = Peer::Socket(Arc::clone(listener.as_socket().unwrap()));
+        client
+            .as_socket()
+            .unwrap()
+            .connect(target, address)
+            .unwrap();
+        // The client sends the listener to the connection not yet accepted.
+        pass(&mut names, &client, &listener);
+        let weak = Arc::downgrade(&listener);
+        drop((listener, client));
+        assert!(weak.upgrade().is_some());
+        names.collect();
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

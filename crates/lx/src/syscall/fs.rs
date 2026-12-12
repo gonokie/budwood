@@ -264,6 +264,8 @@ impl Process {
 
     pub(super) fn sys_close(&mut self, fd: u64) -> SysResult {
         self.fds.close(fd_arg(fd)?)?;
+        // The descriptor may have been a socket's last outside a queue.
+        self.unix_names.collect();
         Ok(0)
     }
 
@@ -570,6 +572,8 @@ impl Process {
         }
         let file = Arc::clone(self.fds.get(old)?);
         self.fds.insert_at(new, file, flags != 0)?;
+        // It closed whatever `new` was.
+        self.unix_names.collect();
         Ok(new as u64)
     }
 

@@ -510,6 +510,9 @@ impl Process {
         };
         let vectors = self.read_iovecs(header.iov, header.iovlen)?;
         let rights = self.read_control(header.control, header.controllen)?;
+        for file in &rights {
+            self.unix_names.note_in_flight(file);
+        }
         let data = self.gather(&vectors)?;
         self.start_send(file, &socket, data, rights, to.as_ref(), flags)
     }
@@ -1786,6 +1789,52 @@ mod tests {
             p.syscall(nr::SENDMSG, [a, scratch + 256, 0, 0, 0, 0]),
             err(Errno::EBADF)
         );
+    }
+
+    #[test]
+    fn sockets_only_queues_hold_close_when_their_descriptor_does() {
+        let (mut p, scratch) = process();
+        for close_with_dup3 in [false, true] {
+            let (a, b) = pair(&mut p, STREAM, scratch);
+            // b goes into its own queue, through a.
+            let control = scratch + 1024;
+            let mut cmsg = 20u64.to_le_bytes().to_vec();
+            cmsg.extend_from_slice(&1i32.to_le_bytes());
+            cmsg.extend_from_slice(&SCM_RIGHTS.to_le_bytes());
+            cmsg.extend_from_slice(&i32::try_from(b).unwrap().to_le_bytes());
+            p.mm.write_user(control, &cmsg).unwrap();
+            msghdr(
+                &mut p,
+                scratch + 256,
+                (scratch + 128, 1),
+                (0, 0),
+                (control, 24),
+            );
+            assert_eq!(
+                p.syscall(nr::SENDMSG, [a, scratch + 256, 0, 0, 0, 0]),
+                ret(1)
+            );
+            let dontwait = u64::from(MSG_DONTWAIT);
+            assert_eq!(
+                p.syscall(nr::RECVFROM, [a, scratch, 8, dontwait, 0, 0]),
+                err(Errno::EAGAIN),
+                "b is open"
+            );
+            if close_with_dup3 {
+                assert_eq!(p.syscall(nr::DUP3, [0, b, 0, 0, 0, 0]), ret(b));
+            } else {
+                assert_eq!(p.syscall(nr::CLOSE, [b, 0, 0, 0, 0, 0]), ret(0));
+            }
+            // Nothing can receive b now, so it closes, and a reads the end.
+            assert_eq!(
+                p.syscall(nr::RECVFROM, [a, scratch, 8, dontwait, 0, 0]),
+                ret(0)
+            );
+            assert_eq!(p.syscall(nr::CLOSE, [a, 0, 0, 0, 0, 0]), ret(0));
+            if close_with_dup3 {
+                assert_eq!(p.syscall(nr::CLOSE, [b, 0, 0, 0, 0, 0]), ret(0));
+            }
+        }
     }
 
     #[test]

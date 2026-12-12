@@ -6,6 +6,7 @@
 //! Futexes are keyed by address: a process's threads share one address
 //! space, and shared futexes between processes do not exist yet.
 
+use super::thread::FutexWait;
 use super::{SysError, SyscallResult};
 use crate::clock::Deadline;
 use crate::errno::Errno;
@@ -75,19 +76,18 @@ impl Process {
                 if !addr.is_multiple_of(4) {
                     return Err(Errno::EINVAL.into());
                 }
-                let mut word = [0u8; 4];
-                self.mm.read_user(addr, &mut word)?;
-                if u64::from(u32::from_le_bytes(word)) != val & 0xffff_ffff {
-                    return Err(Errno::EAGAIN.into());
-                }
-                let bitset = if cmd == FUTEX_WAIT {
-                    u32::MAX
-                } else {
-                    low_word(val3)
+                let wait = FutexWait {
+                    addr,
+                    val: low_word(val),
+                    bitset: if cmd == FUTEX_WAIT {
+                        u32::MAX
+                    } else {
+                        low_word(val3)
+                    },
+                    timed: deadline.is_some(),
                 };
                 // A deadline too far away to represent never comes.
-                let deadline = deadline.and_then(Deadline::instant);
-                Ok(self.block_on_futex(addr, bitset, deadline))
+                Ok(self.futex_wait(wait, deadline.and_then(Deadline::instant))?)
             }
             FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
                 // The fourth argument is a count here, not a pointer.
@@ -195,6 +195,37 @@ mod tests {
             p.syscall(nr::FUTEX, [scratch, 6, 0, 0, 0, 0]),
             Err(SyscallError::Unsupported("futex operation 6".into()))
         );
+    }
+
+    #[test]
+    fn timed_waits_go_on_through_restart_syscall() {
+        let (mut p, scratch) = process();
+        p.mm.write_user(scratch, &7u32.to_le_bytes()).unwrap();
+        let ts = scratch + 64;
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&10i64.to_le_bytes());
+        p.mm.write_user(ts, &bytes).unwrap();
+        let block = blocked(p.syscall(nr::FUTEX, [scratch, PRIVATE_WAIT, 7, ts, 0, 0]));
+        let until = block.deadline();
+        assert!(until.is_some());
+        assert_eq!(
+            p.finish_block(&block, WaitEnd::Interrupted),
+            SyscallResult::Return(Errno::ERESTART_RESTARTBLOCK.as_syscall_return())
+        );
+        assert!(p.futexes.is_empty());
+        // The restart waits until the same deadline, not 10s more.
+        let again = blocked(p.syscall(nr::RESTART_SYSCALL, [0; 6]));
+        assert_eq!(again.deadline(), until);
+        assert_eq!(p.futex_wake(scratch, 1, u32::MAX), 1, "queued as before");
+        assert_eq!(
+            p.finish_block(&again, WaitEnd::Woken),
+            SyscallResult::Return(0)
+        );
+        // It checks the word again first.
+        let block = blocked(p.syscall(nr::FUTEX, [scratch, PRIVATE_WAIT, 7, ts, 0, 0]));
+        p.finish_block(&block, WaitEnd::Interrupted);
+        p.mm.write_user(scratch, &8u32.to_le_bytes()).unwrap();
+        assert_eq!(p.syscall(nr::RESTART_SYSCALL, [0; 6]), err(Errno::EAGAIN));
     }
 
     #[test]
@@ -368,13 +399,14 @@ mod tests {
             p.finish_block(&late, WaitEnd::TimedOut),
             SyscallResult::Return(Errno::ETIMEDOUT.as_syscall_return())
         );
-        // Interrupted waiters leave the queue too, and see EINTR.
+        // Interrupted waiters leave the queue too, to run again after a
+        // handler with SA_RESTART.
         let interrupted = blocked(p.syscall(nr::FUTEX, [scratch, PRIVATE_WAIT, 0, 0, 0, 0]));
         p.interrupt_all();
         assert_eq!(interrupted.waiter().wait(None), WaitEnd::Interrupted);
         assert_eq!(
             p.finish_block(&interrupted, WaitEnd::Interrupted),
-            SyscallResult::Return(Errno::EINTR.as_syscall_return())
+            SyscallResult::Return(Errno::ERESTARTSYS.as_syscall_return())
         );
         assert!(p.futexes.is_empty(), "no queue is left behind");
     }

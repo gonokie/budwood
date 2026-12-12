@@ -12,7 +12,7 @@ use crate::errno::Errno;
 use crate::fs::{DatagramService, FdTable, Follow, Name, Namespace, OpenFile, Root};
 use crate::loader::{self, AuxInfo, Exec, LoadError, Loaded};
 use crate::mm::AddressSpace;
-use crate::syscall::{Limits, SignalState, ThreadSignals};
+use crate::syscall::{Limits, RestartBlock, SignalState, ThreadSignals};
 use crate::wait::Waiter;
 
 /// Who a process is. The runtime reports its own host IDs, so tools such as
@@ -55,6 +55,8 @@ pub(crate) struct Thread {
     /// Where to store 0 and wake a futex when the thread exits
     /// (`CLONE_CHILD_CLEARTID`, `set_tid_address`).
     pub(crate) clear_child_tid: u64,
+    /// How `restart_syscall` goes on with the call a signal last cut short.
+    pub(crate) restart: Option<RestartBlock>,
 }
 
 /// A guest process.
@@ -131,6 +133,7 @@ impl Process {
                     signals: ThreadSignals::default(),
                     name: [0; 16],
                     clear_child_tid: 0,
+                    restart: None,
                 },
             )]),
             current: ids.pid,
@@ -233,6 +236,7 @@ impl Process {
             signals: parent.signals.inherit(),
             name: parent.name,
             clear_child_tid,
+            restart: None,
         };
         self.threads.insert(tid, thread);
         tid

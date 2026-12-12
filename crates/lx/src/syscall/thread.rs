@@ -70,17 +70,46 @@ pub struct Block {
     on: BlockOn,
 }
 
+/// A futex wait: for a wake at `addr`, while the word there holds `val`,
+/// by a wake whose bitset shares a bit with `bitset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FutexWait {
+    pub(crate) addr: u64,
+    pub(crate) val: u32,
+    pub(crate) bitset: u32,
+    /// Whether the call has a time limit, which a restart keeps.
+    pub(crate) timed: bool,
+}
+
+/// How `restart_syscall` goes on with a call a signal cut short, which
+/// returned `ERESTART_RESTARTBLOCK` (Linux's `restart_block`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestartBlock {
+    /// A relative sleep, until `until` (`None`: too far away to have an
+    /// instant), storing the time left at `rem` if cut short again.
+    Sleep { until: Option<Instant>, rem: u64 },
+    /// A futex wait with a time limit, until `until`.
+    Futex {
+        wait: FutexWait,
+        until: Option<Instant>,
+    },
+}
+
 /// What a blocked call waits for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BlockOn {
     /// A futex wake.
-    Futex,
+    Futex(FutexWait),
     /// One of these signals, for `rt_sigtimedwait`, which stores its
     /// `siginfo_t` at `info`.
     Signals { set: u64, info: u64 },
     /// Nothing: a sleep, which reports the time left at `rem` (unless null)
     /// if cut short. `remaining` is what was left when it started.
-    Sleep { rem: u64, remaining: Duration },
+    Sleep {
+        rem: u64,
+        remaining: Duration,
+        absolute: bool,
+    },
     /// A pipe, eventfd or timerfd to become ready for this read or write.
     Io(Io),
     /// A `ppoll` or epoll wait.
@@ -133,11 +162,16 @@ impl Block {
         deadline: Option<Instant>,
         rem: u64,
         remaining: Duration,
+        absolute: bool,
     ) -> Self {
         Self {
             waiter,
             deadline,
-            on: BlockOn::Sleep { rem, remaining },
+            on: BlockOn::Sleep {
+                rem,
+                remaining,
+                absolute,
+            },
         }
     }
 
@@ -274,29 +308,56 @@ impl Process {
         self.current_tid().into()
     }
 
-    /// Blocks the current thread on a futex at `addr`, to be woken by a
-    /// wake whose bitset shares a bit with `bitset`.
-    pub(super) fn block_on_futex(
+    /// Waits on a futex until `deadline`, if the word still holds the value
+    /// expected (`EAGAIN` if not).
+    pub(super) fn futex_wait(
         &mut self,
-        addr: u64,
-        bitset: u32,
+        wait: FutexWait,
         deadline: Option<Instant>,
-    ) -> SyscallResult {
-        // Like any sleep, it does not start with a handler due to run.
+    ) -> Result<SyscallResult, Errno> {
+        let mut word = [0u8; 4];
+        self.mm.read_user(wait.addr, &mut word)?;
+        if u32::from_le_bytes(word) != wait.val {
+            return Err(Errno::EAGAIN);
+        }
+        // Like any sleep, it does not start with a signal due.
         if self.has_deliverable_signal() {
-            return SyscallResult::Return(Errno::EINTR.as_syscall_return());
+            return Ok(self.futex_interrupted(wait, deadline));
         }
         let waiter = Arc::new(Waiter::new());
         self.futexes
-            .entry(addr)
+            .entry(wait.addr)
             .or_default()
-            .push_back((Arc::clone(&waiter), bitset));
+            .push_back((Arc::clone(&waiter), wait.bitset));
         self.block_on(&waiter);
-        SyscallResult::Block(Block {
+        Ok(SyscallResult::Block(Block {
             waiter,
             deadline,
-            on: BlockOn::Futex,
-        })
+            on: BlockOn::Futex(wait),
+        }))
+    }
+
+    /// A futex wait a signal cut short: with no time limit, it runs again
+    /// after a handler with `SA_RESTART`; with one, it goes on through
+    /// `restart_syscall` unless a handler runs.
+    fn futex_interrupted(&mut self, wait: FutexWait, until: Option<Instant>) -> SyscallResult {
+        let code = if wait.timed {
+            self.thread_mut().restart = Some(RestartBlock::Futex { wait, until });
+            Errno::ERESTART_RESTARTBLOCK
+        } else {
+            Errno::ERESTARTSYS
+        };
+        SyscallResult::Return(code.as_syscall_return())
+    }
+
+    /// `restart_syscall`: goes on with the call a signal last cut short,
+    /// or fails with `EINTR` if there is none (a handler has returned since).
+    pub(super) fn sys_restart_syscall(&mut self) -> Result<SyscallResult, SysError> {
+        match self.thread_mut().restart.take() {
+            None => Err(Errno::EINTR.into()),
+            Some(RestartBlock::Sleep { until, rem }) => Ok(self.restart_sleep(until, rem)),
+            Some(RestartBlock::Futex { wait, until }) => Ok(self.futex_wait(wait, until)?),
+        }
     }
 
     /// Wakes up to `count` waiters on the futex at `addr` whose bitsets
@@ -372,8 +433,12 @@ impl Process {
         self.unblock();
         match &block.on {
             &BlockOn::Signals { set, info } => return self.finish_signal_wait(set, info, end),
-            &BlockOn::Sleep { rem, remaining } => {
-                return self.finish_sleep(rem, block.deadline, remaining, end);
+            &BlockOn::Sleep {
+                rem,
+                remaining,
+                absolute,
+            } => {
+                return self.finish_sleep(rem, block.deadline, remaining, absolute, end);
             }
             BlockOn::Io(io) => return self.finish_io(io.clone(), end),
             BlockOn::Poll(poll) => return self.finish_poll(poll.clone(), end),
@@ -389,7 +454,7 @@ impl Process {
                     Err(SysError::Unsupported(what)) => unreachable!("a resumed call: {what}"),
                 };
             }
-            BlockOn::Futex => {}
+            BlockOn::Futex(_) => {}
         }
         if end != WaitEnd::Woken {
             // Requeueing may have moved the waiter to another futex.
@@ -398,12 +463,16 @@ impl Process {
                 !queue.is_empty()
             });
         }
-        let errno = match end {
-            WaitEnd::Woken => return SyscallResult::Return(0),
-            WaitEnd::TimedOut => Errno::ETIMEDOUT,
-            WaitEnd::Interrupted => Errno::EINTR,
-        };
-        SyscallResult::Return(errno.as_syscall_return())
+        match end {
+            WaitEnd::Woken => SyscallResult::Return(0),
+            WaitEnd::TimedOut => SyscallResult::Return(Errno::ETIMEDOUT.as_syscall_return()),
+            WaitEnd::Interrupted => {
+                let BlockOn::Futex(wait) = block.on else {
+                    unreachable!("the other blocks returned above");
+                };
+                self.futex_interrupted(wait, block.deadline)
+            }
+        }
     }
 }
 

@@ -28,6 +28,7 @@ pub(super) const SIG_IGN: u64 = 1;
 /// `sa_flags` bits the runtime acts on.
 pub(super) const SA_ONSTACK: u64 = 0x0800_0000;
 pub(super) const SA_RESTORER: u64 = 0x0400_0000;
+pub(super) const SA_RESTART: u64 = 0x1000_0000;
 pub(super) const SA_NODEFER: u64 = 0x4000_0000;
 pub(super) const SA_RESETHAND: u64 = 0x8000_0000;
 

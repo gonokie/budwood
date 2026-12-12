@@ -838,6 +838,75 @@ static int logd(void) {
     return 0;
 }
 
+/* A signal handler interrupting a blocked call: with SA_RESTART the call
+ * goes on and gets what it waited for; without it, it fails with EINTR. */
+
+#define SA_RESTART 0x10000000
+
+static void install_usr1_with(u64 flags) {
+    struct { void (*h)(int, void *, void *); u64 flags; void *restorer; u64 mask; } act = {
+        on_usr1, SA_SIGINFO | flags, 0, 0};
+    CHECK(syscall4(NR_rt_sigaction, SIGUSR1, (i64)&act, 0, 8) == 0);
+}
+
+struct interrupter {
+    u32 target;
+    int fd;          /* written to after the signal, unless -1 */
+    volatile u32 *word; /* else set to 1 and woken */
+};
+
+static int signal_then_finish(void *arg) {
+    struct interrupter *it = arg;
+    struct timespec pause = {0, 20 * 1000 * 1000};
+    CHECK(syscall2(NR_nanosleep, (i64)&pause, 0) == 0);
+    CHECK(syscall3(NR_tgkill, syscall0(NR_getpid), it->target, SIGUSR1) == 0);
+    CHECK(syscall2(NR_nanosleep, (i64)&pause, 0) == 0);
+    if (it->fd >= 0) {
+        CHECK(syscall3(NR_write, it->fd, "x", 1) == 1);
+    } else {
+        *it->word = 1;
+        syscall6(NR_futex, (i64)it->word, FUTEX_WAKE | FUTEX_PRIVATE, 1, 0, 0, 0);
+    }
+    return 0;
+}
+
+static int restart(void) {
+    u32 me = (u32)syscall0(NR_gettid);
+    int fds[2];
+    CHECK(syscall2(NR_pipe2, (i64)fds, 0) == 0);
+    struct interrupter it = {me, fds[1], 0};
+    struct thread t = {0};
+    char c = 0;
+
+    install_usr1_with(SA_RESTART);
+    handled_on = 0;
+    spawn(&t, signal_then_finish, &it);
+    CHECK(syscall3(NR_read, fds[0], &c, 1) == 1 && c == 'x');
+    CHECK(handled_on == me);
+    join(&t);
+
+    install_usr1_with(0);
+    handled_on = 0;
+    spawn(&t, signal_then_finish, &it);
+    CHECK(syscall3(NR_read, fds[0], &c, 1) == -EINTR);
+    CHECK(handled_on == me);
+    join(&t);
+    CHECK(syscall3(NR_read, fds[0], &c, 1) == 1);
+
+    /* A futex wait goes on too, until the wake. */
+    static volatile u32 word;
+    install_usr1_with(SA_RESTART);
+    handled_on = 0;
+    struct interrupter waker = {me, -1, &word};
+    spawn(&t, signal_then_finish, &waker);
+    i64 r = syscall6(NR_futex, (i64)&word, FUTEX_WAIT | FUTEX_PRIVATE, 0, 0, 0, 0);
+    CHECK(r == 0 || r == -11 /* EAGAIN: the word changed before it waited again */);
+    CHECK(handled_on == me && word == 1);
+    join(&t);
+    put("restarted\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc == 2);
@@ -858,6 +927,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "broken-pipe")) return broken_pipe();
     if (str_eq(what, "sockets")) return sockets();
     if (str_eq(what, "logd")) return logd();
+    if (str_eq(what, "restart")) return restart();
     put_fd(2, "unknown scenario\n");
     return 2;
 }

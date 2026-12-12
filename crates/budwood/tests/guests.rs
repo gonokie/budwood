@@ -190,6 +190,12 @@ fn log_records_reach_stderr_as_logcat_lines() {
 }
 
 #[test]
+fn sa_restart_resumes_interrupted_calls() {
+    let r = run(&[], &guest("threads", Link::Static), &["restart"]).success();
+    assert_eq!(r.stdout, "restarted\n");
+}
+
+#[test]
 fn handlers_run_and_return_with_every_register() {
     let r = run(&[], &guest("signals", Link::Static), &["handler"]).success();
     assert_eq!(r.stdout, "handled\n");

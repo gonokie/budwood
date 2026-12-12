@@ -399,12 +399,13 @@ impl Process {
     }
 }
 
-/// A sleeping read or write cut short: what was written, or `EINTR`.
+/// A sleeping read or write cut short by a signal: what it moved, or else
+/// it runs again after a handler with `SA_RESTART` (`EINTR` otherwise).
 fn interrupted_io(done: u64) -> SyscallResult {
     if done > 0 {
         SyscallResult::Return(done)
     } else {
-        SyscallResult::Return(Errno::EINTR.as_syscall_return())
+        SyscallResult::Return(Errno::ERESTARTSYS.as_syscall_return())
     }
 }
 

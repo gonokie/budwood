@@ -36,6 +36,7 @@ pub use deliver::{Delivery, Fault};
 pub(crate) use limits::Limits;
 pub(crate) use signal::ThreadSignals;
 pub use signal::{SigAction, SignalState};
+pub(crate) use thread::RestartBlock;
 pub use thread::{Block, NewThread};
 
 /// What a system call did.
@@ -224,6 +225,7 @@ impl Process {
             nr::UNAME => self.sys_uname(a0),
             nr::CLOCK_GETTIME => self.sys_clock_gettime(a0, a1),
             nr::NANOSLEEP => return outcome(self.sys_nanosleep(a0, a1)),
+            nr::RESTART_SYSCALL => return outcome(self.sys_restart_syscall()),
             nr::CLOCK_NANOSLEEP => return outcome(self.sys_clock_nanosleep(a0, a1, a2, a3)),
             nr::GETRANDOM => self.sys_getrandom(a0, a1, a2),
             nr::BRK => Ok(self.mm.brk(a0)),

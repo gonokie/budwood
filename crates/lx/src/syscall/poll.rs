@@ -363,10 +363,16 @@ impl Process {
         }
     }
 
-    /// A wait cut short by a signal: `EINTR`, after reporting the time left.
+    /// A wait cut short by a signal, after reporting the time left. As on
+    /// Linux, `ppoll` runs again unless a handler runs, whatever its
+    /// `SA_RESTART`; an epoll wait fails with `EINTR`.
     fn poll_interrupted(&mut self, poll: &Poll) -> SyscallResult {
         self.report_time_left(poll);
-        SyscallResult::Return(Errno::EINTR.as_syscall_return())
+        let errno = match poll.kind {
+            Kind::Fds { .. } => Errno::ERESTARTNOHAND,
+            Kind::Epoll { .. } => Errno::EINTR,
+        };
+        SyscallResult::Return(errno.as_syscall_return())
     }
 
     /// Ends a wait that slept: looks again unless it was interrupted.
@@ -551,7 +557,7 @@ mod tests {
         };
         assert_eq!(
             p.finish_block(&block, WaitEnd::Interrupted),
-            SyscallResult::Return(Errno::EINTR.as_syscall_return())
+            SyscallResult::Return(Errno::ERESTARTNOHAND.as_syscall_return())
         );
     }
 
@@ -712,6 +718,19 @@ mod tests {
             SyscallResult::Return(1)
         );
         assert_eq!(epoll_events(&mut p, out, 1), [(events::IN, 7)]);
+        // A signal ends it with EINTR, which no handler's SA_RESTART
+        // changes, as on Linux.
+        p.syscall(nr::READ, [efd, scratch + 64, 8, 0, 0, 0])
+            .unwrap();
+        let Ok(SyscallResult::Block(block)) =
+            p.syscall(nr::EPOLL_PWAIT, [3, out, 4, infinite, 0, 8])
+        else {
+            panic!("nothing is ready");
+        };
+        assert_eq!(
+            p.finish_block(&block, WaitEnd::Interrupted),
+            SyscallResult::Return(Errno::EINTR.as_syscall_return())
+        );
     }
 
     #[test]

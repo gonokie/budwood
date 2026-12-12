@@ -2,11 +2,14 @@
 //! of [`crate::clock`], and reading and writing `struct timespec`.
 //!
 //! A sleep is a [`Block`] with nothing to wake it: it ends at its deadline,
-//! or early (`EINTR`) when a signal handler is due to run.
+//! or early when a signal is due. Cut short, an absolute sleep runs again
+//! unless a handler ran (`ERESTARTNOHAND`); a relative one reports the time
+//! left and goes on through `restart_syscall` (`ERESTART_RESTARTBLOCK`),
+//! failing with `EINTR` if a handler ran.
 
 use std::time::{Duration, Instant};
 
-use super::thread::Block;
+use super::thread::{Block, RestartBlock};
 use super::{SysError, SyscallResult};
 use crate::clock::{Deadline, host_clock};
 use crate::errno::Errno;
@@ -71,25 +74,39 @@ impl Process {
         }
     }
 
-    /// Sleeps until `deadline`. If a signal handler cuts it short, the call
-    /// fails with `EINTR` and, unless `rem` is null, stores the time left
-    /// there.
+    /// Sleeps until `deadline`. Cut short by a signal, a relative sleep
+    /// stores the time left at `rem` unless it is null.
     fn sleep(&mut self, deadline: Deadline, rem: u64) -> Result<SyscallResult, SysError> {
-        let remaining = deadline.remaining();
+        let absolute = matches!(deadline, Deadline::At { .. });
+        Ok(self.sleep_until(deadline.instant(), deadline.remaining(), rem, absolute))
+    }
+
+    /// Sleeps until `until`, or for `remaining` if that is too far away to
+    /// have an instant.
+    pub(super) fn sleep_until(
+        &mut self,
+        until: Option<Instant>,
+        remaining: Duration,
+        rem: u64,
+        absolute: bool,
+    ) -> SyscallResult {
         if remaining.is_zero() {
-            return Ok(SyscallResult::Return(0));
+            return SyscallResult::Return(0);
         }
         if self.has_deliverable_signal() {
-            return Ok(self.sleep_interrupted(rem, remaining));
+            return self.sleep_interrupted(until, rem, remaining, absolute);
         }
         let waiter = std::sync::Arc::new(Waiter::new());
         self.block_on(&waiter);
-        Ok(SyscallResult::Block(Block::for_sleep(
-            waiter,
-            deadline.instant(),
-            rem,
-            remaining,
-        )))
+        SyscallResult::Block(Block::for_sleep(waiter, until, rem, remaining, absolute))
+    }
+
+    /// `restart_syscall` for a relative sleep: on until `until`.
+    pub(super) fn restart_sleep(&mut self, until: Option<Instant>, rem: u64) -> SyscallResult {
+        let remaining = until.map_or(Duration::MAX, |at| {
+            at.saturating_duration_since(Instant::now())
+        });
+        self.sleep_until(until, remaining, rem, false)
     }
 
     /// Ends a sleep that blocked: `remaining` is what was left when it
@@ -99,24 +116,33 @@ impl Process {
         rem: u64,
         until: Option<Instant>,
         remaining: Duration,
+        absolute: bool,
         end: WaitEnd,
     ) -> SyscallResult {
         match end {
             // Nothing wakes a sleep, so it ran its course.
             WaitEnd::TimedOut | WaitEnd::Woken => SyscallResult::Return(0),
-            WaitEnd::Interrupted => {
-                let left =
-                    until.map_or(remaining, |at| at.saturating_duration_since(Instant::now()));
-                self.sleep_interrupted(rem, left)
-            }
+            WaitEnd::Interrupted => self.sleep_interrupted(until, rem, remaining, absolute),
         }
     }
 
-    fn sleep_interrupted(&mut self, rem: u64, left: Duration) -> SyscallResult {
+    /// A sleep a signal cut short, with `remaining` left when it started.
+    fn sleep_interrupted(
+        &mut self,
+        until: Option<Instant>,
+        rem: u64,
+        remaining: Duration,
+        absolute: bool,
+    ) -> SyscallResult {
+        if absolute {
+            return SyscallResult::Return(Errno::ERESTARTNOHAND.as_syscall_return());
+        }
+        let left = until.map_or(remaining, |at| at.saturating_duration_since(Instant::now()));
         if rem != 0 && self.write_timespec(rem, left).is_err() {
             return SyscallResult::Return(Errno::EFAULT.as_syscall_return());
         }
-        SyscallResult::Return(Errno::EINTR.as_syscall_return())
+        self.thread_mut().restart = Some(RestartBlock::Sleep { until, rem });
+        SyscallResult::Return(Errno::ERESTART_RESTARTBLOCK.as_syscall_return())
     }
 }
 
@@ -235,14 +261,20 @@ mod tests {
         };
         p.interrupt_all();
         let end = block.waiter().wait(block.deadline());
-        assert_eq!(p.finish_block(&block, end), err(Errno::EINTR).unwrap());
+        assert_eq!(
+            p.finish_block(&block, end),
+            err(Errno::ERESTART_RESTARTBLOCK).unwrap()
+        );
         let left = read_ts(&mut p, rem);
         assert!(
             left > Duration::from_secs(9) && left <= Duration::from_secs(10),
             "{left:?}"
         );
 
-        // Absolute sleeps leave `rem` alone.
+        assert!(p.thread().restart.is_some(), "for restart_syscall");
+
+        // Absolute sleeps leave `rem` alone, and run again as they were.
+        p.thread_mut().restart = None;
         write_ts(&mut p, rem, 0, 0);
         let at = now(libc::CLOCK_UPTIME_RAW) + Duration::from_secs(10);
         write_ts(
@@ -259,9 +291,48 @@ mod tests {
         p.interrupt_all();
         assert_eq!(
             p.finish_block(&block, WaitEnd::Interrupted),
-            err(Errno::EINTR).unwrap()
+            err(Errno::ERESTARTNOHAND).unwrap(),
+            "the same call again"
         );
         assert_eq!(read_ts(&mut p, rem), Duration::ZERO);
+        assert_eq!(p.thread().restart, None);
+    }
+
+    #[test]
+    fn restart_syscall_sleeps_out_the_rest() {
+        let (mut p, scratch) = process();
+        let (req, rem) = (scratch, scratch + 16);
+        write_ts(&mut p, req, 10, 0);
+        let Ok(SyscallResult::Block(block)) = p.syscall(nr::NANOSLEEP, [req, rem, 0, 0, 0, 0])
+        else {
+            panic!("expected to sleep");
+        };
+        let until = block.deadline();
+        assert_eq!(
+            p.finish_block(&block, WaitEnd::Interrupted),
+            err(Errno::ERESTART_RESTARTBLOCK).unwrap()
+        );
+        // The restart keeps the deadline rather than sleeping 10s again.
+        let Ok(SyscallResult::Block(again)) = p.syscall(nr::RESTART_SYSCALL, [0; 6]) else {
+            panic!("sleeps the rest");
+        };
+        assert_eq!(again.deadline(), until);
+        assert_eq!(p.thread().restart, None, "taken");
+        // Cut short again, it restarts again, still reporting the rest.
+        write_ts(&mut p, rem, 0, 0);
+        assert_eq!(
+            p.finish_block(&again, WaitEnd::Interrupted),
+            err(Errno::ERESTART_RESTARTBLOCK).unwrap()
+        );
+        assert!(read_ts(&mut p, rem) > Duration::from_secs(9));
+        // Once its time is up, it is done.
+        p.thread_mut().restart = Some(RestartBlock::Sleep {
+            until: Some(Instant::now()),
+            rem,
+        });
+        assert_eq!(p.syscall(nr::RESTART_SYSCALL, [0; 6]), ret(0));
+        // With nothing to restart, as after a handler returned, EINTR.
+        assert_eq!(p.syscall(nr::RESTART_SYSCALL, [0; 6]), err(Errno::EINTR));
     }
 
     #[test]
@@ -284,13 +355,17 @@ mod tests {
         write_ts(&mut p, req, 10, 0);
         assert_eq!(
             p.syscall(nr::NANOSLEEP, [req, rem, 0, 0, 0, 0]),
-            err(Errno::EINTR)
+            err(Errno::ERESTART_RESTARTBLOCK)
         );
-        assert_eq!(read_ts(&mut p, rem), Duration::from_secs(10));
+        let left = read_ts(&mut p, rem);
+        assert!(
+            left > Duration::from_secs(9) && left <= Duration::from_secs(10),
+            "{left:?}"
+        );
         // Futex waits too.
         assert_eq!(
             p.syscall(nr::FUTEX, [scratch + 96, 0x80, 0, 0, 0, 0]),
-            err(Errno::EINTR)
+            err(Errno::ERESTARTSYS)
         );
     }
 }

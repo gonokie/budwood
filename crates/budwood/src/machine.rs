@@ -634,7 +634,7 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
     fn enter(&mut self, delivery: Delivery, regs: &UserRegs) -> Result<Option<Outcome>, RunError> {
         Ok(match delivery {
             Delivery::Nothing => None,
-            Delivery::Handler => {
+            Delivery::Handler | Delivery::Restart => {
                 write_user_regs(self.vcpu, regs)?;
                 None
             }
@@ -654,13 +654,20 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
     }
 
     /// Acts on the current thread's signals before it returns to the
-    /// program.
-    fn deliver_signals(&mut self, process: &mut Process) -> Result<Option<Outcome>, RunError> {
-        if !process.has_deliverable_signal() {
+    /// program, from a system call whose first argument was `syscall`, if
+    /// it is: one a signal cut short runs again or fails with `EINTR`.
+    fn deliver_signals(
+        &mut self,
+        process: &mut Process,
+        syscall: Option<u64>,
+    ) -> Result<Option<Outcome>, RunError> {
+        let restarting = syscall.is_some()
+            && Errno::from_syscall_return(self.vcpu.reg(Reg::x(0))?).is_some_and(Errno::is_restart);
+        if !restarting && !process.has_deliverable_signal() {
             return Ok(None);
         }
         let mut regs = read_user_regs(self.vcpu)?;
-        let delivery = process.deliver_signal(&mut regs);
+        let delivery = process.deliver_signal(&mut regs, syscall);
         self.enter(delivery, &regs)
     }
 
@@ -678,7 +685,7 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
         self.enter_shim()?;
         // Any flush stays with `self.flush` or the address space: this exit
         // proves nothing about it.
-        Ok(match self.deliver_signals(&mut process)? {
+        Ok(match self.deliver_signals(&mut process, None)? {
             Some(outcome) => Next::Stop(outcome),
             None => Next::Resume,
         })
@@ -786,7 +793,7 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
                 let delivery = process.sigreturn(&mut regs);
                 // Restored registers, or a handler for a bad frame.
                 write_user_regs(self.vcpu, &regs)?;
-                return self.return_to_program(process, delivery, &regs);
+                return self.return_to_program(process, delivery, &regs, None);
             }
             Err(error) if self.shared.config.permissive => {
                 if lock(&self.shared.warned).insert(number) {
@@ -810,17 +817,24 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
             }
         };
         self.vcpu.set_reg(Reg::x(0), value)?;
-        self.return_to_program(process, Delivery::Nothing, &UserRegs::default())
+        self.return_to_program(
+            process,
+            Delivery::Nothing,
+            &UserRegs::default(),
+            Some(args[0]),
+        )
     }
 
-    /// Finishes a system call: signals it sent to running threads reach
-    /// them, and this thread acts on its own (after `delivery`, which
-    /// `rt_sigreturn` may have made) before it resumes.
+    /// Finishes a system call whose first argument was `syscall` (`None`
+    /// for `rt_sigreturn`, which no signal restarts): signals it sent to
+    /// running threads reach them, and this thread acts on its own (after
+    /// `delivery`, which `rt_sigreturn` may have made) before it resumes.
     fn return_to_program(
         &mut self,
         mut process: MutexGuard<'env, Process>,
         delivery: Delivery,
         regs: &UserRegs,
+        syscall: Option<u64>,
     ) -> Result<Next, RunError> {
         self.kick(&process.take_kicks())?;
         if let Delivery::Killed(_) | Delivery::BadStack(_) = delivery
@@ -828,7 +842,7 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
         {
             return Ok(Next::Stop(outcome));
         }
-        if let Some(outcome) = self.deliver_signals(&mut process)? {
+        if let Some(outcome) = self.deliver_signals(&mut process, syscall)? {
             return Ok(Next::Stop(outcome));
         }
         self.resume(&mut process)

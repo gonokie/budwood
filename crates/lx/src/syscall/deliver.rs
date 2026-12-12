@@ -7,10 +7,14 @@
 //! frame pushed on the thread's stack ([`crate::sigframe`]); a signal whose
 //! action is to terminate ends the process.
 //!
+//! A call a signal cut short returns one of Linux's restart codes, and
+//! delivery decides what the program sees, as Linux's `do_signal` does:
+//! the call runs again (its `svc` once more, with its first argument
+//! back), or fails with `EINTR` if a handler runs and the code or the
+//! handler's lack of `SA_RESTART` says so. A sleep with a time limit goes
+//! on through `restart_syscall` with what is left of it.
+//!
 //! Differences from Linux, none of which Android relies on:
-//! - A call that sleeps (a futex wait, `rt_sigtimedwait`) and is
-//!   interrupted by a handler returns `EINTR`, even with `SA_RESTART`. Every
-//!   sleeping call budwood has may return `EINTR` on Linux too.
 //! - With no job control, stop signals that would stop the process when
 //!   delivered are discarded, as if it were continued at once.
 //! - If the frame cannot be written, the process dies of `SIGSEGV`; Linux
@@ -18,8 +22,11 @@
 
 use super::pending::SigInfo;
 use super::signal::{
-    SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTORER, SIG_DFL, SIG_IGN, SigAction, UNBLOCKABLE,
+    SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER, SIG_DFL, SIG_IGN, SigAction,
+    UNBLOCKABLE,
 };
+use super::table::nr;
+use crate::errno::Errno;
 use crate::process::{Process, Tid};
 use crate::sigframe::{
     self, FRAME_SIZE, FrameContents, PSTATE_BTYPE, RECORD_SIZE, UCONTEXT, UserRegs,
@@ -31,6 +38,9 @@ use crate::signal::{DefaultAction, Signal};
 pub enum Delivery {
     /// Nothing to do: the thread resumes where it was.
     Nothing,
+    /// No handler ran, and the interrupted call runs again: the registers
+    /// now point at its `svc`.
+    Restart,
     /// The registers now enter a handler.
     Handler,
     /// The signal's action ends the process.
@@ -38,6 +48,19 @@ pub enum Delivery {
     /// Running a handler for the signal needed a frame on a stack that
     /// cannot take it, so the process dies of `SIGSEGV`.
     BadStack(Signal),
+}
+
+/// The size of the `svc` instruction a restarted call runs again.
+const SVC_SIZE: u64 = 4;
+
+/// Whether a call cut short with restart code `code` fails with `EINTR`
+/// when a handler with `flags` runs, rather than running again after it.
+fn fails_under_handler(code: Errno, flags: u64) -> bool {
+    match code {
+        Errno::ERESTARTSYS => flags & SA_RESTART == 0,
+        Errno::ERESTARTNOINTR => false,
+        _ => true,
+    }
 }
 
 /// A fault the thread cannot continue past, as a signal: what Linux sends
@@ -78,7 +101,17 @@ impl Process {
     /// Acts on the current thread's deliverable signals, lowest first:
     /// discards ignored ones and enters a handler for the first that has
     /// one, changing `regs` to run it.
-    pub fn deliver_signal(&mut self, regs: &mut UserRegs) -> Delivery {
+    ///
+    /// `syscall` is the first argument of the system call the thread is
+    /// returning from, if it is: a restart code in `x0` then makes the call
+    /// run again or fail with `EINTR`.
+    pub fn deliver_signal(&mut self, regs: &mut UserRegs, syscall: Option<u64>) -> Delivery {
+        let restart = syscall.and_then(|first_argument| {
+            let code = Errno::from_syscall_return(regs.x[0]).filter(|e| e.is_restart())?;
+            regs.x[0] = first_argument;
+            regs.pc -= SVC_SIZE;
+            Some(code)
+        });
         while let Some(info) = self.take_pending(!self.thread().signals.mask) {
             let signal = info.signal();
             let action = self.signals.action(signal);
@@ -88,10 +121,26 @@ impl Process {
                     DefaultAction::Terminate => return Delivery::Killed(signal),
                     DefaultAction::Ignore | DefaultAction::Continue | DefaultAction::Stop => {}
                 },
-                _ => return self.enter_handler(regs, &info, action, 0),
+                _ => {
+                    if let Some(code) = restart
+                        && fails_under_handler(code, action.flags)
+                    {
+                        regs.x[0] = Errno::EINTR.as_syscall_return();
+                        regs.pc += SVC_SIZE;
+                    }
+                    return self.enter_handler(regs, &info, action, 0);
+                }
             }
         }
-        Delivery::Nothing
+        match restart {
+            None => Delivery::Nothing,
+            Some(code) => {
+                if code == Errno::ERESTART_RESTARTBLOCK {
+                    regs.x[8] = nr::RESTART_SYSCALL;
+                }
+                Delivery::Restart
+            }
+        }
     }
 
     /// Delivers a fault to the current thread at once. As on Linux, a fault
@@ -197,6 +246,8 @@ impl Process {
         };
         *regs = restored.regs;
         self.thread_mut().signals.mask = restored.mask & !UNBLOCKABLE;
+        // As on Linux, a restart_syscall after this fails with EINTR.
+        self.thread_mut().restart = None;
         // Linux ignores a stack it cannot restore, too.
         let _ = self.set_altstack(&restored.stack, regs.sp);
         Delivery::Nothing
@@ -259,7 +310,7 @@ mod tests {
         let stack_top = scratch + 0x8000;
         let before = regs(stack_top);
         let mut regs = before.clone();
-        assert_eq!(p.deliver_signal(&mut regs), Delivery::Handler);
+        assert_eq!(p.deliver_signal(&mut regs, None), Delivery::Handler);
         assert!(!p.has_deliverable_signal());
 
         let frame = regs.sp;
@@ -299,6 +350,115 @@ mod tests {
         assert_eq!(mask(&p), 0);
     }
 
+    /// What the program sees after a call that returned restart code
+    /// `code` (as Linux's `do_signal` decides): `None` for no handler, or
+    /// a handler with `SA_RESTART` or without. Returns the registers the
+    /// thread goes on with once any handler has returned.
+    fn after_interrupted_call(code: Errno, handler: Option<bool>) -> (Delivery, UserRegs) {
+        let (mut p, scratch) = process();
+        let first_argument = 7;
+        let mut regs = regs(scratch + 0x8000);
+        regs.x[0] = code.as_syscall_return();
+        regs.x[8] = nr::READ;
+        p.thread_mut().restart = None;
+        if let Some(restart) = handler {
+            install(
+                &mut p,
+                scratch,
+                SIGUSR1,
+                if restart { SA_RESTART } else { 0 },
+                0,
+            );
+            let pid = u64::from(IDS.pid);
+            assert_eq!(p.syscall(nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]), ret(0));
+        }
+        let delivery = p.deliver_signal(&mut regs, Some(first_argument));
+        if delivery == Delivery::Handler {
+            assert_eq!(regs.pc, HANDLER);
+            assert_eq!(p.sigreturn(&mut regs), Delivery::Nothing);
+        }
+        (delivery, regs)
+    }
+
+    #[test]
+    fn interrupted_calls_restart_or_fail_as_on_linux() {
+        const AFTER_SVC: u64 = 0x40_0800;
+        const SVC: u64 = AFTER_SVC - 4;
+        let eintr = Errno::EINTR.as_syscall_return();
+        let restarts = (SVC, 7, nr::READ);
+        let fails = (AFTER_SVC, eintr, nr::READ);
+        // Each code against: no handler, a handler without SA_RESTART, and
+        // one with it.
+        let cases = [
+            (Errno::ERESTARTSYS, [restarts, fails, restarts]),
+            (Errno::ERESTARTNOINTR, [restarts, restarts, restarts]),
+            (Errno::ERESTARTNOHAND, [restarts, fails, fails]),
+            (
+                Errno::ERESTART_RESTARTBLOCK,
+                [(SVC, 7, nr::RESTART_SYSCALL), fails, fails],
+            ),
+        ];
+        for (code, expected) in cases {
+            for (handler, want) in [None, Some(false), Some(true)].into_iter().zip(expected) {
+                let (delivery, regs) = after_interrupted_call(code, handler);
+                let expected_delivery = if handler.is_some() {
+                    Delivery::Handler
+                } else {
+                    Delivery::Restart
+                };
+                assert_eq!(delivery, expected_delivery, "{code:?} {handler:?}");
+                assert_eq!(
+                    (regs.pc, regs.x[0], regs.x[8]),
+                    want,
+                    "{code:?} with handler {handler:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_restart_codes_from_system_calls_are_acted_on() {
+        let (mut p, scratch) = process();
+        let before = {
+            let mut regs = regs(scratch + 0x8000);
+            regs.x[0] = Errno::ERESTARTSYS.as_syscall_return();
+            regs
+        };
+        // Not returning from a call (a kicked thread, rt_sigreturn): x0 is
+        // the program's own.
+        let mut regs = before.clone();
+        assert_eq!(p.deliver_signal(&mut regs, None), Delivery::Nothing);
+        assert!(regs == before);
+        // An ordinary error, or a result, is left alone.
+        for value in [Errno::EINTR.as_syscall_return(), 5] {
+            let mut regs = before.clone();
+            regs.x[0] = value;
+            assert_eq!(p.deliver_signal(&mut regs, Some(7)), Delivery::Nothing);
+            assert_eq!((regs.pc, regs.x[0]), (before.pc, value));
+        }
+    }
+
+    #[test]
+    fn a_returning_handler_cancels_restart_syscall() {
+        let (mut p, scratch) = process();
+        install(&mut p, scratch, SIGUSR1, 0, 0);
+        assert_eq!(
+            p.syscall(nr::KILL, [u64::from(IDS.pid), SIGUSR1, 0, 0, 0, 0]),
+            ret(0)
+        );
+        let mut regs = regs(scratch + 0x8000);
+        assert_eq!(p.deliver_signal(&mut regs, None), Delivery::Handler);
+        p.thread_mut().restart = Some(crate::syscall::RestartBlock::Sleep {
+            until: None,
+            rem: 0,
+        });
+        assert_eq!(p.sigreturn(&mut regs), Delivery::Nothing);
+        assert_eq!(
+            p.syscall(nr::RESTART_SYSCALL, [0; 6]),
+            crate::syscall::testing::err(Errno::EINTR)
+        );
+    }
+
     #[test]
     fn flags_change_masking_and_reset_the_handler() {
         let (mut p, scratch) = process();
@@ -306,7 +466,7 @@ mod tests {
         install(&mut p, scratch, SIGUSR1, SA_NODEFER | SA_RESETHAND, 0);
         assert_eq!(p.syscall(nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]), ret(0));
         let mut regs = regs(scratch + 0x8000);
-        assert_eq!(p.deliver_signal(&mut regs), Delivery::Handler);
+        assert_eq!(p.deliver_signal(&mut regs, None), Delivery::Handler);
         assert_eq!(mask(&p), 0, "SA_NODEFER");
         assert_eq!(
             p.signals
@@ -335,7 +495,7 @@ mod tests {
 
         assert_eq!(p.syscall(nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]), ret(0));
         let mut regs = regs(scratch + 0x4000);
-        assert_eq!(p.deliver_signal(&mut regs), Delivery::Handler);
+        assert_eq!(p.deliver_signal(&mut regs, None), Delivery::Handler);
         let first = regs.sp;
         assert!(
             first > alt && first < alt + alt_size,
@@ -351,11 +511,11 @@ mod tests {
         assert_eq!(u32::from_le_bytes(flags), 1, "SS_ONSTACK");
         assert_eq!(
             p.syscall_at(regs.sp, nr::SIGALTSTACK, [scratch, 0, 0, 0, 0, 0]),
-            crate::syscall::testing::err(crate::errno::Errno::EPERM)
+            crate::syscall::testing::err(Errno::EPERM)
         );
         // A nested signal stays on the alternate stack, below the first.
         assert_eq!(p.syscall(nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]), ret(0));
-        assert_eq!(p.deliver_signal(&mut regs), Delivery::Handler);
+        assert_eq!(p.deliver_signal(&mut regs, None), Delivery::Handler);
         assert!(regs.sp < first && regs.sp > alt);
     }
 
@@ -400,7 +560,7 @@ mod tests {
         // A stack pointer into unmapped memory.
         let mut regs = regs(0x1000);
         assert_eq!(
-            p.deliver_signal(&mut regs),
+            p.deliver_signal(&mut regs, None),
             Delivery::BadStack(Signal::from_number(SIGUSR1).unwrap())
         );
         // rt_sigreturn with garbage on the stack is a SIGSEGV, which has a
@@ -459,7 +619,7 @@ mod tests {
         p.switch_to(sleeping);
         assert_eq!(
             p.finish_block(&block, crate::wait::WaitEnd::Interrupted),
-            SyscallResult::Return(crate::errno::Errno::EINTR.as_syscall_return())
+            SyscallResult::Return(Errno::ERESTARTSYS.as_syscall_return())
         );
         assert!(p.has_deliverable_signal());
 

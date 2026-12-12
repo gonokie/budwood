@@ -395,7 +395,7 @@ mod tests {
         );
         assert!(p.has_deliverable_signal());
         assert_eq!(
-            p.deliver_signal(&mut crate::sigframe::UserRegs::default()),
+            p.deliver_signal(&mut crate::sigframe::UserRegs::default(), None),
             crate::syscall::Delivery::Killed(Signal::from_number(SIGUSR1).unwrap())
         );
     }

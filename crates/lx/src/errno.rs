@@ -53,12 +53,26 @@ impl Errno {
     pub const ETIMEDOUT: Self = Self(110);
     pub const ECONNREFUSED: Self = Self(111);
     pub const EDQUOT: Self = Self(122);
+    // Linux's codes for a call a signal cut short, which never reach the
+    // program: delivering the signal turns them into a restart or `EINTR`.
+    pub const ERESTARTSYS: Self = Self(512);
+    pub const ERESTARTNOINTR: Self = Self(513);
+    pub const ERESTARTNOHAND: Self = Self(514);
+    pub const ERESTART_RESTARTBLOCK: Self = Self(516);
 }
 
 impl Errno {
     /// The positive errno value.
     pub const fn get(self) -> i32 {
         self.0
+    }
+
+    /// Whether this is one of Linux's codes for a call a signal cut short
+    /// ([`Errno::ERESTARTSYS`] and the like), which signal delivery turns
+    /// into a restart or `EINTR`.
+    #[must_use]
+    pub fn is_restart(self) -> bool {
+        matches!(self.0, 512 | 513 | 514 | 516)
     }
 
     /// The value a system call returns in `x0` for this error: `-errno`.
@@ -156,6 +170,10 @@ impl Errno {
             110 => "ETIMEDOUT",
             111 => "ECONNREFUSED",
             122 => "EDQUOT",
+            512 => "ERESTARTSYS",
+            513 => "ERESTARTNOINTR",
+            514 => "ERESTARTNOHAND",
+            516 => "ERESTART_RESTARTBLOCK",
             _ => return None,
         })
     }

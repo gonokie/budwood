@@ -629,9 +629,11 @@ impl Process {
     }
 
     /// Sleeps until `register`ed waits wake it, then runs `again`. A signal
-    /// ends the sleep with what was `done` (bytes moved) or else `EINTR`;
-    /// the `until` deadline with `done` or else `timed_out`. If a handler is
-    /// already due, it does not sleep.
+    /// ends the sleep with what was `done` (bytes moved), or else the call
+    /// runs again after a handler with `SA_RESTART` if it has no time limit
+    /// (as Linux's `sock_intr_errno`), and fails with `EINTR` otherwise; the
+    /// `until` deadline ends it with `done` or else `timed_out`. If a
+    /// signal is already due, it does not sleep.
     fn sleep_then(
         &mut self,
         until: Option<Instant>,
@@ -650,8 +652,13 @@ impl Process {
         if until.is_some_and(|until| Instant::now() >= until) {
             return result(timed_out);
         }
+        let interrupted = if until.is_none() {
+            Errno::ERESTARTSYS
+        } else {
+            Errno::EINTR
+        };
         if self.has_deliverable_signal() {
-            return result(Errno::EINTR);
+            return result(interrupted);
         }
         let waiter = Arc::new(Waiter::new());
         register(&waiter);
@@ -659,7 +666,7 @@ impl Process {
         let resume: Resume = Box::new(move |p, end| match end {
             WaitEnd::Woken => again(p),
             WaitEnd::TimedOut => Ok(result(timed_out)),
-            WaitEnd::Interrupted => Ok(result(Errno::EINTR)),
+            WaitEnd::Interrupted => Ok(result(interrupted)),
         });
         SyscallResult::Block(Block::for_retry(waiter, until, resume))
     }
@@ -1531,6 +1538,19 @@ mod tests {
             p.finish_block(&connecting, WaitEnd::Woken),
             SyscallResult::Return(0)
         );
+        // A signal: it runs again after a handler with SA_RESTART...
+        assert!(matches!(
+            p.syscall(nr::ACCEPT, [listener, 0, 0, 0, 0, 0]),
+            Ok(SyscallResult::Return(_))
+        ));
+        let Ok(SyscallResult::Block(accepting)) = p.syscall(nr::ACCEPT, [listener, 0, 0, 0, 0, 0])
+        else {
+            panic!("nobody is waiting");
+        };
+        assert_eq!(
+            p.finish_block(&accepting, WaitEnd::Interrupted),
+            SyscallResult::Return(Errno::ERESTARTSYS.as_syscall_return())
+        );
         // A timeout bounds the wait.
         let timeval = scratch + 256;
         p.mm.write_user(timeval, &[0u8; 16]).unwrap();
@@ -1540,16 +1560,21 @@ mod tests {
             p.syscall(nr::SETSOCKOPT, [listener, 1, SO_RCVTIMEO, timeval, 16, 0]),
             ret(0)
         );
-        assert!(matches!(
-            p.syscall(nr::ACCEPT, [listener, 0, 0, 0, 0, 0]),
-            Ok(SyscallResult::Return(_))
-        ));
         let start = Instant::now();
         assert_eq!(
             run_blocking(&mut p, nr::ACCEPT, [listener, 0, 0, 0, 0, 0]),
             err(Errno::EAGAIN)
         );
         assert!(start.elapsed() >= Duration::from_millis(20));
+        // ...and with a timeout set, it fails with EINTR.
+        let Ok(SyscallResult::Block(accepting)) = p.syscall(nr::ACCEPT, [listener, 0, 0, 0, 0, 0])
+        else {
+            panic!("nobody is waiting");
+        };
+        assert_eq!(
+            p.finish_block(&accepting, WaitEnd::Interrupted),
+            SyscallResult::Return(Errno::EINTR.as_syscall_return())
+        );
     }
 
     #[test]

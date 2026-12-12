@@ -286,7 +286,7 @@ mod tests {
         };
         assert_eq!(
             p.finish_block(&block, crate::wait::WaitEnd::Interrupted),
-            SyscallResult::Return(Errno::EINTR.as_syscall_return())
+            SyscallResult::Return(Errno::ERESTARTSYS.as_syscall_return())
         );
     }
 

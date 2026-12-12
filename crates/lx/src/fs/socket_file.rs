@@ -38,9 +38,20 @@ impl Node {
 /// The socket file at `path`, if that is what is there, for connecting
 /// to it. A link there is not followed: the guest's links are the
 /// resolver's to follow, as their targets are guest paths.
+///
+/// Connecting needs write permission on the file, as on Linux; like every
+/// permission budwood checks, the host decides it.
 pub fn socket_at(path: &Path) -> Result<Option<Node>, Errno> {
     let st = host_stat(path, false)?;
-    Ok((st.st_mode & libc::S_IFMT == libc::S_IFSOCK).then(|| Node::of(&st)))
+    if st.st_mode & libc::S_IFMT != libc::S_IFSOCK {
+        return Ok(None);
+    }
+    let c_path = c_path(path)?;
+    // SAFETY: `c_path` is NUL-terminated.
+    if unsafe { libc::access(c_path.as_ptr(), libc::W_OK) } != 0 {
+        return Err(Errno::last_host());
+    }
+    Ok(Some(Node::of(&st)))
 }
 
 /// Makes a socket file at `path` with permissions `mode`, failing with
@@ -193,6 +204,10 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["f", "l", "s"]);
+        // Connecting needs write permission.
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o555))
+            .unwrap();
+        assert_eq!(socket_at(&path), Err(Errno::EACCES));
         // Unlinked, the path is free again, for a new inode.
         std::fs::remove_file(&path).unwrap();
         let again = create_socket_file(&path, 0o777).unwrap();

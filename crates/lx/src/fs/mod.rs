@@ -8,6 +8,7 @@ mod ids;
 mod path;
 mod pipe;
 mod socket;
+mod socket_file;
 mod table;
 mod timerfd;
 
@@ -22,6 +23,7 @@ pub use socket::{
     AF_UNIX, Address, DatagramService, Lookup, Name, Namespace, Peer, Received, SCM_MAX_FD,
     Shutdown, SocketType, Ucred, UnixSocket,
 };
+pub use socket_file::{Node, create_socket_file, socket_at};
 pub use table::{FdTable, MAX_FDS, fd_arg};
 pub use timerfd::{TimerFd, TimerSetting};
 

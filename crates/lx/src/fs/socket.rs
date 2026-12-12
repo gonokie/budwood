@@ -11,9 +11,8 @@
 //!
 //! Names live in a [`Namespace`], which can also hold the runtime's own
 //! datagram services (such as Android's `logd`; see [`DatagramService`]).
-//! Binding a path does not create a file on the host. Unlike Linux, binding
-//! a path whose socket has been closed replaces it rather than failing with
-//! `EADDRINUSE`, since there is no file to unlink. Nor is there Linux's
+//! Binding a path makes a socket file there, which names the socket by its
+//! inode, as on Linux. There is no Linux's
 //! collector for descriptors in flight: a socket whose own descriptor waits
 //! unread in a queue that only it reaches stays open until the process ends.
 
@@ -25,6 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use super::description::Description;
+use super::socket_file::Node;
 use crate::errno::Errno;
 use crate::wait::{WaitQueue, Waiter, events};
 
@@ -96,7 +96,9 @@ pub struct Ucred {
 /// A name in the [`Namespace`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Name {
-    /// A path, canonical in the guest's file system.
+    /// A socket file a socket was bound to (see [`super::create_socket_file`]).
+    Node(Node),
+    /// A path the runtime serves, canonical in the guest: it has no file.
     Path(Vec<u8>),
     /// An abstract name: `sun_path` after its leading NUL.
     Abstract(Vec<u8>),

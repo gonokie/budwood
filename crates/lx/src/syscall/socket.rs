@@ -19,7 +19,7 @@ use crate::clock::Deadline;
 use crate::errno::Errno;
 use crate::fs::{
     AF_UNIX, Address, Description, Follow, Lookup, Name, OVERFLOW_ID, OpenFlags, Peer, Received,
-    SCM_MAX_FD, Shutdown, SocketType, Ucred, UnixSocket, fd_arg,
+    SCM_MAX_FD, Shutdown, SocketType, Ucred, UnixSocket, create_socket_file, fd_arg, socket_at,
 };
 use crate::layout::to_usize;
 use crate::process::Process;
@@ -261,56 +261,39 @@ impl Process {
         })
     }
 
-    /// The address a name refers to, with its path resolved through `follow`.
-    fn socket_address(&self, addr: &SockAddr, follow: Follow) -> Result<(Address, bool), Errno> {
-        match addr {
-            SockAddr::Abstract(name) => {
-                let mut sun_path = vec![0];
-                sun_path.extend_from_slice(name);
-                Ok((
-                    Address {
-                        name: Name::Abstract(name.clone()),
-                        sun_path,
-                    },
-                    false,
-                ))
-            }
-            SockAddr::Path(path) => {
-                let resolved = self.root().resolve(self.cwd(), path, follow)?;
-                let exists = resolved.host.symlink_metadata().is_ok();
-                let mut sun_path = path.clone();
-                sun_path.push(0);
-                Ok((
-                    Address {
-                        name: Name::Path(resolved.guest),
-                        sun_path,
-                    },
-                    exists,
-                ))
-            }
-            SockAddr::Unnamed | SockAddr::Unspec => Err(Errno::EINVAL),
-        }
-    }
-
-    /// What `addr` names, for connecting or sending to.
+    /// What `addr` names, for connecting or sending to: a socket file's
+    /// socket (`ENOENT` if nothing is at the path), a service the runtime
+    /// serves at the path, or an abstract name's socket. Anything else
+    /// refuses.
     fn find_peer(&self, addr: &SockAddr) -> Result<(Peer, Address), Errno> {
-        // What the runtime serves needs no directory on the host.
-        if let SockAddr::Path(path) = addr {
-            let name = Name::Path(lexical_path(self.cwd(), path));
-            if let Lookup::Found(peer @ Peer::Service(_)) = self.unix_names.lookup(&name) {
+        let (name, sun_path) = match addr {
+            SockAddr::Path(path) => {
                 let mut sun_path = path.clone();
                 sun_path.push(0);
-                return Ok((peer, Address { name, sun_path }));
+                // What the runtime serves needs no directory on the host.
+                let served = Name::Path(lexical_path(self.cwd(), path));
+                if let Lookup::Found(peer) = self.unix_names.lookup(&served) {
+                    return Ok((
+                        peer,
+                        Address {
+                            name: served,
+                            sun_path,
+                        },
+                    ));
+                }
+                let resolved = self.root().resolve(self.cwd(), path, Follow::Yes)?;
+                let node = socket_at(&resolved.host)?.ok_or(Errno::ECONNREFUSED)?;
+                (Name::Node(node), sun_path)
             }
-        }
-        let (address, on_host) = self.socket_address(addr, Follow::Yes)?;
-        match self.unix_names.lookup(&address.name) {
-            Lookup::Found(peer) => Ok((peer, address)),
-            // A path with no file is not there; a file with no socket, or
-            // a closed one, refuses.
-            Lookup::Missing if matches!(address.name, Name::Path(_)) && !on_host => {
-                Err(Errno::ENOENT)
+            SockAddr::Abstract(name) => {
+                let address = abstract_address(name);
+                (address.name, address.sun_path)
             }
+            SockAddr::Unnamed | SockAddr::Unspec => return Err(Errno::EINVAL),
+        };
+        match self.unix_names.lookup(&name) {
+            Lookup::Found(peer) => Ok((peer, Address { name, sun_path })),
+            // A socket file left by a closed socket, or by another program.
             Lookup::Closed | Lookup::Missing => Err(Errno::ECONNREFUSED),
         }
     }
@@ -318,19 +301,29 @@ impl Process {
     /// `bind(fd, addr, addrlen)`.
     pub(super) fn sys_bind(&mut self, fd: u64, addr: u64, len: u64) -> SysResult {
         let (_, socket) = self.socket_of(fd)?;
-        let addr = self.read_sockaddr(addr, len)?;
-        let address = match addr {
+        let mut made = None;
+        let address = match self.read_sockaddr(addr, len)? {
             SockAddr::Unnamed => None,
             SockAddr::Unspec => return Err(Errno::EINVAL.into()),
-            addr => {
-                let (address, on_host) = self.socket_address(&addr, Follow::No)?;
-                if on_host {
-                    return Err(Errno::EADDRINUSE.into());
-                }
-                Some(address)
+            SockAddr::Abstract(name) => Some(abstract_address(&name)),
+            SockAddr::Path(path) => {
+                let resolved = self.root().resolve(self.cwd(), &path, Follow::No)?;
+                let node = create_socket_file(&resolved.host, 0o777 & !self.umask)?;
+                made = Some(resolved.host);
+                let mut sun_path = path;
+                sun_path.push(0);
+                Some(Address {
+                    name: Name::Node(node),
+                    sun_path,
+                })
             }
         };
-        socket.bind(&mut self.unix_names, address)?;
+        if let Err(errno) = socket.bind(&mut self.unix_names, address) {
+            if let Some(file) = made {
+                let _ = std::fs::remove_file(file);
+            }
+            return Err(errno.into());
+        }
         Ok(0)
     }
 
@@ -1151,6 +1144,16 @@ fn sockaddr_or_family(address: Option<&Address>) -> Vec<u8> {
     address.map_or_else(|| AF_UNIX.to_le_bytes().to_vec(), Address::sockaddr)
 }
 
+/// The address of abstract name `name`.
+fn abstract_address(name: &[u8]) -> Address {
+    let mut sun_path = vec![0];
+    sun_path.extend_from_slice(name);
+    Address {
+        name: Name::Abstract(name.to_vec()),
+        sun_path,
+    }
+}
+
 /// `path` made absolute against the canonical directory `cwd`, with `.`
 /// and `..` taken away without looking at the file system.
 fn lexical_path(cwd: &[u8], path: &[u8]) -> Vec<u8> {
@@ -1219,6 +1222,7 @@ fn recv_flags(flags: u64) -> Result<u32, SysError> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -1491,6 +1495,91 @@ mod tests {
             p.syscall(nr::BIND, [other, addr, len, 0, 0, 0]),
             err(Errno::EADDRINUSE)
         );
+    }
+
+    #[test]
+    fn binding_a_path_makes_a_socket_file() {
+        const CWD: u64 = (-100i64).cast_unsigned();
+        let dir = TempDir::new();
+        let (mut p, scratch) = process_in(dir.path());
+        let addr = scratch + 512;
+        let len = sockaddr(&mut p, addr, b"/sock\0");
+        let path = scratch + 1024;
+        p.mm.write_user(path, b"/sock\0").unwrap();
+        let listener = socket(&mut p, STREAM);
+        assert_eq!(p.syscall(nr::BIND, [listener, addr, len, 0, 0, 0]), ret(0));
+        // A socket file, its mode from the umask (022), that does not open.
+        let st = scratch + 2048;
+        assert_eq!(p.syscall(nr::NEWFSTATAT, [CWD, path, st, 0, 0, 0]), ret(0));
+        assert_eq!(read_u32(&mut p, st + 16), 0o140_755);
+        assert_eq!(
+            p.syscall(nr::OPENAT, [CWD, path, 0, 0, 0, 0]),
+            err(Errno::ENXIO)
+        );
+        // A socket binds once: a second path makes no file.
+        let other_len = sockaddr(&mut p, scratch + 640, b"/other\0");
+        assert_eq!(
+            p.syscall(nr::BIND, [listener, scratch + 640, other_len, 0, 0, 0]),
+            err(Errno::EINVAL)
+        );
+        assert!(!dir.path().join("other").exists());
+        assert_eq!(p.syscall(nr::LISTEN, [listener, 8, 0, 0, 0, 0]), ret(0));
+        let client = socket(&mut p, STREAM);
+        assert_eq!(p.syscall(nr::CONNECT, [client, addr, len, 0, 0, 0]), ret(0));
+        // Through a link, too, whose target is a guest path.
+        std::os::unix::fs::symlink("/sock", dir.path().join("link")).unwrap();
+        let link_len = sockaddr(&mut p, scratch + 640, b"/link\0");
+        let via_link = socket(&mut p, STREAM);
+        assert_eq!(
+            p.syscall(nr::CONNECT, [via_link, scratch + 640, link_len, 0, 0, 0]),
+            ret(0)
+        );
+        // Binding at a link fails, even a dangling one, and makes nothing
+        // where it points.
+        let lone = socket(&mut p, STREAM);
+        std::os::unix::fs::symlink("/escaped", dir.path().join("dangling")).unwrap();
+        let dangling_len = sockaddr(&mut p, scratch + 640, b"/dangling\0");
+        assert_eq!(
+            p.syscall(nr::BIND, [lone, scratch + 640, dangling_len, 0, 0, 0]),
+            err(Errno::EADDRINUSE)
+        );
+        assert!(!dir.path().join("escaped").exists());
+        assert!(!Path::new("/escaped").exists());
+
+        // Unlinked, the path is gone, but the socket goes on.
+        assert_eq!(p.syscall(nr::UNLINKAT, [CWD, path, 0, 0, 0, 0]), ret(0));
+        let late = socket(&mut p, STREAM);
+        assert_eq!(
+            p.syscall(nr::CONNECT, [late, addr, len, 0, 0, 0]),
+            err(Errno::ENOENT)
+        );
+        assert!(matches!(
+            p.syscall(nr::ACCEPT, [listener, 0, 0, 0, 0, 0]),
+            Ok(SyscallResult::Return(_))
+        ));
+        // ...and a new socket can take the path.
+        let second = socket(&mut p, STREAM);
+        assert_eq!(p.syscall(nr::BIND, [second, addr, len, 0, 0, 0]), ret(0));
+        assert_eq!(p.syscall(nr::LISTEN, [second, 8, 0, 0, 0, 0]), ret(0));
+        assert_eq!(p.syscall(nr::CONNECT, [late, addr, len, 0, 0, 0]), ret(0));
+        // Closed, it leaves its file, which refuses and stays in use.
+        assert_eq!(p.syscall(nr::CLOSE, [second, 0, 0, 0, 0, 0]), ret(0));
+        let refused = socket(&mut p, STREAM);
+        assert_eq!(
+            p.syscall(nr::CONNECT, [refused, addr, len, 0, 0, 0]),
+            err(Errno::ECONNREFUSED)
+        );
+        assert_eq!(
+            p.syscall(nr::BIND, [refused, addr, len, 0, 0, 0]),
+            err(Errno::EADDRINUSE)
+        );
+        // Relative to the working directory, as for any path.
+        let relative_len = sockaddr(&mut p, scratch + 640, b"rel\0");
+        assert_eq!(
+            p.syscall(nr::BIND, [refused, scratch + 640, relative_len, 0, 0, 0]),
+            ret(0)
+        );
+        assert!(dir.path().join("rel").exists());
     }
 
     #[test]

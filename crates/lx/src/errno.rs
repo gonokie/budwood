@@ -20,6 +20,7 @@ impl Errno {
     pub const EACCES: Self = Self(13);
     pub const EFAULT: Self = Self(14);
     pub const EEXIST: Self = Self(17);
+    pub const EXDEV: Self = Self(18);
     pub const ENODEV: Self = Self(19);
     pub const ENOTDIR: Self = Self(20);
     pub const EISDIR: Self = Self(21);
@@ -106,6 +107,20 @@ impl Errno {
             libc::ENOTSUP | libc::EOPNOTSUPP => Self::EOPNOTSUPP,
             libc::ETIMEDOUT => Self::ETIMEDOUT,
             libc::EDQUOT => Self::EDQUOT,
+            libc::ENOTSOCK => Self::ENOTSOCK,
+            libc::EDESTADDRREQ => Self::EDESTADDRREQ,
+            libc::EMSGSIZE => Self::EMSGSIZE,
+            libc::EPROTOTYPE => Self::EPROTOTYPE,
+            libc::ENOPROTOOPT => Self::ENOPROTOOPT,
+            libc::EPROTONOSUPPORT => Self::EPROTONOSUPPORT,
+            libc::ESOCKTNOSUPPORT => Self::ESOCKTNOSUPPORT,
+            libc::EAFNOSUPPORT => Self::EAFNOSUPPORT,
+            libc::EADDRINUSE => Self::EADDRINUSE,
+            libc::ECONNRESET => Self::ECONNRESET,
+            libc::ENOBUFS => Self::ENOBUFS,
+            libc::EISCONN => Self::EISCONN,
+            libc::ENOTCONN => Self::ENOTCONN,
+            libc::ECONNREFUSED => Self::ECONNREFUSED,
             _ => Self::EIO,
         }
     }
@@ -137,6 +152,7 @@ impl Errno {
             13 => "EACCES",
             14 => "EFAULT",
             17 => "EEXIST",
+            18 => "EXDEV",
             19 => "ENODEV",
             20 => "ENOTDIR",
             21 => "EISDIR",
@@ -212,6 +228,12 @@ mod tests {
         assert_eq!(Errno::from_host(libc::ENOTEMPTY), Errno(39));
         assert_eq!(Errno::from_host(libc::ENOTSUP), Errno(95));
         assert_eq!(Errno::from_host(libc::EOPNOTSUPP), Errno(95));
+        // Socket errors, which macOS numbers differently.
+        assert_eq!(Errno::from_host(libc::EADDRINUSE), Errno(98));
+        assert_eq!(Errno::from_host(libc::ECONNREFUSED), Errno(111));
+        assert_eq!(Errno::from_host(libc::ENOTCONN), Errno(107));
+        assert_eq!(Errno::from_host(libc::ENOTSOCK), Errno(88));
+        assert_eq!(Errno::from_host(libc::EMSGSIZE), Errno(90));
         assert_eq!(
             Errno::from_host(libc::EAUTH),
             Errno::EIO,

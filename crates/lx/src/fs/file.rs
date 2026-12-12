@@ -300,7 +300,16 @@ impl OpenFile {
         // SAFETY: `c_path` is NUL-terminated; open has no other preconditions.
         let fd = unsafe { libc::open(c_path.as_ptr(), flags.host(), mode) };
         if fd < 0 {
-            return Err(Errno::last_host());
+            return Err(match Errno::last_host() {
+                // Linux opens no socket files (macOS says EOPNOTSUPP).
+                Errno::EOPNOTSUPP
+                    if host_stat(&resolved.host, true)
+                        .is_ok_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFSOCK) =>
+                {
+                    Errno::ENXIO
+                }
+                errno => errno,
+            });
         }
         // SAFETY: `fd` was just opened and is owned by nothing else.
         let host = unsafe { OwnedFd::from_raw_fd(fd) };

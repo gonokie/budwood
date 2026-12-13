@@ -1,0 +1,10 @@
+{
+  "format": ["rust", "c", "python", "bash"],
+  "ignore": ["**/target/**", "**/.git/**"],
+  "minLines": 5,
+  "minTokens": 50,
+  "reporters": ["json", "console"],
+  "output": "jscpd-report",
+  "absolute": false,
+  "silent": true
+}

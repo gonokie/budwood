@@ -264,6 +264,36 @@ impl PageTables {
         })
     }
 
+    /// The first mapped page in `start..end` (both page aligned), skipping
+    /// absent tables whole: a sparse range costs a few reads per table it
+    /// lacks, not one per page.
+    pub fn next_present(&self, ram: &GuestRam, start: u64, end: u64) -> Option<u64> {
+        let mut va = start;
+        'search: while va < end.min(USER_VA_END) {
+            let mut table = self.root;
+            for level in 0..3 {
+                let desc = ram.read_u64(table + index(va, level) * 8);
+                if desc & DESC_VALID == 0 {
+                    // Nothing under this entry: on to the next one.
+                    let span = PAGE_SIZE << (9 * (3 - level));
+                    va = (va & !(span - 1)) + span;
+                    continue 'search;
+                }
+                table = desc & DESC_ADDR_MASK;
+            }
+            loop {
+                if is_present(ram.read_u64(table + index(va, 3) * 8)) {
+                    return Some(va);
+                }
+                va += PAGE_SIZE;
+                if va >= end || index(va, 3) == 0 {
+                    continue 'search;
+                }
+            }
+        }
+        None
+    }
+
     /// Looks up the translation of the page containing `va`.
     pub fn translate(&self, ram: &GuestRam, va: u64) -> Option<Translation> {
         if va >= USER_VA_END {
@@ -478,5 +508,43 @@ mod tests {
             pt.map(&mut ram, 0x4000_0000, frame, RW),
             Err(MapError::OutOfMemory)
         );
+    }
+
+    #[test]
+    fn next_present_skips_what_is_absent() {
+        let (mut ram, mut pt) = setup();
+        const GIB: u64 = 1 << 30;
+        const TABLE: u64 = 2 << 20; // one level-3 table's reach
+        let top = USER_VA_END - PAGE_SIZE;
+        let pages = [
+            0x4000_0000,                     // the first page of a table
+            0x4000_0000 + TABLE - PAGE_SIZE, // its last
+            0x4000_0000 + TABLE + 5 * PAGE_SIZE,
+            7 * GIB + 3 * PAGE_SIZE, // under another level-1 entry
+            top,
+        ];
+        for (i, &va) in pages.iter().enumerate() {
+            pt.map(&mut ram, va, RAM_BASE + (i as u64 + 1) * PAGE_SIZE, RW)
+                .unwrap();
+        }
+        let all: Vec<u64> = core::iter::successors(pt.next_present(&ram, 0, USER_VA_END), |&va| {
+            pt.next_present(&ram, va + PAGE_SIZE, USER_VA_END)
+        })
+        .collect();
+        assert_eq!(all, pages);
+        // Limits are honoured at both ends.
+        assert_eq!(pt.next_present(&ram, 0x4000_1000, pages[1]), None);
+        assert_eq!(
+            pt.next_present(&ram, 0x4000_1000, pages[1] + PAGE_SIZE),
+            Some(pages[1])
+        );
+        assert_eq!(pt.next_present(&ram, pages[2] + PAGE_SIZE, 7 * GIB), None);
+        // An unmapped page in a live table is passed over.
+        pt.unmap(&mut ram, pages[0]).unwrap();
+        assert_eq!(pt.next_present(&ram, 0, USER_VA_END), Some(pages[1]));
+        assert_eq!(pt.next_present(&ram, top, u64::MAX), Some(top));
+        // Past the top, nothing: the indices must not wrap to low pages.
+        assert_eq!(pt.next_present(&ram, top + PAGE_SIZE, u64::MAX), None);
+        assert_eq!(pt.next_present(&ram, 5, 5), None, "empty");
     }
 }

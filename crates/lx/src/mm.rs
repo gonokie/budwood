@@ -494,16 +494,15 @@ impl AddressSpace {
 
     fn overlaps_reserved(&self, start: u64, end: u64) -> bool {
         self.vmas
-            .iter()
-            .any(|v| v.kind == VmaKind::Reserved && v.start < end && start < v.end)
+            .overlapping(start, end)
+            .any(|v| v.kind == VmaKind::Reserved)
     }
 
     /// Unmaps every page in `start..end` and drops the VMAs.
     fn release(&mut self, start: u64, end: u64) {
         let pieces: Vec<(u64, u64)> = self
             .vmas
-            .iter()
-            .filter(|v| v.start < end && start < v.end)
+            .overlapping(start, end)
             .map(|v| (v.start.max(start), v.end.min(end)))
             .collect();
         for (from, to) in pieces {
@@ -516,14 +515,15 @@ impl AddressSpace {
     /// Unmaps and frees the pages present in `start..end`, keeping the VMAs:
     /// the next touch faults them in afresh.
     fn drop_pages(&mut self, start: u64, end: u64) {
-        for page in (start..end).step_by(to_usize(PAGE_SIZE)) {
-            if let Some(old) = self.tables.unmap(&mut self.ram, page) {
-                // A shared page stays in its file.
-                if self.ram.contains(old.ipa) {
-                    self.retired.push(old.ipa);
-                }
-                self.needs_flush = true;
+        let mut cursor = start;
+        while let Some(page) = self.tables.next_present(&self.ram, cursor, end) {
+            let old = self.tables.unmap(&mut self.ram, page).expect("present");
+            // A shared page stays in its file.
+            if self.ram.contains(old.ipa) {
+                self.retired.push(old.ipa);
             }
+            self.needs_flush = true;
+            cursor = page + PAGE_SIZE;
         }
     }
 
@@ -557,8 +557,8 @@ impl AddressSpace {
         };
         let pieces: Vec<(u64, u64)> = self
             .vmas
-            .iter()
-            .filter(|v| v.kind != VmaKind::Reserved && v.start < end && addr < v.end)
+            .overlapping(addr, end)
+            .filter(|v| v.kind != VmaKind::Reserved)
             .map(|v| (v.start.max(addr), v.end.min(end)))
             .collect();
         for (from, to) in pieces {
@@ -749,16 +749,22 @@ impl AddressSpace {
         new_len: u64,
         keep_old: bool,
     ) -> Result<u64, Errno> {
-        for offset in (0..len).step_by(to_usize(PAGE_SIZE)) {
-            if self.move_page(old + offset, new + offset).is_err() {
-                // Out of frames for page tables: put back what moved. The
-                // old tables still exist, so this needs no memory.
-                for back in (0..offset).step_by(to_usize(PAGE_SIZE)) {
-                    self.move_page(new + back, old + back)
+        let mut cursor = old;
+        while let Some(page) = self.tables.next_present(&self.ram, cursor, old + len) {
+            let offset = page - old;
+            if self.move_page(page, new + offset).is_err() {
+                // Out of frames for page tables: put back what moved (all
+                // there is in the new range, which was free). The old
+                // tables still exist, so this needs no memory.
+                let mut back = new;
+                while let Some(moved) = self.tables.next_present(&self.ram, back, new + offset) {
+                    self.move_page(moved, old + (moved - new))
                         .expect("the old page tables are still there");
+                    back = moved + PAGE_SIZE;
                 }
                 return Err(Errno::ENOMEM);
             }
+            cursor = page + PAGE_SIZE;
         }
         if !keep_old {
             self.vmas.remove(old, old + len);
@@ -952,11 +958,14 @@ impl AddressSpace {
             .expect("checked fully mapped");
         let new = page_perm(prot);
         for vma in changed {
-            for page in (vma.start..vma.end).step_by(to_usize(PAGE_SIZE)) {
-                if let Some(old) = self.tables.protect(&mut self.ram, page, new) {
-                    self.needs_flush |=
-                        old.perm.is_downgraded_by(new) || (prot.exec && !vma.prot.exec);
-                }
+            let mut cursor = vma.start;
+            while let Some(page) = self.tables.next_present(&self.ram, cursor, vma.end) {
+                let old = self
+                    .tables
+                    .protect(&mut self.ram, page, new)
+                    .expect("present");
+                self.needs_flush |= old.perm.is_downgraded_by(new) || (prot.exec && !vma.prot.exec);
+                cursor = page + PAGE_SIZE;
             }
         }
         Ok(())
@@ -2311,6 +2320,88 @@ mod tests {
         assert_eq!(mm.remap(new, len, len, fixed, true), Ok(target));
         assert_eq!(read_byte(&mut mm, target + PAGE_SIZE), 6);
         assert_eq!(read_byte(&mut mm, new + PAGE_SIZE), 0);
+    }
+
+    /// Work on a huge, mostly untouched range costs what is mapped in it,
+    /// not its size: per page, each call here would visit 2^28 pages.
+    #[test]
+    fn sparse_ranges_cost_what_they_hold() {
+        const TIB: u64 = 1 << 40;
+        let mut mm = space();
+        let at = mm
+            .map_anonymous(Placement::Hint(0), TIB, Prot::RW, VmaKind::Anonymous)
+            .unwrap();
+        let touched = [at + 5 * PAGE_SIZE, at + TIB / 2, at + TIB - PAGE_SIZE];
+        for (&page, i) in touched.iter().zip(0u8..) {
+            mm.write_user(page, &[i + 1]).unwrap();
+        }
+        mm.protect(at, TIB, Prot::R).unwrap();
+        assert_eq!(read_byte(&mut mm, touched[1]), 2);
+        assert_eq!(
+            mm.tables.translate(&mm.ram, touched[2]).unwrap().perm,
+            page_perm(Prot::R)
+        );
+        mm.protect(at, TIB, Prot::RW).unwrap();
+
+        let moved = mm.remap(at, TIB, TIB, Remap::MayMove, true).unwrap();
+        for (&page, i) in touched.iter().zip(0u8..) {
+            assert_eq!(read_byte(&mut mm, moved + (page - at)), i + 1);
+        }
+        let frames = mm.ram.allocated_frames();
+        mm.discard(moved, TIB).unwrap();
+        assert!(flushed(&mut mm));
+        assert_eq!(mm.ram.allocated_frames(), frames - 3, "the three pages");
+        assert_eq!(read_byte(&mut mm, moved + TIB / 2), 0);
+    }
+
+    /// A move that runs out of frames for page tables partway puts back the
+    /// pages it moved, whenever it runs out.
+    #[test]
+    fn a_failed_move_puts_every_page_back() {
+        const TABLE: u64 = 2 << 20;
+        let mut rolled_back = 0;
+        for free in 0..8 {
+            let mut mm = space();
+            let old = 0x40_0000_0000;
+            mm.map_anonymous(
+                Placement::Fixed(old),
+                2 * TABLE,
+                Prot::RW,
+                VmaKind::Anonymous,
+            )
+            .unwrap();
+            let pages = [old + PAGE_SIZE, old + TABLE + 3 * PAGE_SIZE];
+            for (&page, i) in pages.iter().zip(0u8..) {
+                mm.write_user(page, &[i + 7]).unwrap();
+            }
+            // Leave `free` frames: each new table at the target needs one.
+            let mut taken = Vec::new();
+            while let Ok(frame) = mm.ram.alloc_frame() {
+                taken.push(frame);
+            }
+            for frame in taken.drain(..free) {
+                mm.ram.free_frame(frame);
+            }
+            let target = Remap::Fixed(0x80_0000_0000);
+            match mm.remap(old, 2 * TABLE, 2 * TABLE, target, false) {
+                Ok(new) => {
+                    for (&page, i) in pages.iter().zip(0u8..) {
+                        assert_eq!(read_byte(&mut mm, new + (page - old)), i + 7);
+                    }
+                }
+                Err(errno) => {
+                    assert_eq!(errno, Errno::ENOMEM);
+                    for (&page, i) in pages.iter().zip(0u8..) {
+                        let at = mm.tables.translate(&mm.ram, page).map(|t| t.ipa);
+                        assert!(at.is_some(), "{free} free: page {i} is back");
+                        assert_eq!(read_byte(&mut mm, page), i + 7);
+                    }
+                    let moved = mm.tables.next_present(&mm.ram, 0x80_0000_0000, u64::MAX);
+                    rolled_back += usize::from(moved.is_none());
+                }
+            }
+        }
+        assert!(rolled_back > 0, "some move failed partway");
     }
 
     mod shared {

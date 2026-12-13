@@ -178,6 +178,38 @@ fn art_runs_java() {
 }
 
 #[test]
+fn art_collects_with_concurrent_copying() {
+    let Some(root) = android_root() else { return };
+    let dir = root.join("data/local/tmp/budwood-tests");
+    std::fs::create_dir_all(&dir).expect("create the test directory in the root");
+    let dex = support::dex::collector_workout("copied", 10);
+    std::fs::write(dir.join("copying.dex"), dex).expect("write copying.dex");
+    // The boot image is built for the compacting collector, so ART runs
+    // without it here.
+    let r = android(
+        &root,
+        environment(&root),
+        "/apex/com.android.art/bin/dalvikvm64",
+        &[
+            "-verbose:gc",
+            "-Xgc:CC",
+            "-cp",
+            "/data/local/tmp/budwood-tests/copying.dex",
+            "Hello",
+        ],
+    )
+    .success();
+    assert_eq!(r.stdout, "copied\n");
+    assert!(
+        r.stderr.contains("Using CollectorTypeCC GC."),
+        "{}",
+        r.stderr
+    );
+    let collections = r.stderr.matches("concurrent copying GC freed").count();
+    assert!(collections >= 10, "{}", r.stderr);
+}
+
+#[test]
 fn art_compacts_its_heap_with_userfaultfd() {
     let Some(root) = android_root() else { return };
     let dir = root.join("data/local/tmp/budwood-tests");

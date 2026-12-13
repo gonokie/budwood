@@ -396,9 +396,8 @@ impl VmaSet {
             return Err(NameError::NotMapped);
         }
         if self
-            .vmas
-            .values()
-            .any(|v| v.start < end && start < v.end && !matches!(v.backing, Backing::Anonymous))
+            .overlapping(start, end)
+            .any(|v| !matches!(v.backing, Backing::Anonymous))
         {
             return Err(NameError::FileBacked);
         }

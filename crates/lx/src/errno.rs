@@ -28,6 +28,7 @@ impl Errno {
     pub const EINVAL: Self = Self(22);
     pub const EMFILE: Self = Self(24);
     pub const ENOTTY: Self = Self(25);
+    pub const EFBIG: Self = Self(27);
     pub const ESPIPE: Self = Self(29);
     pub const EPIPE: Self = Self(32);
     pub const EDOM: Self = Self(33);
@@ -161,6 +162,7 @@ impl Errno {
             22 => "EINVAL",
             24 => "EMFILE",
             25 => "ENOTTY",
+            27 => "EFBIG",
             29 => "ESPIPE",
             32 => "EPIPE",
             33 => "EDOM",
@@ -262,6 +264,7 @@ mod tests {
     #[test]
     fn debug_uses_names() {
         assert_eq!(format!("{:?}", Errno::ENOENT), "ENOENT");
+        assert_eq!(format!("{:?}", Errno::EFBIG), "EFBIG");
         assert_eq!(format!("{:?}", Errno(200)), "Errno(200)");
     }
 }

@@ -16,7 +16,7 @@ pub use description::{Description, Object};
 pub use epoll::{EPOLLET, EPOLLONESHOT, Epoll, earliest};
 pub use eventfd::EventFd;
 pub(crate) use file::seal;
-pub use file::{OpenFile, OpenFlags, STAT_SIZE, host_stat, linux_stat};
+pub use file::{Lock, OpenFile, OpenFlags, STAT_SIZE, host_stat, linux_stat};
 pub use ids::{IdMap, OVERFLOW_ID};
 pub use path::{Follow, PATH_MAX, Resolved, Root};
 pub use pipe::{PIPE_BUF, PipeEnd, pipe};
@@ -30,8 +30,20 @@ pub use timerfd::{TimerFd, TimerSetting};
 
 #[cfg(test)]
 pub(crate) mod testing {
+    use std::cell::Cell;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    thread_local! {
+        /// How many syncs to stable storage this thread has made: what a
+        /// test can see of a flush.
+        pub(crate) static SYNCS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// How many syncs this thread has made.
+    pub(crate) fn syncs() -> u32 {
+        SYNCS.get()
+    }
 
     /// A uniquely named directory under the system temporary directory,
     /// removed with its contents on drop.

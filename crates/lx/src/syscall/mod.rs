@@ -19,6 +19,7 @@ mod pending;
 mod poll;
 mod signal;
 mod socket;
+mod storage;
 pub mod table;
 mod task;
 mod thread;
@@ -120,6 +121,19 @@ impl Process {
             nr::PREAD64 => self.sys_pread64(a0, a1, a2, a3),
             nr::PWRITE64 => self.sys_pwrite64(a0, a1, a2, a3),
             nr::FTRUNCATE => self.sys_ftruncate(a0, a1),
+            nr::FSYNC | nr::FDATASYNC => self.sys_fsync(a0),
+            nr::SYNC => Ok(storage::sys_sync()),
+            nr::SYNCFS => self.sys_syncfs(a0),
+            nr::SYNC_FILE_RANGE => self.sys_sync_file_range(a0, a1, a2, a3),
+            nr::FALLOCATE => self.sys_fallocate(a0, a1, a2, a3),
+            nr::FLOCK => return outcome(self.sys_flock(a0, a1)),
+            nr::MSYNC => self.sys_msync(a0, a1, a2),
+            nr::PREADV => return outcome(self.sys_preadv(a0, a1, a2, a3, storage::NOT_V2)),
+            nr::PWRITEV => return outcome(self.sys_pwritev(a0, a1, a2, a3, storage::NOT_V2)),
+            nr::PREADV2 => return outcome(self.sys_preadv(a0, a1, a2, a3, a5)),
+            nr::PWRITEV2 => return outcome(self.sys_pwritev(a0, a1, a2, a3, a5)),
+            nr::SENDFILE => return outcome(self.sys_sendfile(a0, a1, a2, a3)),
+            nr::COPY_FILE_RANGE => self.sys_copy_file_range(a0, a1, a2, a3, a4, a5),
             nr::MEMFD_CREATE => self.sys_memfd_create(a0, a1),
             nr::READV => return outcome(self.sys_readv(a0, a1, a2)),
             nr::WRITE => return outcome(self.sys_write(a0, a1, a2)),

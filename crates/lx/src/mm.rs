@@ -363,6 +363,27 @@ impl AddressSpace {
         }
     }
 
+    /// Checks that `start..end` is mapped (`ENOMEM` if not), and with
+    /// `wait` writes the shared file pages in it, and maybe others of the
+    /// same windows, to stable storage, as `msync(MS_SYNC)` does; the
+    /// mapped parts are synced even when there is a gap, as on Linux.
+    /// Private and anonymous pages have no file to go to.
+    pub fn sync(&self, start: u64, end: u64, wait: bool) -> Result<(), Errno> {
+        let mut covered = start;
+        let mut gap = false;
+        for vma in self.vmas.overlapping(start, end) {
+            gap |= vma.start > covered;
+            covered = vma.end;
+            if let (true, Backing::Shared { window, .. }) = (wait, &vma.backing) {
+                window.sync()?;
+            }
+        }
+        if gap || covered < end {
+            return Err(Errno::ENOMEM);
+        }
+        Ok(())
+    }
+
     /// Whether the file `identity` is mapped shared through a descriptor
     /// open for writing, so the mapping may write it now or later.
     pub fn is_writably_mapped(&self, identity: (u64, u64)) -> bool {

@@ -33,6 +33,9 @@ pub trait SharedFile: fmt::Debug + Send + Sync {
 
     /// The path `/proc/self/maps` shows for the mapping.
     fn name(&self) -> &[u8];
+
+    /// Flushes the file to stable storage, as `fsync`.
+    fn sync(&self) -> Result<(), Errno>;
 }
 
 /// Host memory from `mmap`, unmapped when dropped.
@@ -149,6 +152,26 @@ impl Window {
         let at = usize::try_from(ipa - self.ipa).expect("small");
         // SAFETY: `at` is inside the mapping.
         unsafe { self.mapping.base().add(at) }
+    }
+
+    /// Writes the file's pages in the window, as changed through it, to
+    /// stable storage, as `msync(MS_SYNC)` does: the host pages back to
+    /// the file, then the file to the disk. The whole window, as pages
+    /// that are not dirty cost nothing to write back.
+    pub fn sync(&self) -> Result<(), Errno> {
+        // SAFETY: the mapping stays mapped while `self` lives; msync only
+        // writes its pages back.
+        let result = unsafe {
+            libc::msync(
+                self.mapping.base().as_ptr().cast(),
+                self.mapping.len(),
+                libc::MS_SYNC,
+            )
+        };
+        if result != 0 {
+            return Err(Errno::last_host());
+        }
+        self.file.sync()
     }
 
     /// Whether `ipa` lies in the window.

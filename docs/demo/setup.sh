@@ -6,8 +6,7 @@
 # guest test programs (cargo test -p budwood --test guests) and an Android
 # root at BUDWOOD_ANDROID_ROOT that the Android tests have passed against
 # (cargo test -p budwood --test android), which writes hello.dex and the
-# classpath file into it. Until #56 is fixed, a fresh root from
-# scripts/android-rootfs.py needs the two steps that issue describes first.
+# classpath file into it. scripts/android-rootfs.py builds such a root.
 # shellcheck shell=bash
 
 : "${BUDWOOD_ANDROID_ROOT:?point BUDWOOD_ANDROID_ROOT at an Android root}"

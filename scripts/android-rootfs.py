@@ -2,14 +2,20 @@
 """Build an Android root filesystem directory from Google's emulator image.
 
 The result is what an Android device's init and apexd would present to
-processes: /system and /system_ext from the image's dynamic partitions, and
-every APEX in /system/apex unpacked at /apex/<name>. Run programs in it with
+processes: /system and /system_ext from the image's dynamic partitions,
+every APEX in /system/apex unpacked at /apex/<name>, and what init sets up at
+boot before any app runs (the /data directories, the dynamic linker's
+configuration from linkerconfig, and the classpaths from derive_classpath;
+the last two run under budwood). Run programs in it with
 `budwood --root DIR`.
 
-Usage: scripts/android-rootfs.py OUT_DIR [--image ZIP]
+Usage: scripts/android-rootfs.py OUT_DIR [--image ZIP] [--budwood PATH]
+       scripts/android-rootfs.py OUT_DIR --init-only [--budwood PATH]
 
 Without --image, the pinned image is downloaded (and its SHA-1 verified) to
-~/Library/Caches/budwood. Requires 7zz, debugfs and fsck.erofs:
+~/Library/Caches/budwood. --init-only redoes only init's steps, in a root
+built before. budwood is found on PATH unless --budwood names it. Requires
+7zz, debugfs and fsck.erofs:
     brew install sevenzip e2fsprogs erofs-utils
 """
 
@@ -51,6 +57,31 @@ def run(*args):
     result = subprocess.run(args, capture_output=True, text=True, check=False)
     if result.returncode != 0:
         raise fail(f"{' '.join(map(str, args))} failed:\n{result.stdout}{result.stderr}")
+
+
+# What init creates at boot that programs here rely on: linkerconfig
+# writes to /linkerconfig, derive_classpath to /data/system/environ, and
+# programs and the tests keep their files in /data/local/tmp.
+BOOT_DIRECTORIES = ("linkerconfig", "data/system/environ", "data/local/tmp")
+
+
+def boot(root, budwood):
+    """Do what init does at boot, before any app runs, in `root`."""
+    for directory in BOOT_DIRECTORIES:
+        (root / directory).mkdir(parents=True, exist_ok=True)
+    # The dynamic linker reads its namespaces from /linkerconfig; without
+    # it, programs in APEXes cannot find their libraries.
+    run(
+        budwood,
+        "--root",
+        root,
+        "/apex/com.android.runtime/bin/linkerconfig",
+        "--target",
+        "/linkerconfig",
+    )
+    # BOOTCLASSPATH and the other classpaths, which ART needs, as exports in
+    # /data/system/environ/classpath.
+    run(budwood, "--root", root, "/apex/com.android.sdkext/bin/derive_classpath")
 
 
 def sha1(path):
@@ -117,7 +148,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("out", type=Path, help="directory to create")
     parser.add_argument("--image", type=Path, help="emulator image zip (default: download)")
+    parser.add_argument("--budwood", help="the budwood binary (default: found on PATH)")
+    parser.add_argument(
+        "--init-only", action="store_true", help="only redo init's steps in an existing root"
+    )
     args = parser.parse_args()
+
+    budwood = args.budwood or shutil.which("budwood")
+    if not budwood or not Path(budwood).exists():
+        raise fail("budwood not found; install it, or name it with --budwood")
+    if args.init_only:
+        if not (args.out / "apex").is_dir():
+            raise fail(f"{args.out} is not a root this script built")
+        boot(args.out, budwood)
+        print(f"done: {args.out}")
+        return
 
     tools = {
         "7zz": tool("7zz", "sevenzip"),
@@ -162,6 +207,8 @@ def main():
             work.mkdir()
             extract_apex(apex, apex_root / apex.stem, tools, work)
             shutil.rmtree(work)
+    print("running init's boot steps")
+    boot(args.out, budwood)
     print(f"done: {args.out}")
 
 

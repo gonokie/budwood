@@ -361,7 +361,26 @@ fn runtime_errors_use_status_125() {
     assert_eq!(r.code, RUNTIME_ERROR);
     assert!(r.stderr.contains("not an ELF file"), "{}", r.stderr);
 
-    // The root must be a directory.
+    // The root must be a directory, and may be reached through a symlink.
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("symlinked-root-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("root")).unwrap();
+    std::fs::copy(guest("hello", Link::Static), dir.join("root/hello")).unwrap();
+    let link = dir.join("link");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(dir.join("root"), &link).unwrap();
+    let r = run(
+        &["--root", link.to_str().unwrap()],
+        std::path::Path::new("/hello"),
+        &[],
+    )
+    .success();
+    assert_eq!(r.stdout, "hello from the guest\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+    let file = guest("hello", Link::Static);
+    let r = run(&["--root", file.to_str().unwrap()], missing, &[]);
+    assert_eq!(r.code, RUNTIME_ERROR);
+    assert!(r.stderr.contains("is not a directory"), "{}", r.stderr);
     let r = run(&["--root", "/nonexistent"], missing, &[]);
     assert_eq!(r.code, RUNTIME_ERROR);
     assert!(

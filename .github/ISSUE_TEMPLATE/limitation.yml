@@ -1,0 +1,25 @@
+name: Limitation
+description: Linux or Android behaviour budwood does not support yet.
+labels: [limitation]
+body:
+  - type: textarea
+    id: now
+    attributes:
+      label: What happens now
+      description: Where budwood stops (the syscall, the `Unsupported` report, the code that refuses it).
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why it matters
+      description: Which programs or Android components need it.
+  - type: textarea
+    id: plan
+    attributes:
+      label: Plan
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      description: The tests that will show it works.

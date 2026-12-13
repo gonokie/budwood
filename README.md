@@ -99,6 +99,8 @@ Tests:
 
 ## Contributing
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to propose and test a change, [SECURITY.md](SECURITY.md) for reporting vulnerabilities and what budwood isolates, and the [code of conduct](CODE_OF_CONDUCT.md).
+
 Bugs and limitations are tracked as GitHub issues; each change lands through a pull request that closes one, and merges once CI passes:
 
 - **Lint**: `rustfmt`, clippy and rustdoc, warnings as errors.

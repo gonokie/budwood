@@ -1,0 +1,84 @@
+# Publishes a release when a version tag (v0.1.0, ...) is pushed: checks the
+# tag against the crate version, tests, builds budwood for Apple silicon,
+# signs it ad hoc with the hypervisor entitlement, and attaches it with its
+# SHA-256 and a build provenance attestation. The notes are the tag's
+# section of CHANGELOG.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  release:
+    name: Release
+    runs-on: macos-15
+    permissions:
+      contents: write # create the release
+      id-token: write # sign the attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Check the tag against the crate version
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked |
+            jq -r '.packages[] | select(.name == "budwood") | .version')
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG does not match the budwood version $version"
+            exit 1
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+      - name: Release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          awk -v want="## [$VERSION]" '
+            index($0, "## [") == 1 { if (found) exit; found = (index($0, want) == 1); next }
+            found' CHANGELOG.md >notes.md
+          if [ ! -s notes.md ]; then
+            echo "::error::CHANGELOG.md has no section for $VERSION"
+            exit 1
+          fi
+      - name: Unit tests
+        run: cargo test --workspace --lib --locked
+      - name: Build
+        run: cargo build --release --locked -p budwood
+      - name: Sign and package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          codesign --force --sign - --entitlements entitlements.plist target/release/budwood
+          codesign --display --entitlements - target/release/budwood | grep -q com.apple.security.hypervisor
+          name="budwood-$VERSION-aarch64-apple-darwin"
+          mkdir -p "dist/$name"
+          cp target/release/budwood LICENSE README.md CHANGELOG.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && shasum -a 256 "$name.tar.gz" >"$name.tar.gz.sha256")
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "$TAG" --verify-tag --title "budwood $VERSION" \
+            --notes-file notes.md dist/*.tar.gz dist/*.sha256

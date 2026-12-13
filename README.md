@@ -154,7 +154,8 @@ What it gives up:
 - **Every system call is written by hand.** Programs that need a call
   budwood lacks stop until it is added; compatibility grows issue by issue.
 - **What a kernel brings for free has to be built:** Binder, graphics and
-  input (milestone M2), networking (#1) and multiple processes (#6).
+  input, networking (#1) and multiple processes (#6); see the
+  [roadmap](#roadmap).
 - **It is not a sandbox.** Programs act with your permissions; see
   [SECURITY.md](SECURITY.md).
 
@@ -278,7 +279,19 @@ Tests:
   2. ✅ Run Android's `linker64` and `dalvikvm64` unmodified, logging every system call.
   3. ✅ Print "hello" from a DEX file.
 - **M1** ✅: the system calls Android's runtime needs, listed below.
-- **M2**: Binder, graphics (gfxstream), input; a first APK.
+- **M2**: Android's framework and a first APK, in four steps, each ending
+  with something you can run:
+  - [**M2a: Processes**](https://github.com/gonokie/budwood/milestone/1):
+    `fork`, `execve` and `wait4`, more than 64 threads, job control. Done
+    when Android's `sh` runs scripts and pipelines.
+  - [**M2b: Binder**](https://github.com/gonokie/budwood/milestone/2):
+    Android's inter-process messaging. Done when `servicemanager` runs and
+    two processes talk through it.
+  - [**M2c: Framework without a screen**](https://github.com/gonokie/budwood/milestone/3):
+    Zygote and `system_server` start, and a first APK runs its `onCreate`.
+  - [**M2d: Screen and input**](https://github.com/gonokie/budwood/milestone/4):
+    graphics through gfxstream, and input. Done when an APK draws a window
+    on the Mac and responds to clicks.
 
 ### What M1 implements
 

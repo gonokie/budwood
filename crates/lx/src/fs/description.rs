@@ -266,6 +266,14 @@ impl Description {
         }
     }
 
+    /// Whether it was opened for writing.
+    pub fn is_writable(&self) -> bool {
+        match self {
+            Self::Host(file) => file.is_writable(),
+            Self::Object { .. } => self.check_access(true).is_ok(),
+        }
+    }
+
     fn check_access(&self, write: bool) -> Result<(), Errno> {
         if self.host().is_some() {
             // The host file checks its own access mode.

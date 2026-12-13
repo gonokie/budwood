@@ -9,10 +9,11 @@ kernel.** budwood gives each Linux program a Hypervisor.framework VM of its
 own, with no kernel inside, and implements the Linux system calls in Rust on
 the host. The goal is APKs that run as ordinary macOS processes.
 
-```
-$ budwood ./hello
-hello from the guest
-```
+![budwood running a Linux program, with its system-call trace, then Android 16's toybox, then ART running Java code from a DEX file](docs/demo/demo.gif)
+
+<sub>Recorded with [VHS](https://github.com/charmbracelet/vhs) from
+[`docs/demo/demo.tape`](docs/demo/demo.tape); the Android programs come from
+Google's Android 16 emulator image, unmodified.</sub>
 
 The name comes from grafting: budwood is the cutting of the variety you want
 to grow, joined onto a sturdy rootstock. Here Android is the budwood and
@@ -100,7 +101,30 @@ around in a native process:
 | `svc #0` with Linux numbers | Traps into XNU |
 
 Inside a VM, the program runs at EL0 with its own stage-1 page tables, so it
-owns the whole 48-bit address space and every register. A ~40-instruction EL1
+owns the whole 48-bit address space and every register.
+
+```mermaid
+flowchart TB
+    subgraph proc["One macOS process: budwood"]
+        direction TB
+        subgraph vm["A Hypervisor.framework VM, with no kernel inside"]
+            direction LR
+            prog["<b>EL0: the program</b><br/>unmodified AArch64 Linux or Android code"]
+            shim["<b>EL1: the shim</b><br/>every exception vector is hvc, then eret"]
+            prog -- "system calls, faults" --> shim
+        end
+        subgraph host["Host threads: one per guest thread, each running a vCPU"]
+            direction LR
+            exits["<b>Exit loop</b><br/>crates/budwood"]
+            lx["<b>Linux personality</b><br/>crates/lx: system calls, memory,<br/>signals, files, futexes"]
+            exits --> lx
+        end
+        shim -- "hvc exits to the host" --> exits
+        exits -- "registers, resume" --> vm
+    end
+    lx --> macos["macOS: files, sockets, clocks, threads"]
+```
+ A ~40-instruction EL1
 shim forwards each exception to the host, where Rust code implements the
 Linux system call ABI. The design follows
 [gVisor's KVM platform](https://gvisor.dev/docs/architecture_guide/platforms/),
@@ -117,6 +141,21 @@ Linux system call ABI. The design follows
 | `crates/budwood` | The EL1 shim, vCPU setup, the exit loop and the CLI |
 
 How a system call works:
+
+```mermaid
+sequenceDiagram
+    participant P as Program (EL0)
+    participant S as Shim (EL1)
+    participant H as Host thread
+    participant L as crates/lx
+    P->>S: svc: number in x8, arguments in x0 to x5
+    S->>H: hvc stops the vCPU
+    H->>L: ESR_EL1 and the registers
+    Note over L: runs the call under the process lock, which a sleeping call releases
+    L-->>H: result
+    H->>S: writes x0, resumes the vCPU
+    S->>P: eret, just past the svc
+```
 
 1. The guest executes `svc #0` at EL0. The exception goes to the shim's vector, `hvc #8; eret`.
 2. The `hvc` exits to the host. The host reads `ESR_EL1` and `x8`/`x0`–`x5`, runs the call, and writes `x0`.

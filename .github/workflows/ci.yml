@@ -181,7 +181,7 @@ jobs:
         with:
           persist-credentials: false
       - name: ShellCheck
-        run: shellcheck scripts/*.sh
+        run: shellcheck scripts/*.sh docs/demo/*.sh
       - name: Ruff
         run: |
           pipx run ruff check scripts

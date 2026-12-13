@@ -47,7 +47,7 @@ entitlement themselves. The README has the details.
      needs a real VM: small freestanding C programs that `guests.rs` runs.
    - **Android tests** in `crates/budwood/tests/android.rs`, if the change is
      for Android. They run when `BUDWOOD_ANDROID_ROOT` points at an Android
-     root file system.
+     root file system; `scripts/android-rootfs.py DIR` builds one.
    - **A regression test** for every bug fix, which fails without the fix.
 3. Run `scripts/check.sh`. It runs what CI runs, plus the VM tests, which CI
    cannot run (hosted runners have no Hypervisor.framework). Run them on

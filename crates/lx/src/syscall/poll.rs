@@ -642,13 +642,22 @@ mod tests {
         );
         assert_eq!(p.syscall(nr::EPOLL_CREATE1, [0, 0, 0, 0, 0, 0]), ret(4));
         epoll_add(&mut p, 4, timer, IN | u64::from(EPOLLET), 1, scratch);
+        // Expiries at 5 ms and every 100 ms after: each look below comes
+        // about 10 ms after one, leaving the rest of the period as margin
+        // for a slow machine.
+        let (first, period) = (Duration::from_millis(5), Duration::from_millis(100));
         let spec = scratch + 64;
-        timespec(&mut p, spec, Duration::from_millis(5));
-        timespec(&mut p, spec + 16, Duration::from_millis(5));
+        timespec(&mut p, spec, period);
+        timespec(&mut p, spec + 16, first);
+        let start = Instant::now();
         assert_eq!(
             p.syscall(nr::TIMERFD_SETTIME, [timer, 0, spec, 0, 0, 0]),
             ret(0)
         );
+        let after_expiry = |n: u32| {
+            let at = start + first + period * n + Duration::from_millis(10);
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+        };
         let out = scratch + 512;
         let infinite = u64::from(u32::MAX);
         // Nothing wakes a timer's queue when it expires: the wait looks
@@ -658,17 +667,15 @@ mod tests {
             ret(1)
         );
         assert_eq!(p.syscall(nr::EPOLL_PWAIT, [4, out, 4, 0, 0, 8]), ret(0));
-        // Every expiry is news, read or not, as on Linux; including one
-        // after a read before the next look.
-        for read in [false, true] {
-            std::thread::sleep(Duration::from_millis(6));
-            if read {
-                assert_eq!(p.syscall(nr::READ, [timer, scratch, 8, 0, 0, 0]), ret(8));
-                std::thread::sleep(Duration::from_millis(6));
-            }
-            assert_eq!(p.syscall(nr::EPOLL_PWAIT, [4, out, 4, 0, 0, 8]), ret(1));
-            assert_eq!(p.syscall(nr::EPOLL_PWAIT, [4, out, 4, 0, 0, 8]), ret(0));
-        }
+        // Every expiry is news, as on Linux: one while the last is unread,
+        // and one after a read before the next look.
+        after_expiry(1);
+        assert_eq!(p.syscall(nr::EPOLL_PWAIT, [4, out, 4, 0, 0, 8]), ret(1));
+        assert_eq!(p.syscall(nr::EPOLL_PWAIT, [4, out, 4, 0, 0, 8]), ret(0));
+        assert_eq!(p.syscall(nr::READ, [timer, scratch, 8, 0, 0, 0]), ret(8));
+        after_expiry(2);
+        assert_eq!(p.syscall(nr::EPOLL_PWAIT, [4, out, 4, 0, 0, 8]), ret(1));
+        assert_eq!(p.syscall(nr::EPOLL_PWAIT, [4, out, 4, 0, 0, 8]), ret(0));
     }
 
     #[test]

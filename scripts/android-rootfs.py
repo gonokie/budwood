@@ -106,7 +106,8 @@ def extract_apex(apex, dest, tools, scratch):
         if "original_apex" in outer.namelist():  # compressed APEX (.capex)
             inner = scratch / "original.apex"
             inner.write_bytes(outer.read("original_apex"))
-            return extract_apex(inner, dest, tools, scratch)
+            extract_apex(inner, dest, tools, scratch)
+            return
         payload = scratch / "apex_payload.img"
         payload.write_bytes(outer.read("apex_payload.img"))
     extract_filesystem(payload, dest, tools)

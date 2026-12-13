@@ -1,4 +1,5 @@
-//! Reading and writing: `read`, `pread64`, `readv`, `write`, `writev`.
+//! Reading and writing: `read`, `pread64`, `readv`, `write`, `pwrite64`,
+//! `writev`.
 //!
 //! Host files never block the caller: the host call returns. Pipes,
 //! eventfds and timerfds report `EAGAIN` instead of blocking, and unless the descriptor
@@ -9,7 +10,7 @@ use std::sync::Arc;
 
 use super::{SysError, SyscallResult};
 use crate::errno::Errno;
-use crate::fs::{Description, PIPE_BUF, fd_arg};
+use crate::fs::{Description, OpenFile, PIPE_BUF, fd_arg};
 use crate::layout::{PAGE_SIZE, to_usize};
 use crate::process::Process;
 use crate::signal::Signal;
@@ -75,7 +76,7 @@ fn cap(vectors: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 }
 
 impl Process {
-    fn file(&self, fd: u64) -> Result<Arc<Description>, Errno> {
+    pub(super) fn file(&self, fd: u64) -> Result<Arc<Description>, Errno> {
         Ok(Arc::clone(self.fds.get(fd_arg(fd)?)?))
     }
 
@@ -149,17 +150,8 @@ impl Process {
         count: u64,
         offset: u64,
     ) -> Result<u64, SysError> {
-        let file = self.file(fd)?;
-        let file = file.host_or(Errno::ESPIPE)?;
-        if offset.cast_signed() < 0 {
-            return Err(Errno::EINVAL.into());
-        }
-        let count = count.min(MAX_RW_COUNT);
-        let fits = self.accessible_prefix(buf, count, Access::Write);
-        if fits == 0 && count > 0 {
-            return Err(Errno::EFAULT.into());
-        }
-        Ok(self.read_chunks(buf, fits, |chunk, done| file.pread(chunk, offset + done))?)
+        let file = self.positioned(fd, offset, false)?;
+        Ok(self.read_at(&file, &cap(vec![(buf, count)]), offset)?)
     }
 
     pub(super) fn sys_pwrite64(
@@ -169,32 +161,60 @@ impl Process {
         count: u64,
         offset: u64,
     ) -> Result<u64, SysError> {
+        let file = self.positioned(fd, offset, true)?;
+        Ok(self.write_at(&file, &cap(vec![(buf, count)]), offset)?)
+    }
+
+    /// The host file a positioned read or write of `fd` at `offset` goes
+    /// to, checked as Linux checks it: open for the access (`EBADF`), the
+    /// offset not negative (`EINVAL`), and a file with positions, not a
+    /// pipe or socket (`ESPIPE`).
+    pub(super) fn positioned(
+        &self,
+        fd: u64,
+        offset: u64,
+        write: bool,
+    ) -> Result<Arc<OpenFile>, Errno> {
         let file = self.file(fd)?;
-        let file = file.host_or(Errno::ESPIPE)?;
+        let allowed = if write {
+            file.is_writable()
+        } else {
+            file.is_readable()
+        };
+        if !allowed {
+            return Err(Errno::EBADF);
+        }
         if offset.cast_signed() < 0 {
-            return Err(Errno::EINVAL.into());
+            return Err(Errno::EINVAL);
         }
-        let count = count.min(MAX_RW_COUNT);
-        let fits = self.accessible_prefix(buf, count, Access::Read);
-        if fits == 0 && count > 0 {
-            return Err(Errno::EFAULT.into());
+        Ok(Arc::clone(file.host_or(Errno::ESPIPE)?))
+    }
+
+    /// Reads host `file` from `offset` into the buffers, without moving the
+    /// file offset, as `pread64` and `preadv` do.
+    pub(super) fn read_at(
+        &mut self,
+        file: &OpenFile,
+        vectors: &[(u64, u64)],
+        offset: u64,
+    ) -> Result<u64, Errno> {
+        self.read_into(vectors, |chunk, at| file.pread(chunk, offset + at))
+    }
+
+    /// Writes the buffers to host `file` from `offset`, without moving the
+    /// file offset, as `pwrite64` and `pwritev` do. It stops at a short
+    /// write, or at the first byte it cannot read (`EFAULT` if that is the
+    /// first); an error after some bytes makes a short write.
+    pub(super) fn write_at(
+        &mut self,
+        file: &OpenFile,
+        vectors: &[(u64, u64)],
+        offset: u64,
+    ) -> Result<u64, Errno> {
+        match self.write_gathered(vectors, 0, |chunk, at| file.pwrite(chunk, offset + at)) {
+            (0, Some(errno)) => Err(errno),
+            (done, _) => Ok(done),
         }
-        let mut chunk = vec![0u8; CHUNK.min(to_usize(fits))];
-        let mut done = 0u64;
-        while done < fits {
-            let len = CHUNK.min(to_usize(fits - done));
-            self.mm.read_user(buf + done, &mut chunk[..len])?;
-            let n = match file.pwrite(&chunk[..len], offset + done) {
-                Ok(n) => n,
-                Err(_) if done > 0 => break,
-                Err(errno) => return Err(errno.into()),
-            };
-            done += n as u64;
-            if n < len {
-                break;
-            }
-        }
-        Ok(done)
     }
 
     /// Makes one try at `io`, and sleeps if a pipe or eventfd is not ready
@@ -252,21 +272,33 @@ impl Process {
 
     /// Reads into the buffers of `io` in order, stopping at the first short
     /// read: more data may never come (a terminal or pipe), and for a file
-    /// it means the end. An error after some bytes is a short read.
+    /// it means the end.
+    fn read_vectors(&mut self, io: &Io) -> Result<u64, Errno> {
+        self.read_into(&io.vectors, |chunk, _| io.file.read(chunk))
+    }
+
+    /// Fills the buffers in order with `read(chunk, at)`, where `at` counts
+    /// the bytes read before the chunk, stopping at the first short read.
+    /// An error after some bytes is a short read.
     ///
     /// Like Linux, a read fills a buffer up to its first page that cannot
     /// be written, and fails with `EFAULT` only if that is the first byte.
     /// Each read asks for no more than fits, so no input is lost.
-    fn read_vectors(&mut self, io: &Io) -> Result<u64, Errno> {
+    fn read_into(
+        &mut self,
+        vectors: &[(u64, u64)],
+        mut read: impl FnMut(&mut [u8], u64) -> Result<usize, Errno>,
+    ) -> Result<u64, Errno> {
         let mut done = 0u64;
-        for &(base, len) in &io.vectors {
+        for &(base, len) in vectors {
             let fits = self.accessible_prefix(base, len, Access::Write);
-            let read = if fits == 0 && len > 0 {
+            let result = if fits == 0 && len > 0 {
                 Err(Errno::EFAULT)
             } else {
-                self.read_chunks(base, fits, |chunk, _| io.file.read(chunk))
+                let before = done;
+                self.read_chunks(base, fits, |chunk, n| read(chunk, before + n))
             };
-            match read {
+            match result {
                 Ok(n) => {
                     done += n;
                     if n < len {
@@ -340,16 +372,30 @@ impl Process {
                 Err(errno) => (0, Some(errno)),
             };
         }
-        let mut skip = io.done;
+        self.write_gathered(&io.vectors, io.done, |chunk, _| {
+            write_retrying(&io.file, chunk, false)
+        })
+    }
+
+    /// Writes the buffers in order, after the first `skip` bytes, with
+    /// `write(chunk, at)`, where `at` counts the bytes written before the
+    /// chunk. Returns how many were written, and the error that stopped it
+    /// early, if one did (else it stopped at the end, or a short write).
+    fn write_gathered(
+        &mut self,
+        vectors: &[(u64, u64)],
+        mut skip: u64,
+        mut write: impl FnMut(&[u8], u64) -> Result<usize, Errno>,
+    ) -> (u64, Option<Errno>) {
         let mut done = 0u64;
-        for &(base, len) in &io.vectors {
+        for &(base, len) in vectors {
             if skip >= len {
                 skip -= len;
                 continue;
             }
             let (base, len) = (base + skip, len - skip);
             skip = 0;
-            let (n, stopped) = self.write_from_user(&io.file, base, len);
+            let (n, stopped) = self.write_from_user(base, len, |chunk, at| write(chunk, done + at));
             done += n;
             if stopped.is_some() || n < len {
                 return (done, stopped);
@@ -358,13 +404,14 @@ impl Process {
         (done, None)
     }
 
-    /// Writes `count` bytes of guest memory at `buf` to `file`: returns how
-    /// many were written and the error that stopped it early, if one did.
+    /// Writes `count` bytes of guest memory at `buf` with `write(chunk,
+    /// at)`, `at` counting the bytes before the chunk: returns how many
+    /// were written and the error that stopped it early, if one did.
     fn write_from_user(
         &mut self,
-        file: &Description,
         buf: u64,
         count: u64,
+        mut write: impl FnMut(&[u8], u64) -> Result<usize, Errno>,
     ) -> (u64, Option<Errno>) {
         let mut chunk = vec![0u8; CHUNK.min(to_usize(count))];
         let mut done = 0u64;
@@ -386,7 +433,7 @@ impl Process {
                         .read_user(addr, &mut chunk[..len])
                         .expect("readable");
                 }
-                write_retrying(file, &chunk[..len], false)
+                write(&chunk[..len], done)
             };
             match written {
                 Ok(n) => {
@@ -445,7 +492,7 @@ fn interrupted_io(done: u64) -> SyscallResult {
 }
 
 /// What a call that may sleep returns.
-type SyscallOutcome = Result<SyscallResult, SysError>;
+pub(super) type SyscallOutcome = Result<SyscallResult, SysError>;
 
 /// One write, retried if a host signal interrupts it.
 fn write_retrying(file: &Description, data: &[u8], atomic: bool) -> Result<usize, Errno> {

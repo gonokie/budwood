@@ -94,7 +94,7 @@ Tests:
   1. ✅ Run static AArch64 Linux programs and measure the syscall round trip.
   2. ✅ Run Android's `linker64` and `dalvikvm64` unmodified, logging every system call.
   3. ✅ Print "hello" from a DEX file.
-- **M1**: files and `/system` image ✅, threads (`clone`) ✅, futexes ✅, signals ✅ (handlers, fault handlers, alternate stacks, `rt_sigtimedwait`, `SA_RESTART` and `restart_syscall`), sleeps ✅, pipes, eventfds, timerfds, `ppoll` and epoll ✅ (level- and edge-triggered, one-shot), Unix domain sockets ✅ (streams, datagrams, sequenced packets, descriptor passing; Android's log messages are printed to stderr as `logcat` lines), `userfaultfd` ✅ (missing-page faults, as signals or waits, which ART's compacting collector uses), shared memory ✅ (`MAP_SHARED` mappings of files and anonymous memory are the host file's own pages, mapped into the VM; `memfd_create` with seals, which ART's JIT uses for its dual-view code cache; `ftruncate`, `pwrite64`).
+- **M1**: files and `/system` image ✅, threads (`clone`) ✅, futexes ✅, signals ✅ (handlers, fault handlers, alternate stacks, `rt_sigtimedwait`, `SA_RESTART` and `restart_syscall`), sleeps ✅, pipes, eventfds, timerfds, `ppoll` and epoll ✅ (level- and edge-triggered, one-shot), Unix domain sockets ✅ (streams, datagrams, sequenced packets, descriptor passing; Android's log messages are printed to stderr as `logcat` lines), `userfaultfd` ✅ (missing-page faults, as signals or waits, which ART's compacting collector uses), shared memory ✅ (`MAP_SHARED` mappings of files and anonymous memory are the host file's own pages, mapped into the VM; `memfd_create` with seals, which ART's JIT uses for its dual-view code cache; `ftruncate`, `pwrite64`). Storage ✅: `fsync` and `fdatasync` (to stable storage, with `F_FULLFSYNC`), `msync`, `fallocate` (allocating, punching holes, zeroing ranges), `flock`, `preadv`/`pwritev` and their `2` variants, `sendfile` and `copy_file_range`.
 - **M2**: Binder, graphics (gfxstream), input; a first APK.
 
 ## Contributing
@@ -107,7 +107,7 @@ Bugs and limitations are tracked as GitHub issues; each change lands through a p
 - **Test**: unit tests, and a build of every test and benchmark. Hosted runners have no Hypervisor.framework, so the VM tests (hvf, guest programs, Android) run only where it is available.
 - **Guest programs**: every guest test program built and put through clang's static analyzer.
 - **Minimum Rust version**: the `rust-version` in `Cargo.toml`.
-- **Mutation testing**: the lines a pull request changes in `lx`, with [cargo-mutants](https://mutants.rs); a surviving mutant fails the check.
+- **Mutation testing**: the lines a pull request changes in `lx`, with [cargo-mutants](https://mutants.rs); a surviving mutant fails the check. The few mutants no test can tell apart are listed, with the reason, in `.cargo/mutants.toml`.
 - **Scripts** (ShellCheck, Ruff), **Dependencies** ([cargo-deny](https://embarkstudios.github.io/cargo-deny/): licences, advisories, sources) and **Dependency review**.
 - **Coverage**: at least 80% of the core lines a pull request adds to `lx` covered by unit tests, and **Duplication**: at most 3% of the new lines duplicated ([jscpd](https://github.com/kucherenko/jscpd)). Both follow SonarCloud's default gate, through [`scripts/new_code.py`](scripts/new_code.py); changes under 20 new lines are not gated.
 - **Unused dependencies** ([cargo-machete](https://github.com/bnjbvr/cargo-machete)); unused code already fails clippy.

@@ -608,8 +608,20 @@ impl OpenFile {
         host_result(unsafe { libc::write(self.host_fd(), data.as_ptr().cast(), data.len()) })
     }
 
-    /// Writes at `offset` without moving the file offset.
+    /// Writes at `offset` without moving the file offset; at the end of
+    /// the file instead with `O_APPEND`, as Linux does (macOS honours the
+    /// offset).
     pub fn pwrite(&self, data: &[u8], offset: u64) -> Result<usize, Errno> {
+        let offset = if OpenFlags(self.status_flags()).has(OpenFlags::APPEND) {
+            self.size()?
+        } else {
+            offset
+        };
+        self.write_exactly_at(data, offset)
+    }
+
+    /// Writes at `offset`, `O_APPEND` or not.
+    fn write_exactly_at(&self, data: &[u8], offset: u64) -> Result<usize, Errno> {
         self.check_access(true)?;
         self.check_write_seals(offset, data.len())?;
         let at = i64::try_from(offset).map_err(|_| Errno::EINVAL)?;
@@ -642,6 +654,64 @@ impl OpenFile {
         // SAFETY: ftruncate has no memory-safety preconditions.
         if unsafe { libc::ftruncate(self.host_fd(), len) } != 0 {
             return Err(Errno::last_host());
+        }
+        Ok(())
+    }
+
+    /// Flushes the file to stable storage, as Linux's `fsync` promises:
+    /// with `F_FULLFSYNC`, which also empties the drive's write cache (a
+    /// plain `fsync` on macOS does not), or `fsync` where the file system
+    /// lacks it. Only regular files and directories can be synced
+    /// (`EINVAL`), and not through an `O_PATH` description (`EBADF`).
+    pub fn sync(&self) -> Result<(), Errno> {
+        if self.is_path_only() {
+            return Err(Errno::EBADF);
+        }
+        if !self.is_regular_or_directory() {
+            return Err(Errno::EINVAL);
+        }
+        // SAFETY: F_FULLFSYNC takes no argument.
+        if unsafe { libc::fcntl(self.host_fd(), libc::F_FULLFSYNC) } != 0 {
+            // SAFETY: fsync has no memory-safety preconditions.
+            if unsafe { libc::fsync(self.host_fd()) } != 0 {
+                return Err(Errno::last_host());
+            }
+        }
+        #[cfg(test)]
+        super::testing::SYNCS.set(super::testing::SYNCS.get() + 1);
+        Ok(())
+    }
+
+    /// Takes or drops a `flock(2)` lock, never waiting: `EAGAIN` while
+    /// another description holds a conflicting lock. Locks belong to the
+    /// description, as on Linux.
+    pub fn lock(&self, lock: Lock) -> Result<(), Errno> {
+        if self.is_path_only() {
+            return Err(Errno::EBADF);
+        }
+        let operation = match lock {
+            Lock::Shared => LOCK_SHARED,
+            Lock::Exclusive => LOCK_EXCLUSIVE,
+            Lock::Unlocked => libc::LOCK_UN,
+        };
+        // SAFETY: flock has no memory-safety preconditions.
+        if unsafe { libc::flock(self.host_fd(), operation) } != 0 {
+            return Err(Errno::last_host());
+        }
+        Ok(())
+    }
+
+    /// Writes `len` zero bytes at `offset`, as punching a hole or zeroing
+    /// a range leaves them. The space stays allocated.
+    pub fn zero(&self, offset: u64, len: u64) -> Result<(), Errno> {
+        let zeros = vec![0u8; usize::try_from(ZERO_CHUNK.min(len)).expect("small")];
+        let mut done = 0;
+        while done < len {
+            let n = usize::try_from(ZERO_CHUNK.min(len - done)).expect("small");
+            match self.write_exactly_at(&zeros[..n], offset + done)? {
+                0 => return Err(Errno::EIO),
+                written => done += written as u64,
+            }
         }
         Ok(())
     }
@@ -726,7 +796,8 @@ impl OpenFile {
         host_fd_stat(self.host_fd())
     }
 
-    fn is_regular(&self) -> bool {
+    /// Whether this is a regular file.
+    pub fn is_regular(&self) -> bool {
         self.is_type(|kind| kind == libc::S_IFREG)
     }
 
@@ -779,6 +850,11 @@ impl OpenFile {
         self.is_type(|kind| kind == libc::S_IFDIR)
     }
 
+    /// Whether this is a FIFO (a named pipe).
+    pub fn is_fifo(&self) -> bool {
+        self.is_type(|kind| kind == libc::S_IFIFO)
+    }
+
     /// The next directory entries as `linux_dirent64` records, at most
     /// `capacity` bytes.
     pub fn read_directory(&self, capacity: usize) -> Result<Vec<u8>, Errno> {
@@ -794,6 +870,25 @@ impl OpenFile {
             .read(&self.host_path, capacity)
     }
 }
+
+/// A `flock(2)` lock to take, or none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lock {
+    /// A shared lock, which others may hold too (`LOCK_SH`).
+    Shared,
+    /// A lock no one else may hold (`LOCK_EX`).
+    Exclusive,
+    /// No lock (`LOCK_UN`).
+    Unlocked,
+}
+
+/// The host operations for [`Lock`]: never waiting, as callers wait their
+/// own way.
+const LOCK_SHARED: libc::c_int = libc::LOCK_SH | libc::LOCK_NB;
+const LOCK_EXCLUSIVE: libc::c_int = libc::LOCK_EX | libc::LOCK_NB;
+
+/// How much [`OpenFile::zero`] writes at a time.
+const ZERO_CHUNK: u64 = 65_536;
 
 impl SharedFile for OpenFile {
     fn map_host(&self, offset: u64, len: u64, writable: bool) -> Result<HostMapping, Errno> {
@@ -843,6 +938,10 @@ impl SharedFile for OpenFile {
 
     fn name(&self) -> &[u8] {
         self.path()
+    }
+
+    fn sync(&self) -> Result<(), Errno> {
+        OpenFile::sync(self)
     }
 }
 

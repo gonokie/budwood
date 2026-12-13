@@ -285,6 +285,17 @@ fn large_writes_are_complete() {
 }
 
 #[test]
+fn storage_calls_a_database_makes() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("storage-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.to_str().expect("a UTF-8 path");
+    let r = run(&[], &guest("syscalls", Link::Static), &["storage", path]).success();
+    assert_eq!(r.stdout, "storage ok\n");
+    std::fs::remove_dir(&dir).unwrap();
+}
+
+#[test]
 fn unknown_syscall_is_fatal_in_strict_mode() {
     let r = run(&[], &guest("syscalls", Link::Static), &["unknown"]);
     assert_eq!(r.code, RUNTIME_ERROR);

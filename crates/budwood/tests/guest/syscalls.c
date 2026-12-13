@@ -13,7 +13,7 @@ static int test_info(void) {
     CHECK(str_eq(uts + 4 * 65, "aarch64"));
     CHECK(syscall1(NR_uname, 8) == -EFAULT);
 
-    i64 ts[2], later[2];
+    i64 ts[2] = {0}, later[2] = {0};
     CHECK(syscall2(NR_clock_gettime, 0, ts) == 0);
     CHECK(ts[0] > 1700000000 && ts[1] >= 0 && ts[1] < 1000000000);
     CHECK(syscall2(NR_clock_gettime, 1, ts) == 0);

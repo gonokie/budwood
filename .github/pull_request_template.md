@@ -7,6 +7,6 @@ Fixes #
 
 ## Testing
 
-- [ ] `scripts/check.sh` passes (fmt, clippy, every test)
+- [ ] `scripts/check.sh` passes on Apple silicon (CI cannot run the VM tests)
 - [ ] New or changed behaviour has tests (unit, guest or Android)
 - [ ] Mutation checks on the changed code: survivors killed or explained

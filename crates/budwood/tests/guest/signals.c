@@ -42,7 +42,7 @@ static void install(int sig, void (*handler)(int, void *, void *), u64 flags) {
 }
 
 static u64 blocked_now(void) {
-    u64 mask;
+    u64 mask = 0;
     CHECK(syscall4(NR_rt_sigprocmask, 0, 0, (i64)&mask, 8) == 0);
     return mask;
 }

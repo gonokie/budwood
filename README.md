@@ -99,7 +99,17 @@ Tests:
 
 ## Contributing
 
-Bugs and limitations are tracked as GitHub issues; each change lands through a pull request that closes one. Run `scripts/check.sh` (formatting, lints and every test) before opening it.
+Bugs and limitations are tracked as GitHub issues; each change lands through a pull request that closes one, and merges once CI passes:
+
+- **Lint**: `rustfmt`, clippy and rustdoc, warnings as errors.
+- **Test**: unit tests, and a build of every test and benchmark. Hosted runners have no Hypervisor.framework, so the VM tests (hvf, guest programs, Android) run only where it is available.
+- **Guest programs**: every guest test program built and put through clang's static analyzer.
+- **Minimum Rust version**: the `rust-version` in `Cargo.toml`.
+- **Mutation testing**: the lines a pull request changes in `lx`, with [cargo-mutants](https://mutants.rs); a surviving mutant fails the check.
+- **Scripts** (ShellCheck, Ruff), **Dependencies** ([cargo-deny](https://embarkstudios.github.io/cargo-deny/): licences, advisories, sources) and **Dependency review**.
+- **SonarQube Cloud**, with clippy's findings and unit-test coverage.
+
+Run `scripts/check.sh` on Apple silicon before opening a pull request: it runs the same checks and the VM tests.
 
 ## License
 

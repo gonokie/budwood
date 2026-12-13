@@ -15,7 +15,6 @@ Without --image, the pinned image is downloaded (and its SHA-1 verified) to
 
 import argparse
 import hashlib
-import os
 import shutil
 import subprocess
 import sys
@@ -49,7 +48,7 @@ def tool(name, brew_package):
 
 
 def run(*args):
-    result = subprocess.run(args, capture_output=True, text=True)
+    result = subprocess.run(args, capture_output=True, text=True, check=False)
     if result.returncode != 0:
         fail(f"{' '.join(map(str, args))} failed:\n{result.stdout}{result.stderr}")
 
@@ -93,7 +92,9 @@ def extract_filesystem(image, dest, tools):
     dest.mkdir(parents=True, exist_ok=True)
     if filesystem_kind(image) == "ext4":
         # debugfs reports failing to chown every file to root; that is expected.
-        subprocess.run([tools["debugfs"], "-R", f"rdump / {dest}", image], capture_output=True)
+        subprocess.run(
+            [tools["debugfs"], "-R", f"rdump / {dest}", image], capture_output=True, check=False
+        )
         if not any(dest.iterdir()):
             fail(f"debugfs extracted nothing from {image}")
     else:
@@ -135,7 +136,15 @@ def main():
         # partitions); 7-Zip understands both layers.
         run(tools["7zz"], "e", "-y", f"-o{scratch}", disk, "1.super.img")
         disk.unlink()
-        run(tools["7zz"], "e", "-y", f"-o{scratch}", scratch / "1.super.img", "system.img", "system_ext.img")
+        run(
+            tools["7zz"],
+            "e",
+            "-y",
+            f"-o{scratch}",
+            scratch / "1.super.img",
+            "system.img",
+            "system_ext.img",
+        )
         (scratch / "1.super.img").unlink()
 
         print("extracting system")

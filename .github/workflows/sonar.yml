@@ -1,0 +1,58 @@
+# SonarQube Cloud analysis, with clippy's findings and unit-test coverage
+# imported, which automatic analysis cannot do. Needs the SONAR_TOKEN
+# secret, and Automatic Analysis turned off in the project's Administration >
+# Analysis Method; without the secret the job does nothing.
+name: SonarQube Cloud
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analysis:
+    name: Analysis
+    runs-on: macos-15
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+    steps:
+      - name: Whether SONAR_TOKEN is set
+        if: env.SONAR_TOKEN == ''
+        run: echo "::notice title=SonarQube Cloud skipped::Set the SONAR_TOKEN secret to analyze in CI."
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.SONAR_TOKEN != ''
+        with:
+          persist-credentials: false
+          # Blame information for new-code detection.
+          fetch-depth: 0
+      - if: env.SONAR_TOKEN != ''
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,llvm-tools-preview
+          rustup default stable
+          brew install llvm lld
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: env.SONAR_TOKEN != ''
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        if: env.SONAR_TOKEN != ''
+        with:
+          tool: cargo-llvm-cov
+      - name: Clippy report
+        if: env.SONAR_TOKEN != ''
+        run: cargo clippy --workspace --all-targets --locked --message-format=json >clippy.json
+      - name: Coverage of the unit tests
+        if: env.SONAR_TOKEN != ''
+        run: cargo llvm-cov --workspace --lib --locked --lcov --output-path lcov.info
+      - name: Compilation database of the guest programs
+        if: env.SONAR_TOKEN != ''
+        run: COMPILE_COMMANDS=compile_commands.json scripts/check-guests.sh
+      - uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        if: env.SONAR_TOKEN != ''

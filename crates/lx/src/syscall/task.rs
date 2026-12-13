@@ -13,6 +13,8 @@ const PR_GET_DUMPABLE: u64 = 3;
 const PR_SET_DUMPABLE: u64 = 4;
 const PR_SET_NAME: u64 = 15;
 const PR_GET_NAME: u64 = 16;
+const PR_SET_NO_NEW_PRIVS: u64 = 38;
+const PR_GET_NO_NEW_PRIVS: u64 = 39;
 const PR_SET_TAGGED_ADDR_CTRL: u64 = 55;
 const PR_GET_TAGGED_ADDR_CTRL: u64 = 56;
 /// `PR_SET_VMA` ("SVMA"), for naming anonymous mappings.
@@ -62,6 +64,19 @@ impl Process {
                 let name = self.thread().name;
                 self.mm.write_user(arg2, &name)?;
                 Ok(0)
+            }
+            PR_SET_NO_NEW_PRIVS => {
+                if arg2 != 1 || arg3 | arg4 | arg5 != 0 {
+                    return Err(Errno::EINVAL.into());
+                }
+                self.thread_mut().no_new_privs = true;
+                Ok(0)
+            }
+            PR_GET_NO_NEW_PRIVS => {
+                if arg2 | arg3 | arg4 | arg5 != 0 {
+                    return Err(Errno::EINVAL.into());
+                }
+                Ok(u64::from(self.thread().no_new_privs))
             }
             PR_SET_VMA if arg2 == PR_SET_VMA_ANON_NAME => self.set_vma_name(arg3, arg4, arg5),
             // Other PR_SET_VMA attributes do not exist. For the tagged
@@ -208,6 +223,70 @@ mod tests {
             p.syscall(nr::PRCTL, [PR_SET_NAME, 0x10, 0, 0, 0, 0]),
             err(Errno::EFAULT)
         );
+    }
+
+    #[test]
+    fn no_new_privs() {
+        let (mut p, _) = process();
+        let get = |p: &mut Process, args: [u64; 4]| {
+            p.syscall(
+                nr::PRCTL,
+                [PR_GET_NO_NEW_PRIVS, args[0], args[1], args[2], args[3], 0],
+            )
+        };
+        assert_eq!(get(&mut p, [0; 4]), ret(0));
+        // Every unused argument must be 0, and only 1 sets the flag. The
+        // pairs of equal non-zero arguments catch a check that combines
+        // them with anything but OR.
+        for args in [
+            [1, 0, 0, 0],
+            [0, 1, 0, 0],
+            [0, 0, 1, 0],
+            [0, 0, 0, 1],
+            [1, 1, 0, 0],
+            [0, 1, 1, 0],
+            [0, 0, 1, 1],
+        ] {
+            assert_eq!(get(&mut p, args), err(Errno::EINVAL), "get {args:?}");
+        }
+        for args in [
+            [0, 0, 0, 0],
+            [2, 0, 0, 0],
+            [1, 1, 0, 0],
+            [1, 0, 1, 0],
+            [1, 0, 0, 1],
+            [1, 1, 1, 0],
+            [1, 0, 1, 1],
+        ] {
+            assert_eq!(
+                p.syscall(
+                    nr::PRCTL,
+                    [PR_SET_NO_NEW_PRIVS, args[0], args[1], args[2], args[3], 0]
+                ),
+                err(Errno::EINVAL),
+                "set {args:?}"
+            );
+        }
+        assert_eq!(get(&mut p, [0; 4]), ret(0));
+
+        // A thread made before the flag is set keeps its own, clear.
+        let before = p.add_thread(0);
+        assert_eq!(
+            p.syscall(nr::PRCTL, [PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(get(&mut p, [0; 4]), ret(1));
+        // Setting it again is allowed; there is no way to clear it.
+        assert_eq!(
+            p.syscall(nr::PRCTL, [PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0]),
+            ret(0)
+        );
+        // A thread made after inherits it.
+        let after = p.add_thread(0);
+        p.switch_to(after);
+        assert_eq!(get(&mut p, [0; 4]), ret(1));
+        p.switch_to(before);
+        assert_eq!(get(&mut p, [0; 4]), ret(0));
     }
 
     #[test]

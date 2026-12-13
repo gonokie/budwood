@@ -52,6 +52,9 @@ pub(crate) struct Thread {
     pub(crate) signals: ThreadSignals,
     /// The thread name (`PR_SET_NAME`), NUL-padded.
     pub(crate) name: [u8; 16],
+    /// `PR_SET_NO_NEW_PRIVS`: set once, never cleared, inherited by new
+    /// threads. Nothing here gains privileges on exec, so it is only kept.
+    pub(crate) no_new_privs: bool,
     /// Where to store 0 and wake a futex when the thread exits
     /// (`CLONE_CHILD_CLEARTID`, `set_tid_address`).
     pub(crate) clear_child_tid: u64,
@@ -132,6 +135,7 @@ impl Process {
                 Thread {
                     signals: ThreadSignals::default(),
                     name: [0; 16],
+                    no_new_privs: false,
                     clear_child_tid: 0,
                     restart: None,
                 },
@@ -235,6 +239,7 @@ impl Process {
         let thread = Thread {
             signals: parent.signals.inherit(),
             name: parent.name,
+            no_new_privs: parent.no_new_privs,
             clear_child_tid,
             restart: None,
         };

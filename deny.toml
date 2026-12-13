@@ -1,0 +1,30 @@
+# cargo-deny: dependency licences, security advisories and sources.
+# https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+targets = ["aarch64-apple-darwin"]
+all-features = true
+
+[advisories]
+# Every advisory is an error, including unmaintained and unsound crates.
+unmaintained = "all"
+yanked = "deny"
+
+[licenses]
+# Licences compatible with distributing budwood under Apache-2.0.
+allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
+confidence-threshold = 0.9
+# The list is policy, not an inventory: allowed licences need not be in use.
+unused-allowed-license = "allow"
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

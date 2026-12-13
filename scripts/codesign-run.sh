@@ -8,7 +8,7 @@ if [ "$#" -lt 1 ]; then
     exit 2
 fi
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 if ! out=$(codesign --force --sign - --entitlements "$root/entitlements.plist" "$1" 2>&1); then
     echo "$out" >&2
     exit 1

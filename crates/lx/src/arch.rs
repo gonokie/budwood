@@ -60,17 +60,17 @@ pub mod esr {
     /// Exception class: `BRK` from AArch64.
     pub const EC_BRK64: u8 = 0x3c;
 
-    /// The exception class, bits [31:26].
+    /// The exception class, bits \[31:26\].
     pub const fn ec(esr: u64) -> u8 {
         ((esr >> 26) & 0x3f) as u8
     }
 
-    /// The immediate of an `hvc` (or `svc`), ISS bits [15:0].
+    /// The immediate of an `hvc` (or `svc`), ISS bits \[15:0\].
     pub const fn hvc_immediate(esr: u64) -> u16 {
         (esr & 0xffff) as u16
     }
 
-    /// The fault status code of an instruction or data abort, ISS bits [5:0].
+    /// The fault status code of an instruction or data abort, ISS bits \[5:0\].
     pub const fn fault_status(esr: u64) -> u8 {
         (esr & 0x3f) as u8
     }

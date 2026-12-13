@@ -28,7 +28,7 @@ const DESC_AF: u64 = 1 << 10;
 const DESC_NG: u64 = 1 << 11;
 const DESC_PXN: u64 = 1 << 53;
 const DESC_UXN: u64 = 1 << 54;
-/// Output address bits [47:12].
+/// Output address bits \[47:12\].
 const DESC_ADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
 /// Software bit in an *invalid* leaf descriptor: the page has a frame but no
 /// access is allowed (`PROT_NONE`). The hardware ignores every bit of an

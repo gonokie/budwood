@@ -323,7 +323,7 @@ static volatile i32 sender_pid;
 static int catch_signals(void *arg) {
     (void)arg;
     u64 set = SIG(SIGQUIT) | SIG(SIGUSR1);
-    u8 info[128];
+    u8 info[128] = {0};
     for (;;) {
         i64 sig = syscall4(NR_rt_sigtimedwait, (i64)&set, (i64)info, 0, 8);
         if (sig == SIGUSR1) break;
@@ -493,7 +493,7 @@ struct timespec {
 };
 
 static i64 monotonic_ns(void) {
-    struct timespec now;
+    struct timespec now = {0};
     CHECK(syscall2(NR_clock_gettime, CLOCK_MONOTONIC, (i64)&now) == 0);
     return now.sec * NSEC + now.nsec;
 }
@@ -654,11 +654,11 @@ static int looper(void) {
     struct thread t = {0};
     i64 start = monotonic_ns();
     spawn(&t, wake_after_20ms, (void *)(i64)efd);
-    struct epoll_event got[4];
+    struct epoll_event got[4] = {0};
     CHECK(syscall6(NR_epoll_pwait, epfd, (i64)got, 4, -1, 0, 8) == 1);
     CHECK(got[0].events == EPOLLIN && got[0].data == 0xe);
     CHECK(monotonic_ns() - start >= 20 * 1000 * 1000);
-    u64 count;
+    u64 count = 0;
     CHECK(syscall3(NR_read, efd, &count, 8) == 8 && count == 1);
     join(&t);
 
@@ -709,7 +709,7 @@ static int edge_triggered(void) {
     CHECK(epfd >= 0 && syscall2(NR_pipe2, (i64)fds, 0) == 0);
     struct epoll_event in = {EPOLLIN | EPOLLET, 0x1};
     CHECK(syscall4(NR_epoll_ctl, epfd, EPOLL_CTL_ADD, fds[0], (i64)&in) == 0);
-    struct epoll_event got[4];
+    struct epoll_event got[4] = {0};
 
     CHECK(syscall3(NR_write, fds[1], "ab", 2) == 2);
     CHECK(syscall3(NR_write, fds[1], "cd", 2) == 2);
@@ -857,7 +857,7 @@ static int sockets(void) {
     struct msghdr msg = {0, 0, &iov, 1, &cmsg, sizeof cmsg, 0};
     CHECK(syscall3(NR_recvmsg, sv[1], &msg, 0) == 2);
     CHECK(cmsg.len == 20 && cmsg.level == SOL_SOCKET && cmsg.type == SCM_RIGHTS);
-    u64 count;
+    u64 count = 0;
     CHECK(syscall3(NR_read, cmsg.fd, &count, 8) == 8 && count == 41);
     CHECK(syscall3(NR_read, sv[1], buf, sizeof buf) == 0); /* shut down */
     join(&t);
@@ -1037,7 +1037,7 @@ static volatile u64 fault_flags[2];
 static int serve_faults(void *arg) {
     (void)arg;
     for (int i = 0; i < 2; i++) {
-        u64 msg[4 * 4];
+        u64 msg[4 * 4] = {0};
         /* Blocks until the main thread faults. Then, given time to fault
          * again if it were not asleep, there is still one message. */
         CHECK(syscall3(NR_read, blocking_uffd, (i64)msg, 32) == 32);

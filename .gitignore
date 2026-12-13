@@ -1,1 +1,7 @@
 /target
+# CI outputs
+/clippy.json
+/lcov.info
+/compile_commands.json
+/mutants.out*/
+/pr.diff

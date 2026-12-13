@@ -5,7 +5,6 @@ import unittest
 from pathlib import Path
 
 import new_code
-from new_code import NewCode
 
 DIFF = """\
 diff --git a/crates/lx/src/a.rs b/crates/lx/src/a.rs
@@ -65,18 +64,18 @@ class Core(unittest.TestCase):
     def test_the_inline_test_module_and_what_follows_are_not_new_code(self):
         text = "fn a() {}\n\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n"
         diff = "+++ b/crates/lx/src/a.rs\n@@ -0,0 +1,6 @@\n"
-        new = NewCode.from_diff(diff, files({"crates/lx/src/a.rs": text}))
+        new = new_code.NewCode.from_diff(diff, files({"crates/lx/src/a.rs": text}))
         self.assertEqual(new.lines, {"crates/lx/src/a.rs": {1}})
 
     def test_blank_and_comment_lines_are_dropped(self):
-        new = NewCode.from_diff(DIFF, files({"crates/lx/src/a.rs": lines({2, 12})}))
+        new = new_code.NewCode.from_diff(DIFF, files({"crates/lx/src/a.rs": lines({2, 12})}))
         self.assertEqual(new.lines, {"crates/lx/src/a.rs": {2, 12}})
         self.assertEqual(new.count(), 2)
 
     def test_paths_limit_the_files(self):
         diff = "+++ b/crates/lx/src/a.rs\n@@ -0,0 +1 @@\n+++ b/crates/hvf/src/b.rs\n@@ -0,0 +1 @@\n"
         read = files({"crates/lx/src/a.rs": "a", "crates/hvf/src/b.rs": "b"})
-        new = NewCode.from_diff(diff, read, ["crates/lx/src"])
+        new = new_code.NewCode.from_diff(diff, read, ["crates/lx/src"])
         self.assertEqual(new.lines, {"crates/lx/src/a.rs": {1}})
 
 
@@ -93,7 +92,7 @@ class Lcov(unittest.TestCase):
 
 
 def many(count, path="a.rs"):
-    return NewCode({path: set(range(1, count + 1))})
+    return new_code.NewCode({path: set(range(1, count + 1))})
 
 
 class Coverage(unittest.TestCase):

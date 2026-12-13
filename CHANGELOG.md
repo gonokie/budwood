@@ -1,0 +1,41 @@
+# Changelog
+
+Notable changes to budwood. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/); before 1.0, any minor version may
+change behaviour.
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-13
+
+The first release: Android's runtime runs unmodified from the command line.
+
+### Added
+
+- Running AArch64 Linux programs, static or position-independent, in a
+  Hypervisor.framework VM per program with no guest kernel.
+- Android's dynamic linker (`linker64`) and programs such as `toybox`,
+  unmodified, from an Android root (`--root`).
+- ART (`dalvikvm64`) running DEX files, including its compacting garbage
+  collector (through `userfaultfd`) and its JIT's dual-view code cache
+  (through `memfd_create`).
+- The system calls behind them: files, threads and futexes, signals
+  (handlers, alternate stacks, `SA_RESTART`), sleeps, pipes, eventfds,
+  timerfds, `ppoll` and epoll (level- and edge-triggered), Unix domain
+  sockets with descriptor passing, shared memory, and storage (`fsync` to
+  stable storage, `msync`, `fallocate`, `flock`, vectored and positioned
+  I/O, `sendfile`, `copy_file_range`).
+- Android's log messages printed to stderr as `logcat` lines.
+- `--trace` to print every system call, and `--permissive` to return
+  `ENOSYS` for unimplemented ones instead of stopping.
+
+### Known limitations
+
+- No APKs yet: no Binder, graphics, input, networking, or more than one
+  process. See the [open issues](https://github.com/gonokie/budwood/issues).
+- A program with more than 64 threads stops
+  ([#37](https://github.com/gonokie/budwood/issues/37)).
+
+[Unreleased]: https://github.com/gonokie/budwood/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/gonokie/budwood/releases/tag/v0.1.0

@@ -18,7 +18,7 @@ use super::thread::Block;
 use super::{SysError, SyscallResult};
 use crate::clock::Deadline;
 use crate::errno::Errno;
-use crate::fs::{Description, Epoll, Object, earliest, fd_arg};
+use crate::fs::{Description, EPOLLET, Epoll, Object, earliest, fd_arg};
 use crate::process::Process;
 use crate::vma::Access;
 use crate::wait::{WaitEnd, Waiter, events};
@@ -38,7 +38,6 @@ const EPOLL_CTL_MOD: u64 = 3;
 /// `epoll_ctl` flags.
 const EPOLLEXCLUSIVE: u32 = 1 << 28;
 const EPOLLWAKEUP: u32 = 1 << 29;
-const EPOLLET: u32 = 1 << 31;
 /// The events `EPOLLEXCLUSIVE` may come with.
 const EXCLUSIVE_OK: u32 =
     events::IN | events::OUT | events::ERR | events::HUP | EPOLLWAKEUP | EPOLLET | EPOLLEXCLUSIVE;
@@ -215,9 +214,6 @@ impl Process {
             return Err(SysError::Unsupported(
                 "epoll instances watching others".into(),
             ));
-        }
-        if op != EPOLL_CTL_DEL && events & EPOLLET != 0 {
-            return Err(SysError::Unsupported("edge-triggered epoll".into()));
         }
         // Without CAP_BLOCK_SUSPEND, Linux drops EPOLLWAKEUP; and as every
         // waiter is woken, EPOLLEXCLUSIVE only saves wakes.
@@ -407,7 +403,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::errno::Errno;
-    use crate::fs::EPOLLONESHOT;
+    use crate::fs::{EPOLLET, EPOLLONESHOT};
     use crate::process::Process;
     use crate::syscall::SyscallResult;
     use crate::syscall::table::nr;
@@ -607,6 +603,72 @@ mod tests {
         // Deleted, it is not reported.
         assert_eq!(p.syscall(nr::EPOLL_CTL, [3, 2, a, 0, 0, 0]), ret(0));
         assert_eq!(p.syscall(nr::EPOLL_PWAIT, [3, out, 8, 0, 0, 8]), ret(0));
+    }
+
+    #[test]
+    fn edge_triggered_waits_wake_for_news_only() {
+        let (mut p, scratch) = process();
+        assert_eq!(p.syscall(nr::EPOLL_CREATE1, [0, 0, 0, 0, 0, 0]), ret(3));
+        let efd = eventfd(&mut p);
+        epoll_add(&mut p, 3, efd, IN | u64::from(EPOLLET), 5, scratch);
+        let out = scratch + 512;
+        signal(&mut p, efd, scratch + 64);
+        assert_eq!(p.syscall(nr::EPOLL_PWAIT, [3, out, 8, 0, 0, 8]), ret(1));
+        assert_eq!(epoll_events(&mut p, out, 1), [(events::IN, 5)]);
+        // Still readable, so a level-triggered wait would return; this
+        // one sleeps until the next write.
+        let infinite = u64::from(u32::MAX);
+        let Ok(SyscallResult::Block(block)) =
+            p.syscall(nr::EPOLL_PWAIT, [3, out, 8, infinite, 0, 8])
+        else {
+            panic!("nothing is new");
+        };
+        assert_eq!(block.waiter().ended(), None);
+        signal(&mut p, efd, scratch + 64);
+        assert_eq!(block.waiter().ended(), Some(WaitEnd::Woken));
+        assert_eq!(
+            p.finish_block(&block, WaitEnd::Woken),
+            SyscallResult::Return(1)
+        );
+    }
+
+    #[test]
+    fn edge_triggered_timers_report_each_expiry() {
+        let (mut p, scratch) = process();
+        let timer = 3;
+        assert_eq!(
+            p.syscall(nr::TIMERFD_CREATE, [1, 0, 0, 0, 0, 0]),
+            ret(timer)
+        );
+        assert_eq!(p.syscall(nr::EPOLL_CREATE1, [0, 0, 0, 0, 0, 0]), ret(4));
+        epoll_add(&mut p, 4, timer, IN | u64::from(EPOLLET), 1, scratch);
+        let spec = scratch + 64;
+        timespec(&mut p, spec, Duration::from_millis(5));
+        timespec(&mut p, spec + 16, Duration::from_millis(5));
+        assert_eq!(
+            p.syscall(nr::TIMERFD_SETTIME, [timer, 0, spec, 0, 0, 0]),
+            ret(0)
+        );
+        let out = scratch + 512;
+        let infinite = u64::from(u32::MAX);
+        // Nothing wakes a timer's queue when it expires: the wait looks
+        // again when it is due.
+        assert_eq!(
+            run_blocking(&mut p, nr::EPOLL_PWAIT, [4, out, 4, infinite, 0, 8]),
+            ret(1)
+        );
+        assert_eq!(p.syscall(nr::EPOLL_PWAIT, [4, out, 4, 0, 0, 8]), ret(0));
+        // Every expiry is news, read or not, as on Linux; including one
+        // after a read before the next look.
+        for read in [false, true] {
+            std::thread::sleep(Duration::from_millis(6));
+            if read {
+                assert_eq!(p.syscall(nr::READ, [timer, scratch, 8, 0, 0, 0]), ret(8));
+                std::thread::sleep(Duration::from_millis(6));
+            }
+            assert_eq!(p.syscall(nr::EPOLL_PWAIT, [4, out, 4, 0, 0, 8]), ret(1));
+            assert_eq!(p.syscall(nr::EPOLL_PWAIT, [4, out, 4, 0, 0, 8]), ret(0));
+        }
     }
 
     #[test]

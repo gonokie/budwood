@@ -6,6 +6,13 @@
 //! `EPOLLONESHOT` disarmed it. Ready descriptors that did not fit in one
 //! wait's buffer are reported first next time, as Linux's ready list does.
 //!
+//! An `EPOLLET` (edge-triggered) entry is reported once per change instead.
+//! As Linux queues an entry when the file wakes its wait queue for the
+//! events asked for (new data, room freed), each such entry keeps a waiter
+//! in the file's queue; it is reported, if ready, when that waiter was woken
+//! since it was last looked at. A timer does not wake its queue when it
+//! expires, so its expiry since the last look counts as a change too.
+//!
 //! An entry belongs to the open file description, not the descriptor
 //! number: like Linux, it lasts until the description is closed, even if
 //! the descriptor it was added by is closed first.
@@ -19,6 +26,59 @@ use crate::wait::{WaitQueue, Waiter, events};
 
 /// `EPOLLONESHOT`: disarm after one report.
 pub const EPOLLONESHOT: u32 = 1 << 30;
+/// `EPOLLET`: report changes, not states.
+pub const EPOLLET: u32 = 1 << 31;
+
+/// What an edge-triggered entry knows of its file's changes.
+#[derive(Debug)]
+struct Edge {
+    /// In the file's wait queue; ended when the file changed since the
+    /// last look.
+    changed: Arc<Waiter>,
+    /// When the file, a timer, next expires as of the last look.
+    due: Option<Instant>,
+}
+
+impl Edge {
+    /// Starts watching `file` for changes to `events`.
+    fn new(file: &Description, events: u32) -> Self {
+        let changed = Arc::new(Waiter::new());
+        file.wait(&changed, events);
+        Self {
+            changed,
+            due: file.next_instant(),
+        }
+    }
+
+    /// What a new entry knows: that there is news, so that a file ready
+    /// when added is reported once. The first look starts watching.
+    fn fresh() -> Self {
+        let changed = Arc::new(Waiter::new());
+        changed.wake();
+        Self { changed, due: None }
+    }
+
+    /// Whether the file changed since the last look.
+    fn is_news(&self) -> bool {
+        self.changed.ended().is_some() || self.due.is_some_and(|due| Instant::now() >= due)
+    }
+
+    /// Records a look at `file`, and watches for the next change.
+    fn looked(&mut self, file: &Description, events: u32) {
+        if self.changed.ended().is_some() {
+            *self = Self::new(file, events);
+        } else {
+            self.due = file.next_instant();
+        }
+    }
+}
+
+impl Drop for Edge {
+    /// Ends the waiter, so that the file's queue forgets it.
+    fn drop(&mut self) {
+        self.changed.interrupt();
+    }
+}
 
 #[derive(Debug)]
 struct Item {
@@ -31,6 +91,8 @@ struct Item {
     data: u64,
     /// False once a one-shot entry has been reported.
     armed: bool,
+    /// For an edge-triggered entry, what it knows of the file's changes.
+    edge: Option<Edge>,
 }
 
 impl Item {
@@ -38,13 +100,51 @@ impl Item {
         self.fd == fd && std::ptr::eq(self.file.as_ptr(), Arc::as_ptr(file))
     }
 
-    /// The events to report, if armed: those asked for that are ready, and
-    /// errors and hang-ups, which are always reported.
+    fn new(fd: usize, file: &Arc<Description>, events: u32, data: u64) -> Self {
+        Self {
+            fd,
+            file: Arc::downgrade(file),
+            events,
+            data,
+            armed: true,
+            edge: (events & EPOLLET != 0).then(Edge::fresh),
+        }
+    }
+
+    /// The events whose changes concern it: those asked for, and errors
+    /// and hang-ups, which are always reported.
+    fn watched(&self) -> u32 {
+        self.events | events::ERR | events::HUP
+    }
+
+    /// The events to report, if armed: those watched that are ready, and,
+    /// if edge-triggered, only if that is news.
     fn ready(&self, file: &Description) -> u32 {
         if !self.armed {
             return 0;
         }
-        file.poll() & (self.events | events::ERR | events::HUP)
+        let ready = file.poll() & self.watched();
+        match &self.edge {
+            Some(edge) if !edge.is_news() => 0,
+            _ => ready,
+        }
+    }
+
+    /// Looks at `file` for a wait: the events to report, as
+    /// [`Item::ready`], noting for an edge-triggered entry that they are no
+    /// longer news.
+    fn take(&mut self, file: &Description) -> u32 {
+        if !self.armed {
+            return 0;
+        }
+        let watched = self.watched();
+        let ready = file.poll() & watched;
+        let Some(edge) = &mut self.edge else {
+            return ready;
+        };
+        let news = edge.is_news();
+        edge.looked(file, watched);
+        if news { ready } else { 0 }
     }
 }
 
@@ -87,19 +187,14 @@ impl Epoll {
         if state.items.iter().any(|item| item.is(fd, file)) {
             return Err(Errno::EEXIST);
         }
-        state.items.push(Item {
-            fd,
-            file: Arc::downgrade(file),
-            events,
-            data,
-            armed: true,
-        });
+        state.items.push(Item::new(fd, file, events, data));
         // A new entry may already be ready.
         state.queue.notify(u32::MAX);
         Ok(())
     }
 
-    /// Changes the events and data of `file`'s entry, rearming it.
+    /// Changes the events and data of `file`'s entry, rearming it: like a
+    /// new entry, it is reported if ready, edge-triggered or not.
     pub fn modify(
         &self,
         fd: usize,
@@ -113,7 +208,7 @@ impl Epoll {
             .iter_mut()
             .find(|item| item.is(fd, file))
             .ok_or(Errno::ENOENT)?;
-        (item.events, item.data, item.armed) = (events, data, true);
+        *item = Item::new(fd, file, events, data);
         state.queue.notify(u32::MAX);
         Ok(())
     }
@@ -159,7 +254,7 @@ impl Epoll {
             let Some(file) = item.file.upgrade() else {
                 continue;
             };
-            let events = item.ready(&file);
+            let events = item.take(&file);
             if events == 0 {
                 continue;
             }
@@ -251,6 +346,123 @@ mod tests {
         assert!(epoll.collect(8).is_empty(), "disarmed");
         epoll.modify(3, &file, events::IN, 8).unwrap();
         assert_eq!(epoll.collect(8), [(events::IN, 8)]);
+    }
+
+    /// A pipe's ends, as descriptions.
+    fn pipe_files() -> (Arc<Description>, Arc<Description>) {
+        let (read, write) = pipe();
+        (
+            Arc::new(Description::pipe(read, 0)),
+            Arc::new(Description::pipe(write, 0)),
+        )
+    }
+
+    #[test]
+    fn edge_triggered_entries_report_changes_not_states() {
+        let epoll = Epoll::new();
+        let (read, write) = pipe_files();
+        epoll.add(3, &read, events::IN | EPOLLET, 1).unwrap();
+        assert!(epoll.collect(8).is_empty());
+        write.write(b"ab", false).unwrap();
+        write.write(b"cd", false).unwrap();
+        assert_eq!(
+            epoll.collect(8),
+            [(events::IN, 1)],
+            "two writes, one report"
+        );
+        assert!(epoll.collect(8).is_empty(), "still ready, but not news");
+        assert_eq!(epoll.poll(), 0, "nor for a poll of the instance");
+        // Reading part of it changes nothing a reader waits for.
+        read.read(&mut [0; 1]).unwrap();
+        assert!(epoll.collect(8).is_empty());
+        write.write(b"e", false).unwrap();
+        assert_eq!(epoll.poll(), events::IN | events::RDNORM);
+        assert_eq!(epoll.collect(8), [(events::IN, 1)], "new data");
+        // The last writer leaving is news too.
+        drop(write);
+        assert_eq!(epoll.collect(8), [(events::IN | events::HUP, 1)]);
+        assert!(epoll.collect(8).is_empty());
+    }
+
+    #[test]
+    fn edge_triggered_entries_report_what_is_ready_when_added() {
+        let epoll = Epoll::new();
+        let (read, write) = pipe_files();
+        write.write(b"x", false).unwrap();
+        epoll.add(3, &read, events::IN | EPOLLET, 1).unwrap();
+        // A pipe always has room at first.
+        epoll.add(4, &write, events::OUT | EPOLLET, 2).unwrap();
+        assert_eq!(epoll.collect(8), [(events::IN, 1), (events::OUT, 2)]);
+        assert!(epoll.collect(8).is_empty());
+        // Room freed by a read is news to the writer.
+        read.read(&mut [0; 1]).unwrap();
+        assert_eq!(epoll.collect(8), [(events::OUT, 2)]);
+    }
+
+    #[test]
+    fn a_change_undone_before_the_wait_is_not_reported() {
+        let epoll = Epoll::new();
+        let (read, write) = pipe_files();
+        epoll.add(3, &read, events::IN | EPOLLET, 1).unwrap();
+        write.write(b"x", false).unwrap();
+        read.read(&mut [0; 1]).unwrap();
+        assert!(epoll.collect(8).is_empty(), "nothing is ready");
+        write.write(b"y", false).unwrap();
+        assert_eq!(epoll.collect(8), [(events::IN, 1)]);
+    }
+
+    #[test]
+    fn edge_triggered_news_waits_for_room_in_the_buffer() {
+        let epoll = Epoll::new();
+        let files: Vec<_> = (0..3).map(|_| eventfd()).collect();
+        for (fd, file) in files.iter().enumerate() {
+            epoll
+                .add(fd, file, events::IN | EPOLLET, fd as u64)
+                .unwrap();
+            signal(file);
+        }
+        assert_eq!(epoll.collect(2), [(events::IN, 0), (events::IN, 1)]);
+        assert_eq!(epoll.collect(2), [(events::IN, 2)], "not yet looked at");
+        assert!(epoll.collect(2).is_empty());
+    }
+
+    #[test]
+    fn edge_triggered_one_shot_entries_rearm_when_modified() {
+        let epoll = Epoll::new();
+        let file = eventfd();
+        let flags = events::IN | EPOLLET | EPOLLONESHOT;
+        epoll.add(3, &file, flags, 1).unwrap();
+        signal(&file);
+        assert_eq!(epoll.collect(8), [(events::IN, 1)]);
+        signal(&file);
+        assert!(epoll.collect(8).is_empty(), "disarmed");
+        // Modifying rearms it, and what is ready is reported once.
+        epoll.modify(3, &file, flags, 2).unwrap();
+        assert_eq!(epoll.collect(8), [(events::IN, 2)]);
+        assert!(epoll.collect(8).is_empty());
+        // Back to level-triggered.
+        epoll.modify(3, &file, events::IN, 3).unwrap();
+        assert_eq!(epoll.collect(8), [(events::IN, 3)]);
+        assert_eq!(epoll.collect(8), [(events::IN, 3)]);
+    }
+
+    #[test]
+    fn a_removed_entry_leaves_nothing_in_the_files_queue() {
+        let epoll = Epoll::new();
+        let file = eventfd();
+        epoll.add(3, &file, events::IN | EPOLLET, 1).unwrap();
+        // After a look, it waits for the next change.
+        assert!(epoll.collect(8).is_empty());
+        let changed = {
+            let state = epoll.lock();
+            let edge = state.items[0].edge.as_ref().expect("edge-triggered");
+            Arc::downgrade(&edge.changed)
+        };
+        epoll.remove(3, &file).unwrap();
+        // Its waiter has ended, so the queue drops it the next time it
+        // changes, even for a waiter of other events.
+        file.wait(&Arc::new(Waiter::new()), events::OUT);
+        assert_eq!(changed.strong_count(), 0);
     }
 
     #[test]

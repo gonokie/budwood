@@ -161,6 +161,12 @@ fn epoll_eventfd_timerfd_and_ppoll_wake_a_loop() {
 }
 
 #[test]
+fn edge_triggered_epoll_reports_each_change_once() {
+    let r = run(&[], &guest("threads", Link::Static), &["edge-triggered"]).success();
+    assert_eq!(r.stdout, "edges\n");
+}
+
+#[test]
 fn broken_pipes_fail_or_raise_sigpipe() {
     let r = run(&[], &guest("threads", Link::Static), &["broken-pipe"]);
     assert_eq!(r.code, 128 + 13, "{}", r.stderr);

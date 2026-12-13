@@ -13,7 +13,7 @@ mod table;
 mod timerfd;
 
 pub use description::{Description, Object};
-pub use epoll::{EPOLLONESHOT, Epoll, earliest};
+pub use epoll::{EPOLLET, EPOLLONESHOT, Epoll, earliest};
 pub use eventfd::EventFd;
 pub(crate) use file::seal;
 pub use file::{OpenFile, OpenFlags, STAT_SIZE, host_stat, linux_stat};

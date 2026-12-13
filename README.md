@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/assets/budwood.svg" width="128" height="128" alt="budwood logo: a line-drawn B with a green bud growing from the top of its stem"></p>
+
 # budwood
 
 [![CI](https://github.com/gonokie/budwood/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/gonokie/budwood/actions/workflows/ci.yml)

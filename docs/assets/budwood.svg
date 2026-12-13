@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="budwood">
+  <!-- A line-drawn B whose upper bowl returns on a slant, where the lower
+       bowl is grafted on, with a bud growing from the top of the stem.
+       Palette: background #111512, foreground #dce8df, accent #69d99a. -->
+  <rect width="512" height="512" rx="112" fill="#111512"/>
+  <g transform="translate(0 18)">
+    <path fill="none" stroke="#dce8df" stroke-width="28" stroke-linejoin="round" stroke-linecap="round"
+          d="M176 404 V134 M176 176 H264 A50 50 0 0 1 298 262 L218 308 M218 308 H294 A48 48 0 0 1 294 404 H176"/>
+    <path fill="#69d99a" d="M162 136 C150 76 206 32 296 38 C304 116 246 158 162 136 Z"/>
+  </g>
+</svg>

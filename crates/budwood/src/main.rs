@@ -62,9 +62,12 @@ fn run(
             Err(e) => return fail(format!("cannot read the working directory: {e}")),
         },
     };
-    if !root.is_dir() {
-        return fail(format!("root {} is not a directory", root.display()));
-    }
+    // The root's real path: path resolution walks the guest's paths from
+    // it, and would find a symlink where it expects the root directory.
+    let root = match std::fs::canonicalize(&root) {
+        Ok(real) if real.is_dir() => real,
+        _ => return fail(format!("root {} is not a directory", root.display())),
+    };
     let args: Vec<Vec<u8>> = args.iter().map(|a| a.as_bytes().to_vec()).collect();
     let env: Vec<Vec<u8>> = std::env::vars_os()
         .map(|(key, value)| [key.as_bytes(), b"=", value.as_bytes()].concat())

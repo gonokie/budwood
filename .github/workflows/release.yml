@@ -2,8 +2,10 @@
 # pushed: checks the tag against the crate version, tests, builds budwood for
 # Apple silicon, signs it ad hoc with the hypervisor entitlement, and
 # attaches it with its SHA-256 and a build provenance attestation. The notes
-# are the tag's section of CHANGELOG.md; a version with a pre-release suffix
-# (-alpha.1, -rc.2, ...) is published as a pre-release.
+# are the tag's section of CHANGELOG.md. Every release, alpha ones included,
+# is published as the latest: GitHub never makes a pre-release the latest
+# release, the one the repository page shows, and the version itself says
+# it is alpha.
 name: Release
 
 on:
@@ -81,7 +83,5 @@ jobs:
           TAG: ${{ github.ref_name }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          prerelease=()
-          case "$VERSION" in *-*) prerelease=(--prerelease) ;; esac
-          gh release create "$TAG" --verify-tag --title "budwood $VERSION" "${prerelease[@]}" \
+          gh release create "$TAG" --verify-tag --title "budwood $VERSION" --latest \
             --notes-file notes.md dist/*.tar.gz dist/*.sha256

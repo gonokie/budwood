@@ -60,14 +60,15 @@ Every pull request must pass these checks, and they all block merging:
 
 - **Lint**: `rustfmt`, clippy and rustdoc, with warnings as errors. Unused
   code fails clippy.
-- **Tests**: unit tests, and a build of every test and benchmark.
+- **Test**: the unit tests, run once under coverage, with at least 80% of
+  the core lines you add to `lx` covered; a build of every test and
+  benchmark; and a check with the minimum Rust version (`rust-version` in
+  `Cargo.toml`).
 - **Guest programs**: every guest program, built static and PIE, and put
   through clang's static analyzer.
-- **Minimum Rust version**: the `rust-version` in `Cargo.toml`.
 - **Mutation testing**: every mutant of the lines you change in `lx` must be
   caught by a test. A mutant that no test could tell apart from the original
   goes in `.cargo/mutants.toml`, with the reason.
-- **Coverage**: at least 80% of the core lines you add to `lx` covered.
 - **Duplication**: at most 3% of the new lines duplicated.
 - **Dependencies**: licences, advisories and sources (cargo-deny), dependency
   review, and unused dependencies (cargo-machete).

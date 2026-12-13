@@ -177,12 +177,11 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how to propose and test a change, [SE
 Bugs and limitations are tracked as GitHub issues; each change lands through a pull request that closes one, and merges once CI passes:
 
 - **Lint**: `rustfmt`, clippy and rustdoc, warnings as errors.
-- **Test**: unit tests, and a build of every test and benchmark. Hosted runners have no Hypervisor.framework, so the VM tests (hvf, guest programs, Android) run only where it is available.
+- **Test**: unit tests, run once under coverage; at least 80% of the core lines a pull request adds to `lx` must be covered. Then a build of every test and benchmark, and a check with the minimum Rust version (the `rust-version` in `Cargo.toml`). Hosted runners have no Hypervisor.framework, so the VM tests (hvf, guest programs, Android) run only where it is available.
 - **Guest programs**: every guest test program built and put through clang's static analyzer.
-- **Minimum Rust version**: the `rust-version` in `Cargo.toml`.
 - **Mutation testing**: the lines a pull request changes in `lx`, with [cargo-mutants](https://mutants.rs); a surviving mutant fails the check. The few mutants no test can tell apart are listed, with the reason, in `.cargo/mutants.toml`.
 - **Scripts** (ShellCheck, Ruff), **Dependencies** ([cargo-deny](https://embarkstudios.github.io/cargo-deny/): licences, advisories, sources) and **Dependency review**.
-- **Coverage**: at least 80% of the core lines a pull request adds to `lx` covered by unit tests, and **Duplication**: at most 3% of the new lines duplicated ([jscpd](https://github.com/kucherenko/jscpd)). Both follow SonarCloud's default gate, through [`scripts/new_code.py`](scripts/new_code.py); changes under 20 new lines are not gated.
+- **Duplication**: at most 3% of the new lines duplicated ([jscpd](https://github.com/kucherenko/jscpd)). This and the coverage gate follow SonarCloud's default gate, through [`scripts/new_code.py`](scripts/new_code.py); changes under 20 new lines are not gated.
 - **Unused dependencies** ([cargo-machete](https://github.com/bnjbvr/cargo-machete)); unused code already fails clippy.
 - **CodeQL**: security and quality analysis of the Rust, C, Python and workflows; new errors and high-severity alerts block merging.
 

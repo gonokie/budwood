@@ -1,18 +1,69 @@
 # budwood
 
-Run unmodified AArch64 Linux programs on Apple Silicon Macs, one
-Hypervisor.framework VM per process and no guest kernel. The long-term goal
-is running Android's userspace (`linker64`, ART) unmodified, so that APKs run
-natively on macOS.
+[![CI](https://github.com/gonokie/budwood/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/gonokie/budwood/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/gonokie/budwood/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/gonokie/budwood/actions/workflows/codeql.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-The name comes from grafting: budwood is the cutting of the variety you want
-to grow, joined onto a sturdy rootstock. Here Android is the budwood and
-macOS is the rootstock.
+**Run Android's userspace on Apple silicon Macs, without an Android or Linux
+kernel.** budwood gives each Linux program a Hypervisor.framework VM of its
+own, with no kernel inside, and implements the Linux system calls in Rust on
+the host. The goal is APKs that run as ordinary macOS processes.
 
 ```
 $ budwood ./hello
 hello from the guest
 ```
+
+The name comes from grafting: budwood is the cutting of the variety you want
+to grow, joined onto a sturdy rootstock. Here Android is the budwood and
+macOS is the rootstock.
+
+## Status
+
+Early, and growing one system call at a time. Today budwood runs:
+
+- AArch64 Linux programs, static or position-independent;
+- Android's own programs, unmodified, through Android's dynamic linker
+  (`linker64`), such as `toybox`;
+- ART (`dalvikvm64`) running DEX files, including its compacting garbage
+  collector.
+
+Not yet: APKs, Binder, graphics, input, networking, and more than one
+process (`fork`, `execve`). An unimplemented system call stops the program
+with a message naming it. See the [roadmap](#roadmap) and the
+[open issues](https://github.com/gonokie/budwood/issues).
+
+## How it compares
+
+| | Runs on | Runs | Kernel in the guest | Linux system calls handled by |
+|---|---|---|---|---|
+| **budwood** | macOS, Apple silicon | AArch64 Linux and Android programs | None | Rust code on the host, one VM per program |
+| [Android Emulator](https://developer.android.com/studio/run/emulator) | macOS, Linux, Windows | A whole Android device | Android's Linux kernel | The guest kernel, in a QEMU-based VM |
+| [Waydroid](https://waydro.id) | Linux | A whole Android system, in a container | None: the host's | The host's Linux kernel, with Binder enabled |
+| [Lima](https://lima-vm.io), [UTM](https://mac.getutm.app), [OrbStack](https://orbstack.dev) | macOS | A Linux distribution | Linux | The guest kernel, in a VM |
+| [WSL 1](https://learn.microsoft.com/windows/wsl/compare-versions) | Windows | Linux programs | None | The Windows kernel |
+| [gVisor](https://gvisor.dev) | Linux | Linux containers, sandboxed | None | gVisor's Sentry, a kernel in user space, written in Go |
+| [noah](https://github.com/linux-noah/noah) | macOS, Intel | x86-64 Linux programs | None | The host process, through Hypervisor.framework |
+
+What budwood's approach gives:
+
+- **No system to boot.** A program starts straight away: creating the VM,
+  loading a static program and running it to exit takes about 6 ms on an
+  M3 Max.
+- **The Mac's own files.** Programs see a host directory (`--root`) as `/`,
+  with no disk image to build or keep in sync.
+- **Ordinary processes.** Each program is one macOS process, which Activity
+  Monitor and `kill` see like any other, and its memory is only what the
+  program itself uses.
+
+What it gives up:
+
+- **Every system call is written by hand.** Programs that need a call
+  budwood lacks stop until it is added; compatibility grows issue by issue.
+- **What a kernel brings for free has to be built:** Binder, graphics and
+  input (milestone M2), networking (#1) and multiple processes (#6).
+- **It is not a sandbox.** Programs act with your permissions; see
+  [SECURITY.md](SECURITY.md).
 
 ## Why a hypervisor and no kernel
 
@@ -56,6 +107,7 @@ routine instead, which invalidates the TLB and I-cache before the `eret`.
 
 | | Time |
 |---|---|
+| Start a static program and run it to exit, VM included | ~6 ms |
 | Native macOS `getppid` | ~78 ns |
 | Guest `getppid` round trip | ~0.82 µs |
 | Guest demand-paging fault | ~1.26 µs |
@@ -94,8 +146,29 @@ Tests:
   1. ✅ Run static AArch64 Linux programs and measure the syscall round trip.
   2. ✅ Run Android's `linker64` and `dalvikvm64` unmodified, logging every system call.
   3. ✅ Print "hello" from a DEX file.
-- **M1**: files and `/system` image ✅, threads (`clone`) ✅, futexes ✅, signals ✅ (handlers, fault handlers, alternate stacks, `rt_sigtimedwait`, `SA_RESTART` and `restart_syscall`), sleeps ✅, pipes, eventfds, timerfds, `ppoll` and epoll ✅ (level- and edge-triggered, one-shot), Unix domain sockets ✅ (streams, datagrams, sequenced packets, descriptor passing; Android's log messages are printed to stderr as `logcat` lines), `userfaultfd` ✅ (missing-page faults, as signals or waits, which ART's compacting collector uses), shared memory ✅ (`MAP_SHARED` mappings of files and anonymous memory are the host file's own pages, mapped into the VM; `memfd_create` with seals, which ART's JIT uses for its dual-view code cache; `ftruncate`, `pwrite64`). Storage ✅: `fsync` and `fdatasync` (to stable storage, with `F_FULLFSYNC`), `msync`, `fallocate` (allocating, punching holes, zeroing ranges), `flock`, `preadv`/`pwritev` and their `2` variants, `sendfile` and `copy_file_range`.
+- **M1** ✅: the system calls Android's runtime needs, listed below.
 - **M2**: Binder, graphics (gfxstream), input; a first APK.
+
+### What M1 implements
+
+- **Files** and Android's `/system` image.
+- **Threads** (`clone`) and **futexes**.
+- **Signals:** handlers, fault handlers, alternate stacks,
+  `rt_sigtimedwait`, `SA_RESTART` and `restart_syscall`.
+- **Sleeps, pipes, eventfds, timerfds**, `ppoll`, and **epoll**
+  (level- and edge-triggered, one-shot).
+- **Unix domain sockets:** streams, datagrams, sequenced packets and
+  descriptor passing. Android's log messages are printed to stderr as
+  `logcat` lines.
+- **`userfaultfd`:** missing-page faults, as signals or waits, which ART's
+  compacting collector uses.
+- **Shared memory:** `MAP_SHARED` mappings of files and anonymous memory are
+  the host file's own pages, mapped into the VM. `memfd_create` with seals,
+  which ART's JIT uses for its dual-view code cache.
+- **Storage:** `fsync` and `fdatasync` (to stable storage, with
+  `F_FULLFSYNC`), `msync`, `fallocate` (allocating, punching holes, zeroing
+  ranges), `flock`, `ftruncate`, `pwrite64`, `preadv`/`pwritev` and their
+  `2` variants, `sendfile` and `copy_file_range`.
 
 ## Contributing
 

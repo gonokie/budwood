@@ -55,6 +55,8 @@ pub(crate) struct Thread {
     /// `PR_SET_NO_NEW_PRIVS`: set once, never cleared, inherited by new
     /// threads. Nothing here gains privileges on exec, so it is only kept.
     pub(crate) no_new_privs: bool,
+    /// The nice value, -20 to 19 (`setpriority`), inherited by new threads.
+    pub(crate) nice: i32,
     /// Where to store 0 and wake a futex when the thread exits
     /// (`CLONE_CHILD_CLEARTID`, `set_tid_address`).
     pub(crate) clear_child_tid: u64,
@@ -94,8 +96,6 @@ pub struct Process {
     pub(crate) umask: u32,
     /// Resource limits.
     pub(crate) limits: Limits,
-    /// The nice value, -20 to 19.
-    pub(crate) nice: i32,
     /// Where the initial stack pointer was: `startstack` in
     /// `/proc/self/stat`.
     start_stack: u64,
@@ -136,6 +136,7 @@ impl Process {
                     signals: ThreadSignals::default(),
                     name: [0; 16],
                     no_new_privs: false,
+                    nice: 0,
                     clear_child_tid: 0,
                     restart: None,
                 },
@@ -149,7 +150,6 @@ impl Process {
             leader_status: None,
             umask: 0o022,
             limits: Limits::default(),
-            nice: 0,
             start_stack: 0,
             exe: Vec::new(),
             cmdline: Vec::new(),
@@ -198,6 +198,11 @@ impl Process {
         self.threads.values()
     }
 
+    /// The live threads' IDs, in order.
+    pub(crate) fn tids(&self) -> impl Iterator<Item = Tid> + '_ {
+        self.threads.keys().copied()
+    }
+
     /// The live threads with their IDs, in ID order.
     pub(crate) fn threads_with_ids(&self) -> impl Iterator<Item = (Tid, &Thread)> {
         self.threads.iter().map(|(&tid, thread)| (tid, thread))
@@ -221,10 +226,15 @@ impl Process {
     /// The name `/proc/self/stat` shows: the main thread's, or the current
     /// thread's once the main thread has exited.
     pub(crate) fn leader_name(&self) -> [u8; 16] {
+        self.leader().name
+    }
+
+    /// The main thread, or, once it has exited, the current one: what
+    /// `/proc/self` describes.
+    pub(crate) fn leader(&self) -> &Thread {
         self.threads
             .get(&self.ids.pid)
             .unwrap_or_else(|| self.thread())
-            .name
     }
 
     /// Adds a thread that starts with a copy of the current thread's
@@ -240,6 +250,7 @@ impl Process {
             signals: parent.signals.inherit(),
             name: parent.name,
             no_new_privs: parent.no_new_privs,
+            nice: parent.nice,
             clear_child_tid,
             restart: None,
         };

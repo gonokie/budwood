@@ -115,6 +115,7 @@ impl Process {
             .filter(|v| v.kind != VmaKind::Reserved)
             .map(|v| v.end - v.start)
             .sum();
+        let nice = self.leader().nice;
         let signals = &self.signals;
         let pending = self.thread().signals.pending.set() | signals.pending.set();
         let fields: [String; 50] = [
@@ -133,8 +134,8 @@ impl Process {
             "0".into(),
             "0".into(),
             "0".into(),                      // 14-17 CPU times
-            "20".into(),                     // 18 priority
-            "0".into(),                      // 19 nice
+            (20 + nice).to_string(),         // 18 priority
+            nice.to_string(),                // 19 nice
             self.thread_count().to_string(), // 20 num_threads
             "0".into(),                      // 21 itrealvalue
             "0".into(),                      // 22 starttime
@@ -288,7 +289,7 @@ mod tests {
 
     #[test]
     fn generated_files() {
-        let (p, _) = crate::syscall::testing::process();
+        let (mut p, _) = crate::syscall::testing::process();
         let maps = String::from_utf8(p.generated_file(b"/proc/self/maps").unwrap()).unwrap();
         assert_eq!(
             maps.lines().count(),
@@ -319,6 +320,23 @@ mod tests {
         assert_eq!(fields.len(), 50, "fields 3 to 52");
         assert_eq!(fields[28 - 3], p.start_stack().to_string());
         assert_eq!(fields[4 - 3], "1", "ppid");
+        assert_eq!(
+            (fields[18 - 3], fields[19 - 3]),
+            ("20", "0"),
+            "priority, nice"
+        );
+        let main = p.thread_by_tid_mut(4242);
+        main.nice = 5;
+        main.name = *b"main\0\0\0\0\0\0\0\0\0\0\0\0";
+        let stat = String::from_utf8(p.generated_file(b"/proc/self/stat").unwrap()).unwrap();
+        let after_comm = &stat[stat.rfind(')').unwrap() + 2..];
+        let fields: Vec<&str> = after_comm.split_whitespace().collect();
+        assert!(stat.starts_with("4242 (main) "), "{stat}");
+        assert_eq!(
+            (fields[18 - 3], fields[19 - 3]),
+            ("25", "5"),
+            "the main thread's"
+        );
         assert_eq!(p.generated_file(b"/etc/hosts"), None);
     }
 }

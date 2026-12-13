@@ -1,0 +1,7 @@
+# Issues use the bug and limitation forms. Vulnerabilities go to private
+# reporting instead, as SECURITY.md asks.
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/gonokie/budwood/security/advisories/new
+    about: Privately, so it can be fixed before it is public. See SECURITY.md for what counts.

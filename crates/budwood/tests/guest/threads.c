@@ -386,9 +386,9 @@ static void unlock(void) {
 }
 
 static int wait_for_broadcast(void *arg) {
-    u32 seen = (u32)(u64)arg;
+    u32 before = (u32)(u64)arg;
     __atomic_fetch_add(&waiting, 1, __ATOMIC_RELEASE);
-    while (__atomic_load_n(&cond, __ATOMIC_ACQUIRE) == seen) futex(&cond, FUTEX_WAIT, seen);
+    while (__atomic_load_n(&cond, __ATOMIC_ACQUIRE) == before) futex(&cond, FUTEX_WAIT, before);
     lock();
     done++;
     unlock();

@@ -1,0 +1,30 @@
+name: Bug
+description: budwood does something Linux or Android would not.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens
+      description: The command, and what it printed (the `Unsupported` report, the fault, or the wrong output).
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What Linux or Android does
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: The smallest guest program or APK and budwood command that shows it.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit and macOS version
+      placeholder: ef6d3df, macOS 27.0 on M2

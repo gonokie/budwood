@@ -97,6 +97,10 @@ Tests:
 - **M1**: files and `/system` image ✅, threads (`clone`) ✅, futexes ✅, signals ✅ (handlers, fault handlers, alternate stacks, `rt_sigtimedwait`, `SA_RESTART` and `restart_syscall`), sleeps ✅, pipes, eventfds, timerfds, `ppoll` and epoll ✅ (level-triggered; edge-triggered is not yet supported), Unix domain sockets ✅ (streams, datagrams, sequenced packets, descriptor passing; Android's log messages are printed to stderr as `logcat` lines), `userfaultfd` ✅ (missing-page faults, as signals or waits, which ART's compacting collector uses), shared memory ✅ (`MAP_SHARED` mappings of files and anonymous memory are the host file's own pages, mapped into the VM; `memfd_create` with seals, which ART's JIT uses for its dual-view code cache; `ftruncate`, `pwrite64`).
 - **M2**: Binder, graphics (gfxstream), input; a first APK.
 
+## Contributing
+
+Bugs and limitations are tracked as GitHub issues; each change lands through a pull request that closes one. Run `scripts/check.sh` (formatting, lints and every test) before opening it.
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).

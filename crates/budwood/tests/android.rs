@@ -182,3 +182,36 @@ fn art_runs_java() {
         assert_eq!(r.stdout, "hello from dex\n", "{mode:?}");
     }
 }
+
+#[test]
+fn art_compacts_its_heap_with_userfaultfd() {
+    let Some(root) = android_root() else { return };
+    let dir = root.join("data/local/tmp/budwood-tests");
+    std::fs::create_dir_all(&dir).expect("create the test directory in the root");
+    let dex = support::dex::collector_workout("collected", 20);
+    std::fs::write(dir.join("workout.dex"), dex).expect("write workout.dex");
+    let r = android(
+        &root,
+        environment(&root),
+        "/apex/com.android.art/bin/dalvikvm64",
+        &[
+            "-verbose:gc",
+            "-cp",
+            "/data/local/tmp/budwood-tests/workout.dex",
+            "Hello",
+        ],
+    )
+    .success();
+    assert_eq!(r.stdout, "collected\n");
+    // The boot image fits the collector, so ART maps it.
+    assert!(
+        r.stderr.contains("Using CollectorTypeCMC GC."),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        !r.stderr.contains("read barrier state mismatch"),
+        "{}",
+        r.stderr
+    );
+}

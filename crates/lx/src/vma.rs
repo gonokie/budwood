@@ -10,6 +10,8 @@ use std::fmt;
 use std::ops::Bound;
 use std::sync::Arc;
 
+use crate::userfaultfd::Registration;
+
 /// Memory protection, as in `mmap(2)` and `mprotect(2)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Prot {
@@ -185,6 +187,8 @@ pub struct Vma {
     pub backing: Backing,
     /// The name given to anonymous memory with `PR_SET_VMA_ANON_NAME`.
     pub name: Option<Arc<str>>,
+    /// The userfaultfd that handles its missing pages, if any.
+    pub uffd: Registration,
 }
 
 /// The range overlaps an existing VMA.
@@ -271,6 +275,7 @@ impl VmaSet {
             && lower.kind == upper.kind
             && lower.kind != VmaKind::Reserved
             && lower.name == upper.name
+            && lower.uffd == upper.uffd
     }
 
     /// Merges what can be merged among the VMAs in `start..end` and the
@@ -373,6 +378,28 @@ impl VmaSet {
         Ok(())
     }
 
+    /// Registers the VMAs in `start..end` with `uffd` (holes are skipped),
+    /// splitting those that straddle the edges.
+    pub fn set_registration(&mut self, start: u64, end: u64, uffd: &Registration) {
+        self.split_at(start);
+        self.split_at(end);
+        for (_, vma) in self.vmas.range_mut(start..end) {
+            vma.uffd = uffd.clone();
+        }
+        self.merge(start, end);
+    }
+
+    /// The VMAs that intersect `start..end`.
+    pub fn overlapping(&self, start: u64, end: u64) -> impl Iterator<Item = &Vma> {
+        let first = self
+            .vmas
+            .range(..start)
+            .next_back()
+            .filter(|(_, v)| v.end > start)
+            .map_or(start, |(&s, _)| s);
+        self.vmas.range(first..end).map(|(_, vma)| vma)
+    }
+
     /// Whether every address in `start..end` belongs to some VMA.
     pub fn is_fully_mapped(&self, start: u64, end: u64) -> bool {
         let mut cursor = start;
@@ -424,6 +451,7 @@ mod tests {
             kind: VmaKind::Anonymous,
             backing: Backing::Anonymous,
             name: None,
+            uffd: Registration::default(),
         }
     }
 

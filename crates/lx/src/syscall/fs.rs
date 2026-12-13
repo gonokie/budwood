@@ -7,8 +7,8 @@ use std::sync::Arc;
 use super::{SysError, SysResult};
 use crate::errno::Errno;
 use crate::fs::{
-    Description, Follow, OpenFile, OpenFlags, PATH_MAX, Resolved, STAT_SIZE, fd_arg, host_stat,
-    linux_stat,
+    Description, Follow, Object, OpenFile, OpenFlags, PATH_MAX, Resolved, STAT_SIZE, fd_arg,
+    host_stat, linux_stat,
 };
 use crate::layout::{PAGE_SIZE, align_down, to_usize};
 use crate::process::Process;
@@ -599,10 +599,16 @@ impl Process {
         }
     }
 
-    pub(super) fn sys_ioctl(&mut self, fd: u64, request: u64, _arg: u64) -> SysResult {
+    pub(super) fn sys_ioctl(&mut self, fd: u64, request: u64, arg: u64) -> SysResult {
         let fd = fd_arg(fd)?;
-        self.fds.get(fd)?;
-        match request & 0xffff_ffff {
+        let file = Arc::clone(self.fds.get(fd)?);
+        let request = request & 0xffff_ffff;
+        if let Some(Object::Userfaultfd(uffd)) = file.object_ref()
+            && !matches!(request, FIOCLEX | FIONCLEX)
+        {
+            return self.userfaultfd_ioctl(uffd, request, arg);
+        }
+        match request {
             // Terminals are not emulated yet: report "not a terminal", which
             // every program must handle.
             TCGETS | TIOCGWINSZ => Err(Errno::ENOTTY.into()),

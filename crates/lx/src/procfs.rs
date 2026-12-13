@@ -198,6 +198,8 @@ mod tests {
     }
 
     fn vma(kind: VmaKind, prot: Prot, backing: Backing) -> Vma {
+        use crate::userfaultfd::Registration;
+
         Vma {
             start: 0x7000_0000,
             end: 0x7000_0000 + 2 * PAGE_SIZE,
@@ -205,6 +207,7 @@ mod tests {
             kind,
             backing,
             name: None,
+            uffd: Registration::default(),
         }
     }
 

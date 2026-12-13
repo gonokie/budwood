@@ -187,8 +187,10 @@ impl Process {
         {
             return Err(Errno::EINVAL.into());
         }
-        if flags & MREMAP_DONTUNMAP != 0 {
-            return Err(SysError::Unsupported("MREMAP_DONTUNMAP".into()));
+        // The old range stays, so the sizes must match.
+        let keep_old = flags & MREMAP_DONTUNMAP != 0;
+        if keep_old && old_len != new_len {
+            return Err(Errno::EINVAL.into());
         }
         let how = if flags & MREMAP_FIXED != 0 {
             Remap::Fixed(new)
@@ -197,7 +199,7 @@ impl Process {
         } else {
             Remap::InPlace
         };
-        Ok(self.mm.remap(old, old_len, new_len, how)?)
+        Ok(self.mm.remap(old, old_len, new_len, how, keep_old)?)
     }
 }
 
@@ -456,11 +458,9 @@ mod tests {
             err(Errno::EFAULT)
         );
         assert_eq!(
-            p.syscall(
-                nr::MREMAP,
-                [fixed, 4096, 4096, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, 0, 0]
-            ),
-            Err(SyscallError::Unsupported("MREMAP_DONTUNMAP".into()))
+            p.syscall(nr::MREMAP, [fixed, 4096, 4096, MREMAP_DONTUNMAP, 0, 0]),
+            err(Errno::EINVAL),
+            "MREMAP_DONTUNMAP moves"
         );
     }
 

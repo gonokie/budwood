@@ -1,5 +1,6 @@
 //! A minimal dex file writer, so the Android tests can run Java code without
-//! a JDK or `d8`: one class, `Hello`, whose `main` prints a line.
+//! a JDK or `d8`: one class, `Hello`, whose `main` prints a line, after
+//! working the garbage collector if asked to.
 //!
 //! The layout follows the dex format specification
 //! (<https://source.android.com/docs/core/runtime/dex-format>): the header,
@@ -36,12 +37,26 @@ const STRING: &str = "Ljava/lang/String;";
 const STRING_ARRAY: &str = "[Ljava/lang/String;";
 const SYSTEM: &str = "Ljava/lang/System;";
 const VOID: &str = "V";
-/// The shorty of both methods: they return void and take one reference.
+/// The shorty of `main` and `println`: they return void and take one
+/// reference. `System.gc`'s is `V`, the same string as [`VOID`].
 const SHORTY: &str = "VL";
+/// The length of the arrays [`collector_workout`] allocates.
+const WORKOUT_ARRAY: u16 = 0x4000;
 
 /// A dex file defining `public class Hello` whose
 /// `public static void main(String[])` runs `System.out.println(message)`.
 pub fn hello(message: &str) -> Vec<u8> {
+    program(message, 0)
+}
+
+/// Like [`hello`], but `main` first allocates an array and runs
+/// `System.gc()`, `rounds` times.
+pub fn collector_workout(message: &str, rounds: u16) -> Vec<u8> {
+    assert!(rounds > 0, "at least one round");
+    program(message, rounds)
+}
+
+fn program(message: &str, rounds: u16) -> Vec<u8> {
     // Strings sort by UTF-16 code units, which for ASCII is byte order.
     assert!(message.is_ascii(), "the writer only encodes ASCII strings");
     let strings = Indexed::new([
@@ -53,6 +68,7 @@ pub fn hello(message: &str) -> Vec<u8> {
         SYSTEM,
         VOID,
         SHORTY,
+        "gc",
         "main",
         "out",
         "println",
@@ -69,17 +85,19 @@ pub fn hello(message: &str) -> Vec<u8> {
         VOID,
     ]);
     let ty = |name| u16::try_from(types.index(name)).expect("few types");
-    // Prototypes sort by return type, then parameters; both return void.
-    let mut protos = [STRING, STRING_ARRAY];
-    protos.sort_by_key(|param| ty(param));
+    // Prototypes sort by return type, then parameters; all return void,
+    // and no parameters come first.
+    let mut protos = [None, Some(STRING), Some(STRING_ARRAY)];
+    protos.sort_by_key(|param| param.map(ty));
     let proto = |param| {
         u16::try_from(protos.iter().position(|p| *p == param).expect("a proto"))
             .expect("few protos")
     };
     // Methods sort by class, then name, then prototype.
     let mut methods = [
-        (CLASS, "main", STRING_ARRAY),
-        (PRINT_STREAM, "println", STRING),
+        (CLASS, "main", Some(STRING_ARRAY)),
+        (PRINT_STREAM, "println", Some(STRING)),
+        (SYSTEM, "gc", None),
     ];
     methods.sort_by_key(|&(class, name, param)| (ty(class), strings.index(name), proto(param)));
     let method = |name| methods.iter().position(|m| m.1 == name).expect("a method");
@@ -94,10 +112,30 @@ pub fn hello(message: &str) -> Vec<u8> {
     let data_off = class_defs + 32;
 
     let mut data = Data::new(data_off);
-    // main: v0 = System.out; v1 = message; v0.println(v1); return.
     let println = u16::try_from(method("println")).expect("few methods");
+    let gc = u16::try_from(method("gc")).expect("few methods");
     let message_index = u16::try_from(strings.index(message)).expect("few strings");
-    let insns: [u16; 8] = [
+    let mut insns: Vec<u16> = Vec::new();
+    if rounds > 0 {
+        // for (v0 = rounds; v0 != 0; v0--) { new String[WORKOUT_ARRAY]; System.gc(); }
+        insns.extend([
+            0x0013,
+            rounds, // const/16 v0, #rounds
+            0x0113,
+            WORKOUT_ARRAY, // const/16 v1, #WORKOUT_ARRAY
+            0x1123,
+            ty(STRING_ARRAY), // new-array v1, v1, type@String[]
+            0x0071,
+            gc,
+            0, // invoke-static {}, method@gc
+            0x00d8,
+            0xff00, // add-int/lit8 v0, v0, #-1
+            0x0039,
+            0xfff7, // if-nez v0, -9 (back to the const/16 v1)
+        ]);
+    }
+    // v0 = System.out; v1 = message; v0.println(v1); return.
+    insns.extend([
         0x0062,
         0, // sget-object v0, field@0
         0x011a,
@@ -106,7 +144,7 @@ pub fn hello(message: &str) -> Vec<u8> {
         println,
         0x0010, // invoke-virtual {v0, v1}, method@println
         0x000e, // return-void
-    ];
+    ]);
     data.align(4);
     let code = data.offset();
     // registers (v0, v1 and the argument), ins, outs, tries, debug info.
@@ -118,11 +156,17 @@ pub fn hello(message: &str) -> Vec<u8> {
     for unit in insns {
         data.put(&unit.to_le_bytes());
     }
-    // Each prototype's parameter list.
+    // Each prototype's parameter list, if it has parameters.
     let mut type_lists = Vec::new();
+    let mut parameters = Vec::new();
     for param in protos {
+        let Some(param) = param else {
+            parameters.push(0);
+            continue;
+        };
         data.align(4);
         type_lists.push(data.offset());
+        parameters.push(data.offset());
         data.put(&1u32.to_le_bytes());
         data.put(&ty(param).to_le_bytes());
     }
@@ -203,9 +247,10 @@ pub fn hello(message: &str) -> Vec<u8> {
     words(&mut dex, &string_data);
     let type_names: Vec<u32> = types.iter().map(|t| strings.index(t)).collect();
     words(&mut dex, &type_names);
-    // Both prototypes return void and take one reference.
-    for list in &type_lists {
-        words(&mut dex, &[strings.index(SHORTY), types.index(VOID), *list]);
+    // All prototypes return void; most take one reference.
+    for (param, list) in protos.iter().zip(&parameters) {
+        let shorty = if param.is_some() { SHORTY } else { VOID };
+        words(&mut dex, &[strings.index(shorty), types.index(VOID), *list]);
     }
     // System.out, a PrintStream.
     dex.extend_from_slice(&ty(SYSTEM).to_le_bytes());

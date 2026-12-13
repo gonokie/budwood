@@ -588,9 +588,31 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
                     };
                     self.fault(&mut process, fault, |pc| {
                         format!(
-                            "{access:?} access to {addr:#x} at pc {pc:#x}, past the end of the mapped file"
+                            "{access:?} access to {addr:#x} at pc {pc:#x}, a page past the end \
+                             of its file or left to a userfaultfd"
                         )
                     })
+                }
+                FaultOutcome::Userfault(uffd) => {
+                    let waiter = process.wait_for_page(&uffd, addr, access);
+                    // Closing the context while this thread sleeps frees
+                    // it, which wakes the thread.
+                    drop(uffd);
+                    if let Some(waiter) = waiter {
+                        drop(process);
+                        if !self.shared.stopping() {
+                            waiter.wait(None);
+                        }
+                        process = lock(self.shared.process);
+                        process.switch_to(self.tid);
+                        process.end_page_wait();
+                        if self.shared.stopping() {
+                            return Ok(Next::Leave);
+                        }
+                    }
+                    // The access runs again, after any signal's handler.
+                    let regs = read_user_regs(self.vcpu)?;
+                    self.return_to_program(process, Delivery::Nothing, &regs, None)
                 }
             },
             Trap::Signal {

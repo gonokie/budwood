@@ -19,6 +19,7 @@ impl Errno {
     pub const ENOMEM: Self = Self(12);
     pub const EACCES: Self = Self(13);
     pub const EFAULT: Self = Self(14);
+    pub const EBUSY: Self = Self(16);
     pub const EEXIST: Self = Self(17);
     pub const EXDEV: Self = Self(18);
     pub const ENODEV: Self = Self(19);
@@ -151,6 +152,7 @@ impl Errno {
             12 => "ENOMEM",
             13 => "EACCES",
             14 => "EFAULT",
+            16 => "EBUSY",
             17 => "EEXIST",
             18 => "EXDEV",
             19 => "ENODEV",

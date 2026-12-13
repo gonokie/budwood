@@ -27,6 +27,7 @@ use crate::layout::{
 };
 use crate::mem::{GuestRam, OutOfMemory};
 use crate::mmu::{MapError, PagePerm, PageTables};
+use crate::userfaultfd::{Registration, Userfaultfd};
 use crate::vma::{Access, Backing, NameError, Prot, Vma, VmaKind, VmaSet};
 
 /// Where to place a new mapping.
@@ -53,15 +54,28 @@ pub enum Remap {
 }
 
 /// The result of a page fault.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FaultOutcome {
     /// The page is now accessible; the faulting instruction can be retried.
     Resolved,
     /// The access is not allowed; the process gets `SIGSEGV`.
     Segv(SegvCode),
     /// The page lies wholly past the end of its file, or the file cannot be
-    /// read; the process gets `SIGBUS`.
+    /// read, or it is missing from a range a userfaultfd handles with
+    /// `SIGBUS`; the process gets `SIGBUS`.
     Bus,
+    /// The page is missing from a range this userfaultfd handles: the
+    /// thread waits for it, then retries.
+    Userfault(Arc<Userfaultfd>),
+}
+
+/// What fills missing pages in a userfaultfd range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fill {
+    /// A copy of the memory at this address (`UFFDIO_COPY`).
+    Copy(u64),
+    /// Zeros (`UFFDIO_ZEROPAGE`).
+    Zeros,
 }
 
 /// Why a page could not be given a frame.
@@ -103,6 +117,25 @@ fn page_perm(prot: Prot) -> PagePerm {
 fn user_range(addr: u64, len: u64) -> Option<u64> {
     let end = addr.checked_add(len)?;
     (is_page_aligned(addr) && is_page_aligned(len) && len > 0 && end <= USER_VA_END).then_some(end)
+}
+
+/// Validates a userfaultfd range as Linux's `validate_range` does, returning
+/// its end. Only `dst` ranges must start on a page.
+pub fn userfault_range(start: u64, len: u64, aligned: bool) -> Result<u64, Errno> {
+    let end = start.checked_add(len).ok_or(Errno::EINVAL)?;
+    let valid = (!aligned || is_page_aligned(start))
+        && is_page_aligned(len)
+        && len > 0
+        && start >= MMAP_MIN_ADDR
+        && end <= USER_VA_END;
+    if valid { Ok(end) } else { Err(Errno::EINVAL) }
+}
+
+/// Whether a userfaultfd may handle `vma`'s missing pages: private
+/// anonymous memory only.
+fn can_userfault(vma: &Vma) -> bool {
+    matches!(vma.backing, Backing::Anonymous)
+        && !matches!(vma.kind, VmaKind::Reserved | VmaKind::SigPage)
 }
 
 /// How a user copy treats the VMA's protection.
@@ -207,6 +240,7 @@ impl AddressSpace {
                 kind: VmaKind::Reserved,
                 backing: Backing::Anonymous,
                 name: None,
+                uffd: Registration::default(),
             })
             .map_err(|_| MapError::AlreadyMapped)?;
         for page in (base..end).step_by(to_usize(PAGE_SIZE)) {
@@ -276,6 +310,7 @@ impl AddressSpace {
                 kind,
                 backing,
                 name: None,
+                uffd: Registration::default(),
             })
             .expect("range checked free");
         Ok(start)
@@ -389,13 +424,17 @@ impl AddressSpace {
 
     /// Resizes or moves the mapping at `old..old + old_len` to `new_len`
     /// bytes, as `mremap(2)` does for private mappings. Pages move with
-    /// their contents; nothing is copied.
+    /// their contents; nothing is copied. With `keep_old`
+    /// (`MREMAP_DONTUNMAP`), the mapping always moves and the old range
+    /// stays mapped, empty. A moved mapping is registered with no
+    /// userfaultfd.
     pub fn remap(
         &mut self,
         old: u64,
         old_len: u64,
         new_len: u64,
         how: Remap,
+        keep_old: bool,
     ) -> Result<u64, Errno> {
         if !is_page_aligned(old) {
             return Err(Errno::EINVAL);
@@ -429,7 +468,11 @@ impl AddressSpace {
             if new_len < old_len {
                 self.release(old + new_len, old_end);
             }
-            return self.move_pages(&vma, old, old_len.min(new_len), new, new_len);
+            return self.move_pages(&vma, old, old_len.min(new_len), new, new_len, keep_old);
+        }
+        if keep_old {
+            let new = self.find_free(new_len, PAGE_SIZE).ok_or(Errno::ENOMEM)?;
+            return self.move_pages(&vma, old, old_len, new, new_len, true);
         }
 
         if new_len <= old_len {
@@ -456,11 +499,12 @@ impl AddressSpace {
             return Err(Errno::ENOMEM);
         }
         let new = self.find_free(new_len, PAGE_SIZE).ok_or(Errno::ENOMEM)?;
-        self.move_pages(&vma, old, old_len, new, new_len)
+        self.move_pages(&vma, old, old_len, new, new_len, false)
     }
 
     /// Moves the `len` bytes at `old`, part of `vma`, to a free range at
-    /// `new` that becomes `new_len` bytes long.
+    /// `new` that becomes `new_len` bytes long; the old range stays mapped
+    /// if `keep_old`.
     fn move_pages(
         &mut self,
         vma: &Vma,
@@ -468,6 +512,7 @@ impl AddressSpace {
         len: u64,
         new: u64,
         new_len: u64,
+        keep_old: bool,
     ) -> Result<u64, Errno> {
         for offset in (0..len).step_by(to_usize(PAGE_SIZE)) {
             if self.move_page(old + offset, new + offset).is_err() {
@@ -480,12 +525,16 @@ impl AddressSpace {
                 return Err(Errno::ENOMEM);
             }
         }
-        self.vmas.remove(old, old + len);
+        if !keep_old {
+            self.vmas.remove(old, old + len);
+        }
         self.vmas
             .insert(Vma {
                 start: new,
                 end: new + new_len,
                 backing: vma.backing.advanced(old - vma.start),
+                // Without UFFD_FEATURE_EVENT_REMAP, a move drops it.
+                uffd: Registration::default(),
                 ..vma.clone()
             })
             .expect("caller freed the range");
@@ -526,6 +575,119 @@ impl AddressSpace {
             NameError::NotMapped => Errno::ENOMEM,
             NameError::FileBacked => Errno::EBADF,
         })
+    }
+
+    /// Registers `start..end` with `uffd`, for missing-page faults
+    /// (`UFFDIO_REGISTER`). The range must reach some VMA, and those it
+    /// does reach must be anonymous and not registered elsewhere; holes are
+    /// skipped, as on Linux.
+    pub fn register_userfaultfd(
+        &mut self,
+        uffd: &Arc<Userfaultfd>,
+        start: u64,
+        end: u64,
+    ) -> Result<(), Errno> {
+        self.check_userfault_range(start, end, |vma| {
+            if vma.uffd.context().is_some() && !vma.uffd.is(uffd) {
+                return Err(Errno::EBUSY);
+            }
+            Ok(())
+        })?;
+        self.vmas
+            .set_registration(start, end, &Registration::to(uffd));
+        Ok(())
+    }
+
+    /// Unregisters what `uffd` registered in `start..end`
+    /// (`UFFDIO_UNREGISTER`), waking the threads waiting for its pages
+    /// there.
+    pub fn unregister_userfaultfd(
+        &mut self,
+        uffd: &Userfaultfd,
+        start: u64,
+        end: u64,
+    ) -> Result<(), Errno> {
+        self.check_userfault_range(start, end, |_| Ok(()))?;
+        let mine: Vec<(u64, u64)> = self
+            .vmas
+            .overlapping(start, end)
+            .filter(|vma| vma.uffd.is(uffd))
+            .map(|vma| (vma.start.max(start), vma.end.min(end)))
+            .collect();
+        for (from, to) in mine {
+            self.vmas
+                .set_registration(from, to, &Registration::default());
+        }
+        uffd.wake(start, end);
+        Ok(())
+    }
+
+    /// Checks the VMAs of a range to register or unregister: `ENOMEM` if
+    /// none lies at or past `start`, `EINVAL` if none lies in the range or
+    /// one there is not anonymous, or what `check` says of each.
+    fn check_userfault_range(
+        &self,
+        start: u64,
+        end: u64,
+        check: impl Fn(&Vma) -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        let mut vmas = self.vmas.overlapping(start, end).peekable();
+        if vmas.peek().is_none() {
+            let any_above = self.vmas.iter().any(|vma| vma.end > start);
+            return Err(if any_above {
+                Errno::EINVAL
+            } else {
+                Errno::ENOMEM
+            });
+        }
+        for vma in vmas {
+            if !can_userfault(vma) {
+                return Err(Errno::EINVAL);
+            }
+            check(vma)?;
+        }
+        Ok(())
+    }
+
+    /// Fills the missing pages of `dst..dst + len`, which must lie in one
+    /// registered VMA (`ENOENT` otherwise), as `UFFDIO_COPY` and
+    /// `UFFDIO_ZEROPAGE` do. Returns how many bytes were filled: all of
+    /// them, or those before a page that was there already (`EEXIST`) or
+    /// could not be copied (`EFAULT`). The error comes back only when
+    /// nothing was filled.
+    pub fn fill_missing(&mut self, dst: u64, len: u64, fill: Fill) -> Result<u64, Errno> {
+        let vma = self
+            .vmas
+            .find(dst)
+            .filter(|vma| dst + len <= vma.end && vma.uffd.context().is_some())
+            .cloned()
+            .ok_or(Errno::ENOENT)?;
+        for done in (0..len).step_by(to_usize(PAGE_SIZE)) {
+            let source = match fill {
+                Fill::Copy(src) => Some(src + done),
+                Fill::Zeros => None,
+            };
+            if let Err(error) = self.fill_page(dst + done, &vma, source) {
+                return if done == 0 { Err(error) } else { Ok(done) };
+            }
+        }
+        Ok(len)
+    }
+
+    /// Gives missing `page` of `vma` a copy of the page at `source`, or
+    /// zeros. Linux copies before it looks at the page, so a bad source
+    /// wins over a page that is there.
+    fn fill_page(&mut self, page: u64, vma: &Vma, source: Option<u64>) -> Result<(), Errno> {
+        let mut contents = [0u8; to_usize(PAGE_SIZE)];
+        if let Some(source) = source {
+            self.read_user(source, &mut contents)?;
+        }
+        if self.tables.translate(&self.ram, page).is_some() {
+            return Err(Errno::EEXIST);
+        }
+        self.install(page, vma, &contents)
+            .map_err(|OutOfMemory| Errno::ENOMEM)?;
+        Ok(())
     }
 
     /// Changes the protection of `addr..addr + len`, as `mprotect(2)`.
@@ -587,6 +749,7 @@ impl AddressSpace {
                 kind: VmaKind::Heap,
                 backing: Backing::Anonymous,
                 name: None,
+                uffd: Registration::default(),
             };
             self.vmas.insert(heap).expect("range checked free");
         } else if new_end < old_end {
@@ -610,6 +773,12 @@ impl AddressSpace {
             // The page tables already allow the access, so a stale TLB entry
             // from before a permission upgrade caused the fault.
             self.needs_flush = true;
+        } else if let Some(uffd) = vma.uffd.context() {
+            return Ok(if uffd.raises_sigbus() {
+                FaultOutcome::Bus
+            } else {
+                FaultOutcome::Userfault(uffd)
+            });
         } else {
             match self.populate(page, &vma) {
                 Ok(_) => {}
@@ -633,8 +802,14 @@ impl AddressSpace {
                 }
             }
         };
+        Ok(self.install(page, vma, &contents[..filled])?)
+    }
+
+    /// Maps a new frame at `page` of `vma`, holding `contents` and then
+    /// zeros.
+    fn install(&mut self, page: u64, vma: &Vma, contents: &[u8]) -> Result<u64, OutOfMemory> {
         let frame = self.ram.alloc_frame()?;
-        self.ram.write(frame, &contents[..filled]);
+        self.ram.write(frame, contents);
         match self
             .tables
             .map(&mut self.ram, page, frame, page_perm(vma.prot))
@@ -642,7 +817,7 @@ impl AddressSpace {
             Ok(()) => {}
             Err(MapError::OutOfMemory) => {
                 self.ram.free_frame(frame);
-                return Err(PopulateError::OutOfMemory);
+                return Err(OutOfMemory);
             }
             Err(MapError::AlreadyMapped) => unreachable!("populating a mapped page"),
         }
@@ -672,6 +847,8 @@ impl AddressSpace {
         };
         match self.tables.translate(&self.ram, page) {
             Some(t) => Ok(Some(t.ipa)),
+            // A system call cannot wait for the page, nor take the signal.
+            None if vma.uffd.context().is_some() => Err(Errno::EFAULT),
             None if writes || matches!(vma.backing, Backing::File { .. }) => {
                 match self.populate(page, &vma) {
                     Ok(frame) => Ok(Some(frame)),
@@ -1224,7 +1401,7 @@ mod tests {
         mm.write_user(addr, b"kept").unwrap();
         mm.unmap(addr + PAGE_SIZE, PAGE_SIZE).unwrap();
         assert_eq!(
-            mm.remap(addr, PAGE_SIZE, 3 * PAGE_SIZE, Remap::InPlace),
+            mm.remap(addr, PAGE_SIZE, 3 * PAGE_SIZE, Remap::InPlace, false),
             Ok(addr)
         );
         assert_eq!(read_byte(&mut mm, addr), b'k');
@@ -1245,11 +1422,11 @@ mod tests {
         flushed(&mut mm);
 
         assert_eq!(
-            mm.remap(addr, 2 * PAGE_SIZE, 4 * PAGE_SIZE, Remap::InPlace),
+            mm.remap(addr, 2 * PAGE_SIZE, 4 * PAGE_SIZE, Remap::InPlace, false),
             Err(Errno::ENOMEM)
         );
         let new = mm
-            .remap(addr, 2 * PAGE_SIZE, 4 * PAGE_SIZE, Remap::MayMove)
+            .remap(addr, 2 * PAGE_SIZE, 4 * PAGE_SIZE, Remap::MayMove, false)
             .unwrap();
         assert_ne!(new, addr);
         assert!(flushed(&mut mm), "old translations must go");
@@ -1280,7 +1457,7 @@ mod tests {
         mm.write_user(addr, &[7; 3 * to_usize(PAGE_SIZE)]).unwrap();
         let frames = mm.ram.allocated_frames();
         assert_eq!(
-            mm.remap(addr, 3 * PAGE_SIZE, PAGE_SIZE + 1, Remap::InPlace),
+            mm.remap(addr, 3 * PAGE_SIZE, PAGE_SIZE + 1, Remap::InPlace, false),
             Ok(addr)
         );
         assert!(flushed(&mut mm));
@@ -1295,7 +1472,7 @@ mod tests {
         let target = anon(&mut mm, Placement::Hint(0), 1);
         mm.write_user(target, b"old").unwrap();
         assert_eq!(
-            mm.remap(addr, 2 * PAGE_SIZE, PAGE_SIZE, Remap::Fixed(target)),
+            mm.remap(addr, 2 * PAGE_SIZE, PAGE_SIZE, Remap::Fixed(target), false),
             Ok(target)
         );
         assert_eq!(read_byte(&mut mm, target), 7);
@@ -1313,6 +1490,7 @@ mod tests {
                 PAGE_SIZE,
                 2 * PAGE_SIZE,
                 Remap::MayMove,
+                false,
             )
             .unwrap();
         assert_eq!(read_byte(&mut mm, new + 1), pattern(2 * PAGE_SIZE + 1));
@@ -1334,36 +1512,42 @@ mod tests {
         let addr = anon(&mut mm, Placement::Hint(0), 2);
         let len = 2 * PAGE_SIZE;
         assert_eq!(
-            mm.remap(addr + 1, len, len, Remap::MayMove),
+            mm.remap(addr + 1, len, len, Remap::MayMove, false),
             Err(Errno::EINVAL)
         );
-        assert_eq!(mm.remap(addr, 0, len, Remap::MayMove), Err(Errno::EINVAL));
-        assert_eq!(mm.remap(addr, len, 0, Remap::MayMove), Err(Errno::EINVAL));
         assert_eq!(
-            mm.remap(addr, 3 * PAGE_SIZE, len, Remap::MayMove),
+            mm.remap(addr, 0, len, Remap::MayMove, false),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            mm.remap(addr, len, 0, Remap::MayMove, false),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            mm.remap(addr, 3 * PAGE_SIZE, len, Remap::MayMove, false),
             Err(Errno::EFAULT),
             "past the VMA"
         );
         assert_eq!(
-            mm.remap(addr - PAGE_SIZE, PAGE_SIZE, len, Remap::MayMove),
+            mm.remap(addr - PAGE_SIZE, PAGE_SIZE, len, Remap::MayMove, false),
             Err(Errno::EFAULT)
         );
         assert_eq!(
-            mm.remap(addr, len, len, Remap::Fixed(addr + PAGE_SIZE)),
+            mm.remap(addr, len, len, Remap::Fixed(addr + PAGE_SIZE), false),
             Err(Errno::EINVAL),
             "overlap"
         );
         assert_eq!(
-            mm.remap(addr, len, len, Remap::Fixed(addr + 1)),
+            mm.remap(addr, len, len, Remap::Fixed(addr + 1), false),
             Err(Errno::EINVAL)
         );
         assert_eq!(
-            mm.remap(addr, len, len, Remap::Fixed(0)),
+            mm.remap(addr, len, len, Remap::Fixed(0), false),
             Err(Errno::EINVAL),
             "below mmap_min_addr"
         );
         assert_eq!(
-            mm.remap(addr, len, len, Remap::InPlace),
+            mm.remap(addr, len, len, Remap::InPlace, false),
             Ok(addr),
             "same size is a no-op"
         );
@@ -1388,7 +1572,7 @@ mod tests {
         // more, so the move fails after moving one page.
         let far = 0x80_0000_0000 * 3 - PAGE_SIZE;
         assert_eq!(
-            mm.remap(addr, 2 * PAGE_SIZE, 2 * PAGE_SIZE, Remap::Fixed(far)),
+            mm.remap(addr, 2 * PAGE_SIZE, 2 * PAGE_SIZE, Remap::Fixed(far), false),
             Err(Errno::ENOMEM)
         );
         assert!(translation(&mm, far).is_none(), "the moved page came back");
@@ -1590,5 +1774,236 @@ mod tests {
         assert_eq!(mm.check_user(u64::MAX, 2, Access::Read), Err(Errno::EFAULT));
         assert_eq!(mm.check_user(rw, 0, Access::Write), Ok(()));
         assert_eq!(mm.ram.allocated_frames(), frames);
+    }
+
+    fn handled(features: u64) -> Arc<Userfaultfd> {
+        let uffd = Userfaultfd::new();
+        uffd.handshake(crate::userfaultfd::API, features).unwrap();
+        uffd
+    }
+
+    fn page_at(mm: &mut AddressSpace, addr: u64) -> Vec<u8> {
+        let mut page = vec![0; to_usize(PAGE_SIZE)];
+        mm.read_user(addr, &mut page).unwrap();
+        page
+    }
+
+    #[test]
+    fn missing_pages_are_left_to_the_userfaultfd() {
+        let mut mm = space();
+        let addr = anon(&mut mm, Placement::Hint(0), 4);
+        mm.write_user(addr, &[7; 16]).unwrap();
+        let uffd = handled(0);
+        mm.register_userfaultfd(&uffd, addr, addr + 4 * PAGE_SIZE)
+            .unwrap();
+        assert_eq!(
+            mm.handle_fault(addr, Access::Read),
+            Ok(FaultOutcome::Resolved),
+            "present"
+        );
+        assert_eq!(
+            mm.handle_fault(addr + PAGE_SIZE + 8, Access::Write),
+            Ok(FaultOutcome::Userfault(Arc::clone(&uffd)))
+        );
+        // System calls cannot wait for it.
+        assert_eq!(
+            mm.read_user(addr + PAGE_SIZE, &mut [0; 1]),
+            Err(Errno::EFAULT)
+        );
+        assert_eq!(mm.write_user(addr + PAGE_SIZE, &[1]), Err(Errno::EFAULT));
+        assert_eq!(read_byte(&mut mm, addr), 7);
+
+        // Page 1 copied from page 0, page 3 zeroed; then 2 fills and 3 stops.
+        let frames = mm.ram.allocated_frames();
+        let copy = Fill::Copy(addr);
+        assert_eq!(
+            mm.fill_missing(addr + PAGE_SIZE, PAGE_SIZE, copy),
+            Ok(PAGE_SIZE)
+        );
+        assert_eq!(
+            mm.handle_fault(addr + PAGE_SIZE, Access::Write),
+            Ok(FaultOutcome::Resolved)
+        );
+        assert_eq!(page_at(&mut mm, addr + PAGE_SIZE), page_at(&mut mm, addr));
+        let zeros = Fill::Zeros;
+        assert_eq!(
+            mm.fill_missing(addr + 3 * PAGE_SIZE, PAGE_SIZE, zeros),
+            Ok(PAGE_SIZE)
+        );
+        let len = 2 * PAGE_SIZE;
+        assert_eq!(
+            mm.fill_missing(addr + 2 * PAGE_SIZE, len, zeros),
+            Ok(PAGE_SIZE),
+            "partial"
+        );
+        assert_eq!(mm.fill_missing(addr, PAGE_SIZE, zeros), Err(Errno::EEXIST));
+        assert_eq!(mm.ram.allocated_frames(), frames + 3);
+        assert_eq!(
+            page_at(&mut mm, addr + 2 * PAGE_SIZE),
+            vec![0; to_usize(PAGE_SIZE)]
+        );
+
+        // Discarded pages are missing again.
+        mm.discard(addr + PAGE_SIZE, PAGE_SIZE).unwrap();
+        assert!(matches!(
+            mm.handle_fault(addr + PAGE_SIZE, Access::Read),
+            Ok(FaultOutcome::Userfault(_))
+        ));
+        // The source must be readable, and is copied before the
+        // destination is checked.
+        let missing = Fill::Copy(addr + PAGE_SIZE);
+        assert_eq!(
+            mm.fill_missing(addr, PAGE_SIZE, missing),
+            Err(Errno::EFAULT)
+        );
+        let unmapped = Fill::Copy(addr + 64 * PAGE_SIZE);
+        assert_eq!(
+            mm.fill_missing(addr + PAGE_SIZE, PAGE_SIZE, unmapped),
+            Err(Errno::EFAULT)
+        );
+        // The destination lies in one registered VMA.
+        let other = anon(&mut mm, Placement::Hint(0), 1);
+        assert_eq!(mm.fill_missing(other, PAGE_SIZE, zeros), Err(Errno::ENOENT));
+        let past = addr + 3 * PAGE_SIZE;
+        assert_eq!(
+            mm.fill_missing(past, 2 * PAGE_SIZE, zeros),
+            Err(Errno::ENOENT)
+        );
+
+        // Unregistered, or with the context closed, faults fill as before.
+        mm.unregister_userfaultfd(&uffd, addr, addr + 2 * PAGE_SIZE)
+            .unwrap();
+        assert_eq!(
+            mm.handle_fault(addr + PAGE_SIZE, Access::Read),
+            Ok(FaultOutcome::Resolved)
+        );
+        mm.discard(addr + 3 * PAGE_SIZE, PAGE_SIZE).unwrap();
+        drop(uffd);
+        let last = addr + 3 * PAGE_SIZE;
+        assert_eq!(
+            mm.handle_fault(last, Access::Read),
+            Ok(FaultOutcome::Resolved)
+        );
+        assert_eq!(mm.vmas().count(), 2, "the stale registration merges away");
+    }
+
+    #[test]
+    fn sigbus_contexts_make_faults_sigbus() {
+        let mut mm = space();
+        let addr = anon(&mut mm, Placement::Hint(0), 1);
+        let uffd = handled(crate::userfaultfd::feature::SIGBUS);
+        mm.register_userfaultfd(&uffd, addr, addr + PAGE_SIZE)
+            .unwrap();
+        assert_eq!(
+            mm.handle_fault(addr, Access::Exec),
+            Ok(FaultOutcome::Segv(SegvCode::AccErr))
+        );
+        assert_eq!(mm.handle_fault(addr, Access::Read), Ok(FaultOutcome::Bus));
+        assert_eq!(mm.fill_missing(addr, PAGE_SIZE, Fill::Zeros), Ok(PAGE_SIZE));
+        assert_eq!(
+            mm.handle_fault(addr, Access::Read),
+            Ok(FaultOutcome::Resolved)
+        );
+    }
+
+    #[test]
+    fn registration_follows_linux_rules() {
+        let mut mm = space();
+        let (uffd, other) = (handled(0), handled(0));
+        let low = anon(&mut mm, Placement::Hint(0x4000_0000), 4);
+        let high = anon(&mut mm, Placement::Hint(low + 6 * PAGE_SIZE), 2);
+        let top = high + 2 * PAGE_SIZE;
+        assert_eq!(
+            mm.register_userfaultfd(&uffd, top + 0x100_0000, top + 0x100_1000),
+            Err(Errno::ENOMEM),
+            "nothing at or above"
+        );
+        let hole = low + 4 * PAGE_SIZE;
+        assert_eq!(
+            mm.register_userfaultfd(&uffd, hole, hole + PAGE_SIZE),
+            Err(Errno::EINVAL),
+            "only a hole"
+        );
+        // A middle part splits its VMA; holes in the range are skipped.
+        mm.register_userfaultfd(&uffd, low + PAGE_SIZE, high + PAGE_SIZE)
+            .unwrap();
+        let registered: Vec<(u64, u64, bool)> = mm
+            .vmas()
+            .map(|v| (v.start, v.end, v.uffd.is(&uffd)))
+            .collect();
+        assert_eq!(
+            registered,
+            [
+                (low, low + PAGE_SIZE, false),
+                (low + PAGE_SIZE, low + 4 * PAGE_SIZE, true),
+                (high, high + PAGE_SIZE, true),
+                (high + PAGE_SIZE, top, false),
+            ]
+        );
+        assert_eq!(
+            mm.register_userfaultfd(&other, low, low + 2 * PAGE_SIZE),
+            Err(Errno::EBUSY)
+        );
+        assert_eq!(
+            mm.register_userfaultfd(&uffd, low, low + 2 * PAGE_SIZE),
+            Ok(()),
+            "again, and more"
+        );
+        // Only anonymous memory.
+        let file = map_pattern(&mut mm, PAGE_SIZE, 0, 1, Prot::RW);
+        assert_eq!(
+            mm.register_userfaultfd(&uffd, file, file + PAGE_SIZE),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            mm.unregister_userfaultfd(&uffd, file, file + PAGE_SIZE),
+            Err(Errno::EINVAL)
+        );
+        // Unregistering wakes the threads waiting in the range.
+        let waiter = Arc::new(crate::wait::Waiter::new());
+        uffd.add_fault(&waiter, low + 2 * PAGE_SIZE, false, 1);
+        mm.unregister_userfaultfd(&other, low, top).unwrap();
+        assert!(mm.vmas().any(|v| v.uffd.is(&uffd)), "only its own");
+        mm.unregister_userfaultfd(&uffd, low, top).unwrap();
+        assert!(waiter.ended().is_some());
+        assert_eq!(mm.vmas().filter(|v| v.end <= top).count(), 2, "merged back");
+    }
+
+    #[test]
+    fn remap_can_leave_the_old_range_mapped() {
+        let mut mm = space();
+        let addr = anon(&mut mm, Placement::Hint(0), 2);
+        mm.write_user(addr, &[5; 2]).unwrap();
+        mm.write_user(addr + PAGE_SIZE, &[6]).unwrap();
+        let uffd = handled(0);
+        mm.register_userfaultfd(&uffd, addr, addr + 2 * PAGE_SIZE)
+            .unwrap();
+        let frames = mm.ram.allocated_frames();
+        let len = 2 * PAGE_SIZE;
+        let new = mm.remap(addr, len, len, Remap::MayMove, true).unwrap();
+        assert_ne!(new, addr);
+        assert_eq!(mm.ram.allocated_frames(), frames, "moved, not copied");
+        assert_eq!(
+            (
+                read_byte(&mut mm, new + 1),
+                read_byte(&mut mm, new + PAGE_SIZE)
+            ),
+            (5, 6)
+        );
+        // The old range keeps its registration and lost its pages; the new
+        // one is registered with nothing.
+        assert!(matches!(
+            mm.handle_fault(addr, Access::Read),
+            Ok(FaultOutcome::Userfault(_))
+        ));
+        assert!(mm.vmas.find(new).unwrap().uffd.context().is_none());
+        // Into a fixed place, over what was there; unregistered memory
+        // reads zeros afterwards.
+        let target = anon(&mut mm, Placement::Hint(0), 2);
+        mm.write_user(target, &[9]).unwrap();
+        let fixed = Remap::Fixed(target);
+        assert_eq!(mm.remap(new, len, len, fixed, true), Ok(target));
+        assert_eq!(read_byte(&mut mm, target + PAGE_SIZE), 6);
+        assert_eq!(read_byte(&mut mm, new + PAGE_SIZE), 0);
     }
 }

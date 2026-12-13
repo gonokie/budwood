@@ -24,7 +24,7 @@ const CLOCK_BOOTTIME_ALARM: u64 = 9;
 
 /// Splits `flags` into close-on-exec and the status flags the description
 /// keeps, after checking that it holds nothing but `allowed`.
-fn creation_flags(flags: u64, allowed: u64) -> Result<(bool, u32), Errno> {
+pub(super) fn creation_flags(flags: u64, allowed: u64) -> Result<(bool, u32), Errno> {
     if flags & !allowed != 0 {
         return Err(Errno::EINVAL);
     }

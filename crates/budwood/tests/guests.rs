@@ -196,6 +196,12 @@ fn sa_restart_resumes_interrupted_calls() {
 }
 
 #[test]
+fn userfaultfd_fills_pages_by_signal_and_by_handler_thread() {
+    let r = run(&[], &guest("threads", Link::Static), &["userfaultfd"]).success();
+    assert_eq!(r.stdout, "userfaults handled\n");
+}
+
+#[test]
 fn handlers_run_and_return_with_every_register() {
     let r = run(&[], &guest("signals", Link::Static), &["handler"]).success();
     assert_eq!(r.stdout, "handled\n");

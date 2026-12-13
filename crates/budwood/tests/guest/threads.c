@@ -907,6 +907,143 @@ static int restart(void) {
     return 0;
 }
 
+/* userfaultfd, both ways: in SIGBUS mode, as ART's compacting collector
+ * uses it, with a handler that fills each page in; and in the classic mode,
+ * with a thread that reads fault messages and fills pages while the
+ * faulting thread waits. */
+
+#define NR_ioctl 29
+#define NR_fcntl 25
+#define F_GETFL 3
+#define F_SETFL 4
+#define EAGAIN 11
+#define NR_mremap 216
+#define NR_userfaultfd 282
+#define SIGBUS 7
+#define BUS_ADRERR 2
+#define O_NONBLOCK 04000
+#define O_CLOEXEC 02000000
+#define UFFD_USER_MODE_ONLY 1
+#define UFFD_API 0xaa
+#define UFFD_FEATURE_SIGBUS (1 << 7)
+#define UFFD_FEATURE_THREAD_ID (1 << 8)
+#define UFFDIO_API 0xc018aa3f
+#define UFFDIO_REGISTER 0xc020aa00
+#define UFFDIO_UNREGISTER 0x8010aa01
+#define UFFDIO_COPY 0xc028aa03
+#define UFFDIO_REGISTER_MODE_MISSING 1
+#define UFFD_EVENT_PAGEFAULT 0x12
+#define UFFD_PAGEFAULT_FLAG_WRITE 1
+#define MREMAP_MAYMOVE 1
+#define MREMAP_FIXED 2
+#define MREMAP_DONTUNMAP 4
+#define UFFD_PAGES 4
+
+static i64 new_uffd(u64 flags, u64 features) {
+    i64 fd = syscall1(NR_userfaultfd, flags);
+    CHECK(fd >= 0);
+    u64 api[3] = {UFFD_API, features, 0};
+    CHECK(syscall3(NR_ioctl, fd, UFFDIO_API, (i64)api) == 0);
+    CHECK(api[1] & UFFD_FEATURE_SIGBUS);
+    return fd;
+}
+
+static void uffd_register(i64 fd, u64 start, u64 len) {
+    u64 reg[4] = {start, len, UFFDIO_REGISTER_MODE_MISSING, 0};
+    CHECK(syscall3(NR_ioctl, fd, UFFDIO_REGISTER, (i64)reg) == 0);
+}
+
+static void uffd_copy(i64 fd, u64 dst, u64 src) {
+    u64 copy[5] = {dst, src, PAGE, 0, 0};
+    CHECK(syscall3(NR_ioctl, fd, UFFDIO_COPY, (i64)copy) == 0);
+    CHECK(copy[4] == PAGE);
+}
+
+static i64 sigbus_uffd;
+static u64 heap, from_space;
+static volatile u64 sigbus_count;
+
+/* Fills the faulting page from where its contents moved, as ART does. */
+static void on_sigbus(int sig, void *info, void *uc) {
+    (void)uc;
+    CHECK(sig == SIGBUS);
+    CHECK(*(i32 *)((u8 *)info + 8) == BUS_ADRERR);
+    u64 addr = *(u64 *)((u8 *)info + 16);
+    CHECK(addr >= heap && addr < heap + UFFD_PAGES * PAGE);
+    u64 page = addr & ~(PAGE - 1);
+    uffd_copy(sigbus_uffd, page, from_space + (page - heap));
+    sigbus_count++;
+}
+
+static i64 blocking_uffd;
+static u64 lazy, filler;
+static volatile u64 fault_flags[2];
+
+static int serve_faults(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 2; i++) {
+        u64 msg[4 * 4];
+        /* Blocks until the main thread faults. Then, given time to fault
+         * again if it were not asleep, there is still one message. */
+        CHECK(syscall3(NR_read, blocking_uffd, (i64)msg, 32) == 32);
+        struct timespec nap = {0, 20 * 1000 * 1000};
+        CHECK(syscall2(NR_nanosleep, (i64)&nap, 0) == 0);
+        i64 fl = syscall3(NR_fcntl, blocking_uffd, F_GETFL, 0);
+        CHECK(syscall3(NR_fcntl, blocking_uffd, F_SETFL, fl | O_NONBLOCK) == 0);
+        CHECK(syscall3(NR_read, blocking_uffd, (i64)(msg + 4), sizeof msg - 32) == -EAGAIN);
+        CHECK(syscall3(NR_fcntl, blocking_uffd, F_SETFL, fl) == 0);
+        CHECK((msg[0] & 0xff) == UFFD_EVENT_PAGEFAULT);
+        CHECK((u32)msg[3] != 0); /* the faulting thread */
+        u64 page = msg[2];
+        CHECK(page == lazy + (u64)i * PAGE);
+        fault_flags[i] = msg[1];
+        memset((void *)filler, 0x30 + i, PAGE);
+        uffd_copy(blocking_uffd, page, filler);
+    }
+    return 0;
+}
+
+static int userfaults(void) {
+    /* SIGBUS mode. The heap's pages move away and come back on touch. */
+    sigbus_uffd = new_uffd(O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY, UFFD_FEATURE_SIGBUS);
+    heap = (u64)sys_mmap(0, UFFD_PAGES * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    from_space = (u64)sys_mmap(0, UFFD_PAGES * PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS);
+    for (u64 i = 0; i < UFFD_PAGES; i++) ((volatile u8 *)heap)[i * PAGE] = (u8)(i + 1);
+    u64 moved = (u64)syscall6(NR_mremap, heap, UFFD_PAGES * PAGE, UFFD_PAGES * PAGE,
+                              MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP, from_space, 0);
+    CHECK(moved == from_space);
+    uffd_register(sigbus_uffd, heap, UFFD_PAGES * PAGE);
+    struct { void (*h)(int, void *, void *); u64 flags; void *restorer; u64 mask; } act = {
+        on_sigbus, SA_SIGINFO, 0, 0};
+    CHECK(syscall4(NR_rt_sigaction, SIGBUS, (i64)&act, 0, 8) == 0);
+    for (u64 i = 0; i < UFFD_PAGES; i++) CHECK(((volatile u8 *)heap)[i * PAGE] == (u8)(i + 1));
+    CHECK(sigbus_count == UFFD_PAGES);
+    CHECK(((volatile u8 *)heap)[1] == 0);
+    CHECK(sigbus_count == UFFD_PAGES);
+    /* A system call cannot wait for a missing page. */
+    CHECK(syscall3(NR_madvise, heap, PAGE, MADV_DONTNEED) == 0);
+    CHECK(syscall1(NR_uname, heap) == -EFAULT);
+    u64 range[2] = {heap, UFFD_PAGES * PAGE};
+    CHECK(syscall3(NR_ioctl, sigbus_uffd, UFFDIO_UNREGISTER, (i64)range) == 0);
+    CHECK(((volatile u8 *)heap)[0] == 0);
+    CHECK(sigbus_count == UFFD_PAGES);
+
+    /* The classic mode: this thread waits while another fills its pages. */
+    blocking_uffd = new_uffd(O_CLOEXEC, UFFD_FEATURE_THREAD_ID);
+    lazy = (u64)sys_mmap(0, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    filler = (u64)sys_mmap(0, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    uffd_register(blocking_uffd, lazy, 2 * PAGE);
+    struct thread t = {0};
+    spawn(&t, serve_faults, 0);
+    CHECK(((volatile u8 *)lazy)[5] == 0x30);
+    ((volatile u8 *)lazy)[PAGE + 5] = 9;
+    CHECK(((volatile u8 *)lazy)[PAGE + 5] == 9 && ((volatile u8 *)lazy)[PAGE] == 0x31);
+    join(&t);
+    CHECK(fault_flags[0] == 0 && fault_flags[1] == UFFD_PAGEFAULT_FLAG_WRITE);
+    put("userfaults handled\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc == 2);
@@ -928,6 +1065,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "sockets")) return sockets();
     if (str_eq(what, "logd")) return logd();
     if (str_eq(what, "restart")) return restart();
+    if (str_eq(what, "userfaultfd")) return userfaults();
     put_fd(2, "unknown scenario\n");
     return 2;
 }

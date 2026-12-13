@@ -26,5 +26,6 @@ pub mod sigframe;
 pub mod signal;
 pub mod stack;
 pub mod syscall;
+pub mod userfaultfd;
 pub mod vma;
 pub mod wait;

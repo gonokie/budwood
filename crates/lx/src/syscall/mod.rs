@@ -23,6 +23,7 @@ mod task;
 mod thread;
 mod time;
 mod trace;
+mod userfaultfd;
 
 use core::fmt;
 
@@ -236,9 +237,7 @@ impl Process {
             nr::FUTEX => return outcome(self.sys_futex(a0, a1, a2, a3, a4, a5)),
             nr::MADVISE => self.sys_madvise(a0, a1, a2),
             nr::MEMBARRIER => self.sys_membarrier(a0, a1),
-            // What a kernel built without userfaultfd answers; ART then uses
-            // its copying collector instead.
-            nr::USERFAULTFD => Err(Errno::ENOSYS.into()),
+            nr::USERFAULTFD => self.sys_userfaultfd(a0),
             _ => return Err(SyscallError::Unimplemented),
         };
         outcome(result.map(SyscallResult::Return))

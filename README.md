@@ -86,7 +86,7 @@ call.
 Tests:
 - `crates/budwood/tests/guest/` holds small freestanding C programs. Each one checks one behaviour against Linux semantics: startup state, register preservation across syscalls and faults, memory management, the low 4 GiB, faults turning into signals, and so on.
 - `crates/budwood/tests/guests.rs` runs each of them under `budwood`.
-- `crates/budwood/tests/android.rs` runs unmodified Android programs from an Android root filesystem: `toybox` through the dynamic linker, and ART running a DEX file the test writes itself. The root is not in the repository, so these tests run only when `BUDWOOD_ANDROID_ROOT` points at one (an arm64 system image with its APEXes unpacked under `/apex`); otherwise they skip.
+- `crates/budwood/tests/android.rs` runs unmodified Android programs from an Android root filesystem: `toybox` through the dynamic linker, and ART running DEX files the test writes itself, including one that makes ART's compacting collector run. The root is not in the repository, so these tests run only when `BUDWOOD_ANDROID_ROOT` points at one (an arm64 system image with its APEXes unpacked under `/apex`); otherwise they skip.
 
 ## Roadmap
 
@@ -94,7 +94,7 @@ Tests:
   1. ✅ Run static AArch64 Linux programs and measure the syscall round trip.
   2. ✅ Run Android's `linker64` and `dalvikvm64` unmodified, logging every system call.
   3. ✅ Print "hello" from a DEX file.
-- **M1**: files and `/system` image ✅, threads (`clone`) ✅, futexes ✅, signals ✅ (handlers, fault handlers, alternate stacks, `rt_sigtimedwait`, `SA_RESTART` and `restart_syscall`), sleeps ✅, pipes, eventfds, timerfds, `ppoll` and epoll ✅ (level-triggered; edge-triggered is not yet supported), Unix domain sockets ✅ (streams, datagrams, sequenced packets, descriptor passing; Android's log messages are printed to stderr as `logcat` lines).
+- **M1**: files and `/system` image ✅, threads (`clone`) ✅, futexes ✅, signals ✅ (handlers, fault handlers, alternate stacks, `rt_sigtimedwait`, `SA_RESTART` and `restart_syscall`), sleeps ✅, pipes, eventfds, timerfds, `ppoll` and epoll ✅ (level-triggered; edge-triggered is not yet supported), Unix domain sockets ✅ (streams, datagrams, sequenced packets, descriptor passing; Android's log messages are printed to stderr as `logcat` lines), `userfaultfd` ✅ (missing-page faults, as signals or waits, which ART's compacting collector uses).
 - **M2**: Binder, graphics (gfxstream), input; a first APK.
 
 ## License

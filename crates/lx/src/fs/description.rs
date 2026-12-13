@@ -1,6 +1,6 @@
 //! What a file descriptor refers to: an open host file, or an object the
 //! runtime implements itself (a pipe end, an eventfd, a timerfd, an epoll
-//! instance, a Unix socket).
+//! instance, a Unix socket, a userfaultfd).
 //!
 //! Runtime objects never block: an operation that would reports `EAGAIN`,
 //! and the system call layer either returns that (`O_NONBLOCK`) or waits on
@@ -17,6 +17,7 @@ use super::pipe::PipeEnd;
 use super::socket::{SocketHandle, UnixSocket};
 use super::timerfd::TimerFd;
 use crate::errno::Errno;
+use crate::userfaultfd::Userfaultfd;
 use crate::wait::Waiter;
 
 /// An open file description, shared by duplicated descriptors.
@@ -46,6 +47,8 @@ pub enum Object {
     Epoll(Epoll),
     /// A Unix domain socket.
     Socket(SocketHandle),
+    /// A userfaultfd.
+    Userfaultfd(Arc<Userfaultfd>),
 }
 
 /// `S_IFIFO`.
@@ -84,6 +87,15 @@ impl Description {
         Self::object(
             Object::Timer(timer),
             OpenFlags::RDWR | flags & OpenFlags::NONBLOCK,
+        )
+    }
+
+    /// A userfaultfd, read-only as on Linux, with `O_NONBLOCK` from
+    /// `flags`.
+    pub fn userfaultfd(uffd: Arc<Userfaultfd>, flags: u32) -> Self {
+        Self::object(
+            Object::Userfaultfd(uffd),
+            OpenFlags::RDONLY | flags & OpenFlags::NONBLOCK,
         )
     }
 
@@ -146,6 +158,7 @@ impl Description {
                 Object::EventFd(_) => b"anon_inode:[eventfd]".to_vec(),
                 Object::Timer(_) => b"anon_inode:[timerfd]".to_vec(),
                 Object::Epoll(_) => b"anon_inode:[eventpoll]".to_vec(),
+                Object::Userfaultfd(_) => b"anon_inode:[userfaultfd]".to_vec(),
                 Object::Socket(socket) => format!("socket:[{}]", socket.ino()).into_bytes(),
             },
         }
@@ -193,7 +206,9 @@ impl Description {
         (st.st_mode, st.st_ino) = match object {
             Object::Pipe(end) => (u16::try_from(S_IFIFO | 0o600).expect("fits"), end.ino()),
             // An anonymous inode has no file type bits.
-            Object::EventFd(_) | Object::Timer(_) | Object::Epoll(_) => (0o600, 0),
+            Object::EventFd(_) | Object::Timer(_) | Object::Epoll(_) | Object::Userfaultfd(_) => {
+                (0o600, 0)
+            }
             Object::Socket(socket) => {
                 (u16::try_from(S_IFSOCK | 0o777).expect("fits"), socket.ino())
             }
@@ -216,6 +231,7 @@ impl Description {
                 Object::Pipe(end) => end.read(buf),
                 Object::EventFd(eventfd) => eventfd.read(buf),
                 Object::Timer(timer) => timer.read(buf),
+                Object::Userfaultfd(uffd) => uffd.read(buf),
                 Object::Epoll(_) => Err(Errno::EINVAL),
                 Object::Socket(socket) => {
                     // Descriptors that came with the bytes are dropped.
@@ -236,7 +252,7 @@ impl Description {
             Self::Object { object, .. } => match object {
                 Object::Pipe(end) => end.write(data, atomic),
                 Object::EventFd(eventfd) => eventfd.write(data),
-                Object::Timer(_) | Object::Epoll(_) => Err(Errno::EINVAL),
+                Object::Timer(_) | Object::Epoll(_) | Object::Userfaultfd(_) => Err(Errno::EINVAL),
                 Object::Socket(socket) => socket.socket().send(data, Vec::new(), None),
             },
         }
@@ -274,6 +290,7 @@ impl Description {
                 Object::Timer(timer) => timer.poll(),
                 Object::Epoll(epoll) => epoll.poll(),
                 Object::Socket(socket) => socket.poll(),
+                Object::Userfaultfd(uffd) => uffd.poll(self.is_nonblocking()),
             },
         }
     }
@@ -288,6 +305,7 @@ impl Description {
             Some(Object::EventFd(eventfd)) => eventfd.wait(waiter, events),
             Some(Object::Timer(timer)) => timer.wait(waiter, events),
             Some(Object::Socket(socket)) => socket.wait(waiter, events),
+            Some(Object::Userfaultfd(uffd)) => uffd.wait(waiter, events),
             Some(Object::Epoll(_)) | None => {}
         }
     }

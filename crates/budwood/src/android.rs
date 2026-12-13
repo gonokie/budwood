@@ -29,6 +29,13 @@ const PROPERTY_FILES: &[&str] = &[
     "product/etc/build.prop",
 ];
 
+/// What the device budwood presents sets in its vendor properties, under
+/// any the image sets. Its kernel has userfaultfd, so ART's compacting
+/// collector can run, as devices enable it with `PRODUCT_ENABLE_UFFD_GC`;
+/// without it, ART falls back to a collector its boot image was not
+/// compiled for, and runs without the image.
+const DEVICE_PROPERTIES: &[(&str, &str)] = &[("ro.dalvik.vm.enable_uffd_gc", "true")];
+
 /// Where apexd lists the active APEXes.
 pub const APEX_INFO_LIST_PATH: &[u8] = b"/apex/apex-info-list.xml";
 
@@ -37,9 +44,13 @@ pub fn is_android_root(root: &Path) -> bool {
     root.join("system/build.prop").is_file()
 }
 
-/// The properties init would load from the image at `root`.
+/// The properties init would load from the image at `root`, on the device
+/// budwood presents.
 pub fn load_properties(root: &Path) -> BTreeMap<String, String> {
-    let mut properties = BTreeMap::new();
+    let mut properties: BTreeMap<String, String> = DEVICE_PROPERTIES
+        .iter()
+        .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
     for file in PROPERTY_FILES {
         if let Ok(text) = std::fs::read_to_string(root.join(file)) {
             parse_properties(&text, &mut properties);
@@ -600,5 +611,30 @@ mod tests {
                 .map(|(k, v)| (k.to_owned(), v.to_owned()))
                 .collect();
         assert_eq!(props, expect);
+    }
+
+    #[test]
+    fn the_device_enables_the_compacting_collector_unless_the_image_says() {
+        let root = std::env::temp_dir().join(format!("budwood-props-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("system")).unwrap();
+        std::fs::write(root.join("system/build.prop"), "ro.x=1\n").unwrap();
+        let props = load_properties(&root);
+        assert_eq!(
+            props.get("ro.dalvik.vm.enable_uffd_gc").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(props.get("ro.x").map(String::as_str), Some("1"));
+        std::fs::create_dir_all(root.join("vendor")).unwrap();
+        std::fs::write(
+            root.join("vendor/build.prop"),
+            "ro.dalvik.vm.enable_uffd_gc=false\n",
+        )
+        .unwrap();
+        let props = load_properties(&root);
+        assert_eq!(
+            props.get("ro.dalvik.vm.enable_uffd_gc").map(String::as_str),
+            Some("false")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -17,7 +17,6 @@ import argparse
 import hashlib
 import shutil
 import subprocess
-import sys
 import tempfile
 import urllib.request
 import zipfile
@@ -34,7 +33,8 @@ EROFS_MAGIC_OFFSET, EROFS_MAGIC = 1024, b"\xe2\xe1\xf5\xe0"
 
 
 def fail(message):
-    sys.exit(f"android-rootfs: {message}")
+    """The exception that ends the script with `message`; raise it."""
+    return SystemExit(f"android-rootfs: {message}")
 
 
 def tool(name, brew_package):
@@ -44,13 +44,13 @@ def tool(name, brew_package):
     for path in candidates:
         if path and Path(path).exists():
             return path
-    fail(f"{name} not found; install it with: brew install {brew_package}")
+    raise fail(f"{name} not found; install it with: brew install {brew_package}")
 
 
 def run(*args):
     result = subprocess.run(args, capture_output=True, text=True, check=False)
     if result.returncode != 0:
-        fail(f"{' '.join(map(str, args))} failed:\n{result.stdout}{result.stderr}")
+        raise fail(f"{' '.join(map(str, args))} failed:\n{result.stdout}{result.stderr}")
 
 
 def sha1(path):
@@ -72,7 +72,7 @@ def fetch_image():
             shutil.copyfileobj(response, out, 1 << 20)
         if sha1(partial) != IMAGE_SHA1:
             partial.unlink()
-            fail("downloaded image has the wrong SHA-1")
+            raise fail("downloaded image has the wrong SHA-1")
         partial.rename(path)
     return path
 
@@ -85,7 +85,7 @@ def filesystem_kind(image):
         f.seek(EROFS_MAGIC_OFFSET)
         if f.read(4) == EROFS_MAGIC:
             return "erofs"
-    fail(f"{image}: unknown filesystem")
+    raise fail(f"{image}: unknown filesystem")
 
 
 def extract_filesystem(image, dest, tools):
@@ -96,7 +96,7 @@ def extract_filesystem(image, dest, tools):
             [tools["debugfs"], "-R", f"rdump / {dest}", image], capture_output=True, check=False
         )
         if not any(dest.iterdir()):
-            fail(f"debugfs extracted nothing from {image}")
+            raise fail(f"debugfs extracted nothing from {image}")
     else:
         run(tools["fsck.erofs"], f"--extract={dest}", "--overwrite", "--no-preserve", image)
 
@@ -124,7 +124,7 @@ def main():
         "fsck.erofs": tool("fsck.erofs", "erofs-utils"),
     }
     if args.out.exists() and any(args.out.iterdir()):
-        fail(f"{args.out} exists and is not empty")
+        raise fail(f"{args.out} exists and is not empty")
     image_zip = args.image or fetch_image()
 
     with tempfile.TemporaryDirectory(prefix="android-rootfs-") as tmp:

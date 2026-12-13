@@ -20,7 +20,8 @@ macOS is the rootstock.
 
 ## Status
 
-Early, and growing one system call at a time. Today budwood runs:
+**Alpha**: for trying out and contributing, not yet for real use. budwood
+grows one system call at a time, and today runs:
 
 - AArch64 Linux programs, static or position-independent;
 - Android's own programs, unmodified, through Android's dynamic linker

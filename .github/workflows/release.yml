@@ -1,8 +1,9 @@
-# Publishes a release when a version tag (v0.1.0, ...) is pushed: checks the
-# tag against the crate version, tests, builds budwood for Apple silicon,
-# signs it ad hoc with the hypervisor entitlement, and attaches it with its
-# SHA-256 and a build provenance attestation. The notes are the tag's
-# section of CHANGELOG.md.
+# Publishes a release when a version tag (v0.1.0, v0.2.0-alpha.1, ...) is
+# pushed: checks the tag against the crate version, tests, builds budwood for
+# Apple silicon, signs it ad hoc with the hypervisor entitlement, and
+# attaches it with its SHA-256 and a build provenance attestation. The notes
+# are the tag's section of CHANGELOG.md; a version with a pre-release suffix
+# (-alpha.1, -rc.2, ...) is published as a pre-release.
 name: Release
 
 on:
@@ -80,5 +81,7 @@ jobs:
           TAG: ${{ github.ref_name }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          gh release create "$TAG" --verify-tag --title "budwood $VERSION" \
+          prerelease=()
+          case "$VERSION" in *-*) prerelease=(--prerelease) ;; esac
+          gh release create "$TAG" --verify-tag --title "budwood $VERSION" "${prerelease[@]}" \
             --notes-file notes.md dist/*.tar.gz dist/*.sha256

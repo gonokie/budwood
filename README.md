@@ -107,7 +107,9 @@ Bugs and limitations are tracked as GitHub issues; each change lands through a p
 - **Minimum Rust version**: the `rust-version` in `Cargo.toml`.
 - **Mutation testing**: the lines a pull request changes in `lx`, with [cargo-mutants](https://mutants.rs); a surviving mutant fails the check.
 - **Scripts** (ShellCheck, Ruff), **Dependencies** ([cargo-deny](https://embarkstudios.github.io/cargo-deny/): licences, advisories, sources) and **Dependency review**.
-- **SonarQube Cloud**, with clippy's findings and unit-test coverage.
+- **Coverage**: at least 80% of the core lines a pull request adds to `lx` covered by unit tests, and **Duplication**: at most 3% of the new lines duplicated ([jscpd](https://github.com/kucherenko/jscpd)). Both follow SonarCloud's default gate, through [`scripts/new_code.py`](scripts/new_code.py); changes under 20 new lines are not gated.
+- **Unused dependencies** ([cargo-machete](https://github.com/bnjbvr/cargo-machete)); unused code already fails clippy.
+- **CodeQL**: security and quality analysis of the Rust, C, Python and workflows; new errors and high-severity alerts block merging.
 
 Run `scripts/check.sh` on Apple silicon before opening a pull request: it runs the same checks and the VM tests.
 

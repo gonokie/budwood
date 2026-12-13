@@ -1,7 +1,7 @@
 /target
 # CI outputs
-/clippy.json
 /lcov.info
-/compile_commands.json
+/jscpd-report/
 /mutants.out*/
 /pr.diff
+__pycache__/

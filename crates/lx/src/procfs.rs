@@ -25,6 +25,10 @@ fn maps_line(vma: &Vma) -> Option<String> {
             *offset,
             Some(String::from_utf8_lossy(file.name()).into_owned()),
         ),
+        (_, Backing::Shared { window, offset }) => (
+            *offset,
+            Some(String::from_utf8_lossy(window.file().name()).into_owned()),
+        ),
         (VmaKind::Heap, _) => (0, Some("[heap]".into())),
         (VmaKind::Stack, _) => (0, Some("[stack]".into())),
         (VmaKind::SigPage, _) => (0, Some("[sigpage]".into())),
@@ -33,13 +37,15 @@ fn maps_line(vma: &Vma) -> Option<String> {
     let flag = |on: bool, c: char| if on { c } else { '-' };
     // Device and inode are not tracked; Linux shows 00:00 and 0 for
     // anonymous memory.
+    let shared = matches!(vma.backing, Backing::Shared { .. });
     let header = format!(
-        "{:08x}-{:08x} {}{}{}p {offset:08x} 00:00 0 ",
+        "{:08x}-{:08x} {}{}{}{} {offset:08x} 00:00 0 ",
         vma.start,
         vma.end,
         flag(vma.prot.read, 'r'),
         flag(vma.prot.write, 'w'),
         flag(vma.prot.exec, 'x'),
+        if shared { 's' } else { 'p' },
     );
     Some(match name {
         Some(name) => format!("{header:<MAPS_NAME_COLUMN$} {name}"),

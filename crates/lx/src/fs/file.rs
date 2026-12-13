@@ -4,12 +4,60 @@ use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::{DirEntryExt as _, FileTypeExt as _, MetadataExt as _};
 use std::path::Path;
-use std::sync::Mutex;
+use std::ptr::NonNull;
+use std::sync::{Arc, Mutex};
 
 use super::ids::IdMap;
 use super::path::Resolved;
 use crate::errno::Errno;
+use crate::shared::{HostMapping, SharedFile};
 use crate::vma::FileContents;
+
+/// The seals a memfd can carry (`F_SEAL_*`), as `fcntl(2)` describes.
+pub(crate) mod seal {
+    /// No more seals can be added.
+    pub(crate) const SEAL: u32 = 0x1;
+    /// The file cannot shrink.
+    pub(crate) const SHRINK: u32 = 0x2;
+    /// The file cannot grow.
+    pub(crate) const GROW: u32 = 0x4;
+    /// The contents cannot change.
+    pub(crate) const WRITE: u32 = 0x8;
+    /// The contents cannot change through new writes or mappings; existing
+    /// writable mappings still write.
+    pub(crate) const FUTURE_WRITE: u32 = 0x10;
+    /// The execute bits of the mode cannot change.
+    pub(crate) const EXEC: u32 = 0x20;
+    /// Every seal.
+    pub(crate) const ALL: u32 = SEAL | SHRINK | GROW | WRITE | FUTURE_WRITE | EXEC;
+}
+
+/// Makes a host file with no name, readable and writable, for contents that
+/// live only as long as their descriptors.
+fn unlinked_temp_file() -> Result<OwnedFd, Errno> {
+    let mut template = std::env::temp_dir()
+        .join("budwood-XXXXXX")
+        .into_os_string()
+        .into_vec();
+    template.push(0);
+    // SAFETY: `template` is a writable, NUL-terminated buffer ending in the
+    // six X's mkstemp replaces.
+    let fd = unsafe { libc::mkstemp(template.as_mut_ptr().cast()) };
+    if fd < 0 {
+        return Err(Errno::last_host());
+    }
+    // SAFETY: `fd` was just created and is owned by nothing else.
+    let host = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: `template` now holds the NUL-terminated name mkstemp chose.
+    if unsafe { libc::unlink(template.as_ptr().cast()) } != 0 {
+        return Err(Errno::last_host());
+    }
+    // SAFETY: F_SETFD has no memory-safety preconditions.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        return Err(Errno::last_host());
+    }
+    Ok(host)
+}
 
 /// `open(2)` flags, with Linux's arm64 values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,6 +324,17 @@ pub fn host_stat(path: &Path, follow: bool) -> Result<libc::stat, Errno> {
 }
 
 /// Converts a host call's `ssize_t` result.
+/// `fstat` on a host descriptor.
+fn host_fd_stat(fd: RawFd) -> Result<libc::stat, Errno> {
+    // SAFETY: an all-zero `stat` is a valid value of this plain C struct.
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    // SAFETY: `st` is a valid out-pointer.
+    if unsafe { libc::fstat(fd, &raw mut st) } != 0 {
+        return Err(Errno::last_host());
+    }
+    Ok(st)
+}
+
 fn host_result(n: isize) -> Result<usize, Errno> {
     usize::try_from(n).map_err(|_| Errno::last_host())
 }
@@ -289,6 +348,9 @@ pub struct OpenFile {
     path: Vec<u8>,
     status: Mutex<u32>,
     directory: Mutex<Directory>,
+    /// A memfd's seals, shared by every description of it; `None` for
+    /// other files.
+    seals: Option<Arc<Mutex<u32>>>,
 }
 
 impl OpenFile {
@@ -319,6 +381,7 @@ impl OpenFile {
             path: resolved.guest.clone(),
             status: Mutex::new(flags.0 & OpenFlags::STATUS | OpenFlags::LARGEFILE),
             directory: Mutex::new(Directory::default()),
+            seals: None,
         })
     }
 
@@ -326,42 +389,56 @@ impl OpenFile {
     /// (such as `/proc/self/maps`). It lives in an unlinked host temporary
     /// file, so every file operation, `mmap` included, works on it.
     pub fn from_contents(path: &[u8], contents: &[u8]) -> Result<Self, Errno> {
-        let mut template = std::env::temp_dir()
-            .join("budwood-XXXXXX")
-            .into_os_string()
-            .into_vec();
-        template.push(0);
-        // SAFETY: `template` is a writable, NUL-terminated buffer ending in
-        // the six X's mkstemp replaces.
-        let fd = unsafe { libc::mkstemp(template.as_mut_ptr().cast()) };
-        if fd < 0 {
-            return Err(Errno::last_host());
-        }
-        // SAFETY: `fd` was just created and is owned by nothing else.
-        let host = unsafe { OwnedFd::from_raw_fd(fd) };
-        // SAFETY: `template` now holds the NUL-terminated name mkstemp chose.
-        if unsafe { libc::unlink(template.as_ptr().cast()) } != 0 {
-            return Err(Errno::last_host());
-        }
-        // SAFETY: F_SETFD has no memory-safety preconditions.
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-            return Err(Errno::last_host());
-        }
+        let host = unlinked_temp_file()?;
         // SAFETY: fchmod has no memory-safety preconditions.
-        if unsafe { libc::fchmod(fd, 0o444) } != 0 {
+        if unsafe { libc::fchmod(host.as_raw_fd(), 0o444) } != 0 {
             return Err(Errno::last_host());
         }
         let mut file = std::fs::File::from(host);
         std::io::Write::write_all(&mut file, contents).map_err(|e| Errno::from_io(&e))?;
         std::io::Seek::rewind(&mut file).map_err(|e| Errno::from_io(&e))?;
-        let host = OwnedFd::from(file);
-        Ok(Self {
+        Ok(Self::unnamed(file.into(), path, OpenFlags::RDONLY, None))
+    }
+
+    /// A new, empty memfd named `name` (`memfd_create(2)`), with permission
+    /// bits `mode` and the seals `seals`.
+    pub fn memfd(name: &[u8], mode: u32, seals: u32) -> Result<Self, Errno> {
+        let host = unlinked_temp_file()?;
+        let mode = libc::mode_t::try_from(mode & 0o7777).expect("masked");
+        // SAFETY: fchmod has no memory-safety preconditions.
+        if unsafe { libc::fchmod(host.as_raw_fd(), mode) } != 0 {
+            return Err(Errno::last_host());
+        }
+        let path = [b"/memfd:", name, b" (deleted)"].concat();
+        Ok(Self::unnamed(host, &path, OpenFlags::RDWR, Some(seals)))
+    }
+
+    /// `len` bytes of zeros to map shared, as a shared anonymous mapping
+    /// is: Linux backs one with an unnamed file too.
+    pub fn shared_anonymous(len: u64) -> Result<Self, Errno> {
+        let host = unlinked_temp_file()?;
+        let len = libc::off_t::try_from(len).map_err(|_| Errno::ENOMEM)?;
+        // SAFETY: ftruncate has no memory-safety preconditions.
+        if unsafe { libc::ftruncate(host.as_raw_fd(), len) } != 0 {
+            return Err(Errno::last_host());
+        }
+        Ok(Self::unnamed(
+            host,
+            b"/dev/zero (deleted)",
+            OpenFlags::RDWR,
+            None,
+        ))
+    }
+
+    fn unnamed(host: OwnedFd, path: &[u8], access: u32, seals: Option<u32>) -> Self {
+        Self {
             host_path: format!("/dev/fd/{}", host.as_raw_fd()).into(),
             host,
             path: path.to_vec(),
-            status: Mutex::new(OpenFlags::RDONLY | OpenFlags::LARGEFILE),
+            status: Mutex::new(access | OpenFlags::LARGEFILE),
             directory: Mutex::new(Directory::default()),
-        })
+            seals: seals.map(|seals| Arc::new(Mutex::new(seals))),
+        }
     }
 
     /// Wraps a duplicate of the runtime's own descriptor `fd` (a standard
@@ -387,6 +464,7 @@ impl OpenFile {
             path: path.to_vec(),
             status: Mutex::new(access | OpenFlags::LARGEFILE),
             directory: Mutex::new(Directory::default()),
+            seals: None,
         })
     }
 
@@ -408,6 +486,9 @@ impl OpenFile {
     pub fn chmod(&self, mode: u32) -> Result<(), Errno> {
         if self.is_path_only() {
             return Err(Errno::EBADF);
+        }
+        if self.sealed(seal::EXEC) && (mode ^ self.host_stat()?.st_mode as u32) & 0o111 != 0 {
+            return Err(Errno::EPERM);
         }
         let mode = libc::mode_t::try_from(mode & 0o7777).expect("masked");
         // SAFETY: fchmod has no memory-safety preconditions.
@@ -488,6 +569,11 @@ impl OpenFile {
         self.check_access(false).is_ok()
     }
 
+    /// Whether the file was opened for writing.
+    pub fn is_writable(&self) -> bool {
+        self.check_access(true).is_ok()
+    }
+
     /// Reads at the file offset.
     pub fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
         self.check_access(false)?;
@@ -508,8 +594,146 @@ impl OpenFile {
     /// Writes at the file offset (or the end, with `O_APPEND`).
     pub fn write(&self, data: &[u8]) -> Result<usize, Errno> {
         self.check_access(true)?;
+        if self.seals().is_some() {
+            let at = if OpenFlags(self.status_flags()).has(OpenFlags::APPEND) {
+                self.size()?
+            } else {
+                // SAFETY: lseek has no memory-safety preconditions.
+                let at = unsafe { libc::lseek(self.host_fd(), 0, libc::SEEK_CUR) };
+                u64::try_from(at).map_err(|_| Errno::last_host())?
+            };
+            self.check_write_seals(at, data.len())?;
+        }
         // SAFETY: `data` is valid for reads of `data.len()` bytes.
         host_result(unsafe { libc::write(self.host_fd(), data.as_ptr().cast(), data.len()) })
+    }
+
+    /// Writes at `offset` without moving the file offset.
+    pub fn pwrite(&self, data: &[u8], offset: u64) -> Result<usize, Errno> {
+        self.check_access(true)?;
+        self.check_write_seals(offset, data.len())?;
+        let at = i64::try_from(offset).map_err(|_| Errno::EINVAL)?;
+        // SAFETY: `data` is valid for reads of `data.len()` bytes.
+        host_result(unsafe { libc::pwrite(self.host_fd(), data.as_ptr().cast(), data.len(), at) })
+    }
+
+    /// Fails with `EPERM` if the seals forbid writing `len` bytes at `at`.
+    fn check_write_seals(&self, at: u64, len: usize) -> Result<(), Errno> {
+        if self.sealed(seal::WRITE | seal::FUTURE_WRITE) {
+            return Err(Errno::EPERM);
+        }
+        if self.sealed(seal::GROW) && at + len as u64 > self.size()? {
+            return Err(Errno::EPERM);
+        }
+        Ok(())
+    }
+
+    /// Sets the file's size, as `ftruncate(2)`: `EINVAL` unless it is a
+    /// regular file open for writing, `EPERM` if the seals forbid it.
+    pub fn truncate(&self, len: u64) -> Result<(), Errno> {
+        if !self.is_writable() || !self.is_regular() {
+            return Err(Errno::EINVAL);
+        }
+        let size = self.size()?;
+        if (len < size && self.sealed(seal::SHRINK)) || (len > size && self.sealed(seal::GROW)) {
+            return Err(Errno::EPERM);
+        }
+        let len = libc::off_t::try_from(len).map_err(|_| Errno::EINVAL)?;
+        // SAFETY: ftruncate has no memory-safety preconditions.
+        if unsafe { libc::ftruncate(self.host_fd(), len) } != 0 {
+            return Err(Errno::last_host());
+        }
+        Ok(())
+    }
+
+    /// Makes this description of a file share the seals of `other`, a
+    /// description of the same file.
+    pub fn share_seals(&mut self, other: &Self) {
+        self.seals.clone_from(&other.seals);
+    }
+
+    /// A memfd's seals, or `None` for another file.
+    pub fn seals(&self) -> Option<u32> {
+        self.seals
+            .as_ref()
+            .map(|seals| *seals.lock().expect("not poisoned"))
+    }
+
+    /// Whether any of `seals` is set.
+    pub fn sealed(&self, seals: u32) -> bool {
+        self.seals().is_some_and(|set| set & seals != 0)
+    }
+
+    /// Adds `seals` to a memfd, as `F_ADD_SEALS`. Sealing against writes
+    /// fails with `EBUSY` while the file is `writably_mapped`.
+    pub fn add_seals(&self, seals: u32, writably_mapped: bool) -> Result<(), Errno> {
+        if !self.is_writable() {
+            return Err(Errno::EPERM);
+        }
+        if seals & !seal::ALL != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let mut set = self
+            .seals
+            .as_ref()
+            .ok_or(Errno::EINVAL)?
+            .lock()
+            .expect("not poisoned");
+        if *set & seal::SEAL != 0 {
+            return Err(Errno::EPERM);
+        }
+        if seals & seal::WRITE != 0 && writably_mapped {
+            return Err(Errno::EBUSY);
+        }
+        *set |= seals;
+        Ok(())
+    }
+
+    /// Whether this description may write a shared mapping of the file: it
+    /// is open for writing, and no seal forbids new writes.
+    pub fn may_write_shared(&self) -> bool {
+        self.is_writable() && !self.sealed(seal::WRITE | seal::FUTURE_WRITE)
+    }
+
+    /// The host descriptor's access mode (`O_RDONLY`, `O_WRONLY` or
+    /// `O_RDWR`).
+    fn host_access(&self) -> libc::c_int {
+        // SAFETY: F_GETFL has no memory-safety preconditions.
+        unsafe { libc::fcntl(self.host_fd(), libc::F_GETFL) & libc::O_ACCMODE }
+    }
+
+    /// A read-write host descriptor of this very file, if the host allows
+    /// one.
+    fn reopen_read_write(&self) -> Option<OwnedFd> {
+        let path = std::ffi::CString::new(self.host_path.as_os_str().as_bytes()).ok()?;
+        let flags = libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        // SAFETY: `path` is NUL-terminated.
+        let fd = unsafe { libc::open(path.as_ptr(), flags) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `fd` was just opened and is owned by nothing else.
+        let reopened = unsafe { OwnedFd::from_raw_fd(fd) };
+        // The path may name another file by now.
+        let same = host_fd_stat(reopened.as_raw_fd())
+            .ok()
+            .zip(self.host_stat().ok());
+        same.filter(|(a, b)| (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino))
+            .map(|_| reopened)
+    }
+
+    fn host_stat(&self) -> Result<libc::stat, Errno> {
+        host_fd_stat(self.host_fd())
+    }
+
+    fn is_regular(&self) -> bool {
+        self.is_type(|kind| kind == libc::S_IFREG)
+    }
+
+    /// Whether the file type (`S_IFMT` bits) passes `test`.
+    fn is_type(&self, test: impl FnOnce(libc::mode_t) -> bool) -> bool {
+        self.host_stat()
+            .is_ok_and(|st| test(st.st_mode & libc::S_IFMT))
     }
 
     /// Moves the file offset, as `lseek(2)`; on a directory, positions the
@@ -541,32 +765,18 @@ impl OpenFile {
     /// The file's metadata as a Linux `struct stat`, with owners shown
     /// through `ids`.
     pub fn stat(&self, ids: IdMap) -> Result<[u8; STAT_SIZE], Errno> {
-        // SAFETY: an all-zero `stat` is a valid value of this plain C struct.
-        let mut st: libc::stat = unsafe { core::mem::zeroed() };
-        // SAFETY: `st` is a valid out-pointer.
-        if unsafe { libc::fstat(self.host_fd(), &raw mut st) } != 0 {
-            return Err(Errno::last_host());
-        }
-        Ok(linux_stat(&st, ids))
+        Ok(linux_stat(&self.host_stat()?, ids))
     }
 
     /// Whether this is a regular file or a directory: what `poll` always
     /// reports ready.
     pub fn is_regular_or_directory(&self) -> bool {
-        // SAFETY: an all-zero `stat` is a valid value of this plain C struct.
-        let mut st: libc::stat = unsafe { core::mem::zeroed() };
-        // SAFETY: `st` is a valid out-pointer.
-        let ok = unsafe { libc::fstat(self.host_fd(), &raw mut st) } == 0;
-        ok && matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR)
+        self.is_type(|kind| matches!(kind, libc::S_IFREG | libc::S_IFDIR))
     }
 
     /// Whether this is a directory.
     pub fn is_directory(&self) -> bool {
-        // SAFETY: an all-zero `stat` is a valid value of this plain C struct.
-        let mut st: libc::stat = unsafe { core::mem::zeroed() };
-        // SAFETY: `st` is a valid out-pointer.
-        let ok = unsafe { libc::fstat(self.host_fd(), &raw mut st) } == 0;
-        ok && st.st_mode & libc::S_IFMT == libc::S_IFDIR
+        self.is_type(|kind| kind == libc::S_IFDIR)
     }
 
     /// The next directory entries as `linux_dirent64` records, at most
@@ -582,6 +792,57 @@ impl OpenFile {
             .lock()
             .expect("not poisoned")
             .read(&self.host_path, capacity)
+    }
+}
+
+impl SharedFile for OpenFile {
+    fn map_host(&self, offset: u64, len: u64, writable: bool) -> Result<HostMapping, Errno> {
+        let prot = if writable {
+            libc::PROT_READ | libc::PROT_WRITE
+        } else {
+            libc::PROT_READ
+        };
+        // The hypervisor refuses shared memory the host could never write,
+        // so a file open read-only on the host is mapped through a second,
+        // read-write descriptor of the same file. Where the host does not
+        // allow that, the window holds what the file held when it was mapped
+        // (a private mapping on macOS is a snapshot).
+        let reopened;
+        let (fd, flags) = if self.host_access() == libc::O_RDWR {
+            (self.host_fd(), libc::MAP_SHARED)
+        } else if writable {
+            return Err(Errno::EACCES);
+        } else if let Some(file) = self.reopen_read_write() {
+            reopened = file;
+            (reopened.as_raw_fd(), libc::MAP_SHARED)
+        } else {
+            (self.host_fd(), libc::MAP_PRIVATE)
+        };
+        let offset = libc::off_t::try_from(offset).map_err(|_| Errno::EOVERFLOW)?;
+        let len = usize::try_from(len).map_err(|_| Errno::ENOMEM)?;
+        // SAFETY: a new mapping anywhere, of a descriptor of this file; the
+        // mapping outlives the descriptor.
+        let base = unsafe { libc::mmap(core::ptr::null_mut(), len, prot, flags, fd, offset) };
+        if base == libc::MAP_FAILED {
+            return Err(Errno::last_host());
+        }
+        let base = NonNull::new(base.cast()).expect("mmap never returns null here");
+        // SAFETY: the mapping was just made, and is handed over whole.
+        Ok(unsafe { HostMapping::from_raw(base, len) })
+    }
+
+    fn size(&self) -> Result<u64, Errno> {
+        u64::try_from(self.host_stat()?.st_size).map_err(|_| Errno::EIO)
+    }
+
+    fn identity(&self) -> (u64, u64) {
+        self.host_stat().map_or((0, 0), |st| {
+            (u64::try_from(st.st_dev).unwrap_or(0), st.st_ino)
+        })
+    }
+
+    fn name(&self) -> &[u8] {
+        self.path()
     }
 }
 
@@ -641,6 +902,60 @@ mod tests {
         // descriptor.
         assert!(file.host_path().starts_with("/dev/fd"));
         assert_eq!(host_stat(file.host_path(), true).unwrap().st_nlink, 0);
+    }
+
+    /// The first `len` bytes of a host mapping.
+    fn mapped(mapping: &HostMapping, len: usize) -> Vec<u8> {
+        // SAFETY: the mapping is live and longer than `len`.
+        unsafe { std::slice::from_raw_parts(mapping.base().as_ptr(), len) }.to_vec()
+    }
+
+    #[test]
+    fn shared_mappings_see_the_file() {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("f"), b"before").unwrap();
+        let rw = OpenFile::open(&resolved(&dir, "f"), OpenFlags(OpenFlags::RDWR), 0).unwrap();
+        let ro = OpenFile::open(&resolved(&dir, "f"), OpenFlags(OpenFlags::RDONLY), 0).unwrap();
+        let page = usize::try_from(crate::layout::HOST_PAGE_SIZE).unwrap();
+        let shared = rw.map_host(0, page as u64, true).unwrap();
+        let read_only = ro.map_host(0, page as u64, false).unwrap();
+        assert_eq!(shared.len(), page);
+        assert_eq!(mapped(&read_only, 6), b"before");
+        // Written through the shared mapping, and then by a write, the file
+        // changes for both.
+        // SAFETY: the mapping is live, writable and a page long.
+        unsafe { shared.base().as_ptr().copy_from(b"middle".as_ptr(), 6) };
+        assert_eq!(mapped(&read_only, 6), b"middle");
+        assert_eq!(std::fs::read(dir.path().join("f")).unwrap(), b"middle");
+        assert_eq!(rw.pwrite(b"after!", 0), Ok(6));
+        assert_eq!(mapped(&read_only, 6), b"after!");
+        assert_eq!(mapped(&shared, 6), b"after!");
+        // A file read-only on the host cannot be mapped for writing.
+        assert_eq!(
+            ro.map_host(0, page as u64, true).unwrap_err(),
+            Errno::EACCES
+        );
+        assert_eq!(rw.identity(), ro.identity(), "the same file");
+        assert_eq!(rw.size(), Ok(6));
+    }
+
+    #[test]
+    fn files_the_host_cannot_write_map_as_they_were() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new();
+        let path = dir.path().join("f");
+        std::fs::write(&path, b"kept").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let ro = OpenFile::open(&resolved(&dir, "f"), OpenFlags(OpenFlags::RDONLY), 0).unwrap();
+        assert!(ro.reopen_read_write().is_none());
+        let mapping = ro
+            .map_host(0, crate::layout::HOST_PAGE_SIZE, false)
+            .unwrap();
+        assert_eq!(mapped(&mapping, 4), b"kept");
+        // Nor is another file at its path taken for it.
+        std::fs::write(dir.path().join("g"), b"other").unwrap();
+        std::fs::rename(dir.path().join("g"), &path).unwrap();
+        assert!(ro.reopen_read_write().is_none());
     }
 
     #[test]

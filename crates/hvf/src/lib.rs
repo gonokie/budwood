@@ -156,11 +156,14 @@ impl Vm {
         size: usize,
         flags: MemFlags,
     ) -> Result<()> {
-        // SAFETY: the caller guarantees the host range is valid for the
-        // lifetime of the mapping.
-        check("hv_vm_map", unsafe {
-            ffi::hv_vm_map(host.as_ptr().cast::<c_void>(), ipa, size, flags.0)
-        })
+        // SAFETY: the caller's guarantees are the handle's.
+        unsafe { self.stage2().map(host, ipa, size, flags) }
+    }
+
+    /// A handle that changes the VM's guest physical mappings, for code
+    /// that cannot borrow the VM.
+    pub fn stage2(&self) -> Stage2 {
+        Stage2 { _private: () }
     }
 
     /// Makes each of `vcpus` stop running guest code: [`Vcpu::run`] returns
@@ -181,6 +184,40 @@ impl Vm {
     }
 
     /// Removes the guest physical mapping at `ipa..ipa + size`.
+    pub fn unmap(&self, ipa: u64, size: usize) -> Result<()> {
+        self.stage2().unmap(ipa, size)
+    }
+}
+
+/// Changes the guest physical mappings of the VM it came from
+/// ([`Vm::stage2`]). Its calls fail once that VM is destroyed, so it must
+/// not outlive the VM if another may be created after it.
+#[derive(Debug, Clone, Copy)]
+pub struct Stage2 {
+    _private: (),
+}
+
+impl Stage2 {
+    /// [`Vm::map`].
+    ///
+    /// # Safety
+    ///
+    /// As for [`Vm::map`].
+    pub unsafe fn map(
+        &self,
+        host: NonNull<u8>,
+        ipa: u64,
+        size: usize,
+        flags: MemFlags,
+    ) -> Result<()> {
+        // SAFETY: the caller guarantees the host range is valid for the
+        // lifetime of the mapping.
+        check("hv_vm_map", unsafe {
+            ffi::hv_vm_map(host.as_ptr().cast::<c_void>(), ipa, size, flags.0)
+        })
+    }
+
+    /// [`Vm::unmap`].
     pub fn unmap(&self, ipa: u64, size: usize) -> Result<()> {
         // SAFETY: unmapping only removes guest access; it cannot invalidate
         // host memory.

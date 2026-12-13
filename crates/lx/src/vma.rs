@@ -10,6 +10,7 @@ use std::fmt;
 use std::ops::Bound;
 use std::sync::Arc;
 
+use crate::shared::Window;
 use crate::userfaultfd::Registration;
 
 /// Memory protection, as in `mmap(2)` and `mprotect(2)`.
@@ -143,6 +144,14 @@ pub enum Backing {
         /// The file offset of the VMA's first page.
         offset: u64,
     },
+    /// A file's own pages, through a window (`MAP_SHARED`). Pages wholly
+    /// past the end of the file raise `SIGBUS`.
+    Shared {
+        /// The window on the file, which covers the VMA.
+        window: Arc<Window>,
+        /// The file offset of the VMA's first page.
+        offset: u64,
+    },
 }
 
 impl Backing {
@@ -152,6 +161,10 @@ impl Backing {
             Self::Anonymous => Self::Anonymous,
             Self::File { file, offset } => Self::File {
                 file: Arc::clone(file),
+                offset: offset + bytes,
+            },
+            Self::Shared { window, offset } => Self::Shared {
+                window: Arc::clone(window),
                 offset: offset + bytes,
             },
         }
@@ -165,6 +178,16 @@ impl PartialEq for Backing {
             (Self::File { file: a, offset: x }, Self::File { file: b, offset: y }) => {
                 Arc::ptr_eq(a, b) && x == y
             }
+            (
+                Self::Shared {
+                    window: a,
+                    offset: x,
+                },
+                Self::Shared {
+                    window: b,
+                    offset: y,
+                },
+            ) => Arc::ptr_eq(a, b) && x == y,
             _ => false,
         }
     }
@@ -268,6 +291,16 @@ impl VmaSet {
             (Backing::File { file: a, offset: x }, Backing::File { file: b, offset: y }) => {
                 Arc::ptr_eq(a, b) && x + (lower.end - lower.start) == *y
             }
+            (
+                Backing::Shared {
+                    window: a,
+                    offset: x,
+                },
+                Backing::Shared {
+                    window: b,
+                    offset: y,
+                },
+            ) => Arc::ptr_eq(a, b) && x + (lower.end - lower.start) == *y,
             _ => false,
         };
         continuous
@@ -352,7 +385,7 @@ impl VmaSet {
 
     /// Names the anonymous VMAs in `start..end`, which must be fully mapped
     /// (`None` clears the name). Fails without changing anything if a VMA
-    /// in the range is file-backed.
+    /// in the range maps a file, shared or not.
     pub fn set_name(
         &mut self,
         start: u64,
@@ -365,7 +398,7 @@ impl VmaSet {
         if self
             .vmas
             .values()
-            .any(|v| v.start < end && start < v.end && matches!(v.backing, Backing::File { .. }))
+            .any(|v| v.start < end && start < v.end && !matches!(v.backing, Backing::Anonymous))
         {
             return Err(NameError::FileBacked);
         }

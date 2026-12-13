@@ -255,7 +255,15 @@ impl Process {
         let resolved = self.resolve_at(dirfd, &path, follow)?;
         // The host applies its own umask too; it is normally no stricter.
         let mode = u32::try_from(mode & 0o7777).expect("masked") & !self.umask;
-        let file = OpenFile::open(&resolved, flags, mode)?;
+        let mut file = OpenFile::open(&resolved, flags, mode)?;
+        // Reopened through its link, a memfd keeps its seals: they are the
+        // file's.
+        if follow == Follow::Yes
+            && let Some(ProcEntry::Fd(source)) = self.proc_entry(&path)
+            && let Some(source) = self.fds.get(source)?.host()
+        {
+            file.share_seals(source);
+        }
         let fd = self
             .fds
             .insert(Arc::new(file.into()), flags.has(OpenFlags::CLOEXEC))?;
@@ -594,6 +602,10 @@ impl Process {
             F_SETFL => {
                 file.set_status_flags((arg & 0xffff_ffff) as u32)?;
                 Ok(0)
+            }
+            super::memfd::F_ADD_SEALS | super::memfd::F_GET_SEALS => {
+                let host = file.host_or(Errno::EINVAL)?;
+                self.seals_fcntl(host, cmd, arg)
             }
             _ => Err(SysError::Unsupported(format!("fcntl command {cmd}"))),
         }

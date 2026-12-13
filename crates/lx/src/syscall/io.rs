@@ -162,6 +162,41 @@ impl Process {
         Ok(self.read_chunks(buf, fits, |chunk, done| file.pread(chunk, offset + done))?)
     }
 
+    pub(super) fn sys_pwrite64(
+        &mut self,
+        fd: u64,
+        buf: u64,
+        count: u64,
+        offset: u64,
+    ) -> Result<u64, SysError> {
+        let file = self.file(fd)?;
+        let file = file.host_or(Errno::ESPIPE)?;
+        if offset.cast_signed() < 0 {
+            return Err(Errno::EINVAL.into());
+        }
+        let count = count.min(MAX_RW_COUNT);
+        let fits = self.accessible_prefix(buf, count, Access::Read);
+        if fits == 0 && count > 0 {
+            return Err(Errno::EFAULT.into());
+        }
+        let mut chunk = vec![0u8; CHUNK.min(to_usize(fits))];
+        let mut done = 0u64;
+        while done < fits {
+            let len = CHUNK.min(to_usize(fits - done));
+            self.mm.read_user(buf + done, &mut chunk[..len])?;
+            let n = match file.pwrite(&chunk[..len], offset + done) {
+                Ok(n) => n,
+                Err(_) if done > 0 => break,
+                Err(errno) => return Err(errno.into()),
+            };
+            done += n as u64;
+            if n < len {
+                break;
+            }
+        }
+        Ok(done)
+    }
+
     /// Makes one try at `io`, and sleeps if a pipe or eventfd is not ready
     /// for all of it (unless the descriptor is non-blocking).
     pub(super) fn transfer(&mut self, io: Io) -> SyscallOutcome {

@@ -14,11 +14,6 @@ use std::sync::OnceLock;
 
 use support::{Run, run_with};
 
-/// What the Android programs here use that budwood does not provide yet,
-/// and that they cope without: `memfd_create` (the JIT's code cache, which
-/// falls back to anonymous memory). Anything else is a regression.
-const KNOWN_GAPS: [&str; 1] = ["memfd_create"];
-
 fn android_root() -> Option<PathBuf> {
     let root = std::env::var_os("BUDWOOD_ANDROID_ROOT").map(PathBuf::from);
     if root.is_none() {
@@ -61,7 +56,7 @@ fn exports(file: &Path) -> Vec<(String, String)> {
 }
 
 /// Runs `program` from the root with `environment`, checking that it needed
-/// nothing budwood lacks beyond [`KNOWN_GAPS`].
+/// nothing budwood lacks.
 fn android(root: &Path, environment: &[(String, String)], program: &str, args: &[&str]) -> Run {
     let root = root.to_str().expect("a UTF-8 root path");
     let r = run_with(
@@ -79,7 +74,6 @@ fn android(root: &Path, environment: &[(String, String)], program: &str, args: &
         .lines()
         .filter_map(|line| line.strip_prefix("budwood: warning: system call "))
         .filter_map(|rest| rest.split_once(' ').map(|(name, _)| name))
-        .filter(|name| !KNOWN_GAPS.contains(name))
         .collect();
     assert!(
         missing.is_empty(),

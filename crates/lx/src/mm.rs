@@ -18,15 +18,17 @@
 //! unmapped frames are not reused until then: they travel in the [`Flush`]
 //! and return to the allocator through [`AddressSpace::finish_flush`].
 
+use std::ptr::NonNull;
 use std::sync::Arc;
 
 use crate::errno::Errno;
 use crate::layout::{
-    MMAP_MIN_ADDR, MMAP_TOP, PAGE_SIZE, USER_VA_END, align_down, align_up, is_page_aligned,
-    to_usize,
+    HOST_PAGE_SIZE, MMAP_MIN_ADDR, MMAP_TOP, PAGE_SIZE, USER_VA_END, align_down, align_up,
+    is_page_aligned, to_usize,
 };
 use crate::mem::{GuestRam, OutOfMemory};
 use crate::mmu::{MapError, PagePerm, PageTables};
+use crate::shared::{IpaMapper, SharedFile, Window, Windows};
 use crate::userfaultfd::{Registration, Userfaultfd};
 use crate::vma::{Access, Backing, NameError, Prot, Vma, VmaKind, VmaSet};
 
@@ -138,6 +140,15 @@ fn can_userfault(vma: &Vma) -> bool {
         && !matches!(vma.kind, VmaKind::Reserved | VmaKind::SigPage)
 }
 
+/// The memory behind a page, for a copy.
+#[derive(Debug, Clone, Copy)]
+enum Memory {
+    /// A frame of guest RAM.
+    Frame(u64),
+    /// A page of a shared file, in host memory.
+    Host(NonNull<u8>),
+}
+
 /// How a user copy treats the VMA's protection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -159,14 +170,29 @@ pub struct AddressSpace {
     needs_flush: bool,
     /// Frames unmapped since the last flush request, not yet reusable.
     retired: Vec<u64>,
+    /// Where windows on shared files go, once the runtime says how.
+    windows: Option<Windows>,
+    /// The windows that VMAs use.
+    open_windows: Vec<Arc<Window>>,
+    /// Windows no VMA uses since the last flush request, still mapped.
+    retired_windows: Vec<Arc<Window>>,
+}
+
+impl Drop for AddressSpace {
+    /// Takes every window out of guest physical memory, before their host
+    /// memory goes with the VMAs.
+    fn drop(&mut self) {
+        self.close_windows();
+    }
 }
 
 /// A TLB and I-cache invalidation the guest must perform before it resumes,
-/// with the frames that become free once it has.
+/// with the frames and windows that become free once it has.
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "the frames return to the allocator only through finish_flush"]
 pub struct Flush {
     frames: Vec<u64>,
+    windows: Vec<Arc<Window>>,
 }
 
 impl AddressSpace {
@@ -181,7 +207,16 @@ impl AddressSpace {
             brk: 0,
             needs_flush: false,
             retired: Vec::new(),
+            windows: None,
+            open_windows: Vec::new(),
+            retired_windows: Vec::new(),
         })
+    }
+
+    /// Sets how windows on shared files are put at guest physical
+    /// addresses. Until then, files cannot be mapped shared.
+    pub fn set_ipa_mapper(&mut self, mapper: Box<dyn IpaMapper>) {
+        self.windows = Some(Windows::new(mapper));
     }
 
     /// The guest RAM backing this address space.
@@ -204,17 +239,137 @@ impl AddressSpace {
     /// vCPU that ran the flush exits again), pass it to
     /// [`AddressSpace::finish_flush`].
     pub fn take_flush_request(&mut self) -> Option<Flush> {
-        debug_assert!(self.needs_flush || self.retired.is_empty());
+        debug_assert!(
+            self.needs_flush || (self.retired.is_empty() && self.retired_windows.is_empty())
+        );
         core::mem::take(&mut self.needs_flush).then(|| Flush {
             frames: core::mem::take(&mut self.retired),
+            windows: core::mem::take(&mut self.retired_windows),
         })
     }
 
-    /// Frees the frames of a flush the guest has performed.
+    /// Frees the frames, and closes the windows, of a flush the guest has
+    /// performed.
     pub fn finish_flush(&mut self, flush: Flush) {
         for frame in flush.frames {
             self.ram.free_frame(frame);
         }
+        for window in flush.windows {
+            self.windows
+                .as_mut()
+                .expect("windows were opened")
+                .close(&window);
+        }
+    }
+
+    /// Takes every window out of guest physical memory and drops the
+    /// mapper, for when the guest physical address space is about to go.
+    /// The mappings stay, but the guest can no longer reach them.
+    pub fn close_windows(&mut self) {
+        let windows = self
+            .open_windows
+            .drain(..)
+            .chain(self.retired_windows.drain(..));
+        if let Some(mut mapper) = self.windows.take() {
+            for window in windows {
+                mapper.close(&window);
+            }
+        }
+    }
+
+    /// Maps `len` bytes of `file` from `offset`, shared, and returns the
+    /// address, as `mmap(2)` with `MAP_SHARED` does. The mapping may be
+    /// made writable only if `writable`: the file is open for writing.
+    pub fn map_shared(
+        &mut self,
+        placement: Placement,
+        len: u64,
+        prot: Prot,
+        file: Arc<dyn SharedFile>,
+        offset: u64,
+        writable: bool,
+    ) -> Result<u64, Errno> {
+        if len == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let len = align_up(len, PAGE_SIZE).ok_or(Errno::ENOMEM)?;
+        let window = self.open_window(file, offset, len, writable)?;
+        let backing = Backing::Shared {
+            window: Arc::clone(&window),
+            offset,
+        };
+        match self.map(placement, len, prot, VmaKind::File, backing) {
+            Ok(addr) => {
+                self.open_windows.push(window);
+                Ok(addr)
+            }
+            Err(error) => {
+                // Nothing translates to it yet.
+                self.windows.as_mut().expect("just opened").close(&window);
+                Err(error)
+            }
+        }
+    }
+
+    /// Opens a window on `offset..offset + len` of `file`, rounded out to
+    /// host pages.
+    fn open_window(
+        &mut self,
+        file: Arc<dyn SharedFile>,
+        offset: u64,
+        len: u64,
+        writable: bool,
+    ) -> Result<Arc<Window>, Errno> {
+        let end = offset.checked_add(len).ok_or(Errno::EOVERFLOW)?;
+        let first = align_down(offset, HOST_PAGE_SIZE);
+        let last = align_up(end, HOST_PAGE_SIZE).ok_or(Errno::EOVERFLOW)?;
+        self.windows
+            .as_mut()
+            .ok_or(Errno::ENODEV)?
+            .open(file, first, last - first, writable)
+    }
+
+    /// Retires the windows no VMA uses any more: they close once the guest
+    /// has flushed its translations to them.
+    fn retire_unused_windows(&mut self) {
+        let (unused, used): (Vec<_>, Vec<_>) = core::mem::take(&mut self.open_windows)
+            .into_iter()
+            .partition(|window| Arc::strong_count(window) == 1);
+        self.open_windows = used;
+        if !unused.is_empty() {
+            self.needs_flush = true;
+            self.retired_windows.extend(unused);
+        }
+    }
+
+    /// Takes away the pages of shared mappings of the file `identity` that
+    /// lie wholly past `size`, as truncating a file does: touching them
+    /// again raises `SIGBUS`.
+    pub fn truncate_shared(&mut self, identity: (u64, u64), size: u64) {
+        let kept = align_up(size, PAGE_SIZE).unwrap_or(u64::MAX);
+        let doomed: Vec<(u64, u64)> = self
+            .vmas
+            .iter()
+            .filter_map(|vma| match &vma.backing {
+                Backing::Shared { window, offset } if window.file().identity() == identity => {
+                    let start = vma.start.saturating_add(kept.saturating_sub(*offset));
+                    (start < vma.end).then_some((start, vma.end))
+                }
+                _ => None,
+            })
+            .collect();
+        for (start, end) in doomed {
+            self.drop_pages(start, end);
+        }
+    }
+
+    /// Whether the file `identity` is mapped shared through a descriptor
+    /// open for writing, so the mapping may write it now or later.
+    pub fn is_writably_mapped(&self, identity: (u64, u64)) -> bool {
+        self.vmas.iter().any(|vma| {
+            matches!(&vma.backing, Backing::Shared { window, .. }
+                if window.writable() && window.file().identity() == identity)
+        })
     }
 
     /// Identity-maps runtime memory at guest physical address `base`
@@ -355,6 +510,7 @@ impl AddressSpace {
             self.drop_pages(from, to);
         }
         self.vmas.remove(start, end);
+        self.retire_unused_windows();
     }
 
     /// Unmaps and frees the pages present in `start..end`, keeping the VMAs:
@@ -362,7 +518,10 @@ impl AddressSpace {
     fn drop_pages(&mut self, start: u64, end: u64) {
         for page in (start..end).step_by(to_usize(PAGE_SIZE)) {
             if let Some(old) = self.tables.unmap(&mut self.ram, page) {
-                self.retired.push(old.ipa);
+                // A shared page stays in its file.
+                if self.ram.contains(old.ipa) {
+                    self.retired.push(old.ipa);
+                }
                 self.needs_flush = true;
             }
         }
@@ -441,17 +600,35 @@ impl AddressSpace {
         }
         let old_len = align_up(old_len, PAGE_SIZE).ok_or(Errno::EINVAL)?;
         let new_len = align_up(new_len, PAGE_SIZE).ok_or(Errno::EINVAL)?;
-        // A zero `old_len` duplicates shared mappings, which do not exist here.
-        if old_len == 0 || new_len == 0 {
+        if new_len == 0 {
             return Err(Errno::EINVAL);
         }
-        let old_end = user_range(old, old_len).ok_or(Errno::EFAULT)?;
+        let old_end = old.checked_add(old_len).filter(|&end| end <= USER_VA_END);
         let vma = self
             .vmas
             .find(old)
-            .filter(|v| old_end <= v.end && v.kind != VmaKind::Reserved)
+            .filter(|v| old_end.is_some_and(|end| end <= v.end) && v.kind != VmaKind::Reserved)
             .ok_or(Errno::EFAULT)?
             .clone();
+        let old_end = old_end.expect("checked");
+        // A zero `old_len` maps a shared mapping's pages a second time.
+        if old_len == 0 {
+            if !matches!(vma.backing, Backing::Shared { .. }) {
+                return Err(Errno::EINVAL);
+            }
+            let new = match how {
+                Remap::InPlace => return Err(Errno::ENOMEM),
+                Remap::MayMove => self.find_free(new_len, PAGE_SIZE).ok_or(Errno::ENOMEM)?,
+                Remap::Fixed(new) => new,
+            };
+            if !is_page_aligned(new) || user_range(new, new_len).is_none() || new < MMAP_MIN_ADDR {
+                return Err(Errno::EINVAL);
+            }
+            if self.overlaps_reserved(new, new + new_len) {
+                return Err(Errno::EINVAL);
+            }
+            return self.remap_shared(vma, old, 0, new, new_len, true);
+        }
 
         if let Remap::Fixed(new) = how {
             if !is_page_aligned(new) {
@@ -464,14 +641,21 @@ impl AddressSpace {
             if new < MMAP_MIN_ADDR || self.overlaps_reserved(new, new_end) {
                 return Err(Errno::EINVAL);
             }
+            if matches!(vma.backing, Backing::Shared { .. }) {
+                return self.remap_shared(vma, old, old_len, new, new_len, keep_old);
+            }
             self.release(new, new_end);
             if new_len < old_len {
                 self.release(old + new_len, old_end);
             }
             return self.move_pages(&vma, old, old_len.min(new_len), new, new_len, keep_old);
         }
+        let shared = matches!(vma.backing, Backing::Shared { .. });
         if keep_old {
             let new = self.find_free(new_len, PAGE_SIZE).ok_or(Errno::ENOMEM)?;
+            if shared {
+                return self.remap_shared(vma, old, old_len, new, new_len, true);
+            }
             return self.move_pages(&vma, old, old_len, new, new_len, true);
         }
 
@@ -485,6 +669,9 @@ impl AddressSpace {
             && grown_end <= MMAP_TOP
             && self.vmas.is_free(old_end, grown_end)
         {
+            if shared {
+                return self.remap_shared(vma, old, old_len, old, new_len, false);
+            }
             self.vmas
                 .insert(Vma {
                     start: old_end,
@@ -499,7 +686,55 @@ impl AddressSpace {
             return Err(Errno::ENOMEM);
         }
         let new = self.find_free(new_len, PAGE_SIZE).ok_or(Errno::ENOMEM)?;
+        if shared {
+            return self.remap_shared(vma, old, old_len, new, new_len, false);
+        }
         self.move_pages(&vma, old, old_len, new, new_len, false)
+    }
+
+    /// Remaps `old..old + old_len`, part of shared mapping `vma`, at
+    /// `new..new + new_len`, which is free or replaceable (or, growing in
+    /// place, starts at `old`). Nothing moves, since the pages are the
+    /// file's: the new range gets a window of its own, and the old one goes
+    /// unless `keep_old`.
+    fn remap_shared(
+        &mut self,
+        vma: Vma,
+        old: u64,
+        old_len: u64,
+        new: u64,
+        new_len: u64,
+        keep_old: bool,
+    ) -> Result<u64, Errno> {
+        let Backing::Shared { window, offset } = &vma.backing else {
+            unreachable!("a shared mapping");
+        };
+        let (file, writable) = (Arc::clone(window.file()), window.writable());
+        let offset = offset + (old - vma.start);
+        let (prot, kind) = (vma.prot, vma.kind);
+        // The old window can close once its VMAs go.
+        drop(vma);
+        let window = self.open_window(file, offset, new_len, writable)?;
+        if !keep_old {
+            self.release(old, old + old_len);
+        }
+        self.release(new, new + new_len);
+        self.vmas
+            .insert(Vma {
+                start: new,
+                end: new + new_len,
+                prot,
+                kind,
+                backing: Backing::Shared {
+                    window: Arc::clone(&window),
+                    offset,
+                },
+                name: None,
+                uffd: Registration::default(),
+            })
+            .expect("the range was released");
+        self.open_windows.push(window);
+        Ok(new)
     }
 
     /// Moves the `len` bytes at `old`, part of `vma`, to a free range at
@@ -703,10 +938,18 @@ impl AddressSpace {
         if self.overlaps_reserved(addr, end) {
             return Err(Errno::ENOMEM);
         }
+        if !self.vmas.is_fully_mapped(addr, end) {
+            return Err(Errno::ENOMEM);
+        }
+        // A shared mapping of a file not open for writing never writes it.
+        let read_only = |vma: &Vma| matches!(&vma.backing, Backing::Shared { window, .. } if !window.writable());
+        if prot.write && self.vmas.overlapping(addr, end).any(read_only) {
+            return Err(Errno::EACCES);
+        }
         let changed = self
             .vmas
             .protect(addr, end, prot)
-            .map_err(|_| Errno::ENOMEM)?;
+            .expect("checked fully mapped");
         let new = page_perm(prot);
         for vma in changed {
             for page in (vma.start..vma.end).step_by(to_usize(PAGE_SIZE)) {
@@ -793,6 +1036,9 @@ impl AddressSpace {
     fn populate(&mut self, page: u64, vma: &Vma) -> Result<u64, PopulateError> {
         let mut contents = [0u8; to_usize(PAGE_SIZE)];
         let filled = match &vma.backing {
+            Backing::Shared { window, offset } => {
+                return self.map_shared_page(page, vma, window, offset + (page - vma.start));
+            }
             Backing::Anonymous => 0,
             Backing::File { file, offset } => {
                 let at = offset + (page - vma.start);
@@ -803,6 +1049,33 @@ impl AddressSpace {
             }
         };
         Ok(self.install(page, vma, &contents[..filled])?)
+    }
+
+    /// Points `page` of `vma` at the byte at `offset` in the file behind
+    /// `window`, unless the page lies wholly past the end of the file.
+    fn map_shared_page(
+        &mut self,
+        page: u64,
+        vma: &Vma,
+        window: &Window,
+        offset: u64,
+    ) -> Result<u64, PopulateError> {
+        let size = window.file().size().map_err(|_| PopulateError::Bus)?;
+        if offset >= size {
+            return Err(PopulateError::Bus);
+        }
+        let ipa = window.ipa_of(offset);
+        match self
+            .tables
+            .map(&mut self.ram, page, ipa, page_perm(vma.prot))
+        {
+            Ok(()) => {}
+            Err(MapError::OutOfMemory) => return Err(PopulateError::OutOfMemory),
+            Err(MapError::AlreadyMapped) => unreachable!("populating a mapped page"),
+        }
+        // Another mapping may have written code there.
+        self.needs_flush |= vma.prot.exec;
+        Ok(ipa)
     }
 
     /// Maps a new frame at `page` of `vma`, holding `contents` and then
@@ -826,10 +1099,10 @@ impl AddressSpace {
         Ok(frame)
     }
 
-    /// Resolves the frame behind the page at `page` for a copy, populating it
-    /// when the copy writes or the page comes from a file. `Ok(None)` means
-    /// the page is untouched anonymous memory, which reads as zeros.
-    fn frame_for_copy(&mut self, page: u64, mode: Mode) -> Result<Option<u64>, Errno> {
+    /// Resolves the memory behind the page at `page` for a copy, populating
+    /// it when the copy writes or the page comes from a file. `Ok(None)`
+    /// means the page is untouched anonymous memory, which reads as zeros.
+    fn memory_for_copy(&mut self, page: u64, mode: Mode) -> Result<Option<Memory>, Errno> {
         let vma = self.vmas.find(page).cloned().ok_or(Errno::EFAULT)?;
         let writes = match mode {
             Mode::User(access) => {
@@ -839,36 +1112,43 @@ impl AddressSpace {
                 access == Access::Write
             }
             Mode::Loader => {
-                if vma.kind == VmaKind::Reserved {
+                // A read-only window is read-only host memory.
+                let read_only = matches!(&vma.backing,
+                    Backing::Shared { window, .. } if !window.writable());
+                if vma.kind == VmaKind::Reserved || read_only {
                     return Err(Errno::EFAULT);
                 }
                 true
             }
         };
-        match self.tables.translate(&self.ram, page) {
-            Some(t) => Ok(Some(t.ipa)),
+        let ipa = match self.tables.translate(&self.ram, page) {
+            Some(t) => t.ipa,
             // A system call cannot wait for the page, nor take the signal.
-            None if vma.uffd.context().is_some() => Err(Errno::EFAULT),
-            None if writes || matches!(vma.backing, Backing::File { .. }) => {
+            None if vma.uffd.context().is_some() => return Err(Errno::EFAULT),
+            None if writes || !matches!(vma.backing, Backing::Anonymous) => {
                 match self.populate(page, &vma) {
-                    Ok(frame) => Ok(Some(frame)),
-                    Err(PopulateError::OutOfMemory) => Err(Errno::ENOMEM),
-                    Err(PopulateError::Bus) => Err(Errno::EFAULT),
+                    Ok(ipa) => ipa,
+                    Err(PopulateError::OutOfMemory) => return Err(Errno::ENOMEM),
+                    Err(PopulateError::Bus) => return Err(Errno::EFAULT),
                 }
             }
-            None => Ok(None),
-        }
+            None => return Ok(None),
+        };
+        Ok(Some(match &vma.backing {
+            Backing::Shared { window, .. } => Memory::Host(window.host_at(ipa)),
+            _ => Memory::Frame(ipa),
+        }))
     }
 
     /// Splits `addr..addr + len` at page boundaries, calling `f` with each
-    /// page's frame (if any), the offset into the page, and the range of the
-    /// overall copy it covers.
+    /// page's memory (if any), the offset into the page, and the range of
+    /// the overall copy it covers.
     fn for_each_page(
         &mut self,
         addr: u64,
         len: usize,
         mode: Mode,
-        mut f: impl FnMut(&mut GuestRam, Option<u64>, u64, core::ops::Range<usize>),
+        mut f: impl FnMut(&mut GuestRam, Option<Memory>, u64, core::ops::Range<usize>),
     ) -> Result<(), Errno> {
         let end = addr
             .checked_add(len as u64)
@@ -878,10 +1158,10 @@ impl AddressSpace {
         while cursor < end {
             let page = align_down(cursor, PAGE_SIZE);
             let chunk_end = (page + PAGE_SIZE).min(end);
-            let frame = self.frame_for_copy(page, mode)?;
+            let memory = self.memory_for_copy(page, mode)?;
             let done = to_usize(cursor - addr);
             let range = done..done + to_usize(chunk_end - cursor);
-            f(&mut self.ram, frame, cursor - page, range);
+            f(&mut self.ram, memory, cursor - page, range);
             cursor = chunk_end;
         }
         Ok(())
@@ -913,8 +1193,20 @@ impl AddressSpace {
             addr,
             buf.len(),
             Mode::User(Access::Read),
-            |ram, frame, offset, range| match frame {
-                Some(ipa) => ram.read(ipa + offset, &mut buf[range]),
+            |ram, memory, offset, range| match memory {
+                Some(Memory::Frame(ipa)) => ram.read(ipa + offset, &mut buf[range]),
+                Some(Memory::Host(page)) => {
+                    let out = &mut buf[range];
+                    // SAFETY: the page is a live shared mapping, and the
+                    // copy stays inside it.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            page.as_ptr().wrapping_add(to_usize(offset)),
+                            out.as_mut_ptr(),
+                            out.len(),
+                        );
+                    }
+                }
                 None => buf[range].fill(0),
             },
         )
@@ -932,8 +1224,22 @@ impl AddressSpace {
     }
 
     fn write_with(&mut self, addr: u64, data: &[u8], mode: Mode) -> Result<(), Errno> {
-        self.for_each_page(addr, data.len(), mode, |ram, frame, offset, range| {
-            ram.write(frame.expect("writes populate pages") + offset, &data[range]);
+        self.for_each_page(addr, data.len(), mode, |ram, memory, offset, range| {
+            match memory.expect("writes populate pages") {
+                Memory::Frame(ipa) => ram.write(ipa + offset, &data[range]),
+                Memory::Host(page) => {
+                    let data = &data[range];
+                    // SAFETY: the page is a live shared mapping, and the
+                    // copy stays inside it.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            data.as_ptr(),
+                            page.as_ptr().wrapping_add(to_usize(offset)),
+                            data.len(),
+                        );
+                    }
+                }
+            }
         })
     }
 }
@@ -2005,5 +2311,265 @@ mod tests {
         assert_eq!(mm.remap(new, len, len, fixed, true), Ok(target));
         assert_eq!(read_byte(&mut mm, target + PAGE_SIZE), 6);
         assert_eq!(read_byte(&mut mm, new + PAGE_SIZE), 0);
+    }
+
+    mod shared {
+        use super::*;
+        use crate::fs::OpenFile;
+        use crate::layout::WINDOW_IPA_BASE;
+        use crate::shared::testing::Recorder;
+
+        /// An address space with windows, the record of what they map, and
+        /// a memfd of `pages` pages.
+        fn setup(pages: u64) -> (AddressSpace, Recorder, Arc<OpenFile>) {
+            let mut mm = space();
+            let recorder = Recorder::default();
+            mm.set_ipa_mapper(Box::new(recorder.clone()));
+            let file = Arc::new(OpenFile::memfd(b"test", 0o600, 0).unwrap());
+            file.truncate(pages * PAGE_SIZE).unwrap();
+            (mm, recorder, file)
+        }
+
+        fn map(mm: &mut AddressSpace, file: &Arc<OpenFile>, len: u64, offset: u64) -> u64 {
+            mm.map_shared(
+                Placement::Hint(0),
+                len,
+                Prot::RW,
+                file.clone(),
+                offset,
+                true,
+            )
+            .unwrap()
+        }
+
+        fn mapped(recorder: &Recorder) -> Vec<(u64, u64, bool)> {
+            recorder.0.lock().unwrap().clone()
+        }
+
+        fn ipa(mm: &AddressSpace, addr: u64) -> Option<u64> {
+            mm.tables.translate(&mm.ram, addr).map(|t| t.ipa)
+        }
+
+        #[test]
+        fn pages_are_the_files_own() {
+            let (mut mm, recorder, file) = setup(3);
+            file.pwrite(b"abc", PAGE_SIZE).unwrap();
+            let frames = mm.ram.allocated_frames();
+            let at = map(&mut mm, &file, 3 * PAGE_SIZE, 0);
+            // Three pages fit in one host page.
+            assert_eq!(mapped(&recorder), [(WINDOW_IPA_BASE, HOST_PAGE_SIZE, true)]);
+
+            assert_eq!(
+                mm.handle_fault(at + PAGE_SIZE, Access::Read),
+                Ok(FaultOutcome::Resolved)
+            );
+            assert_eq!(ipa(&mm, at + PAGE_SIZE), Some(WINDOW_IPA_BASE + PAGE_SIZE));
+            let mut got = [0u8; 3];
+            mm.read_user(at + PAGE_SIZE, &mut got).unwrap();
+            assert_eq!(&got, b"abc");
+            mm.write_user(at + 2 * PAGE_SIZE + 5, b"xyz").unwrap();
+            let mut back = [0u8; 3];
+            file.pread(&mut back, 2 * PAGE_SIZE + 5).unwrap();
+            assert_eq!(&back, b"xyz", "a write through the mapping is in the file");
+            assert!(
+                mm.ram.allocated_frames() - frames <= 3,
+                "no frames for the pages, only for tables"
+            );
+        }
+
+        #[test]
+        fn windows_start_at_host_pages() {
+            let (mut mm, recorder, file) = setup(8);
+            let at = map(&mut mm, &file, PAGE_SIZE, 5 * PAGE_SIZE);
+            assert_eq!(
+                mapped(&recorder),
+                [(WINDOW_IPA_BASE, HOST_PAGE_SIZE, true)],
+                "file offsets 16K..32K"
+            );
+            mm.handle_fault(at, Access::Write).unwrap();
+            assert_eq!(ipa(&mm, at), Some(WINDOW_IPA_BASE + PAGE_SIZE));
+            // A range across a host page boundary takes two.
+            map(&mut mm, &file, 2 * PAGE_SIZE, 3 * PAGE_SIZE);
+            assert_eq!(
+                mapped(&recorder)[1],
+                (WINDOW_IPA_BASE + HOST_PAGE_SIZE, 2 * HOST_PAGE_SIZE, true)
+            );
+        }
+
+        #[test]
+        fn pages_past_the_end_of_the_file_raise_sigbus() {
+            let (mut mm, _, file) = setup(1);
+            let at = map(&mut mm, &file, 2 * PAGE_SIZE, 0);
+            assert_eq!(
+                mm.handle_fault(at, Access::Read),
+                Ok(FaultOutcome::Resolved)
+            );
+            assert_eq!(
+                mm.handle_fault(at + PAGE_SIZE, Access::Read),
+                Ok(FaultOutcome::Bus)
+            );
+            let mut byte = [0u8];
+            assert_eq!(mm.read_user(at + PAGE_SIZE, &mut byte), Err(Errno::EFAULT));
+            // Grown, the file has the page.
+            file.truncate(2 * PAGE_SIZE).unwrap();
+            assert_eq!(
+                mm.handle_fault(at + PAGE_SIZE, Access::Read),
+                Ok(FaultOutcome::Resolved)
+            );
+        }
+
+        #[test]
+        fn truncation_takes_pages_away() {
+            let (mut mm, _, file) = setup(3);
+            let at = map(&mut mm, &file, 3 * PAGE_SIZE, 0);
+            let other = map(&mut mm, &file, PAGE_SIZE, 2 * PAGE_SIZE);
+            for page in [at, at + PAGE_SIZE, at + 2 * PAGE_SIZE, other] {
+                mm.handle_fault(page, Access::Read).unwrap();
+            }
+            assert!(!flushed(&mut mm));
+            file.truncate(PAGE_SIZE + 1).unwrap();
+            mm.truncate_shared(file.identity(), PAGE_SIZE + 1);
+            assert!(ipa(&mm, at + PAGE_SIZE).is_some(), "partly in the file");
+            assert_eq!(ipa(&mm, at + 2 * PAGE_SIZE), None);
+            assert_eq!(ipa(&mm, other), None, "every mapping of the file");
+            assert!(flushed(&mut mm));
+            assert_eq!(mm.handle_fault(other, Access::Read), Ok(FaultOutcome::Bus));
+            // Another file's mappings stay.
+            let (_, _, unrelated) = setup(1);
+            mm.truncate_shared(unrelated.identity(), 0);
+            assert!(ipa(&mm, at).is_some());
+        }
+
+        #[test]
+        fn windows_close_after_the_flush() {
+            let (mut mm, recorder, file) = setup(4);
+            let at = map(&mut mm, &file, 4 * PAGE_SIZE, 0);
+            mm.handle_fault(at, Access::Read).unwrap();
+            // Half unmapped, the window is still in use.
+            mm.unmap(at, 2 * PAGE_SIZE).unwrap();
+            assert!(flushed(&mut mm));
+            assert_eq!(mapped(&recorder).len(), 1);
+            mm.unmap(at + 2 * PAGE_SIZE, 2 * PAGE_SIZE).unwrap();
+            let flush = mm.take_flush_request().expect("a flush");
+            assert_eq!(mapped(&recorder).len(), 1, "until the guest flushes");
+            mm.finish_flush(flush);
+            assert_eq!(mapped(&recorder), []);
+            // Its addresses are free again.
+            map(&mut mm, &file, PAGE_SIZE, 0);
+            assert_eq!(mapped(&recorder)[0].0, WINDOW_IPA_BASE);
+        }
+
+        #[test]
+        fn dropping_the_address_space_closes_its_windows() {
+            let (mut mm, recorder, file) = setup(1);
+            let at = map(&mut mm, &file, PAGE_SIZE, 0);
+            map(&mut mm, &file, PAGE_SIZE, 0);
+            mm.unmap(at, PAGE_SIZE).unwrap();
+            drop(mm);
+            assert_eq!(mapped(&recorder), []);
+        }
+
+        #[test]
+        fn read_only_windows_stay_read_only() {
+            let (mut mm, recorder, file) = setup(1);
+            let at = mm
+                .map_shared(Placement::Hint(0), PAGE_SIZE, Prot::R, file, 0, false)
+                .unwrap();
+            assert_eq!(
+                mapped(&recorder),
+                [(WINDOW_IPA_BASE, HOST_PAGE_SIZE, false)]
+            );
+            assert_eq!(mm.protect(at, PAGE_SIZE, Prot::RW), Err(Errno::EACCES));
+            assert_eq!(mm.protect(at, PAGE_SIZE, Prot::RX), Ok(()));
+            assert_eq!(mm.write_loader(at, b"x"), Err(Errno::EFAULT));
+            // Code another view wrote may be there: the I-cache must not
+            // serve what it held before.
+            assert!(!flushed(&mut mm));
+            mm.handle_fault(at, Access::Exec).unwrap();
+            assert!(flushed(&mut mm));
+        }
+
+        #[test]
+        fn without_a_mapper_nothing_maps_shared() {
+            let mut mm = space();
+            let file = Arc::new(OpenFile::memfd(b"x", 0o600, 0).unwrap());
+            let result = mm.map_shared(Placement::Hint(0), PAGE_SIZE, Prot::RW, file, 0, true);
+            assert_eq!(result, Err(Errno::ENODEV));
+        }
+
+        #[test]
+        fn a_failed_map_closes_its_window() {
+            let (mut mm, recorder, file) = setup(1);
+            let taken = map(&mut mm, &file, PAGE_SIZE, 0);
+            let result = mm.map_shared(
+                Placement::FixedNoReplace(taken),
+                PAGE_SIZE,
+                Prot::RW,
+                file,
+                0,
+                true,
+            );
+            assert_eq!(result, Err(Errno::EEXIST));
+            assert_eq!(mapped(&recorder).len(), 1);
+        }
+
+        #[test]
+        fn remapping_keeps_the_pages() {
+            let (mut mm, recorder, file) = setup(4);
+            let at = map(&mut mm, &file, 2 * PAGE_SIZE, 0);
+            mm.write_user(at + PAGE_SIZE, b"kept").unwrap();
+            // Grown and moved, it sees the file still.
+            let moved = mm
+                .remap(at, 2 * PAGE_SIZE, 4 * PAGE_SIZE, Remap::MayMove, false)
+                .unwrap();
+            let mut got = [0u8; 4];
+            mm.read_user(moved + PAGE_SIZE, &mut got).unwrap();
+            assert_eq!(&got, b"kept");
+            mm.write_user(moved + 3 * PAGE_SIZE, b"new").unwrap();
+            assert!(flushed(&mut mm));
+            assert_eq!(mapped(&recorder).len(), 1, "the old window closed");
+            // A zero old length maps the same pages again.
+            let again = mm
+                .remap(moved + PAGE_SIZE, 0, PAGE_SIZE, Remap::MayMove, false)
+                .unwrap();
+            mm.read_user(again, &mut got).unwrap();
+            assert_eq!(&got, b"kept");
+            assert_eq!(mm.vmas().filter(|v| v.kind == VmaKind::File).count(), 2);
+            assert_eq!(
+                mm.remap(again, 0, PAGE_SIZE, Remap::InPlace, false),
+                Err(Errno::ENOMEM)
+            );
+            // Private memory cannot be duplicated that way.
+            let anon = mm
+                .map_anonymous(Placement::Hint(0), PAGE_SIZE, Prot::RW, VmaKind::Anonymous)
+                .unwrap();
+            assert_eq!(
+                mm.remap(anon, 0, PAGE_SIZE, Remap::MayMove, false),
+                Err(Errno::EINVAL)
+            );
+        }
+
+        #[test]
+        fn writable_mappings_are_known() {
+            let (mut mm, _, file) = setup(1);
+            assert!(!mm.is_writably_mapped(file.identity()));
+            mm.map_shared(
+                Placement::Hint(0),
+                PAGE_SIZE,
+                Prot::R,
+                file.clone(),
+                0,
+                false,
+            )
+            .unwrap();
+            assert!(
+                !mm.is_writably_mapped(file.identity()),
+                "through a read-only description"
+            );
+            let at = map(&mut mm, &file, PAGE_SIZE, 0);
+            assert!(mm.is_writably_mapped(file.identity()));
+            mm.unmap(at, PAGE_SIZE).unwrap();
+            assert!(!mm.is_writably_mapped(file.identity()));
+        }
     }
 }

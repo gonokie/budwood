@@ -144,6 +144,12 @@ impl GuestRam {
         self.ipa_base
     }
 
+    /// Whether guest physical address `ipa` is in this RAM.
+    pub fn contains(&self, ipa: u64) -> bool {
+        ipa.checked_sub(self.ipa_base)
+            .is_some_and(|off| off < self.len)
+    }
+
     /// Number of frames currently allocated.
     #[cfg(test)]
     pub(crate) fn allocated_frames(&self) -> u64 {
@@ -162,6 +168,7 @@ impl GuestRam {
     /// Returns a frame to the allocator.
     pub fn free_frame(&mut self, ipa: u64) {
         debug_assert_eq!(ipa % PAGE_SIZE, 0);
+        debug_assert!(self.contains(ipa), "{ipa:#x} is not a frame of this RAM");
         self.frames.free(ipa);
     }
 

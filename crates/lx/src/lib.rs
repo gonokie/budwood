@@ -22,6 +22,7 @@ pub mod mm;
 pub mod mmu;
 pub mod process;
 pub mod procfs;
+pub mod shared;
 pub mod sigframe;
 pub mod signal;
 pub mod stack;

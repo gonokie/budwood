@@ -14,11 +14,12 @@
 use core::fmt;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write as _};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::Scope;
 
-use hvf::{MemFlags, Reg, SysReg, Vcpu, VcpuExit, VcpuHandle, Vm};
+use hvf::{MemFlags, Reg, Stage2, SysReg, Vcpu, VcpuExit, VcpuHandle, Vm};
 use lx::arch::{esr, sysreg};
 use lx::errno::Errno;
 use lx::exception::{self, SignalAddress, Trap};
@@ -28,6 +29,7 @@ use lx::loader::LoadError;
 use lx::mem::{GuestRam, OutOfMemory};
 use lx::mm::{AddressSpace, FaultOutcome, Flush, SegvCode};
 use lx::process::{ExecArgs, Identity, Process, Tid};
+use lx::shared::IpaMapper;
 use lx::sigframe::UserRegs;
 use lx::signal::Signal;
 use lx::syscall::{self, Delivery, Fault, NewThread, SyscallError, SyscallResult};
@@ -218,6 +220,11 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
 
     let vm = Vm::new()?;
     map_guest_memory(&vm, lock(&process).mm.ram(), &shim_memory)?;
+    lock(&process)
+        .mm
+        .set_ipa_mapper(Box::new(Windows(vm.stage2())));
+    // Declared after the VM, so dropped before it.
+    let _windows = CloseWindows(&process);
     let ipa_bits = Vm::default_ipa_bits()?;
     let shared = Shared {
         config,
@@ -263,6 +270,44 @@ fn map_guest_memory(vm: &Vm, ram: &GuestRam, shim: &GuestRam) -> Result<(), RunE
     // SAFETY: as above.
     unsafe { vm.map(shim.host_base(), shim.ipa_base(), size(shim), rwx) }?;
     Ok(())
+}
+
+/// Puts windows on shared files into the VM.
+#[derive(Debug)]
+struct Windows(Stage2);
+
+impl IpaMapper for Windows {
+    unsafe fn map(
+        &self,
+        host: NonNull<u8>,
+        ipa: u64,
+        len: u64,
+        writable: bool,
+    ) -> Result<(), Errno> {
+        let mut flags = MemFlags::READ | MemFlags::EXEC;
+        if writable {
+            flags = flags | MemFlags::WRITE;
+        }
+        let len = usize::try_from(len).map_err(|_| Errno::ENOMEM)?;
+        // SAFETY: the caller keeps the host memory mapped until `unmap`.
+        unsafe { self.0.map(host, ipa, len, flags) }.map_err(|_| Errno::ENOMEM)
+    }
+
+    fn unmap(&self, ipa: u64, len: u64) {
+        let len = usize::try_from(len).expect("it was mapped");
+        let unmapped = self.0.unmap(ipa, len);
+        debug_assert!(unmapped.is_ok(), "{unmapped:?}");
+    }
+}
+
+/// Takes the windows out of the VM when dropped, while the VM still exists:
+/// the stage-2 handle must not outlive it.
+struct CloseWindows<'a>(&'a Mutex<Process>);
+
+impl Drop for CloseWindows<'_> {
+    fn drop(&mut self) {
+        lock(self.0).mm.close_windows();
+    }
 }
 
 /// Locks a mutex, even one a panicking thread held: the runtime then stops,

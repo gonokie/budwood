@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use super::{SysError, SysResult};
 use crate::errno::Errno;
-use crate::fs::fd_arg;
-use crate::layout::PAGE_SIZE;
+use crate::fs::{OpenFile, fd_arg};
+use crate::layout::{PAGE_SIZE, align_up};
 use crate::mm::{Placement, Remap};
 use crate::process::Process;
 use crate::vma::{Backing, Prot, VmaKind};
@@ -109,12 +109,17 @@ impl Process {
             Placement::Hint(addr)
         };
         if flags & MAP_ANONYMOUS != 0 {
-            if shared {
-                return Err(SysError::Unsupported("shared anonymous mappings".into()));
+            if !shared {
+                return Ok(self
+                    .mm
+                    .map_anonymous(placement, len, prot, VmaKind::Anonymous)?);
             }
-            return Ok(self
-                .mm
-                .map_anonymous(placement, len, prot, VmaKind::Anonymous)?);
+            // Zeros in a file of their own, as Linux backs them too.
+            let size = align_up(len, PAGE_SIZE)
+                .filter(|&size| size > 0)
+                .ok_or(Errno::EINVAL)?;
+            let file = Arc::new(OpenFile::shared_anonymous(size)?);
+            return Ok(self.mm.map_shared(placement, len, prot, file, 0, true)?);
         }
 
         let description = self.fds.get(fd_arg(fd)?)?;
@@ -126,13 +131,18 @@ impl Process {
         if file.is_directory() {
             return Err(Errno::ENODEV.into());
         }
-        // A read-only shared mapping is indistinguishable from a private
-        // copy unless someone writes the file, which library and resource
-        // mappings never do.
-        if shared && prot.write {
-            return Err(SysError::Unsupported(
-                "writable shared file mappings".into(),
-            ));
+        if shared {
+            if prot.write && !file.is_writable() {
+                return Err(Errno::EACCES.into());
+            }
+            if prot.write && !file.may_write_shared() {
+                // Sealed against writes.
+                return Err(Errno::EPERM.into());
+            }
+            let writable = file.may_write_shared();
+            return Ok(self
+                .mm
+                .map_shared(placement, len, prot, file, offset, writable)?);
         }
         let backing = Backing::File { file, offset };
         Ok(self.mm.map(placement, len, prot, VmaKind::File, backing)?)
@@ -335,9 +345,18 @@ mod tests {
         );
         assert_eq!(
             p.syscall(nr::MMAP, [0, 4096, RW, MAP_SHARED, fd, 0]),
-            Err(SyscallError::Unsupported(
-                "writable shared file mappings".into()
-            ))
+            err(Errno::EACCES),
+            "writable shared mapping of a read-only descriptor"
+        );
+        // Nor can a read-only one become writable.
+        let shared = mapped(p.syscall(nr::MMAP, [0, 4096, R, MAP_SHARED, fd, 0]));
+        assert_eq!(
+            p.syscall(nr::MPROTECT, [shared, 4096, RW, 0, 0, 0]),
+            err(Errno::EACCES)
+        );
+        assert_eq!(
+            p.syscall(nr::MPROTECT, [shared, 4096, R | 4, 0, 0, 0]),
+            ret(0)
         );
         // A write-only descriptor cannot be mapped.
         let path =
@@ -469,10 +488,6 @@ mod tests {
         let (mut p, _) = process();
         let unsupported = |what: &str| Err(SyscallError::Unsupported(what.into()));
         assert_eq!(
-            p.syscall(nr::MMAP, [0, 4096, RW, MAP_SHARED | MAP_ANONYMOUS, 0, 0]),
-            unsupported("shared anonymous mappings")
-        );
-        assert_eq!(
             p.syscall(nr::MMAP, [0, 4096, RW, ANON_PRIVATE | 0x100, 0, 0]),
             unsupported("mmap flags 0x100")
         );
@@ -483,5 +498,144 @@ mod tests {
             ),
             unsupported("PROT_GROWSDOWN/PROT_GROWSUP")
         );
+    }
+
+    /// A new memfd of `len` bytes, created through the system calls.
+    fn memfd(p: &mut Process, scratch: u64, flags: u64, len: u64) -> u64 {
+        p.mm.write_user(scratch, b"shared\0").unwrap();
+        let fd = mapped(p.syscall(nr::MEMFD_CREATE, [scratch, flags, 0, 0, 0, 0]));
+        assert_eq!(p.syscall(nr::FTRUNCATE, [fd, len, 0, 0, 0, 0]), ret(0));
+        fd
+    }
+
+    fn maps(p: &Process) -> String {
+        String::from_utf8(p.generated_file(b"/proc/self/maps").unwrap()).unwrap()
+    }
+
+    #[test]
+    fn two_views_of_a_memfd_share_their_pages() {
+        let (mut p, scratch) = process();
+        let fd = memfd(&mut p, scratch, 0, 8192);
+        let rw = mapped(p.syscall(nr::MMAP, [0, 8192, RW, MAP_SHARED, fd, 0]));
+        let rx = mapped(p.syscall(nr::MMAP, [0, 8192, R | 4, MAP_SHARED, fd, 0]));
+        p.mm.write_user(rw + 4096, b"code").unwrap();
+        let mut got = [0u8; 4];
+        p.mm.read_user(rx + 4096, &mut got).unwrap();
+        assert_eq!(&got, b"code", "seen through the other view");
+        // And by the file's own calls, both ways.
+        assert_eq!(p.syscall(nr::PREAD64, [fd, scratch, 4, 4096, 0, 0]), ret(4));
+        p.mm.read_user(scratch, &mut got).unwrap();
+        assert_eq!(&got, b"code");
+        p.mm.write_user(scratch, b"data").unwrap();
+        assert_eq!(p.syscall(nr::PWRITE64, [fd, scratch, 4, 10, 0, 0]), ret(4));
+        p.mm.read_user(rx + 10, &mut got).unwrap();
+        assert_eq!(&got, b"data");
+        // A private mapping takes a copy.
+        let private = mapped(p.syscall(nr::MMAP, [0, 4096, RW, MAP_PRIVATE, fd, 0]));
+        p.mm.write_user(private + 10, b"mine").unwrap();
+        p.mm.read_user(rx + 10, &mut got).unwrap();
+        assert_eq!(&got, b"data");
+
+        let maps = maps(&p);
+        let line = |at: u64| {
+            maps.lines()
+                .find(|line| line.starts_with(&format!("{at:08x}-")))
+                .unwrap()
+                .to_owned()
+        };
+        assert!(line(rw).contains(" rw-s 00000000 "), "{maps}");
+        assert!(line(rx).ends_with(" /memfd:shared (deleted)"), "{maps}");
+        assert!(line(private).contains(" rw-p "), "{maps}");
+    }
+
+    #[test]
+    fn shared_anonymous_memory() {
+        let (mut p, _) = process();
+        let flags = MAP_SHARED | MAP_ANONYMOUS;
+        let at = mapped(p.syscall(nr::MMAP, [0, 3 * 4096, RW, flags, u64::MAX, 0]));
+        let mut got = [1u8; 4];
+        p.mm.read_user(at + 2 * 4096, &mut got).unwrap();
+        assert_eq!(got, [0; 4], "zeros");
+        p.mm.write_user(at, b"anon").unwrap();
+        p.mm.read_user(at, &mut got).unwrap();
+        assert_eq!(&got, b"anon");
+        // Duplicated by mremap, the copy shares the pages.
+        let again = mapped(p.syscall(nr::MREMAP, [at, 0, 4096, MREMAP_MAYMOVE, 0, 0]));
+        p.mm.write_user(again, b"both").unwrap();
+        p.mm.read_user(at, &mut got).unwrap();
+        assert_eq!(&got, b"both");
+        assert!(maps(&p).contains(" rw-s 00000000 00:00 0 "));
+        assert!(maps(&p).contains(" /dev/zero (deleted)"));
+        assert_eq!(
+            p.syscall(nr::MMAP, [0, 0, RW, flags, u64::MAX, 0]),
+            err(Errno::EINVAL)
+        );
+        // The last page is in the "file", the one after is not mapped.
+        assert_eq!(p.syscall(nr::MUNMAP, [at, 3 * 4096, 0, 0, 0, 0]), ret(0));
+        assert_eq!(p.mm.read_user(at, &mut got), Err(Errno::EFAULT));
+    }
+
+    #[test]
+    fn seals_govern_shared_mappings() {
+        const ALLOW_SEALING: u64 = 2;
+        const F_ADD_SEALS: u64 = 1033;
+        const SEAL_WRITE: u64 = 8;
+        const SEAL_FUTURE_WRITE: u64 = 0x10;
+        let (mut p, scratch) = process();
+        let fd = memfd(&mut p, scratch, ALLOW_SEALING, 4096);
+        let rw = mapped(p.syscall(nr::MMAP, [0, 4096, RW, MAP_SHARED, fd, 0]));
+        assert_eq!(
+            p.syscall(nr::FCNTL, [fd, F_ADD_SEALS, SEAL_WRITE, 0, 0, 0]),
+            err(Errno::EBUSY),
+            "a writable mapping exists"
+        );
+        // FUTURE_WRITE leaves the existing mapping writable.
+        assert_eq!(
+            p.syscall(nr::FCNTL, [fd, F_ADD_SEALS, SEAL_FUTURE_WRITE, 0, 0, 0]),
+            ret(0)
+        );
+        p.mm.write_user(rw, b"still").unwrap();
+        assert_eq!(
+            p.syscall(nr::MMAP, [0, 4096, RW, MAP_SHARED, fd, 0]),
+            err(Errno::EPERM)
+        );
+        let ro = mapped(p.syscall(nr::MMAP, [0, 4096, R, MAP_SHARED, fd, 0]));
+        assert_eq!(
+            p.syscall(nr::MPROTECT, [ro, 4096, RW, 0, 0, 0]),
+            err(Errno::EACCES)
+        );
+        let private = mapped(p.syscall(nr::MMAP, [0, 4096, RW, MAP_PRIVATE, fd, 0]));
+        p.mm.write_user(private, b"copy").unwrap();
+        assert_eq!(p.syscall(nr::MUNMAP, [rw, 4096, 0, 0, 0, 0]), ret(0));
+        assert_eq!(
+            p.syscall(nr::FCNTL, [fd, F_ADD_SEALS, SEAL_WRITE, 0, 0, 0]),
+            ret(0)
+        );
+    }
+
+    #[test]
+    fn shrinking_a_mapped_file() {
+        let (mut p, scratch) = process();
+        let fd = memfd(&mut p, scratch, 0, 2 * 4096);
+        let at = mapped(p.syscall(nr::MMAP, [0, 2 * 4096, RW, MAP_SHARED, fd, 0]));
+        p.mm.write_user(at + 4096, b"gone").unwrap();
+        assert_eq!(p.syscall(nr::FTRUNCATE, [fd, 4096, 0, 0, 0, 0]), ret(0));
+        let mut got = [0u8; 4];
+        assert_eq!(p.mm.read_user(at + 4096, &mut got), Err(Errno::EFAULT));
+        assert_eq!(p.syscall(nr::FTRUNCATE, [fd, 2 * 4096, 0, 0, 0, 0]), ret(0));
+        p.mm.read_user(at + 4096, &mut got).unwrap();
+        assert_eq!(got, [0; 4], "grown again, with zeros");
+    }
+
+    #[test]
+    fn writable_shared_mappings_of_files() {
+        let (mut p, scratch, _, dir) = process_with_file(b"0123456789");
+        p.mm.write_user(scratch, b"/data\0").unwrap();
+        let fd = mapped(p.syscall(nr::OPENAT, [(-100i64).cast_unsigned(), scratch, 2, 0, 0, 0]));
+        let at = mapped(p.syscall(nr::MMAP, [0, 4096, RW, MAP_SHARED, fd, 0]));
+        p.mm.write_user(at + 2, b"ab").unwrap();
+        // The host sees it now, as another process would.
+        let contents = std::fs::read(dir.path().join("data")).unwrap();
+        assert_eq!(&contents, b"01ab456789");
     }
 }

@@ -27,6 +27,13 @@ pub const ET_DYN_BASE: u64 = 0xaaaa_aaaa_0000;
 /// Guest physical address of guest RAM.
 pub const RAM_IPA_BASE: u64 = 0x1_0000_0000;
 
+/// Where windows onto shared files go: the guest physical addresses below
+/// guest RAM, above the first GiB (see [`crate::shared`]).
+pub const WINDOW_IPA_BASE: u64 = 1 << 30;
+
+/// One past the last window address.
+pub const WINDOW_IPA_END: u64 = RAM_IPA_BASE;
+
 /// Guest physical and virtual address of the EL1 runtime region. It is
 /// identity mapped, sits at the top of the 36-bit IPA space every Apple Silicon
 /// Mac supports, and is reserved in the user address map so programs cannot
@@ -62,6 +69,10 @@ pub const RAM_MAX_SIZE: u64 = 56 << 30;
 // The layout's invariants, checked at compile time.
 const _: () = {
     assert!(KERNEL_BASE.is_multiple_of(HOST_PAGE_SIZE));
+    assert!(
+        WINDOW_IPA_BASE.is_multiple_of(HOST_PAGE_SIZE) && WINDOW_IPA_BASE < WINDOW_IPA_END,
+        "windows are host-page aligned"
+    );
     assert!(
         RAM_IPA_BASE.is_multiple_of(HOST_PAGE_SIZE) && RAM_MAX_SIZE.is_multiple_of(HOST_PAGE_SIZE)
     );

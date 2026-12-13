@@ -1,0 +1,313 @@
+//! `memfd_create`, the seals on memfds, and `ftruncate`.
+
+use std::sync::Arc;
+
+use super::SysResult;
+use crate::errno::Errno;
+use crate::fs::{OpenFile, fd_arg, seal};
+use crate::process::Process;
+use crate::shared::SharedFile as _;
+
+/// `MFD_CLOEXEC`.
+const MFD_CLOEXEC: u64 = 0x1;
+/// `MFD_ALLOW_SEALING`: the memfd starts without `F_SEAL_SEAL`.
+const MFD_ALLOW_SEALING: u64 = 0x2;
+/// `MFD_HUGETLB`, with the page size bits above it.
+const MFD_HUGETLB: u64 = 0x4;
+/// `MFD_NOEXEC_SEAL`: not executable, ever.
+const MFD_NOEXEC_SEAL: u64 = 0x8;
+/// `MFD_EXEC`: executable.
+const MFD_EXEC: u64 = 0x10;
+
+/// The longest name, without the NUL: `NAME_MAX` less `memfd:`.
+const MFD_NAME_MAX: usize = 249;
+
+/// `F_ADD_SEALS`.
+pub(super) const F_ADD_SEALS: u64 = 1033;
+/// `F_GET_SEALS`.
+pub(super) const F_GET_SEALS: u64 = 1034;
+
+impl Process {
+    /// `memfd_create(name, flags)`: an anonymous file, open for reading
+    /// and writing.
+    pub(super) fn sys_memfd_create(&mut self, name: u64, flags: u64) -> SysResult {
+        if flags & MFD_HUGETLB != 0 {
+            return Err(super::SysError::Unsupported("huge-page memfds".into()));
+        }
+        let allowed = MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC;
+        if flags & !allowed != 0
+            || flags & (MFD_NOEXEC_SEAL | MFD_EXEC) == MFD_NOEXEC_SEAL | MFD_EXEC
+        {
+            return Err(Errno::EINVAL.into());
+        }
+        let cloexec = flags & MFD_CLOEXEC != 0;
+        let name = self.read_path(name).map_err(|errno| match errno {
+            Errno::ENAMETOOLONG => Errno::EINVAL,
+            errno => errno,
+        })?;
+        if name.len() > MFD_NAME_MAX {
+            return Err(Errno::EINVAL.into());
+        }
+        let (mode, seals) = if flags & MFD_NOEXEC_SEAL != 0 {
+            // Sealing against execution implies allowing seals.
+            (0o666, seal::EXEC)
+        } else if flags & MFD_ALLOW_SEALING != 0 {
+            (0o777, 0)
+        } else {
+            (0o777, seal::SEAL)
+        };
+        let file = OpenFile::memfd(&name, mode, seals)?;
+        Ok(self.fds.insert(Arc::new(file.into()), cloexec)? as u64)
+    }
+
+    /// `fcntl(fd, F_ADD_SEALS | F_GET_SEALS, seals)`.
+    pub(super) fn seals_fcntl(&mut self, file: &OpenFile, cmd: u64, seals: u64) -> SysResult {
+        if cmd == F_GET_SEALS {
+            return Ok(file.seals().ok_or(Errno::EINVAL)?.into());
+        }
+        let seals = u32::try_from(seals).map_err(|_| Errno::EINVAL)?;
+        let mapped = self.mm.is_writably_mapped(file.identity());
+        file.add_seals(seals, mapped)?;
+        Ok(0)
+    }
+
+    /// `ftruncate(fd, length)`. Pages of shared mappings that end up past
+    /// the end of the file go, as on Linux.
+    pub(super) fn sys_ftruncate(&mut self, fd: u64, length: u64) -> SysResult {
+        if length.cast_signed() < 0 {
+            return Err(Errno::EINVAL.into());
+        }
+        let file = self.fds.get(fd_arg(fd)?)?;
+        let file = Arc::clone(file.host_or(Errno::EINVAL)?);
+        file.truncate(length)?;
+        self.mm.truncate_shared(file.identity(), length);
+        Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::OpenFlags;
+    use crate::syscall::table::nr;
+    use crate::syscall::testing::{err, process, ret};
+    use crate::syscall::{SyscallError, SyscallResult};
+
+    const F_GETFD: u64 = 1;
+    const F_SETFL: u64 = 4;
+
+    /// Creates a memfd named `name` with `flags`.
+    fn memfd(
+        p: &mut Process,
+        scratch: u64,
+        name: &[u8],
+        flags: u64,
+    ) -> Result<SyscallResult, SyscallError> {
+        let mut cstr = name.to_vec();
+        cstr.push(0);
+        p.mm.write_user(scratch, &cstr).unwrap();
+        p.syscall(nr::MEMFD_CREATE, [scratch, flags, 0, 0, 0, 0])
+    }
+
+    /// The descriptor a call returned.
+    fn created(result: Result<SyscallResult, SyscallError>) -> u64 {
+        match result {
+            Ok(SyscallResult::Return(fd)) if fd < 1024 => fd,
+            other => panic!("not a descriptor: {other:?}"),
+        }
+    }
+
+    fn call(p: &mut Process, number: u64, args: [u64; 3]) -> Result<SyscallResult, SyscallError> {
+        p.syscall(number, [args[0], args[1], args[2], 0, 0, 0])
+    }
+
+    #[test]
+    fn memfds_are_named_empty_read_write_files() {
+        let (mut p, scratch) = process();
+        let fd = created(memfd(&mut p, scratch, b"jit-cache", MFD_CLOEXEC));
+        let file = p.fds.get(usize::try_from(fd).unwrap()).unwrap();
+        assert_eq!(file.path(), b"/memfd:jit-cache (deleted)");
+        assert!(file.host().is_some(), "a file");
+        assert_eq!(file.status_flags() & OpenFlags::ACCMODE, OpenFlags::RDWR);
+        assert_eq!(call(&mut p, nr::FCNTL, [fd, F_GETFD, 0]), ret(1), "cloexec");
+        let plain = created(memfd(&mut p, scratch, b"", 0));
+        assert_eq!(call(&mut p, nr::FCNTL, [plain, F_GETFD, 0]), ret(0));
+
+        // Written, it grows, and reads back.
+        p.mm.write_user(scratch, b"hello").unwrap();
+        assert_eq!(call(&mut p, nr::WRITE, [fd, scratch, 5]), ret(5));
+        p.mm.write_user(scratch, b"\0\0\0\0\0").unwrap();
+        assert_eq!(p.syscall(nr::PREAD64, [fd, scratch, 5, 0, 0, 0]), ret(5));
+        let mut got = [0u8; 5];
+        p.mm.read_user(scratch, &mut got).unwrap();
+        assert_eq!(&got, b"hello");
+    }
+
+    #[test]
+    fn memfd_create_checks_its_arguments() {
+        let (mut p, scratch) = process();
+        let einval = err(Errno::EINVAL);
+        assert_eq!(memfd(&mut p, scratch, b"x", 0x100), einval, "unknown flag");
+        assert_eq!(
+            memfd(&mut p, scratch, b"x", MFD_EXEC | MFD_NOEXEC_SEAL),
+            einval,
+            "exec and noexec"
+        );
+        assert!(matches!(
+            memfd(&mut p, scratch, b"x", MFD_HUGETLB),
+            Err(SyscallError::Unsupported(_))
+        ));
+        created(memfd(&mut p, scratch, &[b'n'; MFD_NAME_MAX], 0));
+        assert_eq!(memfd(&mut p, scratch, &[b'n'; MFD_NAME_MAX + 1], 0), einval);
+        assert_eq!(
+            p.syscall(nr::MEMFD_CREATE, [8, 0, 0, 0, 0, 0]),
+            err(Errno::EFAULT),
+            "bad name"
+        );
+    }
+
+    #[test]
+    fn seals() {
+        let (mut p, scratch) = process();
+        let get = |p: &mut Process, fd| call(p, nr::FCNTL, [fd, F_GET_SEALS, 0]);
+        let add = |p: &mut Process, fd, seals| call(p, nr::FCNTL, [fd, F_ADD_SEALS, seals]);
+
+        // Without MFD_ALLOW_SEALING, sealed against sealing.
+        let fixed = created(memfd(&mut p, scratch, b"fixed", 0));
+        assert_eq!(get(&mut p, fixed), ret(seal::SEAL.into()));
+        assert_eq!(add(&mut p, fixed, seal::GROW.into()), err(Errno::EPERM));
+
+        let noexec = created(memfd(&mut p, scratch, b"noexec", MFD_NOEXEC_SEAL));
+        assert_eq!(get(&mut p, noexec), ret(seal::EXEC.into()));
+        assert_eq!(
+            call(&mut p, nr::FCHMOD, [noexec, 0o755, 0]),
+            err(Errno::EPERM)
+        );
+        assert_eq!(
+            call(&mut p, nr::FCHMOD, [noexec, 0o600, 0]),
+            ret(0),
+            "x bits kept"
+        );
+
+        let fd = created(memfd(&mut p, scratch, b"sealed", MFD_ALLOW_SEALING));
+        assert_eq!(get(&mut p, fd), ret(0));
+        assert_eq!(call(&mut p, nr::FTRUNCATE, [fd, 8192, 0]), ret(0));
+        assert_eq!(add(&mut p, fd, 0x40), err(Errno::EINVAL), "unknown seal");
+        let size_seals = u64::from(seal::SHRINK | seal::GROW);
+        assert_eq!(add(&mut p, fd, size_seals), ret(0));
+        assert_eq!(get(&mut p, fd), ret(size_seals));
+        assert_eq!(
+            call(&mut p, nr::FTRUNCATE, [fd, 4096, 0]),
+            err(Errno::EPERM)
+        );
+        assert_eq!(
+            call(&mut p, nr::FTRUNCATE, [fd, 3 * 4096, 0]),
+            err(Errno::EPERM)
+        );
+        assert_eq!(
+            call(&mut p, nr::FTRUNCATE, [fd, 8192, 0]),
+            ret(0),
+            "same size"
+        );
+        // Writes inside the file are fine; past its end, they would grow it.
+        assert_eq!(
+            p.syscall(nr::PWRITE64, [fd, scratch, 16, 8000, 0, 0]),
+            ret(16)
+        );
+        assert_eq!(
+            p.syscall(nr::PWRITE64, [fd, scratch, 16, 8190, 0, 0]),
+            err(Errno::EPERM)
+        );
+
+        assert_eq!(add(&mut p, fd, seal::WRITE.into()), ret(0));
+        assert_eq!(call(&mut p, nr::WRITE, [fd, scratch, 1]), err(Errno::EPERM));
+        assert_eq!(
+            p.syscall(nr::PWRITE64, [fd, scratch, 1, 0, 0, 0]),
+            err(Errno::EPERM)
+        );
+        assert_eq!(add(&mut p, fd, seal::SEAL.into()), ret(0));
+        assert_eq!(add(&mut p, fd, seal::GROW.into()), err(Errno::EPERM));
+
+        // FUTURE_WRITE stops writes as WRITE does.
+        let future = created(memfd(&mut p, scratch, b"future", MFD_ALLOW_SEALING));
+        assert_eq!(add(&mut p, future, seal::FUTURE_WRITE.into()), ret(0));
+        assert_eq!(
+            call(&mut p, nr::WRITE, [future, scratch, 1]),
+            err(Errno::EPERM)
+        );
+        assert_eq!(
+            p.syscall(nr::PWRITE64, [future, scratch, 1, 0, 0, 0]),
+            err(Errno::EPERM)
+        );
+        // EXEC keeps the execute bits as they are, whatever they are.
+        let exec = created(memfd(&mut p, scratch, b"exec", MFD_ALLOW_SEALING));
+        assert_eq!(add(&mut p, exec, seal::EXEC.into()), ret(0));
+        assert_eq!(call(&mut p, nr::FCHMOD, [exec, 0o755, 0]), ret(0));
+        assert_eq!(
+            call(&mut p, nr::FCHMOD, [exec, 0o644, 0]),
+            err(Errno::EPERM)
+        );
+
+        // Only memfds have seals.
+        let pipe = scratch + 64;
+        assert_eq!(call(&mut p, nr::PIPE2, [pipe, 0, 0]), ret(0));
+        let mut ends = [0u8; 8];
+        p.mm.read_user(pipe, &mut ends).unwrap();
+        let read_end = u64::from(u32::from_le_bytes(ends[..4].try_into().unwrap()));
+        assert_eq!(get(&mut p, read_end), err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn adding_seals_needs_a_writable_descriptor() {
+        let (mut p, scratch) = process();
+        let fd = created(memfd(&mut p, scratch, b"m", MFD_ALLOW_SEALING));
+        // Reopen it read-only through /proc/self/fd.
+        p.mm.write_user(scratch, format!("/proc/self/fd/{fd}\0").as_bytes())
+            .unwrap();
+        let Ok(SyscallResult::Return(ro)) =
+            p.syscall(nr::OPENAT, [(-100i64).cast_unsigned(), scratch, 0, 0, 0, 0])
+        else {
+            panic!("reopen failed");
+        };
+        assert_eq!(
+            call(&mut p, nr::FCNTL, [ro, F_ADD_SEALS, seal::GROW.into()]),
+            err(Errno::EPERM)
+        );
+        assert_eq!(call(&mut p, nr::FCNTL, [ro, F_GET_SEALS, 0]), ret(0));
+        assert_eq!(call(&mut p, nr::FTRUNCATE, [ro, 10, 0]), err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn ftruncate_sets_the_size() {
+        let (mut p, scratch) = process();
+        let fd = created(memfd(&mut p, scratch, b"t", 0));
+        assert_eq!(call(&mut p, nr::FTRUNCATE, [fd, 12345, 0]), ret(0));
+        let file = p
+            .fds
+            .get(usize::try_from(fd).unwrap())
+            .unwrap()
+            .host()
+            .unwrap()
+            .clone();
+        assert_eq!(file.size(), Ok(12345));
+        assert_eq!(call(&mut p, nr::FTRUNCATE, [fd, 10, 0]), ret(0));
+        assert_eq!(file.size(), Ok(10));
+        assert_eq!(
+            call(&mut p, nr::FTRUNCATE, [fd, u64::MAX, 0]),
+            err(Errno::EINVAL)
+        );
+        assert_eq!(call(&mut p, nr::FTRUNCATE, [77, 0, 0]), err(Errno::EBADF));
+        // Not a regular file.
+        assert_eq!(call(&mut p, nr::PIPE2, [scratch, 0, 0]), ret(0));
+        let mut ends = [0u8; 8];
+        p.mm.read_user(scratch, &mut ends).unwrap();
+        let write_end = u64::from(u32::from_le_bytes(ends[4..].try_into().unwrap()));
+        assert_eq!(
+            call(&mut p, nr::FTRUNCATE, [write_end, 0, 0]),
+            err(Errno::EINVAL)
+        );
+        // A status flag change keeps it writable.
+        assert_eq!(call(&mut p, nr::FCNTL, [fd, F_SETFL, 0o4000]), ret(0));
+        assert_eq!(call(&mut p, nr::FTRUNCATE, [fd, 0, 0]), ret(0));
+    }
+}

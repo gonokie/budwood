@@ -12,6 +12,7 @@ mod futex;
 mod info;
 mod io;
 mod limits;
+mod memfd;
 mod memory;
 mod objects;
 mod pending;
@@ -117,6 +118,9 @@ impl Process {
         let result = match number {
             nr::READ => return outcome(self.sys_read(a0, a1, a2)),
             nr::PREAD64 => self.sys_pread64(a0, a1, a2, a3),
+            nr::PWRITE64 => self.sys_pwrite64(a0, a1, a2, a3),
+            nr::FTRUNCATE => self.sys_ftruncate(a0, a1),
+            nr::MEMFD_CREATE => self.sys_memfd_create(a0, a1),
             nr::READV => return outcome(self.sys_readv(a0, a1, a2)),
             nr::WRITE => return outcome(self.sys_write(a0, a1, a2)),
             nr::WRITEV => return outcome(self.sys_writev(a0, a1, a2)),
@@ -307,6 +311,7 @@ pub(crate) mod testing {
     pub(crate) fn process_in(root: &std::path::Path) -> (Process, u64) {
         let ram = GuestRam::new(RAM_IPA_BASE, 1024 * PAGE_SIZE).unwrap();
         let mut mm = AddressSpace::new(ram).unwrap();
+        mm.set_ipa_mapper(Box::new(crate::shared::testing::Recorder::default()));
         let scratch = mm
             .map_anonymous(
                 Placement::Hint(0),

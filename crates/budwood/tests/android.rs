@@ -95,6 +95,22 @@ fn dex_encodings() {
     assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
 }
 
+/// The README's DEX file is what the dex writer makes. Run with
+/// `BUDWOOD_UPDATE_DEMO=1` to rewrite it after changing either.
+#[test]
+fn demo_dex_is_current() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/demo/Hello.dex");
+    let dex = support::dex::hello("Hello from Java, running on budwood");
+    if std::env::var_os("BUDWOOD_UPDATE_DEMO").is_some() {
+        std::fs::write(&path, &dex).expect("write the demo dex");
+    }
+    let committed = std::fs::read(&path).expect("read docs/demo/Hello.dex");
+    assert!(
+        committed == dex,
+        "docs/demo/Hello.dex is stale; rerun with BUDWOOD_UPDATE_DEMO=1"
+    );
+}
+
 /// `log` writes through liblog to logd's socket, which budwood serves.
 #[test]
 fn log_messages_reach_the_terminal() {

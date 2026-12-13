@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/gonokie/budwood/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/gonokie/budwood/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/gonokie/budwood/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/gonokie/budwood/actions/workflows/codeql.yml)
+[![Release](https://img.shields.io/github/v/release/gonokie/budwood?include_prereleases&sort=semver)](https://github.com/gonokie/budwood/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 **Run Android's userspace on Apple silicon Macs, without an Android or Linux
@@ -13,7 +14,8 @@ the host. The goal is APKs that run as ordinary macOS processes.
 
 <sub>Recorded with [VHS](https://github.com/charmbracelet/vhs) from
 [`docs/demo/demo.tape`](docs/demo/demo.tape); the Android programs come from
-Google's Android 16 emulator image, unmodified.</sub>
+Google's Android 16 emulator image, unmodified. Run them yourself with
+[the commands below](#run-androids-programs).</sub>
 
 The name comes from grafting: budwood is the cutting of the variety you want
 to grow, joined onto a sturdy rootstock. Here Android is the budwood and
@@ -55,6 +57,72 @@ gh attestation verify budwood-*-aarch64-apple-darwin.tar.gz --repo gonokie/budwo
 The binary is signed ad hoc, not notarized. Download it with `curl` or
 `gh release download`: macOS blocks a copy downloaded in a browser. To build
 from source, see [Building and testing](#building-and-testing).
+
+## Run Android's programs
+
+budwood runs Android's own binaries straight from a system image. With
+budwood [installed](#install), build an Android root: Android 16's files,
+unpacked the way a device presents them, with the setup init does at boot
+(which runs under budwood). The script downloads Google's arm64 emulator
+image (810 MB, checked against its SHA-1) and unpacks it to about 1.4 GB:
+
+```sh
+brew install sevenzip e2fsprogs erofs-utils
+git clone https://github.com/gonokie/budwood && cd budwood
+scripts/android-rootfs.py ~/android-root
+```
+
+Every command below runs from the `budwood` checkout.
+
+### linker64: Android's dynamic linker
+
+`linker64` loads every Android program and its libraries, from `/system` and
+from the APEX modules under `/apex`, following the namespaces in
+`/linkerconfig`.
+
+![linker64 listing toybox's libraries, then loading toybox itself](docs/demo/linker64.gif)
+
+```sh
+budwood --root ~/android-root /system/bin/linker64 --list /system/bin/toybox
+budwood --root ~/android-root /system/bin/linker64 /system/bin/toybox echo hello from linker64
+```
+
+### toybox and other system tools
+
+`toybox` is Android's command-line toolbox. `getprop` reads Android's system
+properties, which budwood serves from the image's `build.prop` files.
+
+![toybox running uname, ls and sha256sum, then getprop reading system properties](docs/demo/toybox.gif)
+
+```sh
+budwood --root ~/android-root /system/bin/toybox uname -a
+budwood --root ~/android-root /system/bin/toybox ls /apex | head -5
+budwood --root ~/android-root /system/bin/toybox sha256sum /system/build.prop
+budwood --root ~/android-root /system/bin/getprop ro.build.version.release
+budwood --root ~/android-root /system/bin/getprop ro.product.cpu.abi
+```
+
+### dalvikvm64: ART running Java
+
+ART, Android's Java runtime, runs a DEX file: compiled Java, as in an APK.
+[`docs/demo/Hello.dex`](docs/demo/Hello.dex) is a 676-byte class whose `main`
+prints a line; a test checks it against the generator the tests use. ART
+needs the environment init gives every program (`BOOTCLASSPATH` and the
+others), which the `export` line reads from the root.
+
+![ART running Hello.dex and printing "Hello from Java, running on budwood"](docs/demo/dalvikvm64.gif)
+
+```sh
+cp docs/demo/Hello.dex ~/android-root/data/local/tmp/
+export $(sed -n 's/^ *export \([^ ]*\) \(.*\)/\1=\2/p' ~/android-root/init.environ.rc ~/android-root/data/system/environ/classpath)
+time budwood --root ~/android-root /apex/com.android.art/bin/dalvikvm64 -cp /data/local/tmp/Hello.dex Hello 2>/dev/null
+```
+
+ART logs its start-up to standard error, which `2>/dev/null` hides; leave it
+off to see it. `time` shows how long the whole run takes, VM and ART
+start-up included. Each recording is made with
+[VHS](https://github.com/charmbracelet/vhs) from the `.tape` file of the same
+name in [`docs/demo`](docs/demo), typing exactly these commands.
 
 ## How it compares
 

@@ -3,13 +3,16 @@
 Notable changes to budwood. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/); before 1.0, any minor version may
-change behaviour.
+change behaviour. Releases are alpha (`-alpha.N`) until the first APK runs,
+then beta.
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-13
+## [0.1.0-alpha.1] - 2026-12-13
 
-The first release: Android's runtime runs unmodified from the command line.
+The first alpha, for trying out and contributing rather than real use:
+Android's runtime runs unmodified from the command line, but APKs do not
+yet.
 
 ### Added
 
@@ -37,5 +40,5 @@ The first release: Android's runtime runs unmodified from the command line.
 - A program with more than 64 threads stops
   ([#37](https://github.com/gonokie/budwood/issues/37)).
 
-[Unreleased]: https://github.com/gonokie/budwood/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/gonokie/budwood/releases/tag/v0.1.0
+[Unreleased]: https://github.com/gonokie/budwood/compare/v0.1.0-alpha.1...HEAD
+[0.1.0-alpha.1]: https://github.com/gonokie/budwood/releases/tag/v0.1.0-alpha.1

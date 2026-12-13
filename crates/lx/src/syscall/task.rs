@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::{SysError, SysResult};
 use crate::errno::Errno;
-use crate::process::Process;
+use crate::process::{Process, Tid};
 
 const PRIO_PROCESS: u64 = 0;
 const PRIO_PGRP: u64 = 1;
@@ -151,37 +151,64 @@ impl Process {
     /// Whether `(which, who)` names this process for `getpriority(2)` and
     /// `setpriority(2)`: the process, its group (which it leads) or its
     /// user, 0 meaning the caller's own.
-    fn names_self(&self, which: u64, who: u64) -> Result<(), Errno> {
+    /// The threads `which` and `who` name, as `getpriority` and
+    /// `setpriority` take them. With `PRIO_PROCESS`, `who` is one thread: 0
+    /// for the caller, or a thread ID (the process ID names the main
+    /// thread). The process is its own group and its user's only process,
+    /// so `PRIO_PGRP` and `PRIO_USER` name every thread.
+    fn priority_targets(&self, which: u64, who: u64) -> Result<Vec<Tid>, Errno> {
         let ids = self.ids();
+        let who = (who & 0xffff_ffff) as u32;
         let own = match which {
-            PRIO_PROCESS | PRIO_PGRP => ids.pid,
+            PRIO_PROCESS => {
+                let tid = if who == 0 { self.current_tid() } else { who };
+                return if self.has_thread(tid) {
+                    Ok(vec![tid])
+                } else {
+                    Err(Errno::ESRCH)
+                };
+            }
+            PRIO_PGRP => ids.pid,
             PRIO_USER => ids.uid,
             _ => return Err(Errno::EINVAL),
         };
-        let who = (who & 0xffff_ffff) as u32;
         if who == 0 || who == own {
-            Ok(())
+            Ok(self.tids().collect())
         } else {
             Err(Errno::ESRCH)
         }
     }
 
     pub(super) fn sys_getpriority(&mut self, which: u64, who: u64) -> SysResult {
-        self.names_self(which, who)?;
+        // The best (lowest) nice value of the threads named.
+        let nice = self
+            .priority_targets(which, who)?
+            .into_iter()
+            .map(|tid| self.thread_by_tid(tid).nice)
+            .min()
+            .expect("priority_targets names at least one thread");
         // The kernel returns 20 - nice so that the result is never negative;
         // Bionic converts it back.
-        Ok(u64::try_from(20 - self.nice).expect("nice is at most 19"))
+        Ok(u64::try_from(20 - nice).expect("nice is at most 19"))
     }
 
     pub(super) fn sys_setpriority(&mut self, which: u64, who: u64, nice: u64) -> SysResult {
-        self.names_self(which, who)?;
+        let targets = self.priority_targets(which, who)?;
         let nice = ((nice & 0xffff_ffff) as u32).cast_signed().clamp(-20, 19);
-        // Lowering the nice value takes CAP_SYS_NICE (RLIMIT_NICE is 0).
-        if nice < self.nice && self.ids().uid != 0 {
-            return Err(Errno::EACCES.into());
+        let privileged = self.ids().uid == 0;
+        // Each thread is set on its own, as Linux does: lowering a thread's
+        // nice value takes CAP_SYS_NICE (RLIMIT_NICE is 0), and a refusal
+        // leaves the others set.
+        let mut result = Ok(0);
+        for tid in targets {
+            let thread = self.thread_by_tid_mut(tid);
+            if nice < thread.nice && !privileged {
+                result = Err(Errno::EACCES.into());
+            } else {
+                thread.nice = nice;
+            }
         }
-        self.nice = nice;
-        Ok(0)
+        result
     }
 
     fn check_self(&self, pid: u64) -> Result<(), Errno> {
@@ -408,6 +435,61 @@ mod tests {
             p.syscall(nr::GETPRIORITY, [3, 0, 0, 0, 0, 0]),
             err(Errno::EINVAL)
         );
+    }
+
+    #[test]
+    fn thread_priorities() {
+        let (mut p, _) = process();
+        let get = |p: &mut Process, which: u64, who: u64| {
+            p.syscall(nr::GETPRIORITY, [which, who, 0, 0, 0, 0])
+        };
+        let set = |p: &mut Process, which: u64, who: u64, nice: i32| {
+            let nice = nice.cast_unsigned().into();
+            p.syscall(nr::SETPRIORITY, [which, who, nice, 0, 0, 0])
+        };
+        let main = p.current_tid();
+        let worker = p.add_thread(0);
+        let worker_who = u64::from(worker);
+
+        // Another thread, by its ID, as ART sets its threads' priorities.
+        assert_eq!(set(&mut p, PRIO_PROCESS, worker_who, 9), ret(0));
+        assert_eq!(get(&mut p, PRIO_PROCESS, worker_who), ret(11));
+        assert_eq!(get(&mut p, PRIO_PROCESS, 0), ret(20), "the caller's own");
+        // 0 is the calling thread, and the process ID the main thread.
+        p.switch_to(worker);
+        assert_eq!(get(&mut p, PRIO_PROCESS, 0), ret(11));
+        assert_eq!(get(&mut p, PRIO_PROCESS, u64::from(main)), ret(20));
+        assert_eq!(set(&mut p, PRIO_PROCESS, 0, 12), ret(0));
+        assert_eq!(get(&mut p, PRIO_PROCESS, worker_who), ret(8));
+        // A thread made now starts with its creator's value.
+        let child = p.add_thread(0);
+        assert_eq!(get(&mut p, PRIO_PROCESS, u64::from(child)), ret(8));
+        // An ID that is not one of the process's threads.
+        assert_eq!(
+            get(&mut p, PRIO_PROCESS, u64::from(child) + 1),
+            err(Errno::ESRCH)
+        );
+
+        // The group and the user name every thread: getpriority reports
+        // the best of them.
+        assert_eq!(get(&mut p, PRIO_PGRP, 0), ret(20));
+        assert_eq!(get(&mut p, PRIO_USER, 501), ret(20));
+        assert_eq!(set(&mut p, PRIO_PGRP, 0, 15), ret(0));
+        for tid in [main, worker, child] {
+            assert_eq!(get(&mut p, PRIO_PROCESS, u64::from(tid)), ret(5));
+        }
+        // Without privilege, a thread whose value would drop keeps it, the
+        // others are set, and the call fails.
+        assert_eq!(set(&mut p, PRIO_PROCESS, worker_who, 19), ret(0));
+        assert_eq!(
+            set(&mut p, PRIO_PROCESS, worker_who, 19),
+            ret(0),
+            "unchanged"
+        );
+        assert_eq!(set(&mut p, PRIO_USER, 0, 17), err(Errno::EACCES));
+        assert_eq!(get(&mut p, PRIO_PROCESS, worker_who), ret(1));
+        assert_eq!(get(&mut p, PRIO_PROCESS, u64::from(main)), ret(3));
+        assert_eq!(get(&mut p, PRIO_PROCESS, u64::from(child)), ret(3));
     }
 
     #[test]

@@ -688,6 +688,61 @@ static int looper(void) {
     return 0;
 }
 
+/* Edge-triggered epoll, as event loops that drain on each report use it:
+ * data reports once however many writes brought it; what is left after a
+ * partial read is not reported again; new data wakes a loop blocked with
+ * that data still unread; and a hang-up reports once. */
+
+#define EPOLLET (1u << 31)
+
+static int write_once_after_20ms(void *arg) {
+    int fd = (int)(i64)arg;
+    struct timespec pause = {0, 20 * 1000 * 1000};
+    CHECK(syscall2(NR_nanosleep, (i64)&pause, 0) == 0);
+    CHECK(syscall3(NR_write, fd, "!", 1) == 1);
+    return 0;
+}
+
+static int edge_triggered(void) {
+    int epfd = (int)syscall1(NR_epoll_create1, 0);
+    int fds[2];
+    CHECK(epfd >= 0 && syscall2(NR_pipe2, (i64)fds, 0) == 0);
+    struct epoll_event in = {EPOLLIN | EPOLLET, 0x1};
+    CHECK(syscall4(NR_epoll_ctl, epfd, EPOLL_CTL_ADD, fds[0], (i64)&in) == 0);
+    struct epoll_event got[4];
+
+    CHECK(syscall3(NR_write, fds[1], "ab", 2) == 2);
+    CHECK(syscall3(NR_write, fds[1], "cd", 2) == 2);
+    CHECK(syscall6(NR_epoll_pwait, epfd, (i64)got, 4, 0, 0, 8) == 1);
+    CHECK(got[0].events == EPOLLIN && got[0].data == 0x1);
+    CHECK(syscall6(NR_epoll_pwait, epfd, (i64)got, 4, 0, 0, 8) == 0);
+    char c;
+    CHECK(syscall3(NR_read, fds[0], &c, 1) == 1 && c == 'a');
+    /* Three bytes are left, but they are not news. */
+    CHECK(syscall6(NR_epoll_pwait, epfd, (i64)got, 4, 10, 0, 8) == 0);
+
+    /* New data wakes a blocked loop though the old is still there. */
+    struct thread t = {0};
+    spawn(&t, write_once_after_20ms, (void *)(i64)fds[1]);
+    i64 start = monotonic_ns();
+    CHECK(syscall6(NR_epoll_pwait, epfd, (i64)got, 4, -1, 0, 8) == 1);
+    CHECK(monotonic_ns() - start >= 20 * 1000 * 1000);
+    CHECK(got[0].events == EPOLLIN);
+    join(&t);
+    char rest[8];
+    CHECK(syscall3(NR_read, fds[0], rest, sizeof rest) == 4);
+    CHECK(rest[0] == 'b' && rest[1] == 'c' && rest[2] == 'd' && rest[3] == '!');
+    CHECK(syscall6(NR_epoll_pwait, epfd, (i64)got, 4, 0, 0, 8) == 0);
+
+    /* The writer leaving is news, once. */
+    CHECK(syscall1(NR_close, fds[1]) == 0);
+    CHECK(syscall6(NR_epoll_pwait, epfd, (i64)got, 4, 0, 0, 8) == 1);
+    CHECK(got[0].events == POLLHUP);
+    CHECK(syscall6(NR_epoll_pwait, epfd, (i64)got, 4, 0, 0, 8) == 0);
+    put("edges\n");
+    return 0;
+}
+
 /* Writing to a pipe nobody reads fails with EPIPE when SIGPIPE is ignored,
  * and otherwise kills the process with SIGPIPE. */
 static int broken_pipe(void) {
@@ -1061,6 +1116,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "sleeps")) return sleeps();
     if (str_eq(what, "pipes")) return pipes();
     if (str_eq(what, "looper")) return looper();
+    if (str_eq(what, "edge-triggered")) return edge_triggered();
     if (str_eq(what, "broken-pipe")) return broken_pipe();
     if (str_eq(what, "sockets")) return sockets();
     if (str_eq(what, "logd")) return logd();

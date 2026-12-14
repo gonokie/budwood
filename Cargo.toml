@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/hvf", "crates/lx", "crates/budwood"]
+members = ["crates/hvf", "crates/lx", "crates/budwood", "experiments/vm-memory"]
 
 [workspace.package]
 version = "0.1.0-alpha.1"

@@ -210,6 +210,21 @@ impl GuestRam {
         Ok(frame.ipa)
     }
 
+    /// Allocates a frame holding a copy of the frame at `from`, with one
+    /// reference, and returns its guest physical address. It isn't zeroed
+    /// first, since the copy overwrites all of it.
+    pub fn duplicate_frame(&self, from: u64) -> Result<u64, OutOfMemory> {
+        let frame = self.frames().alloc()?.ipa;
+        let (src, dst) = (
+            self.host_ptr(from, PAGE_SIZE),
+            self.host_ptr(frame, PAGE_SIZE),
+        );
+        // SAFETY: both are valid for a page (checked by `host_ptr`), and
+        // distinct frames, since `frame` was free and `from` is not.
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, to_usize(PAGE_SIZE)) };
+        Ok(frame)
+    }
+
     /// Adds a reference to the allocated frame at `ipa`.
     pub fn share_frame(&self, ipa: u64) {
         self.frames().share(ipa);

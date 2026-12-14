@@ -215,6 +215,7 @@ mod tests {
             backing,
             name: None,
             uffd: Registration::default(),
+            fork: crate::vma::ForkAdvice::default(),
         }
     }
 

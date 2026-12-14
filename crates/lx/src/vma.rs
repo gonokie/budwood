@@ -195,6 +195,40 @@ impl PartialEq for Backing {
 
 impl Eq for Backing {}
 
+/// What `fork` does with a VMA, as `madvise(2)` sets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ForkAdvice {
+    /// `MADV_DONTFORK`: the child doesn't get the range at all.
+    pub dont_copy: bool,
+    /// `MADV_WIPEONFORK` (private anonymous memory only): the child gets the
+    /// range, empty, so it reads as zeros.
+    pub wipe: bool,
+}
+
+/// A `madvise(2)` advice that changes what `fork` does with a range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForkChange {
+    /// `MADV_DONTFORK`.
+    DontFork,
+    /// `MADV_DOFORK`.
+    DoFork,
+    /// `MADV_WIPEONFORK`.
+    WipeOnFork,
+    /// `MADV_KEEPONFORK`.
+    KeepOnFork,
+}
+
+impl ForkAdvice {
+    fn apply(&mut self, change: ForkChange) {
+        match change {
+            ForkChange::DontFork => self.dont_copy = true,
+            ForkChange::DoFork => self.dont_copy = false,
+            ForkChange::WipeOnFork => self.wipe = true,
+            ForkChange::KeepOnFork => self.wipe = false,
+        }
+    }
+}
+
 /// One mapped range, `start..end`, both page aligned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Vma {
@@ -212,6 +246,8 @@ pub struct Vma {
     pub name: Option<Arc<str>>,
     /// The userfaultfd that handles its missing pages, if any.
     pub uffd: Registration,
+    /// What `fork` does with it.
+    pub fork: ForkAdvice,
 }
 
 /// The range overlaps an existing VMA.
@@ -309,6 +345,7 @@ impl VmaSet {
             && lower.kind != VmaKind::Reserved
             && lower.name == upper.name
             && lower.uffd == upper.uffd
+            && lower.fork == upper.fork
     }
 
     /// Merges what can be merged among the VMAs in `start..end` and the
@@ -410,6 +447,17 @@ impl VmaSet {
         Ok(())
     }
 
+    /// Changes what `fork` does with the VMAs in `start..end` (holes are
+    /// skipped), splitting those that straddle the edges.
+    pub fn advise_fork(&mut self, start: u64, end: u64, change: ForkChange) {
+        self.split_at(start);
+        self.split_at(end);
+        for (_, vma) in self.vmas.range_mut(start..end) {
+            vma.fork.apply(change);
+        }
+        self.merge(start, end);
+    }
+
     /// Registers the VMAs in `start..end` with `uffd` (holes are skipped),
     /// splitting those that straddle the edges.
     pub fn set_registration(&mut self, start: u64, end: u64, uffd: &Registration) {
@@ -484,6 +532,7 @@ mod tests {
             backing: Backing::Anonymous,
             name: None,
             uffd: Registration::default(),
+            fork: ForkAdvice::default(),
         }
     }
 

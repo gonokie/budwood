@@ -27,10 +27,10 @@ use crate::layout::{
     is_page_aligned, to_usize,
 };
 use crate::mem::{GuestRam, OutOfMemory};
-use crate::mmu::{MapError, PagePerm, PageTables};
+use crate::mmu::{Copied, MapError, PagePerm, PageTables};
 use crate::shared::{SharedFile, Window, WindowSpace};
 use crate::userfaultfd::{Registration, Userfaultfd};
-use crate::vma::{Access, Backing, NameError, Prot, Vma, VmaKind, VmaSet};
+use crate::vma::{Access, Backing, ForkAdvice, ForkChange, NameError, Prot, Vma, VmaKind, VmaSet};
 
 /// Where to place a new mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -427,6 +427,7 @@ impl AddressSpace {
                 backing: Backing::Anonymous,
                 name: None,
                 uffd: Registration::default(),
+                fork: ForkAdvice::default(),
             })
             .map_err(|_| MapError::AlreadyMapped)?;
         for page in (base..end).step_by(to_usize(PAGE_SIZE)) {
@@ -497,6 +498,7 @@ impl AddressSpace {
                 backing,
                 name: None,
                 uffd: Registration::default(),
+                fork: ForkAdvice::default(),
             })
             .expect("range checked free");
         Ok(start)
@@ -581,21 +583,37 @@ impl AddressSpace {
     /// mappings reread the file. Like Linux, it discards what is mapped even
     /// when part of the range is not, and then reports `ENOMEM`.
     pub fn discard(&mut self, addr: u64, len: u64) -> Result<(), Errno> {
-        let end = match self.advice_range(addr, len) {
-            Ok(end) => end,
-            Err(Errno::ENOMEM) => addr + align_up(len, PAGE_SIZE).expect("checked"),
+        let (pieces, checked) = self.advised_pieces(addr, len)?;
+        for vma in pieces {
+            self.drop_pages(vma.start, vma.end);
+        }
+        checked
+    }
+
+    /// The program's VMAs in `addr..addr + len`, cut to the range, for
+    /// advice that acts on what is mapped even when part of the range is
+    /// not, as Linux's does; and then the range's check, `ENOMEM` if part of
+    /// it is not mapped. Errors that stop the advice altogether come first.
+    fn advised_pieces(&self, addr: u64, len: u64) -> Result<(Vec<Vma>, Result<(), Errno>), Errno> {
+        let (end, checked) = match self.advice_range(addr, len) {
+            Ok(end) => (end, Ok(())),
+            Err(Errno::ENOMEM) => (
+                addr + align_up(len, PAGE_SIZE).expect("checked"),
+                Err(Errno::ENOMEM),
+            ),
             Err(error) => return Err(error),
         };
-        let pieces: Vec<(u64, u64)> = self
+        let pieces = self
             .vmas
             .overlapping(addr, end)
             .filter(|v| v.kind != VmaKind::Reserved)
-            .map(|v| (v.start.max(addr), v.end.min(end)))
+            .map(|v| Vma {
+                start: v.start.max(addr),
+                end: v.end.min(end),
+                ..v.clone()
+            })
             .collect();
-        for (from, to) in pieces {
-            self.drop_pages(from, to);
-        }
-        self.advice_range(addr, len).map(|_| ())
+        Ok((pieces, checked))
     }
 
     /// Removes mappings in `addr..addr + len`, as `munmap(2)`.
@@ -742,7 +760,7 @@ impl AddressSpace {
         };
         let (file, writable) = (Arc::clone(window.file()), window.writable());
         let offset = offset + (old - vma.start);
-        let (prot, kind) = (vma.prot, vma.kind);
+        let (prot, kind, fork) = (vma.prot, vma.kind, vma.fork);
         // The old window can close once its VMAs go.
         drop(vma);
         let window = self.open_window(file, offset, new_len, writable)?;
@@ -762,6 +780,7 @@ impl AddressSpace {
                 },
                 name: None,
                 uffd: Registration::default(),
+                fork,
             })
             .expect("the range was released");
         self.open_windows.push(window);
@@ -987,16 +1006,113 @@ impl AddressSpace {
             .vmas
             .protect(addr, end, prot)
             .expect("checked fully mapped");
-        let new = page_perm(prot);
         for vma in changed {
             let mut cursor = vma.start;
             while let Some(page) = self.tables.next_present(&self.ram, cursor, vma.end) {
+                let ipa = self.tables.translate(&self.ram, page).expect("present").ipa;
+                let new = self.perm_for(ipa, prot);
                 let old = self.tables.protect(&self.ram, page, new).expect("present");
                 self.needs_flush |= old.perm.is_downgraded_by(new) || (prot.exec && !vma.prot.exec);
                 cursor = page + PAGE_SIZE;
             }
         }
         Ok(())
+    }
+
+    /// Changes what `fork` does with `addr..addr + len`, as `madvise(2)`'s
+    /// `MADV_DONTFORK`, `MADV_DOFORK`, `MADV_WIPEONFORK` and
+    /// `MADV_KEEPONFORK` do. Only private anonymous memory can be wiped.
+    /// Like Linux, it changes what is mapped even when part of the range is
+    /// not, and then reports `ENOMEM`.
+    pub fn advise_fork(&mut self, addr: u64, len: u64, change: ForkChange) -> Result<(), Errno> {
+        let (pieces, checked) = self.advised_pieces(addr, len)?;
+        if change == ForkChange::WipeOnFork
+            && pieces
+                .iter()
+                .any(|v| !matches!(v.backing, Backing::Anonymous))
+        {
+            return Err(Errno::EINVAL);
+        }
+        for vma in pieces {
+            self.vmas.advise_fork(vma.start, vma.end, change);
+        }
+        checked
+    }
+
+    /// A copy of this address space for a child process, as `fork(2)`
+    /// makes, in the same guest RAM and window space. Private pages are not
+    /// copied: their frames are shared, read-only in both, until one side
+    /// writes. Shared mappings keep their file's pages. `MADV_DONTFORK`
+    /// ranges are left out, `MADV_WIPEONFORK` ones start empty, and no
+    /// userfaultfd registration is inherited.
+    ///
+    /// Entries here lose write access, so the guest must flush before this
+    /// address space's threads run on, and the child must not run until it
+    /// has: a thread here may hold a writable translation, and a write
+    /// through it would reach a frame the child shares, or one it is copying.
+    pub fn fork(&mut self) -> Result<Self, OutOfMemory> {
+        let mut child = Self::new(Arc::clone(&self.ram))?;
+        child.windows.clone_from(&self.windows);
+        (child.brk_start, child.brk) = (self.brk_start, self.brk);
+        let kept: Vec<Vma> = self
+            .vmas
+            .iter()
+            .filter(|vma| !vma.fork.dont_copy)
+            .map(|vma| Vma {
+                uffd: Registration::default(),
+                ..vma.clone()
+            })
+            .collect();
+        let mut downgraded = false;
+        let mut result = Ok(());
+        for vma in &kept {
+            child
+                .vmas
+                .insert(vma.clone())
+                .expect("copied from a valid set");
+            if vma.fork.wipe || result.is_err() {
+                continue;
+            }
+            let ram = &self.ram;
+            result = self
+                .tables
+                .copy_to(&mut child.tables, ram, vma.start, vma.end, |_, page| {
+                    // The runtime's pages and windows are not guest RAM.
+                    if !ram.contains(page.ipa) {
+                        return Copied {
+                            here: page.perm,
+                            child: page.perm,
+                        };
+                    }
+                    // A frame of guest RAM is a private mapping's.
+                    ram.share_frame(page.ipa);
+                    let perm = match page.perm {
+                        PagePerm::User { write: true, exec } => {
+                            downgraded = true;
+                            PagePerm::User { write: false, exec }
+                        }
+                        perm => perm,
+                    };
+                    Copied {
+                        here: perm,
+                        child: perm,
+                    }
+                });
+        }
+        // Entries already changed are changed, whether or not the rest were.
+        self.needs_flush |= downgraded;
+        result?;
+        child.open_windows = self
+            .open_windows
+            .iter()
+            .filter(|window| {
+                kept.iter().any(|vma| {
+                    matches!(&vma.backing, Backing::Shared { window: w, .. } if Arc::ptr_eq(w, window))
+                })
+            })
+            .cloned()
+            .collect();
+        Ok(child)
     }
 
     /// Sets the initial program break, just above the executable.
@@ -1030,6 +1146,7 @@ impl AddressSpace {
                 backing: Backing::Anonymous,
                 name: None,
                 uffd: Registration::default(),
+                fork: ForkAdvice::default(),
             };
             self.vmas.insert(heap).expect("range checked free");
         } else if new_end < old_end {
@@ -1049,9 +1166,14 @@ impl AddressSpace {
             return Ok(FaultOutcome::Segv(SegvCode::AccErr));
         }
         let page = align_down(addr, PAGE_SIZE);
-        if self.tables.translate(&self.ram, page).is_some() {
-            // The page tables already allow the access, so a stale TLB entry
-            // from before a permission upgrade caused the fault.
+        if let Some(present) = self.tables.translate(&self.ram, page) {
+            if access == Access::Write && self.ram.contains(present.ipa) {
+                // The entry may withhold a write the VMA allows because fork
+                // shared the frame.
+                self.write_private(page, &vma, present.ipa)?;
+            }
+            // Otherwise the page tables already allow the access, so a stale
+            // TLB entry from before a permission upgrade caused the fault.
             self.needs_flush = true;
         } else if let Some(uffd) = vma.uffd.context() {
             return Ok(if uffd.raises_sigbus() {
@@ -1067,6 +1189,48 @@ impl AddressSpace {
             }
         }
         Ok(FaultOutcome::Resolved)
+    }
+
+    /// The rights for a page of a private mapping with protection `prot`
+    /// at the frame at `ipa`: never writable while the frame has other
+    /// owners, so that the first write copies it. Every entry for a page
+    /// already present takes its rights from here.
+    fn perm_for(&self, ipa: u64, prot: Prot) -> PagePerm {
+        match page_perm(prot) {
+            PagePerm::User { write: true, exec } if self.is_shared_frame(ipa) => {
+                PagePerm::User { write: false, exec }
+            }
+            perm => perm,
+        }
+    }
+
+    /// Whether `ipa` is a frame of guest RAM some other address space owns
+    /// too. A page of a shared mapping is never one: it is the file's.
+    fn is_shared_frame(&self, ipa: u64) -> bool {
+        self.ram.contains(ipa) && self.ram.frame_refs(ipa) > 1
+    }
+
+    /// Makes present `page` of private `vma`, at the frame at `ipa`, this
+    /// address space's alone, for a write: a copy of the frame if others own
+    /// it too, or else the frame itself, made writable if `vma` allows. Returns
+    /// the frame now mapped. The guest must flush before it runs on.
+    fn write_private(&mut self, page: u64, vma: &Vma, ipa: u64) -> Result<u64, OutOfMemory> {
+        debug_assert!(self.ram.contains(ipa), "a page of a shared mapping");
+        let perm = page_perm(vma.prot);
+        // Either way, TLBs may hold the read-only entry, which faults again.
+        self.needs_flush = true;
+        if self.ram.frame_refs(ipa) == 1 {
+            self.tables.protect(&self.ram, page, perm).expect("present");
+            return Ok(ipa);
+        }
+        let copy = self.ram.duplicate_frame(ipa)?;
+        self.tables
+            .replace(&self.ram, page, copy, perm)
+            .expect("present");
+        // Other threads may read the old frame through their TLBs until the
+        // flush, so this address space lets go of it only then.
+        self.retired.push(ipa);
+        Ok(copy)
     }
 
     /// Gives `page` of `vma` a frame holding its initial contents.
@@ -1153,6 +1317,11 @@ impl AddressSpace {
             }
         };
         let ipa = match self.tables.translate(&self.ram, page) {
+            Some(t) if writes && self.is_shared_frame(t.ipa) => {
+                // As a write by the guest would, the runtime's copies it.
+                self.write_private(page, &vma, t.ipa)
+                    .map_err(|OutOfMemory| Errno::ENOMEM)?
+            }
             Some(t) => t.ipa,
             // A system call cannot wait for the page, nor take the signal.
             None if vma.uffd.context().is_some() => return Err(Errno::EFAULT),
@@ -2778,6 +2947,339 @@ mod tests {
             assert!(mm.is_writably_mapped(file.identity()));
             mm.unmap(at, PAGE_SIZE).unwrap();
             assert!(!mm.is_writably_mapped(file.identity()));
+        }
+
+        #[test]
+        fn a_child_shares_its_parents_shared_mappings() {
+            let (mut parent, recorder, file) = setup(1);
+            let at = map(&mut parent, &file, PAGE_SIZE, 0);
+            parent.write_user(at, b"before").unwrap();
+            let mut child = parent.fork().unwrap();
+            assert!(!flushed(&mut parent), "shared pages keep their rights");
+            assert_eq!(ipa(&child, at), ipa(&parent, at), "the file's own page");
+            child.write_user(at, b"after").unwrap();
+            let mut seen = [0; 5];
+            parent.read_user(at, &mut seen).unwrap();
+            assert_eq!(&seen, b"after", "one page, seen by both");
+            drop(parent);
+            assert_eq!(
+                mapped(&recorder).len(),
+                1,
+                "the child still uses the window"
+            );
+            child.unmap(at, PAGE_SIZE).unwrap();
+            assert!(flushed(&mut child));
+            assert_eq!(mapped(&recorder), []);
+        }
+    }
+
+    mod fork {
+        use super::*;
+
+        /// An address space with `pages` pages of anonymous memory present,
+        /// page `i` holding `i + 1`, and the address of the first.
+        fn populated(pages: u64) -> (AddressSpace, u64) {
+            let mut mm = space();
+            let at = anon(&mut mm, Placement::Hint(0), pages);
+            for (page, byte) in (0..pages).zip(1u8..) {
+                mm.write_user(at + page * PAGE_SIZE, &[byte]).unwrap();
+            }
+            let _ = flushed(&mut mm);
+            (mm, at)
+        }
+
+        fn writable(mm: &AddressSpace, va: u64) -> bool {
+            matches!(
+                translation(mm, va).unwrap().perm,
+                PagePerm::User { write: true, .. }
+            )
+        }
+
+        fn frame(mm: &AddressSpace, va: u64) -> u64 {
+            translation(mm, va).unwrap().ipa
+        }
+
+        #[test]
+        fn private_frames_are_shared_read_only() {
+            let (mut parent, at) = populated(2);
+            let frames = parent.ram.allocated_frames();
+            let mut child = parent.fork().unwrap();
+            assert!(flushed(&mut parent), "the parent's entries lost write");
+            for va in [at, at + PAGE_SIZE] {
+                assert_eq!(frame(&child, va), frame(&parent, va));
+                assert_eq!(parent.ram.frame_refs(frame(&parent, va)), 2);
+                assert!(!writable(&parent, va) && !writable(&child, va));
+            }
+            // Only the child's tables are new.
+            let tables = parent.ram.allocated_frames() - frames;
+            assert!((1..=4).contains(&tables), "{tables} tables");
+            assert_eq!(read_byte(&mut child, at + PAGE_SIZE), 2);
+            assert_eq!(child.brk, parent.brk);
+        }
+
+        #[test]
+        fn a_write_copies_a_shared_frame() {
+            let (mut parent, at) = populated(1);
+            let mut child = parent.fork().unwrap();
+            let _ = flushed(&mut parent);
+            let old = frame(&parent, at);
+            assert_eq!(
+                parent.handle_fault(at, Access::Write),
+                Ok(FaultOutcome::Resolved)
+            );
+            let copy = frame(&parent, at);
+            assert_ne!(copy, old);
+            assert!(writable(&parent, at));
+            parent.write_user(at, &[7]).unwrap();
+            assert_eq!(read_byte(&mut child, at), 1, "the child keeps its own");
+            assert_eq!(read_byte(&mut parent, at), 7);
+            // The parent holds the old frame until its threads flush.
+            assert_eq!(parent.ram.frame_refs(old), 2);
+            assert!(flushed(&mut parent));
+            assert_eq!(parent.ram.frame_refs(old), 1);
+            // Now the child's alone: its write keeps the frame.
+            assert_eq!(
+                child.handle_fault(at, Access::Write),
+                Ok(FaultOutcome::Resolved)
+            );
+            assert_eq!(frame(&child, at), old);
+            assert!(writable(&child, at));
+            assert!(flushed(&mut child), "its TLBs may hold the read-only entry");
+        }
+
+        #[test]
+        fn reads_and_executes_share_without_copying() {
+            let (mut parent, at) = populated(1);
+            let child = parent.fork().unwrap();
+            let shared = frame(&child, at);
+            assert_eq!(
+                parent.handle_fault(at, Access::Read),
+                Ok(FaultOutcome::Resolved)
+            );
+            assert_eq!(frame(&parent, at), shared);
+            assert!(!writable(&parent, at));
+        }
+
+        #[test]
+        fn the_runtimes_writes_copy_too() {
+            let (mut parent, at) = populated(1);
+            let mut child = parent.fork().unwrap();
+            child.write_user(at, &[5]).unwrap();
+            assert_eq!(read_byte(&mut parent, at), 1);
+            assert_eq!(read_byte(&mut child, at), 5);
+            assert_ne!(frame(&child, at), frame(&parent, at));
+            assert!(flushed(&mut child));
+            // Reading copies nothing.
+            let mut buf = [0];
+            parent.read_user(at, &mut buf).unwrap();
+            assert!(!writable(&parent, at));
+        }
+
+        #[test]
+        fn mprotect_never_makes_a_shared_frame_writable() {
+            let (mut parent, at) = populated(1);
+            let mut child = parent.fork().unwrap();
+            for prot in [
+                Prot::R,
+                Prot::RW,
+                Prot::NONE,
+                Prot {
+                    read: true,
+                    write: true,
+                    exec: true,
+                },
+            ] {
+                parent.protect(at, PAGE_SIZE, prot).unwrap();
+            }
+            assert_eq!(
+                translation(&parent, at).unwrap().perm,
+                PagePerm::User {
+                    write: false,
+                    exec: true
+                }
+            );
+            parent.write_user(at, &[9]).unwrap();
+            assert_eq!(read_byte(&mut child, at), 1);
+            // Once the parent has its own frame, mprotect may grant write.
+            let _ = flushed(&mut parent);
+            parent.protect(at, PAGE_SIZE, Prot::R).unwrap();
+            parent.protect(at, PAGE_SIZE, Prot::RW).unwrap();
+            assert!(writable(&parent, at));
+        }
+
+        #[test]
+        fn read_only_pages_need_no_flush() {
+            let mut parent = space();
+            let at = map_pattern(&mut parent, 4 * PAGE_SIZE, 2 * PAGE_SIZE, 2, Prot::R);
+            parent.handle_fault(at, Access::Read).unwrap();
+            let _ = flushed(&mut parent);
+            let mut child = parent.fork().unwrap();
+            assert!(!flushed(&mut parent), "nothing lost write");
+            assert_eq!(read_byte(&mut child, at), pattern(2 * PAGE_SIZE));
+        }
+
+        #[test]
+        fn the_runtimes_pages_are_the_same_everywhere() {
+            let mut parent = space();
+            parent
+                .map_reserved(KERNEL_BASE, KERNEL_SIZE / 2, KERNEL_SIZE / 2)
+                .unwrap();
+            let child = parent.fork().unwrap();
+            for va in [KERNEL_BASE, KERNEL_BASE + KERNEL_SIZE - PAGE_SIZE] {
+                assert_eq!(translation(&child, va), translation(&parent, va));
+            }
+            assert_eq!(
+                child.vmas().map(|v| (v.start, v.kind)).collect::<Vec<_>>(),
+                [(KERNEL_BASE, VmaKind::Reserved)]
+            );
+        }
+
+        #[test]
+        fn fork_advice_leaves_out_or_wipes_ranges() {
+            let (mut parent, at) = populated(3);
+            parent
+                .advise_fork(at, PAGE_SIZE, ForkChange::DontFork)
+                .unwrap();
+            parent
+                .advise_fork(at + PAGE_SIZE, PAGE_SIZE, ForkChange::WipeOnFork)
+                .unwrap();
+            let mut child = parent.fork().unwrap();
+            let ranges = |mm: &AddressSpace| -> Vec<(u64, u64)> {
+                mm.vmas().map(|v| (v.start, v.end)).collect()
+            };
+            assert_eq!(
+                ranges(&child),
+                [
+                    (at + PAGE_SIZE, at + 2 * PAGE_SIZE),
+                    (at + 2 * PAGE_SIZE, at + 3 * PAGE_SIZE)
+                ]
+            );
+            assert_eq!(read_byte(&mut child, at + PAGE_SIZE), 0, "wiped");
+            assert_eq!(read_byte(&mut child, at + 2 * PAGE_SIZE), 3);
+            assert_eq!(
+                child.handle_fault(at, Access::Read),
+                Ok(FaultOutcome::Segv(SegvCode::MapErr))
+            );
+            // The parent keeps its pages, writable where they weren't shared.
+            assert_eq!(read_byte(&mut parent, at + PAGE_SIZE), 2);
+            assert!(writable(&parent, at) && writable(&parent, at + PAGE_SIZE));
+            assert!(!writable(&parent, at + 2 * PAGE_SIZE));
+            // Undone, the advice goes and the VMAs merge again.
+            parent
+                .advise_fork(at, PAGE_SIZE, ForkChange::DoFork)
+                .unwrap();
+            parent
+                .advise_fork(at + PAGE_SIZE, PAGE_SIZE, ForkChange::KeepOnFork)
+                .unwrap();
+            assert_eq!(ranges(&parent), [(at, at + 3 * PAGE_SIZE)]);
+        }
+
+        #[test]
+        fn fork_advice_follows_linux_rules() {
+            let (mut mm, at) = populated(1);
+            let file = map_pattern(&mut mm, 0, 0, 1, Prot::R);
+            assert_eq!(
+                mm.advise_fork(file, PAGE_SIZE, ForkChange::WipeOnFork),
+                Err(Errno::EINVAL),
+                "only anonymous memory is wiped"
+            );
+            mm.advise_fork(file, PAGE_SIZE, ForkChange::DontFork)
+                .unwrap();
+            assert_eq!(
+                mm.advise_fork(at, 2 * PAGE_SIZE, ForkChange::DontFork),
+                Err(Errno::ENOMEM),
+                "past the mapping"
+            );
+            assert!(
+                mm.vmas().find(|v| v.start == at).unwrap().fork.dont_copy,
+                "but what is mapped took it"
+            );
+            assert_eq!(
+                mm.advise_fork(at + 1, PAGE_SIZE, ForkChange::DontFork),
+                Err(Errno::EINVAL)
+            );
+        }
+
+        #[test]
+        fn fork_advice_takes_only_the_mapped_part_of_its_range() {
+            let (mut mm, at) = populated(2);
+            let beyond = anon(&mut mm, Placement::Fixed(at + 16 * PAGE_SIZE), 1);
+            // From the second page, past the mapping's end into the hole.
+            assert_eq!(
+                mm.advise_fork(at + PAGE_SIZE, 2 * PAGE_SIZE, ForkChange::DontFork),
+                Err(Errno::ENOMEM)
+            );
+            let advised: Vec<(u64, bool)> =
+                mm.vmas().map(|v| (v.start, v.fork.dont_copy)).collect();
+            assert_eq!(
+                advised,
+                [(at, false), (at + PAGE_SIZE, true), (beyond, false)]
+            );
+        }
+
+        #[test]
+        fn a_child_has_no_userfaultfd() {
+            let (mut parent, at) = populated(1);
+            let uffd = handled(0);
+            parent
+                .register_userfaultfd(&uffd, at, at + PAGE_SIZE)
+                .unwrap();
+            parent.discard(at, PAGE_SIZE).unwrap();
+            let mut child = parent.fork().unwrap();
+            assert!(child.vmas().all(|v| v.uffd.context().is_none()));
+            assert_eq!(
+                child.handle_fault(at, Access::Read),
+                Ok(FaultOutcome::Resolved),
+                "its missing pages are its own to fill"
+            );
+        }
+
+        #[test]
+        fn a_child_returns_its_frames() {
+            let (mut parent, at) = populated(8);
+            let frames = parent.ram.allocated_frames();
+            let child = parent.fork().unwrap();
+            drop(child);
+            assert_eq!(parent.ram.allocated_frames(), frames);
+            assert_eq!(parent.ram.frame_refs(frame(&parent, at)), 1);
+            // The parent's write keeps its frame, now its alone.
+            parent.handle_fault(at, Access::Write).unwrap();
+            assert_eq!(parent.ram.allocated_frames(), frames);
+        }
+
+        #[test]
+        fn a_fork_out_of_memory_changes_nothing_else() {
+            let ram = Arc::new(GuestRam::new(RAM_IPA_BASE, 64 * PAGE_SIZE).unwrap());
+            let mut parent = AddressSpace::new(Arc::clone(&ram)).unwrap();
+            // Pages far apart need tables of their own in the child.
+            let mut pages = Vec::new();
+            for slot in 0..3u64 {
+                let at = parent
+                    .map_anonymous(
+                        Placement::Fixed(0x10_0000_0000 + slot * 0x40_0000_0000),
+                        PAGE_SIZE,
+                        Prot::RW,
+                        VmaKind::Anonymous,
+                    )
+                    .unwrap();
+                parent.write_user(at, &[1]).unwrap();
+                pages.push(at);
+            }
+            let _ = flushed(&mut parent);
+            let free = 64 - ram.allocated_frames();
+            // Room for the child's root and some of its tables, not all.
+            let hog: Vec<u64> = (0..free - 5).map(|_| ram.alloc_frame().unwrap()).collect();
+            let before = ram.allocated_frames();
+            assert_eq!(parent.fork().err(), Some(OutOfMemory));
+            assert_eq!(ram.allocated_frames(), before, "the child gave all back");
+            assert!(flushed(&mut parent), "some entries lost write");
+            for &at in &pages {
+                assert_eq!(ram.frame_refs(frame(&parent, at)), 1);
+                parent.write_user(at, &[2]).unwrap();
+            }
+            for frame in hog {
+                ram.free_frame(frame);
+            }
         }
     }
 }

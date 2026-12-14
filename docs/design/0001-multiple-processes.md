@@ -1,11 +1,11 @@
 # 1. Multiple processes
 
-- **Status:** accepted in part. The principle and the refactor are decided.
-  Both experiments have reported (see [Results](#results)); the choice
-  between B and C is next.
+- **Status:** accepted. The principle and the refactor came first; the
+  experiments (see [Results](#results)) then chose design B (see
+  [The choice](#the-choice)).
 - **Date:** 2026-12-13
 - **Issues:** #6 (multiple processes), #75 (refactor), #76 and #77
-  (experiments)
+  (experiments), #83 (the choice)
 
 ## Context
 
@@ -224,15 +224,45 @@ the kernel twice each way, which takes 2.7 times as long. Through shared
 memory it takes 1.2 times as long, as Binder's own mapped buffers avoid
 copies.
 
+## The choice
+
+**Design B: one VM for every guest process.** Both experiments showed C
+can work, so the figures and the value of isolation decided:
+
+- **Binder dominates Android, and C makes it slower.** A coordinator makes
+  each operation on a shared object 2.5 to 3 times slower than in one
+  process. Binder-style calls with 32 threads go beyond Android's tolerance
+  (130–170 µs against about 50 µs). Spinning to avoid that burns CPU and
+  leaves long tails.
+- **C needs much more machinery.** It would need a protocol for every
+  shared object, memory snapshots handed between processes on every `fork`
+  (about 38 ms per GiB touched), and Mach ports passed between workers.
+- **B needs little that is not needed anyway.** An address space per
+  process, with its own ASID, extends the page tables budwood already
+  builds, and the thread scheduler B needs is #37.
+
+What B gives up, accepted:
+
+- **No crash isolation between guest processes.** A fault in budwood ends
+  them all, as a kernel bug would on Linux.
+- **macOS shows one process for all of them.**
+- **One VM's 64 vCPUs serve all guest threads.** The scheduler (#37)
+  multiplexes them.
+
+The kernel split (#75) keeps C open: if isolation comes to matter more,
+the process table and shared objects already stand apart from how
+processes run.
+
 ## Consequences
 
-- #75 comes before `fork` (#6). It is a refactor with no behaviour change,
+- #75 came before `fork` (#6). It was a refactor with no behaviour change,
   checked by the existing tests and mutation testing.
-- Until the experiments report, `fork` work is limited to what B and C
-  share:
-  - copying an address space copy-on-write inside budwood;
-  - `execve`, which replaces a process's image in place;
-  - `wait4` and process exit statuses, in the kernel's process table.
-- The README's "gives each Linux program a Hypervisor.framework VM of its
-  own" stays true under C, and changes under B. It is revised when the
-  choice is made.
+- `fork` (#6) copies an address space copy-on-write inside budwood: new
+  page tables with a new ASID in the same VM, sharing pages until either
+  side writes. `execve` replaces a process's image in place, and `wait4`
+  and exit statuses live in the kernel's process table.
+- Guest threads of every process share the VM's vCPUs, scheduled by
+  budwood (#37); switching between processes switches `TTBR0_EL1` and the
+  ASID.
+- The experiments stay in `experiments/` as the record of how the choice
+  was made, built and tested with the rest.

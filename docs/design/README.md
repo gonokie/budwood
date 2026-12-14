@@ -7,4 +7,4 @@ record.
 
 | Record | Status |
 |---|---|
-| [1. Multiple processes](0001-multiple-processes.md) | Accepted in part: the execution design waits on #76 and #77 |
+| [1. Multiple processes](0001-multiple-processes.md) | Accepted: one VM for every guest process (design B) |

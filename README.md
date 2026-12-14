@@ -8,9 +8,8 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 **Run Android's userspace on Apple silicon Macs, without an Android or Linux
-kernel.** budwood gives each Linux program a Hypervisor.framework VM of its
-own, with no kernel inside, and implements the Linux system calls in Rust on
-the host. The goal is APKs that run as ordinary macOS processes.
+kernel.** budwood runs Linux programs in a Hypervisor.framework VM with no
+kernel inside, and implements the Linux system calls in Rust on the host. The goal is APKs that run as ordinary macOS processes.
 
 ![budwood running a Linux program, with its system-call trace, then Android 16's toybox, then ART running Java code from a DEX file](docs/demo/demo.gif)
 
@@ -130,7 +129,7 @@ name in [`docs/demo`](docs/demo), typing exactly these commands.
 
 | | Runs on | Runs | Kernel in the guest | Linux system calls handled by |
 |---|---|---|---|---|
-| **budwood** | macOS, Apple silicon | AArch64 Linux and Android programs | None | Rust code on the host, one VM per program |
+| **budwood** | macOS, Apple silicon | AArch64 Linux and Android programs | None | Rust code on the host, one VM for every process |
 | [Android Emulator](https://developer.android.com/studio/run/emulator) | macOS, Linux, Windows | A whole Android device | Android's Linux kernel | The guest kernel, in a QEMU-based VM |
 | [Waydroid](https://waydro.id) | Linux | A whole Android system, in a container | None: the host's | The host's Linux kernel, with Binder enabled |
 | [Lima](https://lima-vm.io), [UTM](https://mac.getutm.app), [OrbStack](https://orbstack.dev) | macOS | A Linux distribution | Linux | The guest kernel, in a VM |

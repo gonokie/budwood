@@ -9,7 +9,7 @@
 mod coordinator;
 mod guest;
 mod mach;
-mod memory;
+pub mod memory;
 mod worker;
 
 /// Runs `vm-memory` with `args`, its arguments after the program name.

@@ -1,4 +1,5 @@
-//! Host memory: mappings of anonymous memory and of shared memory objects.
+//! Host memory: mappings of anonymous memory and of shared memory objects,
+//! which the other experiments use too.
 
 use std::ffi::CString;
 use std::io;
@@ -8,19 +9,25 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// A range of the host address space, unmapped on drop.
 #[derive(Debug)]
-pub(crate) struct Mapping {
+pub struct Mapping {
     start: NonNull<u8>,
     len: usize,
 }
 
+// SAFETY: a mapping is a range of the address space, usable from any
+// thread; moving it changes no memory. It is not `Sync`: `read` and `write`
+// copy without synchronizing, so another thread wanting the same memory
+// maps it again and orders its accesses through atomics.
+unsafe impl Send for Mapping {}
+
 impl Mapping {
     /// `len` bytes of private anonymous memory.
-    pub(crate) fn anonymous(len: usize) -> io::Result<Self> {
+    pub fn anonymous(len: usize) -> io::Result<Self> {
         Self::mmap(len, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0)
     }
 
     /// `len` bytes of the shared memory object `fd`, from `offset`.
-    pub(crate) fn shared(fd: RawFd, offset: usize, len: usize) -> io::Result<Self> {
+    pub fn shared(fd: RawFd, offset: usize, len: usize) -> io::Result<Self> {
         let offset = libc::off_t::try_from(offset).map_err(|_| io::ErrorKind::InvalidInput)?;
         Self::mmap(len, libc::MAP_SHARED, fd, offset)
     }
@@ -49,20 +56,35 @@ impl Mapping {
     /// # Safety
     ///
     /// The range must be a mapping that nothing else unmaps.
-    pub(crate) unsafe fn from_raw(start: NonNull<u8>, len: usize) -> Self {
+    pub unsafe fn from_raw(start: NonNull<u8>, len: usize) -> Self {
         Self { start, len }
     }
 
-    pub(crate) fn start(&self) -> NonNull<u8> {
+    /// The mapping's first byte.
+    pub fn start(&self) -> NonNull<u8> {
         self.start
     }
 
-    pub(crate) fn len(&self) -> usize {
+    /// The mapping's size in bytes.
+    pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Whether the mapping is empty, which a mapping never is.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Copies bytes out of the mapping from offset `at`.
+    pub fn read(&self, at: usize, out: &mut [u8]) {
+        let from = self.at(at, out.len());
+        // SAFETY: `from` starts `out.len()` readable bytes of the mapping,
+        // and `out` is not in it.
+        unsafe { core::ptr::copy_nonoverlapping(from, out.as_mut_ptr(), out.len()) };
+    }
+
     /// Copies `bytes` into the mapping at offset `at`.
-    pub(crate) fn write(&self, at: usize, bytes: &[u8]) {
+    pub fn write(&self, at: usize, bytes: &[u8]) {
         let to = self.at(at, bytes.len());
         // SAFETY: `to` starts `bytes.len()` writable bytes of the mapping,
         // and `bytes` is not in it.
@@ -70,7 +92,7 @@ impl Mapping {
     }
 
     /// The 8-byte word at `offset`, for memory guests use atomically.
-    pub(crate) fn word(&self, offset: usize) -> &AtomicU64 {
+    pub fn word(&self, offset: usize) -> &AtomicU64 {
         assert!(offset.is_multiple_of(8), "word {offset:#x}");
         let word = self.at(offset, 8);
         // SAFETY: the word is in the mapping and aligned, and is only
@@ -98,7 +120,7 @@ impl Drop for Mapping {
 
 /// Makes a shared memory object of `len` bytes with no name, which child
 /// processes inherit.
-pub(crate) fn shared_object(len: usize) -> io::Result<OwnedFd> {
+pub fn shared_object(len: usize) -> io::Result<OwnedFd> {
     // The name lives only until `shm_unlink` below, and macOS allows 31
     // bytes.
     static MADE: AtomicU32 = AtomicU32::new(0);
@@ -158,6 +180,9 @@ mod tests {
         assert_eq!(m.word(0x3ff8).load(Ordering::Relaxed), 0);
         m.write(0, &[1; 8]);
         assert_eq!(m.word(0).load(Ordering::Relaxed), 0x0101_0101_0101_0101);
+        let mut out = [0; 3];
+        m.read(6, &mut out);
+        assert_eq!(out, [1, 1, 0]);
     }
 
     #[test]

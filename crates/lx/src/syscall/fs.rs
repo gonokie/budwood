@@ -273,7 +273,7 @@ impl Process {
     pub(super) fn sys_close(&mut self, fd: u64) -> SysResult {
         self.fds.close(fd_arg(fd)?)?;
         // The descriptor may have been a socket's last outside a queue.
-        self.unix_names.collect();
+        self.kernel().names().collect();
         Ok(0)
     }
 
@@ -581,7 +581,7 @@ impl Process {
         let file = Arc::clone(self.fds.get(old)?);
         self.fds.insert_at(new, file, flags != 0)?;
         // It closed whatever `new` was.
-        self.unix_names.collect();
+        self.kernel().names().collect();
         Ok(new as u64)
     }
 
@@ -1136,7 +1136,8 @@ mod tests {
     #[test]
     fn provided_files_replace_the_root() {
         let mut g = Guest::new();
-        g.p.provide_file(b"/etc/hosts", Arc::from(&b"provided"[..]));
+        g.p.kernel()
+            .provide_file(b"/etc/hosts", Arc::from(&b"provided"[..]));
         let buf = g.scratch + 4096;
         let hosts = g.string(0, "/etc/hosts");
         assert_eq!(g.call(nr::NEWFSTATAT, [CWD, hosts, buf, 0, 0, 0]), ret(0));
@@ -1153,7 +1154,8 @@ mod tests {
             g.call(nr::FACCESSAT, [CWD, missing, 4, 0, 0, 0]),
             err(Errno::ENOENT)
         );
-        g.p.provide_file(b"/apex/apex-info-list.xml", Arc::from(&b"<x/>"[..]));
+        g.p.kernel()
+            .provide_file(b"/apex/apex-info-list.xml", Arc::from(&b"<x/>"[..]));
         for (mode, result) in [
             (0, ret(0)),
             (4, ret(0)),

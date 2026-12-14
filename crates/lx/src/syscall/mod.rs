@@ -292,6 +292,7 @@ pub(crate) mod testing {
     use crate::errno::Errno;
     use crate::fs::testing::TempDir;
     use crate::fs::{OpenFile, OpenFlags, Resolved, Root};
+    use crate::kernel::Kernel;
     use crate::layout::{PAGE_SIZE, RAM_IPA_BASE};
     use crate::mem::GuestRam;
     use crate::mm::{AddressSpace, Placement};
@@ -320,9 +321,14 @@ pub(crate) mod testing {
         gid: 20,
     };
 
-    /// A process with 4 MiB of RAM and a 16-page read-write scratch
-    /// mapping, whose address is returned, rooted at `root`.
-    pub(crate) fn process_in(root: &std::path::Path) -> (Process, u64) {
+    /// A process of `kernel` with identity `ids`, 4 MiB of RAM and a
+    /// 16-page read-write scratch mapping, whose address is returned,
+    /// rooted at `root`.
+    pub(crate) fn process_of(
+        kernel: &Arc<Kernel>,
+        ids: Identity,
+        root: &std::path::Path,
+    ) -> (Process, u64) {
         let ram = GuestRam::new(RAM_IPA_BASE, 1024 * PAGE_SIZE).unwrap();
         let mut mm = AddressSpace::new(ram).unwrap();
         mm.set_ipa_mapper(Box::new(crate::shared::testing::Recorder::default()));
@@ -335,9 +341,15 @@ pub(crate) mod testing {
             )
             .unwrap();
         (
-            Process::new(mm, IDS, Root::new(root), b"/").unwrap(),
+            Process::new(kernel, mm, ids, Root::new(root), b"/").unwrap(),
             scratch,
         )
+    }
+
+    /// A process with a kernel of its own (see [`process_of`]), rooted at
+    /// `root`.
+    pub(crate) fn process_in(root: &std::path::Path) -> (Process, u64) {
+        process_of(&Kernel::new(), IDS, root)
     }
 
     /// [`process_in`] the host's `/`.

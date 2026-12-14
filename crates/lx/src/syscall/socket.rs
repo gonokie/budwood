@@ -272,7 +272,7 @@ impl Process {
                 sun_path.push(0);
                 // What the runtime serves needs no directory on the host.
                 let served = Name::Path(lexical_path(self.cwd(), path));
-                if let Lookup::Found(peer) = self.unix_names.lookup(&served) {
+                if let Lookup::Found(peer) = self.kernel().names().lookup(&served) {
                     return Ok((
                         peer,
                         Address {
@@ -291,7 +291,8 @@ impl Process {
             }
             SockAddr::Unnamed | SockAddr::Unspec => return Err(Errno::EINVAL),
         };
-        match self.unix_names.lookup(&name) {
+        let found = self.kernel().names().lookup(&name);
+        match found {
             Lookup::Found(peer) => Ok((peer, Address { name, sun_path })),
             // A socket file left by a closed socket, or by another program.
             Lookup::Closed | Lookup::Missing => Err(Errno::ECONNREFUSED),
@@ -318,7 +319,7 @@ impl Process {
                 })
             }
         };
-        if let Err(errno) = socket.bind(&mut self.unix_names, address) {
+        if let Err(errno) = socket.bind(&mut self.kernel().names(), address) {
             if let Some(file) = made {
                 let _ = std::fs::remove_file(file);
             }
@@ -510,9 +511,11 @@ impl Process {
         };
         let vectors = self.read_iovecs(header.iov, header.iovlen)?;
         let rights = self.read_control(header.control, header.controllen)?;
+        let mut names = self.kernel().names();
         for file in &rights {
-            self.unix_names.note_in_flight(file);
+            names.note_in_flight(file);
         }
+        drop(names);
         let data = self.gather(&vectors)?;
         self.start_send(file, &socket, data, rights, to.as_ref(), flags)
     }
@@ -2046,7 +2049,8 @@ mod tests {
         }
         let (mut p, scratch) = process();
         let service = Arc::new(Collect::default());
-        p.serve_datagrams(b"/dev/socket/logdw", service.clone());
+        p.kernel()
+            .serve_datagrams(b"/dev/socket/logdw", service.clone());
         let fd = socket(&mut p, DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK);
         let len = sockaddr(&mut p, scratch, b"/dev/socket/logdw\0");
         assert_eq!(p.syscall(nr::CONNECT, [fd, scratch, len, 0, 0, 0]), ret(0));

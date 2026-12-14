@@ -30,7 +30,7 @@ use lx::loader::LoadError;
 use lx::mem::{GuestRam, OutOfMemory};
 use lx::mm::{AddressSpace, FaultOutcome, Flush, SegvCode};
 use lx::process::{ExecArgs, Identity, Process, Tid};
-use lx::shared::IpaMapper;
+use lx::shared::{IpaMapper, WindowSpace};
 use lx::sigframe::UserRegs;
 use lx::signal::Signal;
 use lx::syscall::{self, Delivery, Fault, NewThread, SyscallError, SyscallResult};
@@ -227,7 +227,7 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     map_guest_memory(&vm, lock(&process).mm.ram(), &shim_memory)?;
     lock(&process)
         .mm
-        .set_ipa_mapper(Box::new(Windows(vm.stage2())));
+        .set_window_space(WindowSpace::new(Box::new(Windows(vm.stage2()))));
     // Declared after the VM, so dropped before it.
     let _windows = CloseWindows(&process);
     let ipa_bits = Vm::default_ipa_bits()?;

@@ -331,7 +331,9 @@ pub(crate) mod testing {
     ) -> (Process, u64) {
         let ram = GuestRam::new(RAM_IPA_BASE, 1024 * PAGE_SIZE).unwrap();
         let mut mm = AddressSpace::new(Arc::new(ram)).unwrap();
-        mm.set_ipa_mapper(Box::new(crate::shared::testing::Recorder::default()));
+        mm.set_window_space(crate::shared::WindowSpace::new(Box::new(
+            crate::shared::testing::Recorder::default(),
+        )));
         let scratch = mm
             .map_anonymous(
                 Placement::Hint(0),

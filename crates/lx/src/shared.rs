@@ -8,13 +8,16 @@
 //! point the mapping's pages at the window. The hypervisor maps whole host
 //! pages (16 KiB), so a window covers its range rounded out to those.
 //!
-//! A window lives as long as a VMA uses it, and then until the guest has
-//! flushed the translations to it, like a freed frame.
+//! Every address space of a VM opens its windows in the VM's one
+//! [`WindowSpace`], so that no two overlap. A window lives as long as any
+//! address space uses it: as long as a VMA does, and then until the guest
+//! has flushed the translations to it, like a freed frame. A forked child
+//! shares its parent's windows.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::errno::Errno;
 use crate::layout::{WINDOW_IPA_BASE, WINDOW_IPA_END};
@@ -106,7 +109,8 @@ pub trait IpaMapper: fmt::Debug + Send {
     fn unmap(&self, ipa: u64, len: u64);
 }
 
-/// A range of a file the guest can reach at guest physical addresses.
+/// A range of a file the guest can reach at guest physical addresses. It
+/// leaves them when its last reference goes.
 #[derive(Debug)]
 pub struct Window {
     ipa: u64,
@@ -114,7 +118,15 @@ pub struct Window {
     offset: u64,
     file: Arc<dyn SharedFile>,
     writable: bool,
+    /// Dropped after the window leaves guest physical memory.
     mapping: HostMapping,
+    space: Arc<WindowSpace>,
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.space.close(self.ipa, self.len());
+    }
 }
 
 impl PartialEq for Window {
@@ -184,57 +196,100 @@ impl Window {
     }
 }
 
-/// The windows of an address space: their guest physical addresses, and
-/// the mapper that puts them there.
+/// The guest physical range windows go in, shared by every address space of
+/// one VM, and the mapper that puts them there.
 #[derive(Debug)]
-pub struct Windows {
-    mapper: Box<dyn IpaMapper>,
-    /// Free guest physical ranges, by start, to their end.
-    free: BTreeMap<u64, u64>,
+pub struct WindowSpace {
+    state: Mutex<SpaceState>,
 }
 
-impl Windows {
-    /// Windows put in place by `mapper`.
-    pub fn new(mapper: Box<dyn IpaMapper>) -> Self {
-        Self {
-            mapper,
-            free: BTreeMap::from([(WINDOW_IPA_BASE, WINDOW_IPA_END)]),
-        }
+#[derive(Debug)]
+struct SpaceState {
+    /// `None` once shut down.
+    mapper: Option<Box<dyn IpaMapper>>,
+    /// Free guest physical ranges, by start, to their end.
+    free: BTreeMap<u64, u64>,
+    /// Open windows, by start, to their length.
+    open: BTreeMap<u64, u64>,
+}
+
+impl WindowSpace {
+    /// A window space whose windows `mapper` puts in place.
+    pub fn new(mapper: Box<dyn IpaMapper>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(SpaceState {
+                mapper: Some(mapper),
+                free: BTreeMap::from([(WINDOW_IPA_BASE, WINDOW_IPA_END)]),
+                open: BTreeMap::new(),
+            }),
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, SpaceState> {
+        // Each operation leaves the state consistent.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Opens a window on `len` bytes of `file` from `offset`, both host-page
     /// aligned.
     pub fn open(
-        &mut self,
+        self: &Arc<Self>,
         file: Arc<dyn SharedFile>,
         offset: u64,
         len: u64,
         writable: bool,
     ) -> Result<Arc<Window>, Errno> {
         let mapping = file.map_host(offset, len, writable)?;
-        let ipa = self.allocate(len).ok_or(Errno::ENOMEM)?;
+        let mut state = self.state();
+        if state.mapper.is_none() {
+            return Err(Errno::ENODEV);
+        }
+        let ipa = state.allocate(len).ok_or(Errno::ENOMEM)?;
+        let mapper = state.mapper.as_ref().expect("checked above");
         // SAFETY: the window owns the mapping, and closing it unmaps the
         // range first.
-        if let Err(error) = unsafe { self.mapper.map(mapping.base(), ipa, len, writable) } {
-            self.release(ipa, len);
+        if let Err(error) = unsafe { mapper.map(mapping.base(), ipa, len, writable) } {
+            state.release(ipa, len);
             return Err(error);
         }
+        state.open.insert(ipa, len);
         Ok(Arc::new(Window {
             ipa,
             offset,
             file,
             writable,
             mapping,
+            space: Arc::clone(self),
         }))
     }
 
-    /// Takes a window no translation refers to any more out of guest
-    /// physical memory. Its host memory goes when the last reference does.
-    pub fn close(&mut self, window: &Window) {
-        self.mapper.unmap(window.ipa, window.len());
-        self.release(window.ipa, window.len());
+    /// Takes the window at `ipa` out of guest physical memory, unless the
+    /// space has shut down.
+    fn close(&self, ipa: u64, len: u64) {
+        let mut state = self.state();
+        if state.open.remove(&ipa).is_some() {
+            if let Some(mapper) = &state.mapper {
+                mapper.unmap(ipa, len);
+            }
+            state.release(ipa, len);
+        }
     }
 
+    /// Takes every open window out of guest physical memory and drops the
+    /// mapper, for when the VM is about to go. Windows still referenced
+    /// stay, but the guest can no longer reach them, and closing them later
+    /// does nothing.
+    pub fn shut_down(&self) {
+        let mut state = self.state();
+        if let Some(mapper) = state.mapper.take() {
+            for (ipa, len) in core::mem::take(&mut state.open) {
+                mapper.unmap(ipa, len);
+            }
+        }
+    }
+}
+
+impl SpaceState {
     /// First fit.
     fn allocate(&mut self, len: u64) -> Option<u64> {
         let (&start, &end) = self.free.iter().find(|&(&s, &e)| e - s >= len)?;
@@ -314,23 +369,70 @@ mod tests {
     use super::*;
     use crate::layout::HOST_PAGE_SIZE;
 
+    fn memfd() -> Arc<dyn SharedFile> {
+        let file = Arc::new(crate::fs::OpenFile::memfd(b"m", 0o600, 0).unwrap());
+        file.truncate(4 * HOST_PAGE_SIZE).unwrap();
+        file
+    }
+
+    fn whole() -> BTreeMap<u64, u64> {
+        BTreeMap::from([(WINDOW_IPA_BASE, WINDOW_IPA_END)])
+    }
+
     #[test]
     fn a_refused_window_gives_its_addresses_back() {
-        let mut windows = Windows::new(Box::new(Refuser));
-        let file = Arc::new(crate::fs::OpenFile::memfd(b"m", 0o600, 0).unwrap());
-        file.truncate(HOST_PAGE_SIZE).unwrap();
-        let opened = windows.open(file, 0, HOST_PAGE_SIZE, true);
+        let space = WindowSpace::new(Box::new(Refuser));
+        let opened = space.open(memfd(), 0, HOST_PAGE_SIZE, true);
         assert_eq!(opened.unwrap_err(), Errno::ENOMEM);
+        assert_eq!(space.state().free, whole());
+    }
+
+    #[test]
+    fn a_window_closes_when_its_last_reference_goes() {
+        let recorder = Recorder::default();
+        let space = WindowSpace::new(Box::new(recorder.clone()));
+        let window = space.open(memfd(), 0, HOST_PAGE_SIZE, true).unwrap();
+        let other = space.open(memfd(), 0, 2 * HOST_PAGE_SIZE, false).unwrap();
         assert_eq!(
-            windows.free,
-            BTreeMap::from([(WINDOW_IPA_BASE, WINDOW_IPA_END)])
+            *recorder.0.lock().unwrap(),
+            [
+                (WINDOW_IPA_BASE, HOST_PAGE_SIZE, true),
+                (WINDOW_IPA_BASE + HOST_PAGE_SIZE, 2 * HOST_PAGE_SIZE, false)
+            ],
+            "windows never overlap"
+        );
+        let shared = Arc::clone(&window);
+        drop(window);
+        assert_eq!(recorder.0.lock().unwrap().len(), 2, "still in use");
+        drop(shared);
+        assert_eq!(
+            *recorder.0.lock().unwrap(),
+            [(WINDOW_IPA_BASE + HOST_PAGE_SIZE, 2 * HOST_PAGE_SIZE, false)]
+        );
+        drop(other);
+        assert!(recorder.0.lock().unwrap().is_empty());
+        assert_eq!(space.state().free, whole());
+    }
+
+    #[test]
+    fn shutting_down_takes_every_window_out() {
+        let recorder = Recorder::default();
+        let space = WindowSpace::new(Box::new(recorder.clone()));
+        let window = space.open(memfd(), 0, HOST_PAGE_SIZE, true).unwrap();
+        space.shut_down();
+        assert!(recorder.0.lock().unwrap().is_empty());
+        // Nothing more to unmap: the recorder would panic if asked to.
+        drop(window);
+        assert_eq!(
+            space.open(memfd(), 0, HOST_PAGE_SIZE, true).unwrap_err(),
+            Errno::ENODEV
         );
     }
 
     #[test]
     fn window_addresses_are_reused_and_coalesce() {
-        let recorder = Recorder::default();
-        let mut windows = Windows::new(Box::new(recorder.clone()));
+        let space = WindowSpace::new(Box::new(Recorder::default()));
+        let mut windows = space.state();
         let page = HOST_PAGE_SIZE;
         let a = windows.allocate(page).unwrap();
         let b = windows.allocate(2 * page).unwrap();
@@ -341,10 +443,7 @@ mod tests {
         assert_eq!(windows.allocate(page), Some(a), "first fit");
         windows.release(a, page);
         windows.release(b, 2 * page);
-        assert_eq!(
-            windows.free,
-            BTreeMap::from([(WINDOW_IPA_BASE, WINDOW_IPA_END)])
-        );
+        assert_eq!(windows.free, whole());
         assert_eq!(windows.allocate(WINDOW_IPA_END), None, "too big");
     }
 }

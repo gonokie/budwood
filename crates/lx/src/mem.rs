@@ -4,6 +4,11 @@
 //! the host commits pages only when they are touched. It is carved into 4 KiB
 //! frames for page tables and user pages.
 //!
+//! Every address space in the VM takes its frames from the one guest RAM,
+//! which they share (`Arc<GuestRam>`). Each frame has a reference count, so
+//! that address spaces can share frames copy-on-write: a frame returns to
+//! the allocator when its last reference goes.
+//!
 //! The host never holds references into guest RAM across calls: all access
 //! copies through [`GuestRam::read`] and [`GuestRam::write`]. The guest can
 //! only change this memory while a vCPU runs, and the host only touches it
@@ -12,6 +17,7 @@
 use std::io;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::layout::{HOST_PAGE_SIZE, PAGE_SIZE, to_usize};
 
@@ -19,15 +25,20 @@ use crate::layout::{HOST_PAGE_SIZE, PAGE_SIZE, to_usize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutOfMemory;
 
-/// Hands out 4 KiB frames from a fixed range of guest physical addresses.
+/// Hands out 4 KiB frames from a fixed range of guest physical addresses,
+/// and counts the references to each.
 #[derive(Debug)]
 struct FrameAllocator {
+    base: u64,
     /// First never-allocated frame. Frames at and above it are untouched, so
     /// still zero from the anonymous mapping.
     next_fresh: u64,
     end: u64,
     /// Freed frames, which may hold stale data.
     recycled: Vec<u64>,
+    /// The references to each frame below `next_fresh`, by frame number;
+    /// zero for a free one.
+    refs: Vec<u32>,
 }
 
 /// A frame handed out by [`FrameAllocator`].
@@ -41,49 +52,77 @@ struct Frame {
 impl FrameAllocator {
     fn new(base: u64, end: u64) -> Self {
         Self {
+            base,
             next_fresh: base,
             end,
             recycled: Vec::new(),
+            refs: Vec::new(),
         }
     }
 
     fn alloc(&mut self) -> Result<Frame, OutOfMemory> {
-        if let Some(ipa) = self.recycled.pop() {
-            return Ok(Frame { ipa, dirty: true });
-        }
-        if self.next_fresh >= self.end {
+        let frame = if let Some(ipa) = self.recycled.pop() {
+            Frame { ipa, dirty: true }
+        } else if self.next_fresh < self.end {
+            let ipa = self.next_fresh;
+            self.next_fresh += PAGE_SIZE;
+            self.refs.push(0);
+            Frame { ipa, dirty: false }
+        } else {
             return Err(OutOfMemory);
-        }
-        let ipa = self.next_fresh;
-        self.next_fresh += PAGE_SIZE;
-        Ok(Frame { ipa, dirty: false })
+        };
+        *self.refs_of(frame.ipa) = 1;
+        Ok(frame)
+    }
+
+    /// The reference count of the allocated frame at `ipa`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ipa` is not a frame ever allocated: frames come from the
+    /// runtime's own page tables, so that is a runtime bug.
+    fn refs_of(&mut self, ipa: u64) -> &mut u32 {
+        let n = ipa
+            .checked_sub(self.base)
+            .filter(|off| off.is_multiple_of(PAGE_SIZE))
+            .and_then(|off| usize::try_from(off / PAGE_SIZE).ok())
+            .filter(|&n| n < self.refs.len());
+        let n = n.unwrap_or_else(|| panic!("{ipa:#x} is not an allocated frame"));
+        &mut self.refs[n]
+    }
+
+    fn share(&mut self, ipa: u64) {
+        let refs = self.refs_of(ipa);
+        assert!(*refs > 0, "sharing free frame {ipa:#x}");
+        *refs = refs.checked_add(1).expect("frame reference count overflow");
     }
 
     fn free(&mut self, ipa: u64) {
-        debug_assert!(
-            ipa < self.next_fresh,
-            "freeing a frame that was never allocated"
-        );
-        debug_assert!(
-            !self.recycled.contains(&ipa),
-            "double free of frame {ipa:#x}"
-        );
-        self.recycled.push(ipa);
+        let refs = self.refs_of(ipa);
+        assert!(*refs > 0, "double free of frame {ipa:#x}");
+        *refs -= 1;
+        if *refs == 0 {
+            self.recycled.push(ipa);
+        }
     }
 
     #[cfg(test)]
-    fn allocated(&self, base: u64) -> u64 {
-        (self.next_fresh - base) / PAGE_SIZE - self.recycled.len() as u64
+    fn allocated(&self) -> u64 {
+        (self.next_fresh - self.base) / PAGE_SIZE - self.recycled.len() as u64
     }
 }
 
 /// Guest RAM: a host mapping that appears at a fixed guest physical address.
+///
+/// It is memory the vCPUs share, so every access takes `&self`: the
+/// runtime reaches it only through raw-pointer copies and atomics, never
+/// references.
 #[derive(Debug)]
 pub struct GuestRam {
     host: NonNull<u8>,
     len: u64,
     ipa_base: u64,
-    frames: FrameAllocator,
+    frames: Mutex<FrameAllocator>,
 }
 
 impl GuestRam {
@@ -120,7 +159,7 @@ impl GuestRam {
             host,
             len,
             ipa_base,
-            frames: FrameAllocator::new(ipa_base, ipa_base + len),
+            frames: Mutex::new(FrameAllocator::new(ipa_base, ipa_base + len)),
         })
     }
 
@@ -150,26 +189,42 @@ impl GuestRam {
             .is_some_and(|off| off < self.len)
     }
 
+    fn frames(&self) -> MutexGuard<'_, FrameAllocator> {
+        // The allocator's state is consistent after every operation.
+        self.frames.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Number of frames currently allocated.
     #[cfg(test)]
     pub(crate) fn allocated_frames(&self) -> u64 {
-        self.frames.allocated(self.ipa_base)
+        self.frames().allocated()
     }
 
-    /// Allocates a zeroed 4 KiB frame and returns its guest physical address.
-    pub fn alloc_frame(&mut self) -> Result<u64, OutOfMemory> {
-        let frame = self.frames.alloc()?;
+    /// Allocates a zeroed 4 KiB frame, with one reference, and returns its
+    /// guest physical address.
+    pub fn alloc_frame(&self) -> Result<u64, OutOfMemory> {
+        let frame = self.frames().alloc()?;
         if frame.dirty {
             self.fill(frame.ipa, PAGE_SIZE, 0);
         }
         Ok(frame.ipa)
     }
 
-    /// Returns a frame to the allocator.
-    pub fn free_frame(&mut self, ipa: u64) {
-        debug_assert_eq!(ipa % PAGE_SIZE, 0);
-        debug_assert!(self.contains(ipa), "{ipa:#x} is not a frame of this RAM");
-        self.frames.free(ipa);
+    /// Adds a reference to the allocated frame at `ipa`.
+    pub fn share_frame(&self, ipa: u64) {
+        self.frames().share(ipa);
+    }
+
+    /// The references to the allocated frame at `ipa`: more than one if it
+    /// is shared.
+    pub fn frame_refs(&self, ipa: u64) -> u32 {
+        *self.frames().refs_of(ipa)
+    }
+
+    /// Drops a reference to the frame at `ipa`; the last one returns it to
+    /// the allocator.
+    pub fn free_frame(&self, ipa: u64) {
+        self.frames().free(ipa);
     }
 
     /// Host pointer for `ipa..ipa + len`.
@@ -200,7 +255,7 @@ impl GuestRam {
     }
 
     /// Copies `data` into guest memory at `ipa`.
-    pub fn write(&mut self, ipa: u64, data: &[u8]) {
+    pub fn write(&self, ipa: u64, data: &[u8]) {
         let dst = self.host_ptr(ipa, data.len() as u64);
         // SAFETY: `dst` is valid for `data.len()` bytes (checked by
         // `host_ptr`) and cannot overlap a Rust-owned buffer.
@@ -208,7 +263,7 @@ impl GuestRam {
     }
 
     /// Sets `len` bytes at `ipa` to `byte`.
-    pub fn fill(&mut self, ipa: u64, len: u64, byte: u8) {
+    pub fn fill(&self, ipa: u64, len: u64, byte: u8) {
         let dst = self.host_ptr(ipa, len);
         // SAFETY: `dst` is valid for `len` bytes (checked by `host_ptr`).
         unsafe { core::ptr::write_bytes(dst, byte, to_usize(len)) };
@@ -234,7 +289,7 @@ impl GuestRam {
     /// access, so that a table walker on another vCPU sees either the old
     /// descriptor or the new one, never a mix, and sees everything written
     /// before it (such as a zeroed table it points to).
-    pub fn write_u64(&mut self, ipa: u64, value: u64) {
+    pub fn write_u64(&self, ipa: u64, value: u64) {
         self.atomic_u64(ipa).store(value, Ordering::Release);
     }
 }
@@ -245,6 +300,10 @@ impl GuestRam {
 // memory concurrently, as hardware shared with another agent; the runtime
 // never forms references to it.)
 unsafe impl Send for GuestRam {}
+
+// SAFETY: as above: shared access is what the type is for, through copies
+// and atomics, and the allocator is behind a lock.
+unsafe impl Sync for GuestRam {}
 
 impl Drop for GuestRam {
     fn drop(&mut self) {
@@ -276,7 +335,7 @@ mod tests {
 
     #[test]
     fn frames_are_unique_until_exhausted() {
-        let mut ram = ram(4);
+        let ram = ram(4);
         let frames: Vec<u64> = (0..4).map(|_| ram.alloc_frame().unwrap()).collect();
         assert_eq!(
             frames,
@@ -288,7 +347,7 @@ mod tests {
 
     #[test]
     fn recycled_frames_come_back_zeroed() {
-        let mut ram = ram(4);
+        let ram = ram(4);
         let frame = ram.alloc_frame().unwrap();
         ram.fill(frame, PAGE_SIZE, 0xaa);
         ram.free_frame(frame);
@@ -301,8 +360,64 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_is_free_when_its_last_reference_goes() {
+        let ram = ram(4);
+        let frame = ram.alloc_frame().unwrap();
+        assert_eq!(ram.frame_refs(frame), 1);
+        ram.share_frame(frame);
+        ram.share_frame(frame);
+        assert_eq!(ram.frame_refs(frame), 3);
+        ram.free_frame(frame);
+        ram.free_frame(frame);
+        assert_eq!(ram.allocated_frames(), 1, "still referenced");
+        assert_eq!(ram.frame_refs(frame), 1);
+        ram.free_frame(frame);
+        assert_eq!(ram.allocated_frames(), 0);
+        assert_eq!(ram.frame_refs(frame), 0);
+        assert_eq!(ram.alloc_frame().unwrap(), frame);
+        assert_eq!(
+            ram.frame_refs(frame),
+            1,
+            "a reused frame starts again at one"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "double free of frame 0x40000000")]
+    fn double_free_panics() {
+        let ram = ram(4);
+        let frame = ram.alloc_frame().unwrap();
+        ram.free_frame(frame);
+        ram.free_frame(frame);
+    }
+
+    #[test]
+    #[should_panic(expected = "sharing free frame")]
+    fn sharing_a_free_frame_panics() {
+        let ram = ram(4);
+        let frame = ram.alloc_frame().unwrap();
+        ram.free_frame(frame);
+        ram.share_frame(frame);
+    }
+
+    #[test]
+    #[should_panic(expected = "is not an allocated frame")]
+    fn a_never_allocated_frame_has_no_count() {
+        let ram = ram(4);
+        let _ = ram.frame_refs(BASE);
+    }
+
+    #[test]
+    #[should_panic(expected = "is not an allocated frame")]
+    fn a_misaligned_frame_has_no_count() {
+        let ram = ram(4);
+        let frame = ram.alloc_frame().unwrap();
+        let _ = ram.frame_refs(frame + 8);
+    }
+
+    #[test]
     fn read_write_round_trip() {
-        let mut ram = ram(4);
+        let ram = ram(4);
         ram.write_u64(BASE + 0x1008, 0x0123_4567_89ab_cdef);
         assert_eq!(ram.read_u64(BASE + 0x1008), 0x0123_4567_89ab_cdef);
         let mut bytes = [0; 2];

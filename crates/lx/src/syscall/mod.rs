@@ -330,7 +330,7 @@ pub(crate) mod testing {
         root: &std::path::Path,
     ) -> (Process, u64) {
         let ram = GuestRam::new(RAM_IPA_BASE, 1024 * PAGE_SIZE).unwrap();
-        let mut mm = AddressSpace::new(ram).unwrap();
+        let mut mm = AddressSpace::new(Arc::new(ram)).unwrap();
         mm.set_ipa_mapper(Box::new(crate::shared::testing::Recorder::default()));
         let scratch = mm
             .map_anonymous(

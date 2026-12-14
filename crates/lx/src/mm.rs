@@ -162,7 +162,7 @@ enum Mode {
 /// A process address space.
 #[derive(Debug)]
 pub struct AddressSpace {
-    ram: GuestRam,
+    ram: Arc<GuestRam>,
     tables: PageTables,
     vmas: VmaSet,
     brk_start: u64,
@@ -180,9 +180,21 @@ pub struct AddressSpace {
 
 impl Drop for AddressSpace {
     /// Takes every window out of guest physical memory, before their host
-    /// memory goes with the VMAs.
+    /// memory goes with the VMAs, then returns every frame the address
+    /// space holds to the guest RAM it shares with others. Its threads have
+    /// stopped, so no vCPU still uses its translations.
     fn drop(&mut self) {
         self.close_windows();
+        let ram = Arc::clone(&self.ram);
+        // Windows and the runtime's own pages are not guest RAM.
+        self.tables.release(&ram, |frame| {
+            if ram.contains(frame) {
+                ram.free_frame(frame);
+            }
+        });
+        for frame in self.retired.drain(..) {
+            ram.free_frame(frame);
+        }
     }
 }
 
@@ -196,9 +208,10 @@ pub struct Flush {
 }
 
 impl AddressSpace {
-    /// Creates an empty address space whose memory comes from `ram`.
-    pub fn new(mut ram: GuestRam) -> Result<Self, OutOfMemory> {
-        let tables = PageTables::new(&mut ram)?;
+    /// Creates an empty address space whose memory comes from `ram`, which
+    /// other address spaces may share.
+    pub fn new(ram: Arc<GuestRam>) -> Result<Self, OutOfMemory> {
+        let tables = PageTables::new(&ram)?;
         Ok(Self {
             ram,
             tables,
@@ -425,7 +438,7 @@ impl AddressSpace {
             } else {
                 PagePerm::KernelData
             };
-            self.tables.map(&mut self.ram, page, page, perm)?;
+            self.tables.map(&self.ram, page, page, perm)?;
         }
         Ok(())
     }
@@ -538,7 +551,7 @@ impl AddressSpace {
     fn drop_pages(&mut self, start: u64, end: u64) {
         let mut cursor = start;
         while let Some(page) = self.tables.next_present(&self.ram, cursor, end) {
-            let old = self.tables.unmap(&mut self.ram, page).expect("present");
+            let old = self.tables.unmap(&self.ram, page).expect("present");
             // A shared page stays in its file.
             if self.ram.contains(old.ipa) {
                 self.retired.push(old.ipa);
@@ -808,8 +821,8 @@ impl AddressSpace {
         let Some(page) = self.tables.translate(&self.ram, from) else {
             return Ok(());
         };
-        self.tables.map(&mut self.ram, to, page.ipa, page.perm)?;
-        self.tables.unmap(&mut self.ram, from);
+        self.tables.map(&self.ram, to, page.ipa, page.perm)?;
+        self.tables.unmap(&self.ram, from);
         self.needs_flush = true;
         Ok(())
     }
@@ -981,10 +994,7 @@ impl AddressSpace {
         for vma in changed {
             let mut cursor = vma.start;
             while let Some(page) = self.tables.next_present(&self.ram, cursor, vma.end) {
-                let old = self
-                    .tables
-                    .protect(&mut self.ram, page, new)
-                    .expect("present");
+                let old = self.tables.protect(&self.ram, page, new).expect("present");
                 self.needs_flush |= old.perm.is_downgraded_by(new) || (prot.exec && !vma.prot.exec);
                 cursor = page + PAGE_SIZE;
             }
@@ -1095,10 +1105,7 @@ impl AddressSpace {
             return Err(PopulateError::Bus);
         }
         let ipa = window.ipa_of(offset);
-        match self
-            .tables
-            .map(&mut self.ram, page, ipa, page_perm(vma.prot))
-        {
+        match self.tables.map(&self.ram, page, ipa, page_perm(vma.prot)) {
             Ok(()) => {}
             Err(MapError::OutOfMemory) => return Err(PopulateError::OutOfMemory),
             Err(MapError::AlreadyMapped) => unreachable!("populating a mapped page"),
@@ -1113,10 +1120,7 @@ impl AddressSpace {
     fn install(&mut self, page: u64, vma: &Vma, contents: &[u8]) -> Result<u64, OutOfMemory> {
         let frame = self.ram.alloc_frame()?;
         self.ram.write(frame, contents);
-        match self
-            .tables
-            .map(&mut self.ram, page, frame, page_perm(vma.prot))
-        {
+        match self.tables.map(&self.ram, page, frame, page_perm(vma.prot)) {
             Ok(()) => {}
             Err(MapError::OutOfMemory) => {
                 self.ram.free_frame(frame);
@@ -1178,7 +1182,7 @@ impl AddressSpace {
         addr: u64,
         len: usize,
         mode: Mode,
-        mut f: impl FnMut(&mut GuestRam, Option<Memory>, u64, core::ops::Range<usize>),
+        mut f: impl FnMut(&GuestRam, Option<Memory>, u64, core::ops::Range<usize>),
     ) -> Result<(), Errno> {
         let end = addr
             .checked_add(len as u64)
@@ -1191,7 +1195,7 @@ impl AddressSpace {
             let memory = self.memory_for_copy(page, mode)?;
             let done = to_usize(cursor - addr);
             let range = done..done + to_usize(chunk_end - cursor);
-            f(&mut self.ram, memory, cursor - page, range);
+            f(&self.ram, memory, cursor - page, range);
             cursor = chunk_end;
         }
         Ok(())
@@ -1281,7 +1285,10 @@ mod tests {
     use crate::mmu::Translation;
 
     fn space() -> AddressSpace {
-        AddressSpace::new(GuestRam::new(RAM_IPA_BASE, 1024 * PAGE_SIZE).unwrap()).unwrap()
+        AddressSpace::new(Arc::new(
+            GuestRam::new(RAM_IPA_BASE, 1024 * PAGE_SIZE).unwrap(),
+        ))
+        .unwrap()
     }
 
     /// Whether a flush was requested, completing it as the guest would.
@@ -1890,9 +1897,70 @@ mod tests {
     }
 
     #[test]
+    fn address_spaces_share_ram_and_return_their_frames() {
+        let ram = Arc::new(GuestRam::new(RAM_IPA_BASE, 64 * PAGE_SIZE).unwrap());
+        let mut spaces = [
+            AddressSpace::new(Arc::clone(&ram)).unwrap(),
+            AddressSpace::new(Arc::clone(&ram)).unwrap(),
+        ];
+        let empty = ram.allocated_frames();
+        let mut used = Vec::new();
+        for (byte, mm) in (1u8..).zip(spaces.iter_mut()) {
+            let before = ram.allocated_frames();
+            let addr = mm
+                .map_anonymous(
+                    Placement::Fixed(0x10_0000),
+                    4 * PAGE_SIZE,
+                    Prot::RW,
+                    VmaKind::Anonymous,
+                )
+                .unwrap();
+            // Same address, own memory.
+            mm.write_user(addr, &[byte; 4 * to_usize(PAGE_SIZE)])
+                .unwrap();
+            used.push(ram.allocated_frames() - before);
+        }
+        for (want, mm) in (1u8..).zip(spaces.iter_mut()) {
+            let mut byte = [0];
+            mm.read_user(0x10_0000 + 3 * PAGE_SIZE, &mut byte).unwrap();
+            assert_eq!(byte, [want]);
+        }
+        let [first, mut second] = spaces;
+        drop(first);
+        assert_eq!(
+            ram.allocated_frames(),
+            empty - 1 + used[1],
+            "only the first's frames went, root and all"
+        );
+        let mut byte = [0];
+        second.read_user(0x10_0000, &mut byte).unwrap();
+        assert_eq!(byte, [2], "the second's memory is untouched");
+        drop(second);
+        assert_eq!(ram.allocated_frames(), empty - 2, "both roots went too");
+        assert_eq!(Arc::strong_count(&ram), 1);
+    }
+
+    #[test]
+    fn frames_awaiting_a_flush_are_freed_with_the_address_space() {
+        let ram = Arc::new(GuestRam::new(RAM_IPA_BASE, 64 * PAGE_SIZE).unwrap());
+        let mut mm = AddressSpace::new(Arc::clone(&ram)).unwrap();
+        let addr = mm
+            .map_anonymous(Placement::Hint(0), PAGE_SIZE, Prot::RW, VmaKind::Anonymous)
+            .unwrap();
+        mm.write_user(addr, &[1]).unwrap();
+        mm.unmap(addr, PAGE_SIZE).unwrap();
+        // The frame waits for the guest to flush its TLBs.
+        assert!(ram.allocated_frames() > 1);
+        drop(mm);
+        assert_eq!(ram.allocated_frames(), 0);
+    }
+
+    #[test]
     fn failed_moves_change_nothing() {
-        let mut mm =
-            AddressSpace::new(GuestRam::new(RAM_IPA_BASE, 32 * PAGE_SIZE).unwrap()).unwrap();
+        let mut mm = AddressSpace::new(Arc::new(
+            GuestRam::new(RAM_IPA_BASE, 32 * PAGE_SIZE).unwrap(),
+        ))
+        .unwrap();
         let addr = anon(&mut mm, Placement::Fixed(0x1000_0000), 2);
         mm.write_user(addr, b"one").unwrap();
         mm.write_user(addr + PAGE_SIZE, b"two").unwrap();

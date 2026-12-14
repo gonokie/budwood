@@ -12,6 +12,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "coordinator-cost"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "libc",
+ "vm-memory",
+]
+
+[[package]]
 name = "hvf"
 version = "0.1.0-alpha.1"
 dependencies = [

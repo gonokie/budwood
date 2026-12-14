@@ -1,8 +1,8 @@
 # 1. Multiple processes
 
-- **Status:** accepted in part. The principle and the refactor are decided;
-  the execution design (B or C) waits on #77. #76 found that C's memory
-  needs hold (see [Results](#results)).
+- **Status:** accepted in part. The principle and the refactor are decided.
+  Both experiments have reported (see [Results](#results)); the choice
+  between B and C is next.
 - **Date:** 2026-12-13
 - **Issues:** #6 (multiple processes), #75 (refactor), #76 and #77
   (experiments)
@@ -116,6 +116,9 @@ updated with the results and the choice.
 
 ## Results
 
+Measured on an Apple M3 Max (10 performance and 4 efficiency cores) with
+macOS 27.
+
 ### #76: memory between two worker VMs
 
 C's memory needs hold: every check passed. The experiment is
@@ -165,6 +168,61 @@ everything, and so does the new worker. Neither sees the other's writes.
 `mach_ports_register`. That is an old interface, limited to three ports, but
 enough here. A production design would send it to the worker in a Mach
 message instead, as worker 1 sends it to the coordinator.
+
+### #77: the cost of a coordinator
+
+C works, at a cost. One hop through a coordinator costs about as much as
+waking a sleeping thread. A Binder-style call takes about 2.5 times as long
+as in one process, and about 3 times as long under load. Spinning before
+sleeping brings the median back to in-process figures, but costs CPU and
+long tails. The benchmark is `experiments/coordinator-cost`: run it with
+`cargo run --release -p coordinator-cost`.
+
+**What it measures.** A coordinator holds pipes and futexes, behind a lock
+for each object. Clients in worker processes call it, each through its own
+channel:
+
+- a Unix stream socket;
+- a shared-memory slot, where each side sleeps at once
+  (`os_sync_wait_on_address`, shared);
+- the same slot, but spinning for up to 50 µs before sleeping.
+
+The baseline is the same objects called in one process, as design B would.
+Figures are the median, with p99 in brackets, over 20,000 rounds after
+2,000 warm-up rounds.
+
+| Operation | In one process | Unix socket | Shared memory, sleep | Shared memory, spin |
+|---|---|---|---|---|
+| Bare round trip | 0.04 µs | 4.7 µs (11) | 6–7 µs (11–13) | 0.1 µs (0.2–0.8) |
+| Pipe ping-pong, 1 B | 5.0 µs (10) | 24 µs (43) | 23 µs (44) | 6.2 µs (13) |
+| Pipe ping-pong, 4 KiB | 11 µs (18) | 33 µs (54) | 32 µs (52) | 13 µs (24) |
+| Pipe ping-pong, 64 KiB | 119 µs (135) | 316 µs (425) | 149 µs (182) | 143 µs (167) |
+| Futex ping-pong | 4.9 µs (9–15) | 23 µs (42–45) | 23–31 µs (46–104) | 5.7 µs (12–20) |
+| Binder-style call, 1 caller | 6.8–7.0 µs (11–16) | 17–18 µs (32–47) | 16–22 µs (33–43) | 5.0–5.9 µs (12–13) |
+| Binder-style calls, 8 threads in 4 workers | 15–17 µs (25–31) | 48–49 µs (67–71) | 47–48 µs (123–131) | 19–21 µs (49–62) |
+| Binder-style calls, 32 threads in 4 workers | 48–54 µs (360–620) | 162–166 µs (213–275) | 131–140 µs (680–850) | 16–18 µs (400–510) |
+
+Each pipe and futex ping-pong round is two operations by each side, and
+each operation is a round trip through the coordinator. A Binder-style call
+is one `WriteRead` round trip by the caller, as `BINDER_WRITE_READ` sends a
+call and waits for the answer. The callee answers with another. That makes
+four hops: caller to coordinator, coordinator to callee, callee to
+coordinator, coordinator to caller.
+
+**Throughput under load.** With 32 threads, calls in one process reach
+about 200,000 a second, and through the coordinator about 90,000–99,000.
+Spinning reaches 190,000–210,000, while burning CPU on 64 threads.
+
+**Against Android's tolerance.** Binder calls take tens of microseconds on
+a device. Through a coordinator, one call takes 17 µs, and 48 µs with 8
+threads calling at once. Both are within that range, at about 3 times the
+in-process figures. With 32 threads it takes 130–170 µs, beyond it, where
+one process takes about 50 µs.
+
+**Large data belongs in shared memory.** A socket copies 64 KiB through
+the kernel twice each way, which takes 2.7 times as long. Through shared
+memory it takes 1.2 times as long, as Binder's own mapped buffers avoid
+copies.
 
 ## Consequences
 

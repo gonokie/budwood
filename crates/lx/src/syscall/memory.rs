@@ -9,7 +9,7 @@ use crate::fs::{OpenFile, fd_arg};
 use crate::layout::{PAGE_SIZE, align_up};
 use crate::mm::{Placement, Remap};
 use crate::process::Process;
-use crate::vma::{Backing, Prot, VmaKind};
+use crate::vma::{Backing, ForkChange, Prot, VmaKind};
 
 const MREMAP_MAYMOVE: u64 = 1;
 const MREMAP_FIXED: u64 = 2;
@@ -150,13 +150,16 @@ impl Process {
 
     pub(super) fn sys_madvise(&mut self, addr: u64, len: u64, advice: u64) -> SysResult {
         match advice {
-            // Hints about access patterns, paging, forking and core dumps:
+            // Hints about access patterns, paging and core dumps:
             // nothing here acts on them, but Linux still checks the range.
-            MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_DONTFORK
-            | MADV_DOFORK | MADV_HUGEPAGE | MADV_NOHUGEPAGE | MADV_DONTDUMP | MADV_DODUMP
-            | MADV_WIPEONFORK | MADV_KEEPONFORK | MADV_COLD | MADV_PAGEOUT => {
+            MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_HUGEPAGE
+            | MADV_NOHUGEPAGE | MADV_DONTDUMP | MADV_DODUMP | MADV_COLD | MADV_PAGEOUT => {
                 self.mm.advice_range(addr, len)?;
             }
+            MADV_DONTFORK => self.mm.advise_fork(addr, len, ForkChange::DontFork)?,
+            MADV_DOFORK => self.mm.advise_fork(addr, len, ForkChange::DoFork)?,
+            MADV_WIPEONFORK => self.mm.advise_fork(addr, len, ForkChange::WipeOnFork)?,
+            MADV_KEEPONFORK => self.mm.advise_fork(addr, len, ForkChange::KeepOnFork)?,
             // `MADV_FREE` lets the kernel drop the pages whenever it likes;
             // dropping them now is one of the allowed outcomes.
             MADV_DONTNEED | MADV_DONTNEED_LOCKED | MADV_FREE => self.mm.discard(addr, len)?,
@@ -274,6 +277,19 @@ mod tests {
             p.syscall(nr::MADVISE, [addr, PAGE_SIZE, 9, 0, 0, 0]),
             Err(SyscallError::Unsupported("madvise advice 9".into()))
         );
+        for (advice, dont_copy, wipe) in [
+            (MADV_DONTFORK, true, false),
+            (MADV_WIPEONFORK, true, true),
+            (MADV_DOFORK, false, true),
+            (MADV_KEEPONFORK, false, false),
+        ] {
+            assert_eq!(
+                p.syscall(nr::MADVISE, [addr, PAGE_SIZE, advice, 0, 0, 0]),
+                ret(0)
+            );
+            let fork = p.mm.vmas().find(|v| v.start == addr).unwrap().fork;
+            assert_eq!((fork.dont_copy, fork.wipe), (dont_copy, wipe), "{advice}");
+        }
     }
 
     #[test]

@@ -10,10 +10,12 @@
 //! Linux.
 
 use crate::arch::sysreg::MAIR_NORMAL_INDEX;
-use crate::layout::{PAGE_SIZE, USER_VA_END};
+use crate::layout::{PAGE_SIZE, USER_VA_END, align_down, to_usize};
 use crate::mem::{GuestRam, OutOfMemory};
 
 const ENTRIES_PER_TABLE: u64 = 512;
+/// The memory one leaf table maps.
+const LEAF_TABLE_SPAN: u64 = ENTRIES_PER_TABLE * PAGE_SIZE;
 const DESC_VALID: u64 = 1 << 0;
 /// Bit 1 marks a table descriptor at levels 0-2 and a page descriptor at level 3.
 const DESC_TABLE_OR_PAGE: u64 = 1 << 1;
@@ -79,6 +81,11 @@ impl PagePerm {
         }
     }
 
+    /// The leaf descriptor mapping a page to the frame at `ipa`.
+    fn leaf(self, ipa: u64) -> u64 {
+        ipa | self.descriptor_bits()
+    }
+
     fn from_descriptor(desc: u64) -> Self {
         if desc & DESC_VALID == 0 {
             Self::UserInaccessible
@@ -121,6 +128,15 @@ pub struct Translation {
     pub ipa: u64,
     /// Its access rights.
     pub perm: PagePerm,
+}
+
+/// What [`PageTables::copy_to`] makes of one page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Copied {
+    /// Its rights where it was.
+    pub here: PagePerm,
+    /// Its rights in the copy.
+    pub child: PagePerm,
 }
 
 /// Why [`PageTables::map`] failed.
@@ -228,7 +244,7 @@ impl PageTables {
         if is_present(ram.read_u64(entry)) {
             return Err(MapError::AlreadyMapped);
         }
-        ram.write_u64(entry, ipa | perm.descriptor_bits());
+        ram.write_u64(entry, perm.leaf(ipa));
         Ok(())
     }
 
@@ -250,18 +266,96 @@ impl PageTables {
     /// Changes the rights of the page at `va`, returning the old translation,
     /// or `None` if the page is not mapped.
     pub fn protect(&mut self, ram: &GuestRam, va: u64, perm: PagePerm) -> Option<Translation> {
+        self.rewrite(ram, va, |old| (old.ipa, perm))
+    }
+
+    /// Points the mapped page at `va` at the frame at `ipa` instead, with
+    /// `perm`, returning the old translation, or `None` (changing nothing)
+    /// if the page is not mapped.
+    pub fn replace(
+        &mut self,
+        ram: &GuestRam,
+        va: u64,
+        ipa: u64,
+        perm: PagePerm,
+    ) -> Option<Translation> {
+        self.rewrite(ram, va, |_| (ipa, perm))
+    }
+
+    /// Rewrites the entry of the mapped page at `va` with the frame and
+    /// rights `new` makes of its translation, returning the old one, or
+    /// `None` (changing nothing) if the page is not mapped.
+    fn rewrite(
+        &mut self,
+        ram: &GuestRam,
+        va: u64,
+        new: impl FnOnce(Translation) -> (u64, PagePerm),
+    ) -> Option<Translation> {
         check_va(va);
         let entry = self.find_leaf_entry(ram, va)?;
         let desc = ram.read_u64(entry);
         if !is_present(desc) {
             return None;
         }
-        let ipa = desc & DESC_ADDR_MASK;
-        ram.write_u64(entry, ipa | perm.descriptor_bits());
-        Some(Translation {
-            ipa,
+        let old = Translation {
+            ipa: desc & DESC_ADDR_MASK,
             perm: PagePerm::from_descriptor(desc),
-        })
+        };
+        let (ipa, perm) = new(old);
+        ram.write_u64(entry, perm.leaf(ipa));
+        Some(old)
+    }
+
+    /// Gives `child`, empty in `start..end` (both page aligned), an entry
+    /// for every page mapped here in that range, as `fork` does. For each,
+    /// `copy` gets the page's address and translation and returns the
+    /// rights the page keeps here and the rights it gets in the child, at
+    /// the same frame. Each of the child's leaf tables is found once, not
+    /// once per page, and absent tables here are skipped whole.
+    ///
+    /// Out of memory for one of the child's tables, it stops: the pages
+    /// before have been copied, the rest not.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the child already maps a page in the range.
+    pub fn copy_to(
+        &mut self,
+        child: &mut Self,
+        ram: &GuestRam,
+        start: u64,
+        end: u64,
+        mut copy: impl FnMut(u64, Translation) -> Copied,
+    ) -> Result<(), OutOfMemory> {
+        let mut va = start;
+        while let Some(first) = self.next_present(ram, va, end) {
+            // The leaf tables holding `first`, here and in the child, and
+            // where the range they cover ends.
+            let at = index(first, 3) * 8;
+            let here = self.find_leaf_entry(ram, first).expect("present") - at;
+            let there = child.leaf_entry(ram, first, true)?.expect("created") - at;
+            let stop = (align_down(first, LEAF_TABLE_SPAN) + LEAF_TABLE_SPAN).min(end);
+            for va in (first..stop).step_by(to_usize(PAGE_SIZE)) {
+                let slot = index(va, 3) * 8;
+                let desc = ram.read_u64(here + slot);
+                if !is_present(desc) {
+                    continue;
+                }
+                assert!(
+                    !is_present(ram.read_u64(there + slot)),
+                    "copying onto mapped page {va:#x}"
+                );
+                let ipa = desc & DESC_ADDR_MASK;
+                let perm = PagePerm::from_descriptor(desc);
+                let copied = copy(va, Translation { ipa, perm });
+                if copied.here != perm {
+                    ram.write_u64(here + slot, copied.here.leaf(ipa));
+                }
+                ram.write_u64(there + slot, copied.child.leaf(ipa));
+            }
+            va = stop;
+        }
+        Ok(())
     }
 
     /// The first mapped page in `start..end` (both page aligned), skipping
@@ -374,6 +468,100 @@ mod tests {
         // Every table is free, the root included; the pages are the
         // caller's.
         assert_eq!(ram.allocated_frames(), before - 1 + frames.len() as u64);
+    }
+
+    #[test]
+    fn copy_to_copies_the_range_and_its_rights() {
+        let (ram, mut parent) = setup();
+        let mut child = PageTables::new(&ram).unwrap();
+        // Two pages in one leaf table, one in another far off, one outside
+        // the range.
+        let pages = [0x1000, 0x3000, 0x40_0000_0000, 0x50_0000_0000];
+        for va in pages {
+            parent
+                .map(&ram, va, ram.alloc_frame().unwrap(), RW)
+                .unwrap();
+        }
+        let ro = PagePerm::User {
+            write: false,
+            exec: false,
+        };
+        let mut seen = Vec::new();
+        parent
+            .copy_to(&mut child, &ram, 0, 0x50_0000_0000, |va, page| {
+                seen.push((va, page.perm));
+                Copied {
+                    here: ro,
+                    child: if va == 0x3000 { RX } else { ro },
+                }
+            })
+            .unwrap();
+        assert_eq!(seen, [(0x1000, RW), (0x3000, RW), (0x40_0000_0000, RW)]);
+        for va in &pages[..3] {
+            let (here, there) = (
+                parent.translate(&ram, *va).unwrap(),
+                child.translate(&ram, *va).unwrap(),
+            );
+            assert_eq!(here.ipa, there.ipa);
+            assert_eq!(here.perm, ro);
+        }
+        assert_eq!(child.translate(&ram, 0x3000).unwrap().perm, RX);
+        assert_eq!(child.translate(&ram, 0x2000), None);
+        assert_eq!(child.translate(&ram, 0x50_0000_0000), None, "past the end");
+        assert_eq!(parent.translate(&ram, 0x50_0000_0000).unwrap().perm, RW);
+    }
+
+    #[test]
+    fn copy_to_stops_when_out_of_memory() {
+        let ram = GuestRam::new(RAM_BASE, 8 * PAGE_SIZE).unwrap();
+        let mut parent = PageTables::new(&ram).unwrap();
+        // Three tables and a frame for each page: the child's first page
+        // needs three tables, and one is left.
+        parent
+            .map(&ram, 0x1000, ram.alloc_frame().unwrap(), RW)
+            .unwrap();
+        let mut child = PageTables::new(&ram).unwrap();
+        let _spare = ram.alloc_frame().unwrap();
+        let copied = parent.copy_to(&mut child, &ram, 0, 0x2000, |_, page| Copied {
+            here: page.perm,
+            child: page.perm,
+        });
+        assert_eq!(copied, Err(OutOfMemory));
+        assert_eq!(child.translate(&ram, 0x1000), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "copying onto mapped page 0x1000")]
+    fn copy_to_refuses_mapped_pages() {
+        let (ram, mut parent) = setup();
+        let mut child = PageTables::new(&ram).unwrap();
+        parent
+            .map(&ram, 0x1000, ram.alloc_frame().unwrap(), RW)
+            .unwrap();
+        child
+            .map(&ram, 0x1000, ram.alloc_frame().unwrap(), RW)
+            .unwrap();
+        let _ = parent.copy_to(&mut child, &ram, 0, 0x2000, |_, page| Copied {
+            here: page.perm,
+            child: page.perm,
+        });
+    }
+
+    #[test]
+    fn replace_changes_the_frame_and_rights() {
+        let (ram, mut pt) = setup();
+        let (old, new) = (ram.alloc_frame().unwrap(), ram.alloc_frame().unwrap());
+        assert_eq!(pt.replace(&ram, 0x1000, new, RX), None, "nothing mapped");
+        assert_eq!(pt.translate(&ram, 0x1000), None);
+        pt.map(&ram, 0x1000, old, RW).unwrap();
+        assert_eq!(
+            pt.replace(&ram, 0x1000, new, RX),
+            Some(Translation { ipa: old, perm: RW })
+        );
+        assert_eq!(
+            pt.translate(&ram, 0x1000),
+            Some(Translation { ipa: new, perm: RX })
+        );
     }
 
     #[test]

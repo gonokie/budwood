@@ -3,6 +3,8 @@ exclude_re = [
     # `|` and `^` agree on flags with no bits in common, which is what
     # module-level constants combine (mutants in functions name them).
     ':\d+:\d+: replace \| with \^$',
+    # Likewise a frame's address and a descriptor's other bits.
+    'replace \| with \^ in PagePerm::leaf$',
     # Durability without a visible result: whether `sync()` asks the host
     # to flush is seen only after a power cut.
     "replace sys_sync -> u64 with 0",

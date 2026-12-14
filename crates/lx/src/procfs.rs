@@ -57,7 +57,7 @@ impl Process {
     /// The contents of a generated file at canonical guest path `path`, or
     /// `None` if it is not one.
     pub(crate) fn generated_file(&self, path: &[u8]) -> Option<Vec<u8>> {
-        if let Some(contents) = self.provided_file(path) {
+        if let Some(contents) = self.kernel().provided_file(path) {
             return Some(contents.to_vec());
         }
         let pid = self.ids().pid.to_string();

@@ -1,4 +1,5 @@
-//! A guest process: its address space, files, identity and threads.
+//! A guest process: its address space, files, identity and threads. What
+//! processes share lives in their [`Kernel`].
 //!
 //! The runtime runs each thread on its own vCPU and host thread, and
 //! serializes system calls and faults by locking the whole process: one
@@ -9,7 +10,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::errno::Errno;
-use crate::fs::{DatagramService, FdTable, Follow, Name, Namespace, OpenFile, Root};
+use crate::fs::{FdTable, Follow, OpenFile, Root};
+use crate::kernel::Kernel;
 use crate::loader::{self, AuxInfo, Exec, LoadError, Loaded};
 use crate::mm::AddressSpace;
 use crate::syscall::{Limits, RestartBlock, SignalState, ThreadSignals};
@@ -67,6 +69,8 @@ pub(crate) struct Thread {
 /// A guest process.
 #[derive(Debug)]
 pub struct Process {
+    /// The kernel the process belongs to.
+    kernel: Arc<Kernel>,
     /// The address space.
     pub mm: AddressSpace,
     ids: Identity,
@@ -102,17 +106,20 @@ pub struct Process {
     exe: Vec<u8>,
     /// `argv`, each argument NUL-terminated, as `/proc/self/cmdline` shows.
     cmdline: Vec<u8>,
-    /// Read-only files the runtime provides, by canonical guest path.
-    provided: BTreeMap<Vec<u8>, Arc<[u8]>>,
-    /// The names Unix sockets are bound to.
-    pub(crate) unix_names: Namespace,
 }
 
 impl Process {
-    /// Creates a process whose files live under `root`, starting in the
-    /// guest directory `cwd`. Descriptors 0-2 are the runtime's own standard
-    /// streams (duplicated, so the guest closing one leaves the runtime's).
-    pub fn new(mm: AddressSpace, ids: Identity, root: Root, cwd: &[u8]) -> Result<Self, Errno> {
+    /// Creates a process of `kernel` whose files live under `root`, starting
+    /// in the guest directory `cwd`. Descriptors 0-2 are the runtime's own
+    /// standard streams (duplicated, so the guest closing one leaves the
+    /// runtime's). [`Kernel::add`] then registers it.
+    pub fn new(
+        kernel: &Arc<Kernel>,
+        mm: AddressSpace,
+        ids: Identity,
+        root: Root,
+        cwd: &[u8],
+    ) -> Result<Self, Errno> {
         let cwd = root.resolve(b"/", cwd, Follow::Yes)?;
         if !cwd.host.is_dir() {
             return Err(Errno::ENOTDIR);
@@ -124,6 +131,7 @@ impl Process {
             }
         }
         Ok(Self {
+            kernel: Arc::clone(kernel),
             mm,
             ids,
             root,
@@ -153,9 +161,12 @@ impl Process {
             start_stack: 0,
             exe: Vec::new(),
             cmdline: Vec::new(),
-            provided: BTreeMap::new(),
-            unix_names: Namespace::default(),
         })
+    }
+
+    /// The kernel the process belongs to.
+    pub fn kernel(&self) -> &Arc<Kernel> {
+        &self.kernel
     }
 
     /// The process's identity.
@@ -319,25 +330,6 @@ impl Process {
     /// (`/proc/self/exe`).
     pub fn exe(&self) -> &[u8] {
         &self.exe
-    }
-
-    /// Provides a read-only file at absolute guest path `path`, in place of
-    /// anything the root has there, as an init process would create one
-    /// (such as Android's `/dev/__properties__`).
-    pub fn provide_file(&mut self, path: &[u8], contents: Arc<[u8]>) {
-        self.provided.insert(path.to_vec(), contents);
-    }
-
-    /// Makes `service` take the datagrams sent to the socket path `path`
-    /// (canonical in the guest), as Android's `logd` takes log records at
-    /// `/dev/socket/logdw`.
-    pub fn serve_datagrams(&mut self, path: &[u8], service: Arc<dyn DatagramService>) {
-        self.unix_names.serve(Name::Path(path.to_vec()), service);
-    }
-
-    /// A file provided with [`Process::provide_file`].
-    pub(crate) fn provided_file(&self, path: &[u8]) -> Option<&Arc<[u8]>> {
-        self.provided.get(path)
     }
 
     /// The initial stack pointer, as `/proc/self/stat` reports it.

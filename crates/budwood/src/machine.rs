@@ -24,6 +24,7 @@ use lx::arch::{esr, sysreg};
 use lx::errno::Errno;
 use lx::exception::{self, SignalAddress, Trap};
 use lx::fs::{DatagramService, IdMap, Root};
+use lx::kernel::{Kernel, PidInUse};
 use lx::layout::{HOST_PAGE_SIZE, KERNEL_BASE, KERNEL_SIZE, RAM_IPA_BASE};
 use lx::loader::LoadError;
 use lx::mem::{GuestRam, OutOfMemory};
@@ -191,14 +192,16 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     let shim_code_len = HOST_PAGE_SIZE;
     mm.map_reserved(KERNEL_BASE, shim_code_len, KERNEL_SIZE - shim_code_len)
         .map_err(|e| RunError::Internal(format!("cannot map the shim: {e:?}")))?;
-    let root = Root::new(launch.root).with_ids(launch.owners);
-    let mut process = Process::new(mm, launch.ids, root, launch.cwd).map_err(RunError::Root)?;
+    let kernel = Kernel::new();
     for (path, contents) in &launch.provided {
-        process.provide_file(path, Arc::clone(contents));
+        kernel.provide_file(path, Arc::clone(contents));
     }
     for (path, service) in &launch.services {
-        process.serve_datagrams(path, Arc::clone(service));
+        kernel.serve_datagrams(path, Arc::clone(service));
     }
+    let root = Root::new(launch.root).with_ids(launch.owners);
+    let mut process =
+        Process::new(&kernel, mm, launch.ids, root, launch.cwd).map_err(RunError::Root)?;
     let exec = ExecArgs {
         args: launch.args,
         env: launch.env,
@@ -216,7 +219,9 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
         process.mm.finish_flush(flush);
     }
     let main_tid = process.ids().pid;
-    let process = Mutex::new(process);
+    let process = kernel
+        .add(process)
+        .map_err(|PidInUse(pid)| RunError::Internal(format!("process {pid} already exists")))?;
 
     let vm = Vm::new()?;
     map_guest_memory(&vm, lock(&process).mm.ram(), &shim_memory)?;

@@ -28,7 +28,7 @@ use crate::layout::{
 };
 use crate::mem::{GuestRam, OutOfMemory};
 use crate::mmu::{MapError, PagePerm, PageTables};
-use crate::shared::{IpaMapper, SharedFile, Window, Windows};
+use crate::shared::{SharedFile, Window, WindowSpace};
 use crate::userfaultfd::{Registration, Userfaultfd};
 use crate::vma::{Access, Backing, NameError, Prot, Vma, VmaKind, VmaSet};
 
@@ -170,8 +170,9 @@ pub struct AddressSpace {
     needs_flush: bool,
     /// Frames unmapped since the last flush request, not yet reusable.
     retired: Vec<u64>,
-    /// Where windows on shared files go, once the runtime says how.
-    windows: Option<Windows>,
+    /// Where windows on shared files go, once the runtime says how: the
+    /// VM's window space, which other address spaces share.
+    windows: Option<Arc<WindowSpace>>,
     /// The windows that VMAs use.
     open_windows: Vec<Arc<Window>>,
     /// Windows no VMA uses since the last flush request, still mapped.
@@ -179,12 +180,11 @@ pub struct AddressSpace {
 }
 
 impl Drop for AddressSpace {
-    /// Takes every window out of guest physical memory, before their host
-    /// memory goes with the VMAs, then returns every frame the address
-    /// space holds to the guest RAM it shares with others. Its threads have
-    /// stopped, so no vCPU still uses its translations.
+    /// Returns every frame the address space holds to the guest RAM it
+    /// shares with others. Its threads have stopped, so no vCPU still uses
+    /// its translations. Its windows close as it lets go of them, unless
+    /// another address space still uses them.
     fn drop(&mut self) {
-        self.close_windows();
         let ram = Arc::clone(&self.ram);
         // Windows and the runtime's own pages are not guest RAM.
         self.tables.release(&ram, |frame| {
@@ -226,10 +226,11 @@ impl AddressSpace {
         })
     }
 
-    /// Sets how windows on shared files are put at guest physical
-    /// addresses. Until then, files cannot be mapped shared.
-    pub fn set_ipa_mapper(&mut self, mapper: Box<dyn IpaMapper>) {
-        self.windows = Some(Windows::new(mapper));
+    /// Sets the window space shared files are mapped through: the VM's,
+    /// shared with its other address spaces. Until then, files cannot be
+    /// mapped shared.
+    pub fn set_window_space(&mut self, space: Arc<WindowSpace>) {
+        self.windows = Some(space);
     }
 
     /// The guest RAM backing this address space.
@@ -267,27 +268,20 @@ impl AddressSpace {
         for frame in flush.frames {
             self.ram.free_frame(frame);
         }
-        for window in flush.windows {
-            self.windows
-                .as_mut()
-                .expect("windows were opened")
-                .close(&window);
-        }
+        // Each closes now unless another address space still uses it.
+        drop(flush.windows);
     }
 
-    /// Takes every window out of guest physical memory and drops the
-    /// mapper, for when the guest physical address space is about to go.
-    /// The mappings stay, but the guest can no longer reach them.
+    /// Shuts down the window space, for when the VM is about to go: every
+    /// window leaves guest physical memory, for this address space and
+    /// every other that shares the space. The mappings stay, but the guest
+    /// can no longer reach them.
     pub fn close_windows(&mut self) {
-        let windows = self
-            .open_windows
-            .drain(..)
-            .chain(self.retired_windows.drain(..));
-        if let Some(mut mapper) = self.windows.take() {
-            for window in windows {
-                mapper.close(&window);
-            }
+        if let Some(space) = self.windows.take() {
+            space.shut_down();
         }
+        self.open_windows.clear();
+        self.retired_windows.clear();
     }
 
     /// Maps `len` bytes of `file` from `offset`, shared, and returns the
@@ -316,11 +310,8 @@ impl AddressSpace {
                 self.open_windows.push(window);
                 Ok(addr)
             }
-            Err(error) => {
-                // Nothing translates to it yet.
-                self.windows.as_mut().expect("just opened").close(&window);
-                Err(error)
-            }
+            // Nothing translates to it yet: it closes as it goes.
+            Err(error) => Err(error),
         }
     }
 
@@ -337,17 +328,23 @@ impl AddressSpace {
         let first = align_down(offset, HOST_PAGE_SIZE);
         let last = align_up(end, HOST_PAGE_SIZE).ok_or(Errno::EOVERFLOW)?;
         self.windows
-            .as_mut()
+            .as_ref()
             .ok_or(Errno::ENODEV)?
             .open(file, first, last - first, writable)
     }
 
-    /// Retires the windows no VMA uses any more: they close once the guest
-    /// has flushed its translations to them.
+    /// Retires the windows none of this address space's VMAs use any more:
+    /// it lets go of them once the guest has flushed its translations to
+    /// them. Other address spaces may still use them.
     fn retire_unused_windows(&mut self) {
-        let (unused, used): (Vec<_>, Vec<_>) = core::mem::take(&mut self.open_windows)
+        let vmas = &self.vmas;
+        let (used, unused): (Vec<_>, Vec<_>) = core::mem::take(&mut self.open_windows)
             .into_iter()
-            .partition(|window| Arc::strong_count(window) == 1);
+            .partition(|window| {
+                vmas.iter().any(|vma| {
+                    matches!(&vma.backing, Backing::Shared { window: w, .. } if Arc::ptr_eq(w, window))
+                })
+            });
         self.open_windows = used;
         if !unused.is_empty() {
             self.needs_flush = true;
@@ -2504,7 +2501,7 @@ mod tests {
         fn setup(pages: u64) -> (AddressSpace, Recorder, Arc<OpenFile>) {
             let mut mm = space();
             let recorder = Recorder::default();
-            mm.set_ipa_mapper(Box::new(recorder.clone()));
+            mm.set_window_space(WindowSpace::new(Box::new(recorder.clone())));
             let file = Arc::new(OpenFile::memfd(b"test", 0o600, 0).unwrap());
             file.truncate(pages * PAGE_SIZE).unwrap();
             (mm, recorder, file)
@@ -2646,6 +2643,37 @@ mod tests {
             map(&mut mm, &file, PAGE_SIZE, 0);
             mm.unmap(at, PAGE_SIZE).unwrap();
             drop(mm);
+            assert_eq!(mapped(&recorder), []);
+        }
+
+        #[test]
+        fn a_window_another_holder_uses_stays_open() {
+            let (mut mm, recorder, file) = setup(1);
+            let at = map(&mut mm, &file, PAGE_SIZE, 0);
+            // Another address space holds the window too, as a forked
+            // child would.
+            let other = Arc::clone(&mm.open_windows[0]);
+            mm.unmap(at, PAGE_SIZE).unwrap();
+            assert!(flushed(&mut mm), "this address space lets go of it");
+            assert!(mm.open_windows.is_empty());
+            assert_eq!(mapped(&recorder).len(), 1, "still in use elsewhere");
+            drop(other);
+            assert_eq!(mapped(&recorder), []);
+        }
+
+        #[test]
+        fn address_spaces_of_one_vm_get_separate_windows() {
+            let (mut mm, recorder, file) = setup(1);
+            let mut second = space();
+            second.set_window_space(Arc::clone(mm.windows.as_ref().unwrap()));
+            map(&mut mm, &file, PAGE_SIZE, 0);
+            map(&mut second, &file, PAGE_SIZE, 0);
+            let starts: Vec<u64> = mapped(&recorder).iter().map(|m| m.0).collect();
+            assert_eq!(starts, [WINDOW_IPA_BASE, WINDOW_IPA_BASE + HOST_PAGE_SIZE]);
+            drop(second);
+            assert_eq!(mapped(&recorder).len(), 1, "only the second's went");
+            // Shutting down, for the VM's end, takes the rest out.
+            mm.close_windows();
             assert_eq!(mapped(&recorder), []);
         }
 

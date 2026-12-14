@@ -1,7 +1,8 @@
 # 1. Multiple processes
 
 - **Status:** accepted in part. The principle and the refactor are decided;
-  the execution design (B or C) waits on two experiments.
+  the execution design (B or C) waits on #77. #76 found that C's memory
+  needs hold (see [Results](#results)).
 - **Date:** 2026-12-13
 - **Issues:** #6 (multiple processes), #75 (refactor), #76 and #77
   (experiments)
@@ -112,6 +113,58 @@ updated with the results and the choice.
   actually shared, and only if C is chosen.
 - **A process's own operations stay direct.** Private memory, private
   futexes and file I/O never pay for sharing that does not happen.
+
+## Results
+
+### #76: memory between two worker VMs
+
+C's memory needs hold: every check passed. The experiment is
+`experiments/vm-memory`: run it with `cargo run --release -p vm-memory`. A
+coordinator starts two workers with `posix_spawn`, each with its own VM, and
+they run guest code at EL1 with the MMU on: Normal, inner-shareable memory,
+as a Linux process's is.
+
+**Shared memory.** One shared memory object (`shm_open`) is mapped into both
+VMs.
+
+| Check | Result |
+|---|---|
+| Writes in one VM are seen in the other, and by the host | yes |
+| Increments with LSE atomics (`stadd`), 10 million per VM at once | none lost |
+| Increments with exclusives (`ldxr`/`stxr`), the same | none lost |
+| Control: plain `ldr`/`str` increments, the same | about half lost, so the VMs really ran at once |
+| Message passing ordered only by `stlr`/`ldar`, 1 million messages | none out of order; 81 ns per round trip between VMs |
+| A read-only mapping in one VM, read-write in the other | the store traps (stage-2 data abort) and changes nothing |
+| A mapping without execute permission | jumping there traps (stage-2 instruction abort) |
+| An executable mapping of code another process wrote | runs, after `ic ialluis` |
+| 1 GiB touched in both VMs, then unmapped from each | first unmap frees nothing; the last frees it all |
+
+**Copy-on-write hand-off, as `fork` needs.** Worker 1 fills its private guest
+memory and makes a snapshot with `mach_make_memory_entry_64` and
+`MAP_MEM_VM_COPY`. It sends the snapshot to the coordinator in a Mach
+message, and the coordinator passes it to a new worker it starts. The new
+worker maps it with `mach_vm_map` and `hv_vm_map`. Worker 1 then overwrites
+everything, and so does the new worker. Neither sees the other's writes.
+
+| Memory, all touched | Snapshot | Map in the new worker | New worker reads it all | Parent touches it at first | Parent rewrites it after the snapshot |
+|---|---|---|---|---|---|
+| 64 MiB | 1.4 ms | 0.01 ms | 7.8 ms | 6.6 ms | 15.7 ms |
+| 512 MiB | 18 ms | 0.01 ms | 62 ms | 52 ms | 166 ms |
+| 2 GiB | 78 ms | 0.03 ms | 238 ms | 329 ms | 935 ms |
+
+- **Snapshotting costs about 38 ms per GiB touched.** That is the same order
+  as destroying and recreating the VM around a host `fork`, about 20 ms for
+  512 MiB (#6), without the crashes.
+- **Mapping is lazy.** Each page costs a fault on first use instead: about
+  1.8 µs for a read in the new worker, and 7 µs for a write in the parent,
+  which copies the page.
+- **A `fork` followed by `exec`, Zygote's pattern, pays only for the pages
+  touched before the `exec`.**
+
+**Ports.** The new worker inherits the snapshot through
+`mach_ports_register`. That is an old interface, limited to three ports, but
+enough here. A production design would send it to the worker in a Mach
+message instead, as worker 1 sends it to the coordinator.
 
 ## Consequences
 

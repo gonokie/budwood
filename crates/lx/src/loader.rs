@@ -382,7 +382,10 @@ mod tests {
     };
 
     fn space() -> AddressSpace {
-        AddressSpace::new(GuestRam::new(RAM_IPA_BASE, 1024 * PAGE_SIZE).unwrap()).unwrap()
+        AddressSpace::new(std::sync::Arc::new(
+            GuestRam::new(RAM_IPA_BASE, 1024 * PAGE_SIZE).unwrap(),
+        ))
+        .unwrap()
     }
 
     fn exec<'a>(image: &'a [u8], args: &'a [Vec<u8>]) -> Exec<'a> {

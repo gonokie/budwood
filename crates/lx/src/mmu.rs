@@ -157,7 +157,7 @@ fn check_va(va: u64) {
 
 impl PageTables {
     /// Allocates an empty level-0 table.
-    pub fn new(ram: &mut GuestRam) -> Result<Self, OutOfMemory> {
+    pub fn new(ram: &GuestRam) -> Result<Self, OutOfMemory> {
         Ok(Self {
             root: ram.alloc_frame()?,
         })
@@ -172,7 +172,7 @@ impl PageTables {
     /// intermediate tables when `create` is set.
     fn leaf_entry(
         &self,
-        ram: &mut GuestRam,
+        ram: &GuestRam,
         va: u64,
         create: bool,
     ) -> Result<Option<u64>, OutOfMemory> {
@@ -214,7 +214,7 @@ impl PageTables {
     /// 48-bit space.
     pub fn map(
         &mut self,
-        ram: &mut GuestRam,
+        ram: &GuestRam,
         va: u64,
         ipa: u64,
         perm: PagePerm,
@@ -233,7 +233,7 @@ impl PageTables {
     }
 
     /// Removes the mapping at `va`, returning what it translated to.
-    pub fn unmap(&mut self, ram: &mut GuestRam, va: u64) -> Option<Translation> {
+    pub fn unmap(&mut self, ram: &GuestRam, va: u64) -> Option<Translation> {
         check_va(va);
         let entry = self.find_leaf_entry(ram, va)?;
         let desc = ram.read_u64(entry);
@@ -249,7 +249,7 @@ impl PageTables {
 
     /// Changes the rights of the page at `va`, returning the old translation,
     /// or `None` if the page is not mapped.
-    pub fn protect(&mut self, ram: &mut GuestRam, va: u64, perm: PagePerm) -> Option<Translation> {
+    pub fn protect(&mut self, ram: &GuestRam, va: u64, perm: PagePerm) -> Option<Translation> {
         check_va(va);
         let entry = self.find_leaf_entry(ram, va)?;
         let desc = ram.read_u64(entry);
@@ -294,6 +294,28 @@ impl PageTables {
         None
     }
 
+    /// Frees every table, after handing `page` the frame of each page
+    /// mapped, accessible or not. The tables are gone after this: any other
+    /// use of them panics.
+    pub fn release(&mut self, ram: &GuestRam, mut page: impl FnMut(u64)) {
+        fn walk(ram: &GuestRam, table: u64, level: u32, page: &mut impl FnMut(u64)) {
+            for i in 0..ENTRIES_PER_TABLE {
+                let desc = ram.read_u64(table + i * 8);
+                if level < 3 {
+                    if desc & DESC_VALID != 0 {
+                        walk(ram, desc & DESC_ADDR_MASK, level + 1, page);
+                    }
+                } else if is_present(desc) {
+                    page(desc & DESC_ADDR_MASK);
+                }
+            }
+            ram.free_frame(table);
+        }
+        walk(ram, self.root, 0, &mut page);
+        // No RAM is at 0, so any later walk panics.
+        self.root = 0;
+    }
+
     /// Looks up the translation of the page containing `va`.
     pub fn translate(&self, ram: &GuestRam, va: u64) -> Option<Translation> {
         if va >= USER_VA_END {
@@ -323,9 +345,43 @@ mod tests {
     };
 
     fn setup() -> (GuestRam, PageTables) {
-        let mut ram = GuestRam::new(RAM_BASE, 64 * PAGE_SIZE).unwrap();
-        let tables = PageTables::new(&mut ram).unwrap();
+        let ram = GuestRam::new(RAM_BASE, 64 * PAGE_SIZE).unwrap();
+        let tables = PageTables::new(&ram).unwrap();
         (ram, tables)
+    }
+
+    #[test]
+    fn release_frees_every_table_and_reports_every_page() {
+        let (ram, mut pt) = setup();
+        let before = ram.allocated_frames();
+        let pages = [0x1000, 0x7000_0000, 0x7000_1000, USER_VA_END - PAGE_SIZE];
+        let mut frames = Vec::new();
+        for va in pages {
+            let frame = ram.alloc_frame().unwrap();
+            pt.map(&ram, va, frame, RW).unwrap();
+            frames.push(frame);
+        }
+        // A page without access keeps its frame, and is reported too.
+        pt.protect(&ram, 0x1000, PagePerm::UserInaccessible)
+            .unwrap();
+        let tables = ram.allocated_frames() - before - frames.len() as u64;
+        assert!(tables > 0);
+        let mut reported = Vec::new();
+        pt.release(&ram, |frame| reported.push(frame));
+        reported.sort_unstable();
+        frames.sort_unstable();
+        assert_eq!(reported, frames);
+        // Every table is free, the root included; the pages are the
+        // caller's.
+        assert_eq!(ram.allocated_frames(), before - 1 + frames.len() as u64);
+    }
+
+    #[test]
+    #[should_panic(expected = "outside guest RAM")]
+    fn released_tables_cannot_be_used() {
+        let (ram, mut pt) = setup();
+        pt.release(&ram, |_| {});
+        let _ = pt.translate(&ram, 0x1000);
     }
 
     #[test]
@@ -368,9 +424,9 @@ mod tests {
 
     #[test]
     fn map_translate_unmap() {
-        let (mut ram, mut pt) = setup();
+        let (ram, mut pt) = setup();
         let frame = ram.alloc_frame().unwrap();
-        pt.map(&mut ram, 0x7000_0000, frame, RW).unwrap();
+        pt.map(&ram, 0x7000_0000, frame, RW).unwrap();
 
         let t = pt.translate(&ram, 0x7000_0123).expect("mapped");
         assert_eq!(
@@ -382,31 +438,31 @@ mod tests {
         );
         assert_eq!(pt.translate(&ram, 0x7000_1000), None, "neighbouring page");
         assert_eq!(
-            pt.map(&mut ram, 0x7000_0000, frame, RW),
+            pt.map(&ram, 0x7000_0000, frame, RW),
             Err(MapError::AlreadyMapped)
         );
 
         assert_eq!(
-            pt.unmap(&mut ram, 0x7000_0000),
+            pt.unmap(&ram, 0x7000_0000),
             Some(Translation {
                 ipa: frame,
                 perm: RW
             })
         );
         assert_eq!(pt.translate(&ram, 0x7000_0000), None);
-        assert_eq!(pt.unmap(&mut ram, 0x7000_0000), None);
+        assert_eq!(pt.unmap(&ram, 0x7000_0000), None);
     }
 
     #[test]
     fn tables_are_built_once_per_region() {
-        let (mut ram, mut pt) = setup();
+        let (ram, mut pt) = setup();
         let before = ram.allocated_frames();
         let frame = ram.alloc_frame().unwrap();
-        pt.map(&mut ram, 0x4000_0000, frame, RW).unwrap();
+        pt.map(&ram, 0x4000_0000, frame, RW).unwrap();
         // Levels 1, 2 and 3 were created, plus the data frame.
         assert_eq!(ram.allocated_frames(), before + 4);
         let frame2 = ram.alloc_frame().unwrap();
-        pt.map(&mut ram, 0x4000_1000, frame2, RW).unwrap();
+        pt.map(&ram, 0x4000_1000, frame2, RW).unwrap();
         assert_eq!(
             ram.allocated_frames(),
             before + 5,
@@ -416,11 +472,11 @@ mod tests {
 
     #[test]
     fn extreme_addresses_use_distinct_entries() {
-        let (mut ram, mut pt) = setup();
+        let (ram, mut pt) = setup();
         let low = ram.alloc_frame().unwrap();
         let high = ram.alloc_frame().unwrap();
-        pt.map(&mut ram, 0, low, RW).unwrap();
-        pt.map(&mut ram, USER_VA_END - PAGE_SIZE, high, RX).unwrap();
+        pt.map(&ram, 0, low, RW).unwrap();
+        pt.map(&ram, USER_VA_END - PAGE_SIZE, high, RX).unwrap();
         assert_eq!(pt.translate(&ram, 0).unwrap().ipa, low);
         assert_eq!(pt.translate(&ram, USER_VA_END - 1).unwrap().ipa, high);
         assert_eq!(pt.translate(&ram, USER_VA_END), None);
@@ -428,10 +484,10 @@ mod tests {
 
     #[test]
     fn protect_changes_rights_but_not_frame() {
-        let (mut ram, mut pt) = setup();
+        let (ram, mut pt) = setup();
         let frame = ram.alloc_frame().unwrap();
-        pt.map(&mut ram, 0x1000_0000, frame, RW).unwrap();
-        let old = pt.protect(&mut ram, 0x1000_0000, RX).unwrap();
+        pt.map(&ram, 0x1000_0000, frame, RW).unwrap();
+        let old = pt.protect(&ram, 0x1000_0000, RX).unwrap();
         assert_eq!(old.perm, RW);
         assert_eq!(
             pt.translate(&ram, 0x1000_0000),
@@ -440,15 +496,15 @@ mod tests {
                 perm: RX
             })
         );
-        assert_eq!(pt.protect(&mut ram, 0x2000_0000, RX), None);
+        assert_eq!(pt.protect(&ram, 0x2000_0000, RX), None);
     }
 
     #[test]
     fn inaccessible_pages_keep_their_frame() {
-        let (mut ram, mut pt) = setup();
+        let (ram, mut pt) = setup();
         let frame = ram.alloc_frame().unwrap();
-        pt.map(&mut ram, 0x5000_0000, frame, RW).unwrap();
-        pt.protect(&mut ram, 0x5000_0000, PagePerm::UserInaccessible)
+        pt.map(&ram, 0x5000_0000, frame, RW).unwrap();
+        pt.protect(&ram, 0x5000_0000, PagePerm::UserInaccessible)
             .unwrap();
         let t = pt.translate(&ram, 0x5000_0000).expect("still recorded");
         assert_eq!(
@@ -461,11 +517,11 @@ mod tests {
         // The hardware must see an invalid entry.
         assert_eq!(PagePerm::UserInaccessible.descriptor_bits() & DESC_VALID, 0);
         assert_eq!(
-            pt.map(&mut ram, 0x5000_0000, frame, RW),
+            pt.map(&ram, 0x5000_0000, frame, RW),
             Err(MapError::AlreadyMapped)
         );
-        pt.protect(&mut ram, 0x5000_0000, RW).unwrap();
-        assert_eq!(pt.unmap(&mut ram, 0x5000_0000).unwrap().ipa, frame);
+        pt.protect(&ram, 0x5000_0000, RW).unwrap();
+        assert_eq!(pt.unmap(&ram, 0x5000_0000).unwrap().ipa, frame);
     }
 
     #[test]
@@ -493,26 +549,26 @@ mod tests {
     #[test]
     #[should_panic(expected = "invalid page address")]
     fn rejects_unaligned_va() {
-        let (mut ram, mut pt) = setup();
+        let (ram, mut pt) = setup();
         let frame = ram.alloc_frame().unwrap();
-        let _ = pt.map(&mut ram, 0x1001, frame, RW);
+        let _ = pt.map(&ram, 0x1001, frame, RW);
     }
 
     #[test]
     fn out_of_memory_is_reported() {
-        let mut ram = GuestRam::new(RAM_BASE, 4 * PAGE_SIZE).unwrap();
-        let mut pt = PageTables::new(&mut ram).unwrap();
+        let ram = GuestRam::new(RAM_BASE, 4 * PAGE_SIZE).unwrap();
+        let mut pt = PageTables::new(&ram).unwrap();
         let frame = ram.alloc_frame().unwrap();
         // Two frames remain, but a fresh region needs three tables.
         assert_eq!(
-            pt.map(&mut ram, 0x4000_0000, frame, RW),
+            pt.map(&ram, 0x4000_0000, frame, RW),
             Err(MapError::OutOfMemory)
         );
     }
 
     #[test]
     fn next_present_skips_what_is_absent() {
-        let (mut ram, mut pt) = setup();
+        let (ram, mut pt) = setup();
         const GIB: u64 = 1 << 30;
         const TABLE: u64 = 2 << 20; // one level-3 table's reach
         let top = USER_VA_END - PAGE_SIZE;
@@ -524,7 +580,7 @@ mod tests {
             top,
         ];
         for (i, &va) in pages.iter().enumerate() {
-            pt.map(&mut ram, va, RAM_BASE + (i as u64 + 1) * PAGE_SIZE, RW)
+            pt.map(&ram, va, RAM_BASE + (i as u64 + 1) * PAGE_SIZE, RW)
                 .unwrap();
         }
         let all: Vec<u64> = core::iter::successors(pt.next_present(&ram, 0, USER_VA_END), |&va| {
@@ -540,7 +596,7 @@ mod tests {
         );
         assert_eq!(pt.next_present(&ram, pages[2] + PAGE_SIZE, 7 * GIB), None);
         // An unmapped page in a live table is passed over.
-        pt.unmap(&mut ram, pages[0]).unwrap();
+        pt.unmap(&ram, pages[0]).unwrap();
         assert_eq!(pt.next_present(&ram, 0, USER_VA_END), Some(pages[1]));
         assert_eq!(pt.next_present(&ram, top, u64::MAX), Some(top));
         // Past the top, nothing: the indices must not wrap to low pages.

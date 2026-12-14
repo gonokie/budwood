@@ -184,11 +184,11 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     // Declaration order is drop order in reverse: the VM is destroyed (each
     // vCPU with its thread, before that) before the memory it maps is
     // released.
-    let mut shim_memory = GuestRam::new(KERNEL_BASE, KERNEL_SIZE).map_err(RunError::Memory)?;
+    let shim_memory = GuestRam::new(KERNEL_BASE, KERNEL_SIZE).map_err(RunError::Memory)?;
     shim_memory.write(KERNEL_BASE, &shim::assemble());
 
     let ram = GuestRam::new(RAM_IPA_BASE, config.ram_size).map_err(RunError::Memory)?;
-    let mut mm = AddressSpace::new(ram)?;
+    let mut mm = AddressSpace::new(Arc::new(ram))?;
     let shim_code_len = HOST_PAGE_SIZE;
     mm.map_reserved(KERNEL_BASE, shim_code_len, KERNEL_SIZE - shim_code_len)
         .map_err(|e| RunError::Internal(format!("cannot map the shim: {e:?}")))?;

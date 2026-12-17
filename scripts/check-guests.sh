@@ -15,15 +15,27 @@ flags="--target=aarch64-linux-gnu -std=c11 -O2 -g -Wall -Wextra -Werror
        -ffreestanding -nostdlib -fno-stack-protector
        -fno-asynchronous-unwind-tables -ffixed-x18"
 
+set --
 for source in crates/budwood/tests/guest/*.c; do
-    name=$(basename "$source" .c)
-    # shellcheck disable=SC2086 # $flags is a list of words
-    "$cc" $flags -fno-pic -c -o "$out/$name.o" "$source"
-    "$ld" -static -e _start -o "$out/$name" "$out/$name.o"
-    # shellcheck disable=SC2086
-    "$cc" $flags -fPIE -c -o "$out/$name-pie.o" "$source"
-    "$ld" -pie --no-dynamic-linker -z text -e _start -o "$out/$name-pie" "$out/$name-pie.o"
-    # shellcheck disable=SC2086
-    "$cc" $flags -fno-pic --analyze -Xclang -analyzer-werror -o /dev/null "$source"
-    echo "ok $name"
+    (
+        name=$(basename "$source" .c)
+        # shellcheck disable=SC2086 # $flags is a list of words
+        "$cc" $flags -fno-pic -c -o "$out/$name.o" "$source"
+        "$ld" -static -e _start -o "$out/$name" "$out/$name.o"
+        # shellcheck disable=SC2086
+        "$cc" $flags -fPIE -c -o "$out/$name-pie.o" "$source"
+        "$ld" -pie --no-dynamic-linker -z text -e _start -o "$out/$name-pie" "$out/$name-pie.o"
+        # shellcheck disable=SC2086
+        "$cc" $flags -fno-pic --analyze -Xclang -analyzer-werror -o /dev/null "$source"
+        echo "ok $name"
+    ) &
+    set -- "$@" "$!"
 done
+
+status=0
+for pid do
+    if ! wait "$pid"; then
+        status=1
+    fi
+done
+exit "$status"

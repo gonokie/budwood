@@ -15,6 +15,12 @@ flags="--target=aarch64-linux-gnu -std=c11 -O2 -g -Wall -Wextra -Werror
        -ffreestanding -nostdlib -fno-stack-protector
        -fno-asynchronous-unwind-tables -ffixed-x18"
 
+analyze_flags=""
+if "$cc" -cc1 -analyzer-checker-help 2>/dev/null | grep -Eq '^[[:space:]]+core\.FixedAddressDereference([[:space:]]|$)'; then
+    # Guest tests intentionally dereference fixed addresses (low4g, faults).
+    analyze_flags="-Xclang -analyzer-disable-checker -Xclang core.FixedAddressDereference"
+fi
+
 set --
 for source in crates/budwood/tests/guest/*.c; do
     (
@@ -26,7 +32,7 @@ for source in crates/budwood/tests/guest/*.c; do
         "$cc" $flags -fPIE -c -o "$out/$name-pie.o" "$source"
         "$ld" -pie --no-dynamic-linker -z text -e _start -o "$out/$name-pie" "$out/$name-pie.o"
         # shellcheck disable=SC2086
-        "$cc" $flags -fno-pic --analyze -Xclang -analyzer-werror -o /dev/null "$source"
+        "$cc" $flags $analyze_flags -fno-pic --analyze -Xclang -analyzer-werror -o /dev/null "$source"
         echo "ok $name"
     ) &
     set -- "$@" "$!"

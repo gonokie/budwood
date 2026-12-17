@@ -265,6 +265,12 @@ fn more_than_64_threads_share_the_vcpu_pool() {
 }
 
 #[test]
+fn membarrier_synchronizes_concurrent_vcpus() {
+    let r = run(&[], &guest("threads", Link::Static), &["membarrier"]).success();
+    assert_eq!(r.stdout, "membarrier ok\n");
+}
+
+#[test]
 fn info_syscalls() {
     let r = run(&[], &guest("syscalls", Link::Static), &["info"]).success();
     assert_eq!(r.stdout, "info ok\n");

@@ -651,7 +651,12 @@ impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
                         )));
                     }
                     Ok(SyscallResult::Block(_)) => unreachable!("handled above"),
-                    Ok(SyscallResult::Spawn(_) | SyscallResult::SigReturn) | Err(_) => {
+                    Ok(
+                        SyscallResult::Spawn(_)
+                        | SyscallResult::SigReturn
+                        | SyscallResult::Membarrier,
+                    )
+                    | Err(_) => {
                         unreachable!(
                             "finish_block only returns Return, Exit, ThreadExit, Killed, or Block"
                         )
@@ -805,6 +810,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
 
     fn handle_exit(&mut self) -> Result<Next, RunError> {
         let exit = self.vcpu.run()?;
+        self.shared.scheduler.ack_exit(self.tid);
         let syndrome = match exit {
             // `finish` stopped it, and the loop sees that, or another
             // thread sent it a signal.
@@ -1118,6 +1124,21 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                 write_user_regs(self.vcpu, &regs)?;
                 return self.return_to_program(process, delivery, &regs, None);
             }
+            Ok(SyscallResult::Membarrier) => {
+                // Leave `running` and drop the process lock before kicking and
+                // waiting for peer vCPUs so concurrent `membarrier` callers
+                // never wait on each other.
+                self.unmark_running();
+                drop(process);
+                self.shared.scheduler.membarrier(self.shared.vm, self.tid)?;
+                self.mark_running();
+                process = lock(self.shared.process);
+                process.switch_to(self.tid);
+                if self.shared.stopping() {
+                    return Ok(Next::Leave);
+                }
+                0
+            }
             Err(error) if self.shared.config.permissive => {
                 if lock(&self.shared.warned).insert(number) {
                     let name = syscall::name(number).unwrap_or("unknown");
@@ -1223,6 +1244,7 @@ fn format_trace(
         Ok(SyscallResult::Spawn(thread)) => format!("{:#x} (new thread)", thread.tid),
         Ok(SyscallResult::Block(_)) => "blocked".into(),
         Ok(SyscallResult::SigReturn) => "registers restored".into(),
+        Ok(SyscallResult::Membarrier) => "0x0".into(),
         Err(error) => error.to_string(),
     };
     match thread {

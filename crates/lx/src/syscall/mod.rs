@@ -62,6 +62,10 @@ pub enum SyscallResult {
     /// `rt_sigreturn`: the runtime passes the thread's registers to
     /// [`Process::sigreturn`], which restores them from the signal frame.
     SigReturn,
+    /// `membarrier`: the runtime must force every other running thread of
+    /// this process through a host-side barrier and context-synchronizing
+    /// exit/entry before returning 0 to the caller.
+    Membarrier,
 }
 
 /// A system call the runtime cannot perform faithfully.
@@ -254,7 +258,7 @@ impl Process {
             nr::MREMAP => self.sys_mremap(a0, a1, a2, a3, a4),
             nr::FUTEX => return outcome(self.sys_futex(a0, a1, a2, a3, a4, a5)),
             nr::MADVISE => self.sys_madvise(a0, a1, a2),
-            nr::MEMBARRIER => self.sys_membarrier(a0, a1),
+            nr::MEMBARRIER => return outcome(self.sys_membarrier(a0, a1)),
             nr::USERFAULTFD => self.sys_userfaultfd(a0),
             _ => return Err(SyscallError::Unimplemented),
         };

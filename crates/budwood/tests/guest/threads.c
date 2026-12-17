@@ -1168,6 +1168,64 @@ static int many_threads(void) {
     return 0;
 }
 
+#define NR_membarrier 283
+#define MEMBARRIER_CMD_GLOBAL 1
+#define MEMBARRIER_CMD_PRIVATE_EXPEDITED (1 << 3)
+#define MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED (1 << 4)
+#define MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE (1 << 5)
+#define MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE (1 << 6)
+
+static volatile u32 mb_running;
+static volatile u32 mb_stop;
+
+static int mb_spinner(void *arg) {
+    (void)arg;
+    __atomic_fetch_add(&mb_running, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&mb_stop, __ATOMIC_ACQUIRE) == 0) {
+        /* Pure EL0 spin: must be kicked out of guest mode by membarrier. */
+    }
+    return 0;
+}
+
+static int mb_caller(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 50; i++) {
+        CHECK(syscall2(NR_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0) == 0);
+        CHECK(syscall2(NR_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0) == 0);
+    }
+    return 0;
+}
+
+static int membarrier_test(void) {
+    /* Must fail with EPERM before registering. */
+    CHECK(syscall2(NR_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0) == -EPERM);
+    CHECK(syscall2(NR_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0) == -EPERM);
+    CHECK(syscall2(NR_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0) == 0);
+    CHECK(syscall2(NR_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0) == -EPERM);
+    CHECK(syscall2(NR_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, 0) == 0);
+
+    /* Kick two spinning threads and also race two concurrent membarrier callers. */
+    struct thread spin[2] = {0};
+    spawn(&spin[0], mb_spinner, 0);
+    spawn(&spin[1], mb_spinner, 0);
+    while (__atomic_load_n(&mb_running, __ATOMIC_ACQUIRE) < 2) {
+        syscall0(NR_sched_yield);
+    }
+    struct thread caller = {0};
+    spawn(&caller, mb_caller, 0);
+    for (int i = 0; i < 50; i++) {
+        CHECK(syscall2(NR_membarrier, MEMBARRIER_CMD_GLOBAL, 0) == 0);
+        CHECK(syscall2(NR_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0) == 0);
+    }
+    join(&caller);
+    __atomic_store_n(&mb_stop, 1, __ATOMIC_RELEASE);
+    join(&spin[0]);
+    join(&spin[1]);
+
+    put("membarrier ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc == 2);
@@ -1192,6 +1250,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "restart")) return restart();
     if (str_eq(what, "userfaultfd")) return userfaults();
     if (str_eq(what, "many-threads")) return many_threads();
+    if (str_eq(what, "membarrier")) return membarrier_test();
     put_fd(2, "unknown scenario\n");
     return 2;
 }

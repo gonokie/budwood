@@ -10,6 +10,7 @@
 //! others see that it has ended and do nothing, so a wake never counts a
 //! waiter that already timed out.
 
+use core::fmt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -24,11 +25,27 @@ pub enum WaitEnd {
     Interrupted,
 }
 
+type EndCallback = Box<dyn FnOnce(WaitEnd) + Send>;
+
+#[derive(Default)]
+struct WaitState {
+    end: Option<WaitEnd>,
+    on_end: Option<EndCallback>,
+}
+
 /// One blocked thread's wait.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Waiter {
-    end: Mutex<Option<WaitEnd>>,
+    state: Mutex<WaitState>,
     changed: Condvar,
+}
+
+impl fmt::Debug for Waiter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Waiter")
+            .field("end", &self.lock().end)
+            .finish()
+    }
 }
 
 impl Waiter {
@@ -37,26 +54,38 @@ impl Waiter {
         Self::default()
     }
 
-    fn lock(&self) -> MutexGuard<'_, Option<WaitEnd>> {
-        // The state is a plain value, valid even if a holder panicked.
-        self.end.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, WaitState> {
+        // The state is plain data, valid even if a holder panicked.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Ends the wait with `how` unless it has already ended. Returns whether
     /// this call ended it.
     fn finish(&self, how: WaitEnd) -> bool {
-        let mut end = self.lock();
-        if end.is_some() {
-            return false;
+        let callback = {
+            let mut state = self.lock();
+            if state.end.is_some() {
+                return false;
+            }
+            state.end = Some(how);
+            self.changed.notify_all();
+            state.on_end.take()
+        };
+        if let Some(callback) = callback {
+            callback(how);
         }
-        *end = Some(how);
-        self.changed.notify_all();
         true
     }
 
     /// Wakes the waiter. Returns whether it was still waiting.
     pub fn wake(&self) -> bool {
         self.finish(WaitEnd::Woken)
+    }
+
+    /// Ends the waiter because its deadline passed. Returns whether it was
+    /// still waiting.
+    pub fn timeout(&self) -> bool {
+        self.finish(WaitEnd::TimedOut)
     }
 
     /// Interrupts the waiter, unless it has already ended.
@@ -66,30 +95,49 @@ impl Waiter {
 
     /// How the wait ended, if it has.
     pub fn ended(&self) -> Option<WaitEnd> {
-        *self.lock()
+        self.lock().end
+    }
+
+    /// Runs `callback` once with how the wait ended: immediately on the
+    /// calling thread if it has already ended, or when it ends otherwise. The
+    /// internal lock is released before `callback` runs.
+    pub fn on_end(&self, callback: impl FnOnce(WaitEnd) + Send + 'static) {
+        let ended = {
+            let mut state = self.lock();
+            if let Some(how) = state.end {
+                Some(how)
+            } else {
+                state.on_end = Some(Box::new(callback));
+                return;
+            }
+        };
+        if let Some(how) = ended {
+            callback(how);
+        }
     }
 
     /// Sleeps until the wait ends or `deadline` passes, whichever is first,
     /// and returns how it ended. Spurious wakeups are absorbed.
     pub fn wait(&self, deadline: Option<Instant>) -> WaitEnd {
-        let mut end = self.lock();
+        let mut state = self.lock();
         loop {
-            if let Some(how) = *end {
+            if let Some(how) = state.end {
                 return how;
             }
-            end = match deadline {
+            state = match deadline {
                 None => self
                     .changed
-                    .wait(end)
+                    .wait(state)
                     .unwrap_or_else(PoisonError::into_inner),
                 Some(deadline) => {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
-                        *end = Some(WaitEnd::TimedOut);
-                        return WaitEnd::TimedOut;
+                        drop(state);
+                        self.timeout();
+                        return self.ended().expect("ended");
                     }
                     self.changed
-                        .wait_timeout(end, left)
+                        .wait_timeout(state, left)
                         .unwrap_or_else(PoisonError::into_inner)
                         .0
                 }
@@ -196,5 +244,35 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         assert!(waiter.wake());
         assert_eq!(sleeper.join().unwrap(), WaitEnd::Woken);
+    }
+
+    #[test]
+    fn timeout_and_on_end_callbacks() {
+        let seen = Arc::new(Mutex::new(None));
+        let waiter = Arc::new(Waiter::new());
+        {
+            let seen = Arc::clone(&seen);
+            let w = Arc::clone(&waiter);
+            waiter.on_end(move |how| {
+                // Calling `ended()` inside the callback verifies the lock was released.
+                assert_eq!(w.ended(), Some(how));
+                *seen.lock().unwrap() = Some(how);
+            });
+        }
+        assert_eq!(*seen.lock().unwrap(), None);
+        assert!(waiter.timeout());
+        assert!(!waiter.timeout());
+        assert_eq!(*seen.lock().unwrap(), Some(WaitEnd::TimedOut));
+        assert!(format!("{waiter:?}").contains("TimedOut"));
+
+        // Registering `on_end` after the wait already ended invokes it immediately.
+        let immediate = Arc::new(Mutex::new(None));
+        let already = Waiter::new();
+        assert!(already.wake());
+        {
+            let immediate = Arc::clone(&immediate);
+            already.on_end(move |how| *immediate.lock().unwrap() = Some(how));
+        }
+        assert_eq!(*immediate.lock().unwrap(), Some(WaitEnd::Woken));
     }
 }

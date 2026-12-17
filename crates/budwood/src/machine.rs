@@ -1,25 +1,26 @@
-//! Runs a loaded program: VM setup, one vCPU and host thread per guest
-//! thread, and the exit loop that turns guest exceptions into system calls,
-//! page faults and signals.
+//! Runs a loaded program: VM setup, a pool of persistent vCPU worker threads
+//! multiplexing guest threads M:N, and the exit loop that turns guest
+//! exceptions into system calls, page faults and signals.
 //!
 //! Threads share the process behind one lock (see [`lx::process`]); a call
-//! that sleeps is waited out with the lock released. Before a thread
+//! that sleeps parks its guest thread's register context on its waiter
+//! callback and frees the vCPU for another runnable thread. Before a thread
 //! returns to the program it acts on its signals, which may enter a
-//! handler; a thread sent a signal while it runs is stopped with
-//! `hv_vcpus_exit` so that it does. The program ends with
-//! the first of `exit_group`, a fatal signal, its last thread's `exit` or a
-//! runtime error: that outcome is kept, every vCPU is stopped and every
-//! sleeping call interrupted.
+//! handler; a thread sent a signal while it runs on a vCPU is stopped with
+//! `hv_vcpus_exit` so that it does. The program ends with the first of
+//! `exit_group`, a fatal signal, its last thread's `exit` or a runtime error:
+//! that outcome is kept, every worker vCPU is stopped and every sleeping call
+//! interrupted.
 
 use core::fmt;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::{self, Write as _};
+use std::num::NonZeroUsize;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::Scope;
 
-use hvf::{MemFlags, Reg, Stage2, SysReg, Vcpu, VcpuExit, VcpuHandle, Vm};
+use hvf::{MemFlags, Reg, Stage2, SysReg, Vcpu, VcpuExit, Vm};
 use lx::arch::{esr, sysreg};
 use lx::errno::Errno;
 use lx::exception::{self, SignalAddress, Trap};
@@ -33,9 +34,10 @@ use lx::process::{ExecArgs, Identity, Process, Tid};
 use lx::shared::{IpaMapper, WindowSpace};
 use lx::sigframe::UserRegs;
 use lx::signal::Signal;
-use lx::syscall::{self, Delivery, Fault, NewThread, SyscallError, SyscallResult};
-use lx::wait::WaitEnd;
+use lx::syscall::{self, Block, Delivery, Fault, NewThread, SyscallError, SyscallResult};
+use lx::wait::Waiter;
 
+use crate::scheduler::{Ready, Scheduler, ThreadContext};
 use crate::shim;
 
 /// How to run the program.
@@ -234,6 +236,24 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     // Declared after the VM, so dropped before it.
     let _windows = CloseWindows(&process);
     let ipa_bits = Vm::default_ipa_bits()?;
+    let host_cpus = std::thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(1);
+    let vcpu_cap = usize::try_from(Vm::max_vcpu_count()?).unwrap_or(usize::MAX);
+    let scheduler = Scheduler::new(host_cpus.min(vcpu_cap).max(1));
+    let initial_ttbr = lock(&process).mm.translation_table_base();
+    let main_regs = Box::new(UserRegs {
+        pc: loaded.entry,
+        sp: loaded.stack_pointer,
+        pstate: sysreg::SPSR_EL0T,
+        ..UserRegs::default()
+    });
+    scheduler.add_thread(Ready::Run(ThreadContext {
+        tid: main_tid,
+        regs: main_regs,
+        tpidr_el0: 0,
+        ttbr0: initial_ttbr,
+    }));
     let shared = Shared {
         config,
         vm: &vm,
@@ -241,17 +261,28 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
         tcr: sysreg::tcr_el1(sysreg::ips_for_ipa_bits(ipa_bits).ok_or_else(|| {
             RunError::Internal(format!("unexpected IPA size of {ipa_bits} bits"))
         })?),
-        vcpus: Mutex::new(HashMap::new()),
-        stopping: AtomicBool::new(false),
+        scheduler,
         outcome: Mutex::new(None),
         warned: Mutex::new(HashSet::new()),
     };
-    let start = Start::Main {
-        entry: loaded.entry,
-        stack_pointer: loaded.stack_pointer,
-    };
-    // The program's main thread runs on this thread; `clone` adds others.
-    std::thread::scope(|scope| run_thread(&shared, scope, main_tid, &start));
+    // The calling thread serves as worker 0; `clone` spawns more workers up to
+    // the pool cap, and one timer thread drives deadlines and preemption.
+    std::thread::scope(|scope| {
+        let timer_shared = &shared;
+        let timer = std::thread::Builder::new()
+            .name("budwood-timer".into())
+            .spawn_scoped(scope, move || {
+                let _guard = PanicGuard(timer_shared);
+                timer_shared.scheduler.run_timer(timer_shared.vm);
+            });
+        if let Err(error) = timer {
+            shared.finish(Err(RunError::Internal(format!(
+                "cannot start scheduler timer: {error}"
+            ))));
+            return;
+        }
+        run_worker(&shared, scope, initial_ttbr);
+    });
 
     let outcome = shared
         .outcome
@@ -329,17 +360,15 @@ const SEGV_MAPERR: i32 = 1;
 const SEGV_ACCERR: i32 = 2;
 const BUS_ADRERR: i32 = 2;
 
-/// What every thread of the running program shares.
+/// What every worker thread of the running program shares.
 struct Shared<'a> {
     config: &'a Config,
     vm: &'a Vm,
     process: &'a Mutex<Process>,
     /// `TCR_EL1`, the same for every vCPU.
     tcr: u64,
-    /// The vCPU of each live thread, for stopping them all.
-    vcpus: Mutex<HashMap<Tid, VcpuHandle>>,
-    /// Set once the program has ended; threads stop at their next exit.
-    stopping: AtomicBool,
+    /// M:N thread scheduler, running vCPU registry, and deadline/preempt timer.
+    scheduler: Arc<Scheduler>,
     /// How the program ended: the first outcome wins.
     outcome: Mutex<Option<Result<Outcome, RunError>>>,
     /// System calls already warned about in permissive mode.
@@ -348,12 +377,12 @@ struct Shared<'a> {
 
 impl Shared<'_> {
     fn stopping(&self) -> bool {
-        self.stopping.load(Ordering::SeqCst)
+        self.scheduler.is_stopping()
     }
 
     /// Ends the program with `result`, unless it has already ended: stops
-    /// every vCPU and interrupts every sleeping call. Must not be called
-    /// with the process locked.
+    /// every worker vCPU and interrupts every sleeping call. Must not be
+    /// called with the process locked.
     fn finish(&self, result: Result<Outcome, RunError>) {
         {
             let mut outcome = lock(&self.outcome);
@@ -362,20 +391,16 @@ impl Shared<'_> {
             }
             *outcome = Some(result);
         }
-        // Threads check the flag after registering a vCPU or a sleep, so
-        // each either sees it or is reached below.
-        self.stopping.store(true, Ordering::SeqCst);
-        lock(self.process).interrupt_all();
-        let vcpus = lock(&self.vcpus);
-        let handles: Vec<VcpuHandle> = vcpus.values().copied().collect();
-        // Holding the lock keeps every vCPU alive until it is told to exit.
-        if let Err(error) = self.vm.exit_vcpus(&handles) {
+        // Mark stopping and stop every worker vCPU before waking sleepers so
+        // woken callbacks drop cleanly instead of re-entering the run queue.
+        if let Err(error) = self.scheduler.stop(self.vm) {
             // Best effort: the outcome is already decided.
             let _ = writeln!(
                 io::stderr(),
                 "budwood: cannot stop the other threads: {error}"
             );
         }
+        lock(self.process).interrupt_all();
     }
 }
 
@@ -413,67 +438,32 @@ fn write_user_regs(vcpu: &mut Vcpu<'_>, regs: &UserRegs) -> Result<(), hvf::Erro
     Ok(())
 }
 
-/// How a thread starts.
-#[derive(Debug)]
-enum Start {
-    /// At the program's entry point, with every register zero.
-    Main { entry: u64, stack_pointer: u64 },
-    /// As a copy of its creator just after the `clone` call, which returns
-    /// 0 to it.
-    Clone {
-        registers: Box<UserRegs>,
-        tpidr_el0: u64,
-        thread: NewThread,
-    },
-}
-
-fn configure_vcpu(
+/// Configures a worker's persistent vCPU before booting its MMU via `shim::BOOT`.
+fn configure_worker_vcpu(
     vcpu: &mut Vcpu<'_>,
     shared: &Shared<'_>,
-    ttbr: u64,
-    start: &Start,
+    boot_ttbr: u64,
 ) -> Result<(), RunError> {
     let common = [
         (SysReg::VBAR_EL1, KERNEL_BASE + shim::VECTORS_OFFSET),
         (SysReg::MAIR_EL1, sysreg::MAIR_EL1),
         (SysReg::TCR_EL1, shared.tcr),
-        (SysReg::TTBR0_EL1, ttbr),
+        (SysReg::TTBR0_EL1, boot_ttbr),
         (SysReg::TTBR1_EL1, 0),
         (SysReg::CPACR_EL1, sysreg::CPACR_EL1_FP_ENABLED),
         (SysReg::CNTKCTL_EL1, sysreg::CNTKCTL_EL1_EL0_COUNTERS),
         (SysReg::SCTLR_EL1, sysreg::sctlr_el1(false)),
         (SysReg::SP_EL1, KERNEL_BASE + KERNEL_SIZE),
+        (SysReg::ELR_EL1, 0),
+        (SysReg::SPSR_EL1, sysreg::SPSR_EL0T),
+        (SysReg::SP_EL0, 0),
+        (SysReg::TPIDR_EL0, 0),
     ];
     for (reg, value) in common {
         vcpu.set_sys_reg(reg, value)?;
     }
-    match start {
-        Start::Main {
-            entry,
-            stack_pointer,
-        } => {
-            vcpu.set_sys_reg(SysReg::ELR_EL1, *entry)?;
-            vcpu.set_sys_reg(SysReg::SPSR_EL1, sysreg::SPSR_EL0T)?;
-            vcpu.set_sys_reg(SysReg::SP_EL0, *stack_pointer)?;
-            vcpu.set_sys_reg(SysReg::TPIDR_EL0, 0)?;
-            for n in 1..=30 {
-                vcpu.set_reg(Reg::x(n), 0)?;
-            }
-        }
-        Start::Clone {
-            registers,
-            tpidr_el0,
-            thread,
-        } => {
-            write_user_regs(vcpu, registers)?;
-            if let Some(stack) = thread.stack {
-                vcpu.set_sys_reg(SysReg::SP_EL0, stack)?;
-            }
-            vcpu.set_sys_reg(SysReg::TPIDR_EL0, thread.tls.unwrap_or(*tpidr_el0))?;
-        }
-    }
-    // The boot code installs SCTLR_EL1 from x0, then zeroes x0: the
-    // program's first register, and a new thread's `clone` result.
+    // The boot code installs SCTLR_EL1 from x0, clears x0, and exits via
+    // VECTOR_BOOT_DONE right before `eret`.
     vcpu.set_reg(Reg::x(0), sysreg::sctlr_el1(true))?;
     vcpu.set_reg(Reg::PC, KERNEL_BASE + shim::BOOT_OFFSET)?;
     vcpu.set_reg(Reg::CPSR, sysreg::CPSR_EL1H_MASKED)?;
@@ -493,17 +483,15 @@ impl Drop for PanicGuard<'_> {
     }
 }
 
-/// Runs guest thread `tid` on a new vCPU on the calling host thread until it
-/// exits or the program ends.
-fn run_thread<'scope, 'env>(
+/// Runs a persistent vCPU worker on the calling host thread until the program
+/// ends or every guest thread exits.
+fn run_worker<'scope, 'env>(
     shared: &'env Shared<'env>,
     scope: &'scope Scope<'scope, 'env>,
-    tid: Tid,
-    start: &Start,
+    boot_ttbr: u64,
 ) {
     let _guard = PanicGuard(shared);
-    let result = drive_thread(shared, scope, tid, start);
-    match result {
+    match drive_worker(shared, scope, boot_ttbr) {
         Ok(Some(outcome)) => shared.finish(Ok(outcome)),
         Ok(None) => {}
         Err(error) => shared.finish(Err(error)),
@@ -526,32 +514,174 @@ fn boot_vcpu(vcpu: &mut Vcpu<'_>) -> Result<(), RunError> {
     }
 }
 
-fn drive_thread<'scope, 'env>(
+fn drive_worker<'scope, 'env>(
     shared: &'env Shared<'env>,
     scope: &'scope Scope<'scope, 'env>,
-    tid: Tid,
-    start: &Start,
+    boot_ttbr: u64,
 ) -> Result<Option<Outcome>, RunError> {
     let mut vcpu = Vcpu::new(shared.vm)?;
-    let ttbr = lock(shared.process).mm.translation_table_base();
-    configure_vcpu(&mut vcpu, shared, ttbr, start)?;
+    configure_worker_vcpu(&mut vcpu, shared, boot_ttbr)?;
     boot_vcpu(&mut vcpu)?;
-    lock(&shared.vcpus).insert(tid, vcpu.handle());
-    let mut exit_loop = ExitLoop {
+    let handle = vcpu.handle();
+    shared.scheduler.register_worker(handle);
+    let mut worker = Worker {
         shared,
         scope,
-        tid,
         vcpu: &mut vcpu,
-        flush: None,
+        loaded_ttbr: boot_ttbr,
     };
-    let result = exit_loop.run();
-    if let Some(flush) = exit_loop.flush.take() {
-        lock(shared.process).mm.return_flush(flush);
-    }
-    // Unregistered before it is destroyed, so `finish` never stops a
-    // vCPU that no longer exists.
-    lock(&shared.vcpus).remove(&tid);
+    let result = worker.run();
+    // Unregistered before it is destroyed, so `stop` never targets a vCPU
+    // that no longer exists.
+    shared.scheduler.unregister_worker(handle);
     result
+}
+
+/// Parks a guest thread blocked on a syscall `block` until its [`Waiter`]
+/// wakes, times out, or is interrupted, freeing the worker's vCPU immediately.
+fn park_syscall(
+    scheduler: &Arc<Scheduler>,
+    ctx: ThreadContext,
+    block: Block,
+    arg0: u64,
+    call: Option<String>,
+) {
+    let waiter = block.waiter_arc();
+    let deadline = block.deadline();
+    let sched = Arc::clone(scheduler);
+    waiter.on_end(move |end| {
+        sched.enqueue(Ready::FinishSyscall {
+            ctx,
+            block,
+            end,
+            arg0,
+            call,
+        });
+    });
+    if let Some(deadline) = deadline {
+        scheduler.register_deadline(deadline, waiter);
+    }
+}
+
+/// Parks a guest thread blocked on a `userfaultfd` page wait until `waiter`
+/// ends, freeing the worker's vCPU immediately.
+fn park_page_wait(scheduler: &Arc<Scheduler>, ctx: ThreadContext, waiter: &Waiter) {
+    let sched = Arc::clone(scheduler);
+    waiter.on_end(move |_end| {
+        sched.enqueue(Ready::FinishPageWait { ctx });
+    });
+}
+
+struct Worker<'a, 'scope, 'env, 'vm> {
+    shared: &'env Shared<'env>,
+    scope: &'scope Scope<'scope, 'env>,
+    vcpu: &'a mut Vcpu<'vm>,
+    /// The `TTBR0_EL1` currently programmed in `self.vcpu`.
+    loaded_ttbr: u64,
+}
+
+impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
+    fn run(&mut self) -> Result<Option<Outcome>, RunError> {
+        while let Some(ready) = self.shared.scheduler.next_ready() {
+            if let Some(outcome) = self.run_ready(ready)? {
+                return Ok(Some(outcome));
+            }
+        }
+        Ok(None)
+    }
+
+    fn load_context(&mut self, ctx: &ThreadContext) -> Result<(), RunError> {
+        write_user_regs(self.vcpu, &ctx.regs)?;
+        self.vcpu.set_sys_reg(SysReg::TPIDR_EL0, ctx.tpidr_el0)?;
+        if ctx.ttbr0 != self.loaded_ttbr {
+            self.vcpu.set_sys_reg(SysReg::TTBR0_EL1, ctx.ttbr0)?;
+            self.loaded_ttbr = ctx.ttbr0;
+        }
+        self.vcpu
+            .set_reg(Reg::PC, KERNEL_BASE + shim::RETURN_OFFSET)?;
+        self.vcpu.set_reg(Reg::CPSR, sysreg::CPSR_EL1H_MASKED)?;
+        Ok(())
+    }
+
+    fn run_ready(&mut self, ready: Ready) -> Result<Option<Outcome>, RunError> {
+        match ready {
+            Ready::Run(ctx) => {
+                let tid = ctx.tid;
+                self.load_context(&ctx)?;
+                let mut exit_loop =
+                    ExitLoop::new(self.shared, self.scope, tid, self.vcpu, self.loaded_ttbr);
+                let res = exit_loop.run_loaded();
+                exit_loop.cleanup();
+                res
+            }
+            Ready::FinishSyscall {
+                mut ctx,
+                block,
+                end,
+                arg0,
+                call,
+            } => {
+                let tid = ctx.tid;
+                let mut process = lock(self.shared.process);
+                process.switch_to(tid);
+                let result = Ok(process.finish_block(&block, end));
+                if self.shared.stopping() {
+                    return Ok(None);
+                }
+                if let Ok(SyscallResult::Block(next_block)) = result {
+                    drop(process);
+                    park_syscall(&self.shared.scheduler, ctx, next_block, arg0, call);
+                    return Ok(None);
+                }
+                if let Some(call) = &call {
+                    let thread = (tid != process.ids().pid).then_some(tid);
+                    trace(thread, call, &result);
+                }
+                let value = match result {
+                    Ok(SyscallResult::Return(value)) => value,
+                    Ok(SyscallResult::Exit(status)) => return Ok(Some(Outcome::Exited(status))),
+                    Ok(SyscallResult::ThreadExit) => {
+                        self.shared.scheduler.finish_thread();
+                        return Ok(None);
+                    }
+                    Ok(SyscallResult::Killed(signal)) => {
+                        return Ok(Some(Outcome::signaled(
+                            signal,
+                            format!("sent by the program itself at pc {:#x}", ctx.regs.pc),
+                        )));
+                    }
+                    Ok(SyscallResult::Block(_)) => unreachable!("handled above"),
+                    Ok(SyscallResult::Spawn(_) | SyscallResult::SigReturn) | Err(_) => {
+                        unreachable!(
+                            "finish_block only returns Return, Exit, ThreadExit, Killed, or Block"
+                        )
+                    }
+                };
+                ctx.regs.x[0] = value;
+                self.load_context(&ctx)?;
+                let mut exit_loop =
+                    ExitLoop::new(self.shared, self.scope, tid, self.vcpu, self.loaded_ttbr);
+                let res = exit_loop.run_after_block(process, Some(arg0));
+                exit_loop.cleanup();
+                res
+            }
+            Ready::FinishPageWait { ctx } => {
+                let tid = ctx.tid;
+                let mut process = lock(self.shared.process);
+                process.switch_to(tid);
+                process.end_page_wait();
+                if self.shared.stopping() {
+                    return Ok(None);
+                }
+                self.load_context(&ctx)?;
+                let mut exit_loop =
+                    ExitLoop::new(self.shared, self.scope, tid, self.vcpu, self.loaded_ttbr);
+                let res = exit_loop.run_after_block(process, None);
+                exit_loop.cleanup();
+                res
+            }
+        }
+    }
 }
 
 struct ExitLoop<'a, 'scope, 'env, 'vm> {
@@ -559,25 +689,84 @@ struct ExitLoop<'a, 'scope, 'env, 'vm> {
     scope: &'scope Scope<'scope, 'env>,
     tid: Tid,
     vcpu: &'a mut Vcpu<'vm>,
+    loaded_ttbr: u64,
     /// A flush this vCPU was sent to perform; its frames are freed once the
     /// vCPU exits again, which proves the flush ran.
     flush: Option<Flush>,
+    /// Whether `self.tid` is currently registered in `scheduler.running`.
+    registered_running: bool,
 }
 
 /// What to do after handling an exit.
 enum Next {
-    /// Run the guest thread again.
+    /// Run the guest thread again on this vCPU.
     Resume,
-    /// The guest thread exited, or the program is ending without it.
+    /// The guest thread exited, parked on a waiter, yielded its vCPU, or the
+    /// program is ending: return this vCPU to the worker pool.
     Leave,
     /// The program ended.
     Stop(Outcome),
 }
 
-impl<'env> ExitLoop<'_, '_, 'env, '_> {
-    fn run(&mut self) -> Result<Option<Outcome>, RunError> {
-        if !self.shared.stopping() {
-            // Deliver any signal that arrived before this vCPU registered.
+impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
+    fn new(
+        shared: &'env Shared<'env>,
+        scope: &'scope Scope<'scope, 'env>,
+        tid: Tid,
+        vcpu: &'a mut Vcpu<'vm>,
+        loaded_ttbr: u64,
+    ) -> Self {
+        Self {
+            shared,
+            scope,
+            tid,
+            vcpu,
+            loaded_ttbr,
+            flush: None,
+            registered_running: false,
+        }
+    }
+
+    fn mark_running(&mut self) {
+        if !self.registered_running {
+            self.shared
+                .scheduler
+                .begin_running(self.tid, self.vcpu.handle());
+            self.registered_running = true;
+        }
+    }
+
+    fn unmark_running(&mut self) {
+        if self.registered_running {
+            self.shared.scheduler.end_running(self.tid);
+            self.registered_running = false;
+        }
+    }
+
+    fn cleanup(&mut self) {
+        self.unmark_running();
+        if let Some(flush) = self.flush.take() {
+            lock(self.shared.process).mm.return_flush(flush);
+        }
+    }
+
+    fn save_context(&self) -> Result<ThreadContext, RunError> {
+        Ok(ThreadContext {
+            tid: self.tid,
+            regs: Box::new(read_user_regs(self.vcpu)?),
+            tpidr_el0: self.vcpu.sys_reg(SysReg::TPIDR_EL0)?,
+            ttbr0: self.loaded_ttbr,
+        })
+    }
+
+    fn run_loaded(&mut self) -> Result<Option<Outcome>, RunError> {
+        if self.shared.stopping() {
+            return Ok(None);
+        }
+        // Register in `running` before checking signals so any signal sent
+        // after we unlock `process` is guaranteed to kick this vCPU.
+        self.mark_running();
+        {
             let mut process = lock(self.shared.process);
             process.switch_to(self.tid);
             if let Some(outcome) = self.deliver_signals(&mut process, None)? {
@@ -585,6 +774,23 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
             }
             self.resume(&mut process)?;
         }
+        self.run_loop()
+    }
+
+    fn run_after_block(
+        &mut self,
+        process: MutexGuard<'env, Process>,
+        syscall: Option<u64>,
+    ) -> Result<Option<Outcome>, RunError> {
+        self.mark_running();
+        match self.return_to_program(process, Delivery::Nothing, &UserRegs::default(), syscall)? {
+            Next::Resume => self.run_loop(),
+            Next::Leave => Ok(None),
+            Next::Stop(outcome) => Ok(Some(outcome)),
+        }
+    }
+
+    fn run_loop(&mut self) -> Result<Option<Outcome>, RunError> {
         loop {
             if self.shared.stopping() {
                 return Ok(None);
@@ -681,16 +887,11 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
                     // it, which wakes the thread.
                     drop(uffd);
                     if let Some(waiter) = waiter {
+                        self.unmark_running();
                         drop(process);
-                        if !self.shared.stopping() {
-                            waiter.wait(None);
-                        }
-                        process = lock(self.shared.process);
-                        process.switch_to(self.tid);
-                        process.end_page_wait();
-                        if self.shared.stopping() {
-                            return Ok(Next::Leave);
-                        }
+                        let ctx = self.save_context()?;
+                        park_page_wait(&self.shared.scheduler, ctx, &waiter);
+                        return Ok(Next::Leave);
                     }
                     // The access runs again, after any signal's handler.
                     let regs = read_user_regs(self.vcpu)?;
@@ -776,23 +977,36 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
     }
 
     /// Handles a `Canceled` exit: unless the program is ending, another
-    /// thread sent this one a signal.
+    /// thread sent this one a signal or the scheduler preempted it so a
+    /// waiting thread can run.
     fn kicked(&mut self) -> Result<Next, RunError> {
         if self.shared.stopping() {
-            return Ok(Next::Resume);
+            return Ok(Next::Leave);
         }
         let mut process = lock(self.shared.process);
         process.switch_to(self.tid);
-        if !process.has_deliverable_signal() {
+        let has_signal = process.has_deliverable_signal();
+        let yield_vcpu = self.shared.scheduler.should_yield(self.tid);
+        if !has_signal && !yield_vcpu {
             return Ok(Next::Resume);
         }
         self.enter_shim()?;
         // Any flush stays with `self.flush` or the address space: this exit
         // proves nothing about it.
-        match self.deliver_signals(&mut process, None)? {
-            Some(outcome) => Ok(Next::Stop(outcome)),
-            None => self.resume(&mut process),
+        if has_signal && let Some(outcome) = self.deliver_signals(&mut process, None)? {
+            return Ok(Next::Stop(outcome));
         }
+        if yield_vcpu {
+            if let Some(flush) = self.flush.take() {
+                process.mm.return_flush(flush);
+            }
+            self.unmark_running();
+            drop(process);
+            let ctx = self.save_context()?;
+            self.shared.scheduler.enqueue(Ready::Run(ctx));
+            return Ok(Next::Leave);
+        }
+        self.resume(&mut process)
     }
 
     /// Makes the vCPU hold the program's registers the way an exception
@@ -822,18 +1036,9 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
 
     /// Stops the vCPUs of threads that were sent a signal while running.
     fn kick(&self, threads: &[Tid]) -> Result<(), RunError> {
-        if threads.is_empty() {
-            return Ok(());
-        }
-        let vcpus = lock(&self.shared.vcpus);
-        // A thread that has exited since has nothing to act on.
-        let handles: Vec<VcpuHandle> = threads
-            .iter()
-            .filter_map(|t| vcpus.get(t))
-            .copied()
-            .collect();
-        // Holding the lock keeps each vCPU alive until it is told to exit.
-        self.shared.vm.exit_vcpus(&handles)?;
+        self.shared
+            .scheduler
+            .kick_threads(self.shared.vm, threads)?;
         Ok(())
     }
 
@@ -875,26 +1080,13 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
             .trace
             .then(|| process.describe_call(number, &args));
         let sp = self.vcpu.sys_reg(SysReg::SP_EL0)?;
-        let mut result = process.syscall_at(sp, number, args);
-        // A finished sleep may start another: a write that filled the pipe
-        // again, or a wait woken spuriously.
-        while let Ok(SyscallResult::Block(block)) = &result {
-            // Sleep with the process unlocked. The call registered the
-            // sleep while locked, before `finish` could interrupt it, or
-            // after `finish` set the flag checked here.
-            let block = block.clone();
+        let result = process.syscall_at(sp, number, args);
+        if let Ok(SyscallResult::Block(block)) = result {
+            self.unmark_running();
             drop(process);
-            let end = if self.shared.stopping() {
-                WaitEnd::Interrupted
-            } else {
-                block.waiter().wait(block.deadline())
-            };
-            process = lock(self.shared.process);
-            process.switch_to(self.tid);
-            result = Ok(process.finish_block(&block, end));
-            if self.shared.stopping() {
-                return Ok(Next::Leave);
-            }
+            let ctx = self.save_context()?;
+            park_syscall(&self.shared.scheduler, ctx, block, args[0], call);
+            return Ok(Next::Leave);
         }
         if let Some(call) = call {
             let thread = (self.tid != process.ids().pid).then_some(self.tid);
@@ -905,7 +1097,11 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
             Ok(SyscallResult::Exit(status)) => return Ok(Next::Stop(Outcome::Exited(status))),
             // Any flush the thread's last calls requested is left for the
             // next thread that resumes: the invalidation is broadcast.
-            Ok(SyscallResult::ThreadExit) => return Ok(Next::Leave),
+            Ok(SyscallResult::ThreadExit) => {
+                self.unmark_running();
+                self.shared.scheduler.finish_thread();
+                return Ok(Next::Leave);
+            }
             Ok(SyscallResult::Killed(signal)) => {
                 let pc = self.vcpu.sys_reg(SysReg::ELR_EL1)?;
                 return Ok(Next::Stop(Outcome::signaled(
@@ -913,8 +1109,8 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
                     format!("sent by the program itself at pc {pc:#x}"),
                 )));
             }
-            Ok(SyscallResult::Spawn(thread)) => self.spawn(&mut process, thread)?,
-            Ok(SyscallResult::Block(_)) => unreachable!("sleeps are finished above"),
+            Ok(SyscallResult::Spawn(thread)) => self.spawn(&process, thread)?,
+            Ok(SyscallResult::Block(_)) => unreachable!("sleeps are parked above"),
             Ok(SyscallResult::SigReturn) => {
                 let mut regs = read_user_regs(self.vcpu)?;
                 let delivery = process.sigreturn(&mut regs);
@@ -975,25 +1171,36 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
         self.resume(&mut process)
     }
 
-    /// Starts a thread `clone` created on a new host thread, as a copy of
-    /// this one. Returns the creator's `clone` result.
-    fn spawn(&mut self, process: &mut Process, thread: NewThread) -> Result<u64, RunError> {
-        let start = Start::Clone {
-            registers: Box::new(read_user_regs(self.vcpu)?),
-            tpidr_el0: self.vcpu.sys_reg(SysReg::TPIDR_EL0)?,
-            thread,
-        };
-        let (shared, scope, tid) = (self.shared, self.scope, thread.tid);
-        let spawned = std::thread::Builder::new()
-            .name(format!("budwood-{tid}"))
-            .spawn_scoped(scope, move || run_thread(shared, scope, tid, &start));
-        Ok(match spawned {
-            Ok(_) => tid.into(),
-            Err(_) => {
-                process.abandon_thread(tid);
-                Errno::EAGAIN.as_syscall_return()
+    /// Enqueues a thread `clone` created as a copy of this one, growing the
+    /// worker vCPU pool up to its cap if needed. Returns the creator's
+    /// `clone` result.
+    fn spawn(&mut self, process: &Process, thread: NewThread) -> Result<u64, RunError> {
+        let mut regs = Box::new(read_user_regs(self.vcpu)?);
+        // `clone` returns 0 in the new thread.
+        regs.x[0] = 0;
+        if let Some(stack) = thread.stack {
+            regs.sp = stack;
+        }
+        let tpidr_el0 = thread.tls.unwrap_or(self.vcpu.sys_reg(SysReg::TPIDR_EL0)?);
+        let ttbr0 = process.mm.translation_table_base();
+        let tid = thread.tid;
+        self.shared.scheduler.add_thread(Ready::Run(ThreadContext {
+            tid,
+            regs,
+            tpidr_el0,
+            ttbr0,
+        }));
+        if self.shared.scheduler.try_claim_worker_slot() {
+            let (shared, scope) = (self.shared, self.scope);
+            let spawned = std::thread::Builder::new()
+                .name("budwood-worker".into())
+                .spawn_scoped(scope, move || run_worker(shared, scope, ttbr0));
+            if spawned.is_err() {
+                // Worker 0 is already running, so the queued thread still runs.
+                self.shared.scheduler.release_worker_slot();
             }
-        })
+        }
+        Ok(tid.into())
     }
 }
 

@@ -1,0 +1,437 @@
+//! M:N scheduler and shared deadline/preemption timer for guest threads.
+//!
+//! Guest threads are lightweight register contexts ([`ThreadContext`])
+//! multiplexed onto a pool of persistent vCPU worker threads (at most
+//! `min(available_parallelism, Vm::max_vcpu_count)`). A blocked thread parks
+//! its context inside its [`Waiter`]'s completion callback rather than
+//! occupying a vCPU or host thread; when woken or timed out, the callback
+//! returns it to the runnable queue.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use hvf::{VcpuHandle, Vm};
+use lx::process::Tid;
+use lx::sigframe::UserRegs;
+use lx::syscall::Block;
+use lx::wait::{WaitEnd, Waiter};
+
+/// How long a running thread keeps its vCPU before another runnable thread
+/// waiting in the queue can preempt it.
+const PREEMPT_QUANTUM: Duration = Duration::from_millis(5);
+
+/// Saved EL0 state of a guest thread when it is not loaded on a vCPU.
+#[derive(Debug)]
+pub(crate) struct ThreadContext {
+    pub(crate) tid: Tid,
+    pub(crate) regs: Box<UserRegs>,
+    pub(crate) tpidr_el0: u64,
+    pub(crate) ttbr0: u64,
+}
+
+/// Work a worker thread pops from the runnable queue.
+#[derive(Debug)]
+pub(crate) enum Ready {
+    /// Ready to run guest code (newly spawned, preempted, or already resumed).
+    Run(ThreadContext),
+    /// Woken from a blocking syscall; finish `block` before resuming.
+    FinishSyscall {
+        ctx: ThreadContext,
+        block: Block,
+        end: WaitEnd,
+        arg0: u64,
+        call: Option<String>,
+    },
+    /// Woken from a `userfaultfd` page wait; clear the wait before resuming.
+    FinishPageWait { ctx: ThreadContext },
+}
+
+/// A guest thread currently loaded on a worker's vCPU.
+struct RunningSlot {
+    handle: VcpuHandle,
+    started_at: Instant,
+    preempted: bool,
+}
+
+struct SchedState {
+    runnable: VecDeque<Ready>,
+    running: HashMap<Tid, RunningSlot>,
+    /// All live worker vCPUs, so [`Scheduler::stop`] can kick every one while
+    /// holding the lock that prevents them from being destroyed.
+    workers: Vec<VcpuHandle>,
+    /// Total worker threads claimed (including the calling thread's worker).
+    spawned_workers: usize,
+    /// Hard cap on worker threads (`<= Vm::max_vcpu_count()`).
+    max_workers: usize,
+    /// Guest threads not yet exited (running + runnable + blocked).
+    live_threads: usize,
+    /// Pending waiter deadlines keyed by `(when, seq)` for uniqueness.
+    deadlines: BTreeMap<(Instant, u64), Arc<Waiter>>,
+    next_seq: u64,
+    stopping: bool,
+}
+
+/// Coordinates runnable guest threads, running vCPUs, and waiter deadlines.
+pub(crate) struct Scheduler {
+    state: Mutex<SchedState>,
+    wake_worker: Condvar,
+    wake_timer: Condvar,
+    stopping: AtomicBool,
+}
+
+impl Scheduler {
+    /// Creates a scheduler whose worker pool grows up to `max_workers`
+    /// (always at least 1), with slot 0 already claimed by the main worker.
+    pub(crate) fn new(max_workers: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(SchedState {
+                runnable: VecDeque::new(),
+                running: HashMap::new(),
+                workers: Vec::new(),
+                spawned_workers: 1,
+                max_workers: max_workers.max(1),
+                live_threads: 0,
+                deadlines: BTreeMap::new(),
+                next_seq: 0,
+                stopping: false,
+            }),
+            wake_worker: Condvar::new(),
+            wake_timer: Condvar::new(),
+            stopping: AtomicBool::new(false),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SchedState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the program is ending.
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Registers a worker's booted vCPU so [`Scheduler::stop`] can exit it.
+    pub(crate) fn register_worker(&self, handle: VcpuHandle) {
+        self.lock().workers.push(handle);
+    }
+
+    /// Unregisters a worker's vCPU before it is dropped.
+    pub(crate) fn unregister_worker(&self, handle: VcpuHandle) {
+        self.lock().workers.retain(|&h| h != handle);
+    }
+
+    /// Claims a new worker slot if the pool has not reached `max_workers` and
+    /// there are more live guest threads than workers.
+    pub(crate) fn try_claim_worker_slot(&self) -> bool {
+        let mut state = self.lock();
+        if state.stopping
+            || state.spawned_workers >= state.max_workers
+            || state.live_threads <= state.spawned_workers
+        {
+            return false;
+        }
+        state.spawned_workers += 1;
+        true
+    }
+
+    /// Returns a claimed worker slot if spawning the host thread failed.
+    pub(crate) fn release_worker_slot(&self) {
+        let mut state = self.lock();
+        state.spawned_workers = state.spawned_workers.saturating_sub(1);
+    }
+
+    /// Adds a newly created guest thread to the live count and runnable queue.
+    pub(crate) fn add_thread(&self, ready: Ready) {
+        let mut state = self.lock();
+        if state.stopping {
+            return;
+        }
+        state.live_threads += 1;
+        state.runnable.push_back(ready);
+        self.wake_worker.notify_one();
+        if !state.running.is_empty() {
+            self.wake_timer.notify_one();
+        }
+    }
+
+    /// Pushes an existing guest thread back onto the runnable queue.
+    pub(crate) fn enqueue(&self, ready: Ready) {
+        let mut state = self.lock();
+        if state.stopping {
+            return;
+        }
+        state.runnable.push_back(ready);
+        self.wake_worker.notify_one();
+        if !state.running.is_empty() {
+            self.wake_timer.notify_one();
+        }
+    }
+
+    /// Records that a guest thread has exited.
+    pub(crate) fn finish_thread(&self) {
+        let mut state = self.lock();
+        state.live_threads = state.live_threads.saturating_sub(1);
+        if state.live_threads == 0 {
+            self.wake_worker.notify_all();
+            self.wake_timer.notify_all();
+        }
+    }
+
+    /// Waits for the next runnable guest thread, or returns `None` when the
+    /// program is stopping or every guest thread has exited.
+    pub(crate) fn next_ready(&self) -> Option<Ready> {
+        let mut state = self.lock();
+        loop {
+            if state.stopping {
+                return None;
+            }
+            if let Some(ready) = state.runnable.pop_front() {
+                return Some(ready);
+            }
+            if state.live_threads == 0 {
+                return None;
+            }
+            state = self
+                .wake_worker
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Marks `tid` as currently executing on `handle` (called before checking
+    /// pending signals so no cross-thread kick can be missed).
+    pub(crate) fn begin_running(&self, tid: Tid, handle: VcpuHandle) {
+        let mut state = self.lock();
+        state.running.insert(
+            tid,
+            RunningSlot {
+                handle,
+                started_at: Instant::now(),
+                preempted: false,
+            },
+        );
+        if !state.runnable.is_empty() {
+            self.wake_timer.notify_one();
+        }
+    }
+
+    /// Marks `tid` as no longer executing on a vCPU.
+    pub(crate) fn end_running(&self, tid: Tid) {
+        self.lock().running.remove(&tid);
+    }
+
+    /// Returns whether `tid` should yield its vCPU to another runnable thread,
+    /// resetting its preemption flag if it stays on the vCPU.
+    pub(crate) fn should_yield(&self, tid: Tid) -> bool {
+        let mut state = self.lock();
+        let has_waiting = !state.runnable.is_empty();
+        if let Some(slot) = state.running.get_mut(&tid)
+            && slot.preempted
+        {
+            slot.preempted = false;
+            if has_waiting {
+                return true;
+            }
+            slot.started_at = Instant::now();
+        }
+        false
+    }
+
+    /// Stops the vCPUs currently running any of `tids`.
+    pub(crate) fn kick_threads(&self, vm: &Vm, tids: &[Tid]) -> Result<(), hvf::Error> {
+        if tids.is_empty() {
+            return Ok(());
+        }
+        let state = self.lock();
+        let handles: Vec<VcpuHandle> = tids
+            .iter()
+            .filter_map(|t| state.running.get(t).map(|slot| slot.handle))
+            .collect();
+        if !handles.is_empty() {
+            // Holding `state` keeps every registered vCPU alive during the call.
+            vm.exit_vcpus(&handles)?;
+        }
+        Ok(())
+    }
+
+    /// Stops every worker and the timer thread.
+    pub(crate) fn stop(&self, vm: &Vm) -> Result<(), hvf::Error> {
+        self.stopping.store(true, Ordering::SeqCst);
+        let mut state = self.lock();
+        state.stopping = true;
+        state.runnable.clear();
+        state.deadlines.clear();
+        let handles = state.workers.clone();
+        let result = if handles.is_empty() {
+            Ok(())
+        } else {
+            vm.exit_vcpus(&handles)
+        };
+        self.wake_worker.notify_all();
+        self.wake_timer.notify_all();
+        result
+    }
+
+    /// Schedules `waiter.timeout()` at `deadline` unless `waiter` ends first.
+    pub(crate) fn register_deadline(&self, deadline: Instant, waiter: Arc<Waiter>) {
+        if waiter.ended().is_some() {
+            return;
+        }
+        let mut state = self.lock();
+        if state.stopping {
+            return;
+        }
+        let seq = state.next_seq;
+        state.next_seq = seq.wrapping_add(1);
+        let earlier = state
+            .deadlines
+            .first_key_value()
+            .is_none_or(|((first, _), _)| deadline < *first);
+        state.deadlines.insert((deadline, seq), waiter);
+        if earlier {
+            self.wake_timer.notify_one();
+        }
+    }
+
+    /// Drives waiter deadlines and preempts long-running vCPUs whenever other
+    /// guest threads are waiting in `runnable`.
+    pub(crate) fn run_timer(&self, vm: &Vm) {
+        loop {
+            let expired = {
+                let mut state = self.lock();
+                if state.stopping || state.live_threads == 0 {
+                    return;
+                }
+                let now = Instant::now();
+                let mut due = Vec::new();
+                while let Some((&(when, seq), _)) = state.deadlines.first_key_value() {
+                    if when > now {
+                        break;
+                    }
+                    if let Some(waiter) = state.deadlines.remove(&(when, seq)) {
+                        due.push(waiter);
+                    }
+                }
+                // Drop already-ended waiters at the head so we do not wake needlessly.
+                while let Some((&key, waiter)) = state.deadlines.first_key_value() {
+                    if waiter.ended().is_some() {
+                        state.deadlines.remove(&key);
+                    } else {
+                        break;
+                    }
+                }
+                if !state.runnable.is_empty() {
+                    let mut preempt_handles = Vec::new();
+                    for slot in state.running.values_mut() {
+                        if !slot.preempted
+                            && now.saturating_duration_since(slot.started_at) >= PREEMPT_QUANTUM
+                        {
+                            slot.preempted = true;
+                            preempt_handles.push(slot.handle);
+                        }
+                    }
+                    if !preempt_handles.is_empty() {
+                        // Best effort: the vCPU may exit on its own first.
+                        let _ = vm.exit_vcpus(&preempt_handles);
+                    }
+                }
+                if !due.is_empty() {
+                    due
+                } else {
+                    let next_deadline = state
+                        .deadlines
+                        .first_key_value()
+                        .map(|(&(when, _), _)| when);
+                    let next_preempt = if state.runnable.is_empty() {
+                        None
+                    } else {
+                        state
+                            .running
+                            .values()
+                            .filter(|slot| !slot.preempted)
+                            .map(|slot| slot.started_at + PREEMPT_QUANTUM)
+                            .min()
+                    };
+                    let wake_at = match (next_deadline, next_preempt) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    let _guard = match wake_at {
+                        None => self
+                            .wake_timer
+                            .wait(state)
+                            .unwrap_or_else(PoisonError::into_inner),
+                        Some(at) => {
+                            let wait = at.saturating_duration_since(Instant::now());
+                            if wait.is_zero() {
+                                continue;
+                            }
+                            self.wake_timer
+                                .wait_timeout(state, wait)
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .0
+                        }
+                    };
+                    continue;
+                }
+            };
+            // Invoke callbacks after releasing `self.state` so `on_end` can
+            // enqueue woken threads without re-locking `self.state`.
+            for waiter in expired {
+                waiter.timeout();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_ctx(tid: Tid) -> ThreadContext {
+        ThreadContext {
+            tid,
+            regs: Box::new(UserRegs::default()),
+            tpidr_el0: 0,
+            ttbr0: 0,
+        }
+    }
+
+    #[test]
+    fn worker_slots_cap_at_max_workers() {
+        let sched = Scheduler::new(2);
+        // Only 1 live thread and 1 worker already claimed: no second worker needed.
+        sched.add_thread(Ready::Run(dummy_ctx(1)));
+        assert!(!sched.try_claim_worker_slot());
+
+        // Second live thread claims slot 2; third thread hits cap of 2.
+        sched.add_thread(Ready::Run(dummy_ctx(2)));
+        assert!(sched.try_claim_worker_slot());
+        sched.add_thread(Ready::Run(dummy_ctx(3)));
+        assert!(!sched.try_claim_worker_slot());
+
+        // Releasing a failed spawn makes slot 2 claimable again.
+        sched.release_worker_slot();
+        assert!(sched.try_claim_worker_slot());
+    }
+
+    #[test]
+    fn fifo_runnable_queue_and_exit_wake_workers() {
+        let sched = Scheduler::new(4);
+        sched.add_thread(Ready::Run(dummy_ctx(10)));
+        sched.add_thread(Ready::Run(dummy_ctx(20)));
+        match sched.next_ready() {
+            Some(Ready::Run(ctx)) => assert_eq!(ctx.tid, 10),
+            other => panic!("expected tid 10, got {other:?}"),
+        }
+        match sched.next_ready() {
+            Some(Ready::Run(ctx)) => assert_eq!(ctx.tid, 20),
+            other => panic!("expected tid 20, got {other:?}"),
+        }
+        sched.finish_thread();
+        sched.finish_thread();
+        assert!(sched.next_ready().is_none());
+    }
+}

@@ -213,6 +213,11 @@ impl Block {
         &self.waiter
     }
 
+    /// A shared handle to the underlying [`Waiter`].
+    pub fn waiter_arc(&self) -> Arc<Waiter> {
+        Arc::clone(&self.waiter)
+    }
+
     /// When to stop sleeping, if ever.
     pub fn deadline(&self) -> Option<Instant> {
         self.deadline
@@ -599,6 +604,7 @@ mod tests {
         );
         assert_eq!(read_u32(&mut p, ctid), 0, "CLONE_CHILD_CLEARTID");
         assert_eq!(joining.waiter().ended(), Some(WaitEnd::Woken));
+        assert_eq!(joining.waiter_arc().ended(), Some(WaitEnd::Woken));
         p.switch_to(IDS.pid);
         assert_eq!(
             p.finish_block(&joining, WaitEnd::Woken),

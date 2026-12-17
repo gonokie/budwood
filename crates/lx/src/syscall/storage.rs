@@ -302,6 +302,11 @@ impl Process {
         };
         let count = count.min(MAX_RW_COUNT);
         let (sent, stopped) = copy(&source, start, count, |data| output.write(data, false));
+        if stopped == Some(Errno::EPIPE)
+            && let raised @ SyscallResult::Killed(_) = self.raise_sigpipe()?
+        {
+            return Ok(raised);
+        }
         if sent == 0
             && let Some(errno) = stopped
         {
@@ -1148,6 +1153,21 @@ mod tests {
         assert_eq!(
             f.call(nr::SENDFILE, [99, input, 0, 4, 0, 0]),
             err(Errno::EBADF)
+        );
+        // Writing to a broken pipe raises SIGPIPE, and returns EPIPE when
+        // SIGPIPE is ignored.
+        assert_eq!(f.call(nr::CLOSE, [read, 0, 0, 0, 0, 0]), ret(0));
+        assert_eq!(
+            f.call(nr::SENDFILE, [write, input, 0, 4, 0, 0]),
+            Ok(SyscallResult::Killed(crate::signal::Signal::SIGPIPE))
+        );
+        let mut ignore = [0u8; 32];
+        ignore[..8].copy_from_slice(&1u64.to_le_bytes()); // SIG_IGN
+        f.p.mm.write_user(at, &ignore).unwrap();
+        assert_eq!(f.call(nr::RT_SIGACTION, [13, at, 0, 8, 0, 0]), ret(0));
+        assert_eq!(
+            f.call(nr::SENDFILE, [write, input, 0, 4, 0, 0]),
+            err(Errno::EPIPE)
         );
     }
 

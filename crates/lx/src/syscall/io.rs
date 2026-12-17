@@ -192,6 +192,16 @@ impl Process {
 
     /// Reads host `file` from `offset` into the buffers, without moving the
     /// file offset, as `pread64` and `preadv` do.
+    /// Raises `SIGPIPE` on the calling thread, as Linux does when a write to a
+    /// pipe or socket hits `EPIPE`.
+    pub(super) fn raise_sigpipe(&mut self) -> Result<SyscallResult, SysError> {
+        self.send_self(
+            u64::from(Signal::SIGPIPE.number()),
+            Some(Target::Thread(self.current_tid())),
+            Sender::Kill,
+        )
+    }
+
     pub(super) fn read_at(
         &mut self,
         file: &OpenFile,
@@ -240,11 +250,7 @@ impl Process {
             }
             Some(Errno::EPIPE) => {
                 // Linux raises SIGPIPE as well, even after a partial write.
-                let raised = self.send_self(
-                    u64::from(Signal::SIGPIPE.number()),
-                    Some(Target::Thread(self.current_tid())),
-                    Sender::Kill,
-                )?;
+                let raised = self.raise_sigpipe()?;
                 match raised {
                     SyscallResult::Killed(_) => Ok(raised),
                     _ if done > 0 => Ok(SyscallResult::Return(done)),

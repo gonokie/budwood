@@ -40,19 +40,25 @@ const VECTOR_COUNT: u16 = 16;
 /// `SError`s, or exceptions taken in the shim itself, none of which should
 /// happen.
 pub const VECTOR_LOWER_EL_SYNC: u16 = 8;
+/// HVC immediate emitted by `BOOT` once the MMU is enabled and `x0` is zero,
+/// right before its `eret`. The host waits for this exit before exposing the
+/// vCPU to cross-thread kicks so a signal cannot overwrite `x0` while it
+/// still holds `SCTLR_EL1`.
+pub const VECTOR_BOOT_DONE: u16 = VECTOR_COUNT;
 /// Offset of an `eret` that returns to the program: the one after the
 /// system call vector's `hvc`. The host resumes a vCPU it stopped in the
 /// program here, after moving the program's pc and pstate to `ELR_EL1` and
 /// `SPSR_EL1`.
 pub const RETURN_OFFSET: u64 = VECTORS_OFFSET + VECTOR_LOWER_EL_SYNC as u64 * VECTOR_STRIDE + 4;
 
-const BOOT: [u32; 6] = [
+const BOOT: [u32; 7] = [
     insn::IC_IALLU, // discard instructions cached before the program was loaded
     insn::DSB_ISH,
     insn::MSR_SCTLR_EL1_X0, // MMU and caches on
     insn::ISB,
     insn::MOV_X0_ZERO, // Linux starts programs with zeroed registers
-    insn::ERET,        // to ELR_EL1 (entry point) at EL0
+    insn::hvc(VECTOR_BOOT_DONE),
+    insn::ERET, // to ELR_EL1 (entry point) at EL0
 ];
 
 const FLUSH: [u32; 6] = [

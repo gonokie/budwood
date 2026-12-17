@@ -207,6 +207,16 @@ pub struct Flush {
     windows: Vec<Arc<Window>>,
 }
 
+impl Flush {
+    /// Combines another unperformed flush into this one so neither set of
+    /// frames or windows is lost if a second flush is scheduled before the
+    /// first runs.
+    pub fn extend(&mut self, other: Self) {
+        self.frames.extend(other.frames);
+        self.windows.extend(other.windows);
+    }
+}
+
 impl AddressSpace {
     /// Creates an empty address space whose memory comes from `ram`, which
     /// other address spaces may share.
@@ -270,6 +280,15 @@ impl AddressSpace {
         }
         // Each closes now unless another address space still uses it.
         drop(flush.windows);
+    }
+
+    /// Returns an unperformed flush to the address space (for example, when
+    /// the thread that took it exits before running the invalidation) so the
+    /// next thread performs it or drop releases the frames.
+    pub fn return_flush(&mut self, flush: Flush) {
+        self.needs_flush = true;
+        self.retired.extend(flush.frames);
+        self.retired_windows.extend(flush.windows);
     }
 
     /// Shuts down the window space, for when the VM is about to go: every
@@ -3300,6 +3319,56 @@ mod tests {
             for frame in hog {
                 ram.free_frame(frame);
             }
+        }
+
+        #[test]
+        fn flush_extend_and_return_preserve_retired_frames_and_windows() {
+            use crate::fs::OpenFile;
+            use crate::shared::testing::Recorder;
+
+            let ram = Arc::new(GuestRam::new(RAM_IPA_BASE, 64 * PAGE_SIZE).unwrap());
+            let mut mm = AddressSpace::new(Arc::clone(&ram)).unwrap();
+            let recorder = Recorder::default();
+            mm.set_window_space(WindowSpace::new(Box::new(recorder.clone())));
+
+            let a = mm
+                .map_anonymous(Placement::Hint(0), PAGE_SIZE, Prot::RW, VmaKind::Anonymous)
+                .unwrap();
+            let b = mm
+                .map_anonymous(Placement::Hint(0), PAGE_SIZE, Prot::RW, VmaKind::Anonymous)
+                .unwrap();
+            mm.write_user(a, &[1]).unwrap();
+            mm.write_user(b, &[2]).unwrap();
+            let allocated = ram.allocated_frames();
+
+            let file_a = Arc::new(OpenFile::memfd(b"a", 0o600, 0).unwrap());
+            file_a.truncate(PAGE_SIZE).unwrap();
+            let file_b = Arc::new(OpenFile::memfd(b"b", 0o600, 0).unwrap());
+            file_b.truncate(PAGE_SIZE).unwrap();
+            let shared_a = mm
+                .map_shared(Placement::Hint(0), PAGE_SIZE, Prot::RW, file_a, 0, true)
+                .unwrap();
+            let shared_b = mm
+                .map_shared(Placement::Hint(0), PAGE_SIZE, Prot::RW, file_b, 0, true)
+                .unwrap();
+
+            mm.unmap(a, PAGE_SIZE).unwrap();
+            mm.unmap(shared_a, PAGE_SIZE).unwrap();
+            let mut first = mm.take_flush_request().expect("first flush");
+            mm.unmap(b, PAGE_SIZE).unwrap();
+            mm.unmap(shared_b, PAGE_SIZE).unwrap();
+            let second = mm.take_flush_request().expect("second flush");
+
+            first.extend(second);
+            mm.return_flush(first);
+            let combined = mm.take_flush_request().expect("returned flush");
+            assert_eq!(combined.frames.len(), 2);
+            assert_eq!(combined.windows.len(), 2);
+            assert_eq!(ram.allocated_frames(), allocated);
+            assert_eq!(recorder.0.lock().unwrap().len(), 2);
+            mm.finish_flush(combined);
+            assert_eq!(ram.allocated_frames(), allocated - 2);
+            assert_eq!(recorder.0.lock().unwrap().len(), 0);
         }
     }
 }

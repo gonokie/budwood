@@ -507,6 +507,22 @@ fn run_thread<'scope, 'env>(
     }
 }
 
+/// Runs `shim::BOOT` so the MMU is enabled and `x0` is zeroed before the vCPU
+/// is registered for cross-thread kicks.
+fn boot_vcpu(vcpu: &mut Vcpu<'_>) -> Result<(), RunError> {
+    match vcpu.run()? {
+        VcpuExit::Exception { syndrome, .. }
+            if esr::ec(syndrome) == esr::EC_HVC64
+                && esr::hvc_immediate(syndrome) == shim::VECTOR_BOOT_DONE =>
+        {
+            Ok(())
+        }
+        other => Err(RunError::Internal(format!(
+            "unexpected exit during vCPU boot: {other:?}"
+        ))),
+    }
+}
+
 fn drive_thread<'scope, 'env>(
     shared: &'env Shared<'env>,
     scope: &'scope Scope<'scope, 'env>,
@@ -516,15 +532,19 @@ fn drive_thread<'scope, 'env>(
     let mut vcpu = Vcpu::new(shared.vm)?;
     let ttbr = lock(shared.process).mm.translation_table_base();
     configure_vcpu(&mut vcpu, shared, ttbr, start)?;
+    boot_vcpu(&mut vcpu)?;
     lock(&shared.vcpus).insert(tid, vcpu.handle());
-    let result = ExitLoop {
+    let mut exit_loop = ExitLoop {
         shared,
         scope,
         tid,
         vcpu: &mut vcpu,
         flush: None,
+    };
+    let result = exit_loop.run();
+    if let Some(flush) = exit_loop.flush.take() {
+        lock(shared.process).mm.return_flush(flush);
     }
-    .run();
     // Unregistered before it is destroyed, so `finish` never stops a
     // vCPU that no longer exists.
     lock(&shared.vcpus).remove(&tid);
@@ -552,7 +572,16 @@ enum Next {
 }
 
 impl<'env> ExitLoop<'_, '_, 'env, '_> {
-    fn run(mut self) -> Result<Option<Outcome>, RunError> {
+    fn run(&mut self) -> Result<Option<Outcome>, RunError> {
+        if !self.shared.stopping() {
+            // Deliver any signal that arrived before this vCPU registered.
+            let mut process = lock(self.shared.process);
+            process.switch_to(self.tid);
+            if let Some(outcome) = self.deliver_signals(&mut process, None)? {
+                return Ok(Some(outcome));
+            }
+            self.resume(&mut process)?;
+        }
         loop {
             if self.shared.stopping() {
                 return Ok(None);
@@ -757,10 +786,10 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
         self.enter_shim()?;
         // Any flush stays with `self.flush` or the address space: this exit
         // proves nothing about it.
-        Ok(match self.deliver_signals(&mut process, None)? {
-            Some(outcome) => Next::Stop(outcome),
-            None => Next::Resume,
-        })
+        match self.deliver_signals(&mut process, None)? {
+            Some(outcome) => Ok(Next::Stop(outcome)),
+            None => self.resume(&mut process),
+        }
     }
 
     /// Makes the vCPU hold the program's registers the way an exception
@@ -803,7 +832,10 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
         if let Some(flush) = process.mm.take_flush_request() {
             self.vcpu
                 .set_reg(Reg::PC, KERNEL_BASE + shim::FLUSH_OFFSET)?;
-            self.flush = Some(flush);
+            match &mut self.flush {
+                Some(existing) => existing.extend(flush),
+                None => self.flush = Some(flush),
+            }
         }
         Ok(Next::Resume)
     }

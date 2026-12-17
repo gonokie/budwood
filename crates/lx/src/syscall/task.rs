@@ -211,12 +211,13 @@ impl Process {
         result
     }
 
-    fn check_self(&self, pid: u64) -> Result<(), Errno> {
+    /// Checks that `pid` is `0` or names a live thread of this process.
+    pub(super) fn check_self(&self, pid: u64) -> Result<(), Errno> {
         let pid = ((pid & 0xffff_ffff) as u32).cast_signed();
         if pid < 0 {
             return Err(Errno::EINVAL);
         }
-        if pid != 0 && pid.cast_unsigned() != self.ids().pid {
+        if pid != 0 && !self.has_thread(pid.cast_unsigned()) {
             return Err(Errno::ESRCH);
         }
         Ok(())
@@ -519,6 +520,26 @@ mod tests {
         let mut priority = [0xffu8; 4];
         p.mm.read_user(scratch, &mut priority).unwrap();
         assert_eq!(priority, [0; 4]);
+
+        // Worker thread IDs are accepted as well as the process ID.
+        let worker = p.add_thread(0);
+        let worker_pid = u64::from(worker);
+        assert_eq!(
+            p.syscall(nr::SCHED_GETSCHEDULER, [worker_pid, 0, 0, 0, 0, 0]),
+            ret(SCHED_OTHER)
+        );
+        assert_eq!(
+            p.syscall(nr::SCHED_GETPARAM, [worker_pid, scratch, 0, 0, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            p.syscall(nr::SCHED_GETAFFINITY, [worker_pid, 8, scratch, 0, 0, 0]),
+            ret(8)
+        );
+        assert_eq!(
+            p.syscall(nr::PRLIMIT64, [worker_pid, 3, 0, scratch, 0, 0]),
+            ret(0)
+        );
     }
 
     #[test]

@@ -96,13 +96,7 @@ impl Process {
             .ok()
             .filter(|&r| r < COUNT)
             .ok_or(Errno::EINVAL)?;
-        let pid = ((pid & 0xffff_ffff) as u32).cast_signed();
-        if pid < 0 {
-            return Err(Errno::EINVAL.into());
-        }
-        if pid != 0 && pid.cast_unsigned() != self.ids().pid {
-            return Err(Errno::ESRCH.into());
-        }
+        self.check_self(pid)?;
         let replacement = if new == 0 {
             None
         } else {

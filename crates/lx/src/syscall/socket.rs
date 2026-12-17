@@ -412,8 +412,12 @@ impl Process {
             Ok(server) => {
                 let peer = server.peer_address().ok().flatten();
                 let fd = self.install_socket(server, flags)?;
-                if addr != 0 {
-                    self.write_sockaddr(addr, addrlen, &sockaddr_or_family(peer.as_ref()))?;
+                if addr != 0
+                    && let Err(errno) =
+                        self.write_sockaddr(addr, addrlen, &sockaddr_or_family(peer.as_ref()))
+                {
+                    self.fds.close(to_usize(fd)).expect("just opened");
+                    return Err(errno.into());
                 }
                 Ok(SyscallResult::Return(fd))
             }
@@ -859,17 +863,26 @@ impl Process {
                     self.mm.write_user(msg + 8, &namelen.to_le_bytes())?;
                 }
                 let cloexec = recv.flags & MSG_CMSG_CLOEXEC != 0;
-                let (cmsgs, ctrunc) =
-                    self.control_messages(got.creds, got.rights, controllen, cloexec)?;
+                let room = if control == 0 { 0 } else { controllen };
+                let (cmsgs, ctrunc, installed) =
+                    self.control_messages(got.creds, got.rights, room, cloexec);
                 if ctrunc {
                     flags |= MSG_CTRUNC;
                 }
-                if !cmsgs.is_empty() {
-                    self.mm.write_user(control, &cmsgs)?;
+                let copyout = (|| -> Result<(), Errno> {
+                    if !cmsgs.is_empty() {
+                        self.mm.write_user(control, &cmsgs)?;
+                    }
+                    self.mm
+                        .write_user(msg + 40, &(cmsgs.len() as u64).to_le_bytes())?;
+                    self.mm.write_user(msg + 48, &flags.to_le_bytes())
+                })();
+                if let Err(errno) = copyout {
+                    for fd in installed {
+                        self.fds.close(fd).expect("just opened");
+                    }
+                    return Err(errno);
                 }
-                self.mm
-                    .write_user(msg + 40, &(cmsgs.len() as u64).to_le_bytes())?;
-                self.mm.write_user(msg + 48, &flags.to_le_bytes())?;
             }
         }
         Ok(result as u64)
@@ -877,17 +890,20 @@ impl Process {
 
     /// Builds the control messages for received credentials and
     /// descriptors, installing the descriptors that fit in `room` bytes.
-    /// Returns them and whether some did not fit (`MSG_CTRUNC`).
+    /// Returns the encoded messages, whether some did not fit (`MSG_CTRUNC`),
+    /// and the descriptors installed so the caller can close them on copyout
+    /// failure.
     fn control_messages(
         &mut self,
         creds: Option<Ucred>,
         rights: Vec<Arc<Description>>,
         room: u64,
         cloexec: bool,
-    ) -> Result<(Vec<u8>, bool), Errno> {
+    ) -> (Vec<u8>, bool, Vec<usize>) {
         let room = to_usize(room.min(OPTMEM_MAX));
         let mut out = Vec::new();
         let mut truncated = false;
+        let mut installed = Vec::new();
         let header = |out: &mut Vec<u8>, len: usize, kind: i32| {
             out.extend_from_slice(&(len as u64).to_le_bytes());
             out.extend_from_slice(&1i32.to_le_bytes());
@@ -911,25 +927,25 @@ impl Process {
             if fit < rights.len() {
                 truncated = true;
             }
-            let mut fds = Vec::new();
             for file in rights.into_iter().take(fit) {
                 match self.fds.insert(file, cloexec) {
-                    Ok(fd) => fds.push(i32::try_from(fd).expect("below MAX_FDS")),
+                    Ok(fd) => installed.push(fd),
                     Err(_) => {
                         truncated = true;
                         break;
                     }
                 }
             }
-            if !fds.is_empty() {
-                header(&mut out, CMSGHDR_SIZE + 4 * fds.len(), SCM_RIGHTS);
-                for fd in fds {
+            if !installed.is_empty() {
+                header(&mut out, CMSGHDR_SIZE + 4 * installed.len(), SCM_RIGHTS);
+                for &fd in &installed {
+                    let fd = i32::try_from(fd).expect("below MAX_FDS");
                     out.extend_from_slice(&fd.to_le_bytes());
                 }
                 out.resize(cmsg_align(out.len()).min(room), 0);
             }
         }
-        Ok((out, truncated))
+        (out, truncated, installed)
     }
 
     /// Reads a `struct msghdr`.
@@ -938,23 +954,22 @@ impl Process {
         self.mm.read_user(msg, &mut raw)?;
         let u64_at = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().expect("8 bytes"));
         let namelen = i32::from_le_bytes(raw[8..12].try_into().expect("4 bytes"));
-        let header = MsgHdr {
+        Ok(MsgHdr {
             name: u64_at(0),
             namelen: u64::try_from(namelen).map_err(|_| Errno::EINVAL)?,
             iov: u64_at(16),
             iovlen: u64_at(24),
             control: u64_at(32),
             controllen: u64_at(40),
-        };
-        if header.controllen > OPTMEM_MAX {
-            return Err(Errno::ENOBUFS);
-        }
-        Ok(header)
+        })
     }
 
     /// Reads the control messages of a send: the descriptors to pass. Sent
     /// credentials must be the sender's own.
     fn read_control(&mut self, control: u64, len: u64) -> Result<Vec<Arc<Description>>, Errno> {
+        if len > OPTMEM_MAX {
+            return Err(Errno::ENOBUFS);
+        }
         if control == 0 || len == 0 {
             return Ok(Vec::new());
         }
@@ -2077,5 +2092,129 @@ mod tests {
             p.syscall(nr::CONNECT, [stream, scratch, len, 0, 0, 0]),
             err(Errno::EPROTOTYPE)
         );
+    }
+
+    #[test]
+    fn accept_and_recvmsg_close_installed_fds_on_copyout_failure() {
+        let (mut p, scratch) = process();
+        // accept4 with an unwritable addr pointer must not leak the accepted fd.
+        let listener = socket(&mut p, STREAM | SOCK_NONBLOCK);
+        let addr_len = sockaddr(&mut p, scratch, b"\0leak-test");
+        assert_eq!(
+            p.syscall(nr::BIND, [listener, scratch, addr_len, 0, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(p.syscall(nr::LISTEN, [listener, 4, 0, 0, 0, 0]), ret(0));
+        let client = socket(&mut p, STREAM);
+        assert_eq!(
+            p.syscall(nr::CONNECT, [client, scratch, addr_len, 0, 0, 0]),
+            ret(0)
+        );
+        let len_at = scratch + 128;
+        p.mm.write_user(len_at, &16u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            p.syscall(nr::ACCEPT4, [listener, 0x10, len_at, 0, 0, 0]),
+            err(Errno::EFAULT)
+        );
+        // The next descriptor slot must still be free (no leaked fd).
+        let probe = socket(&mut p, STREAM);
+        assert_eq!(probe, client + 1);
+        assert_eq!(p.syscall(nr::CLOSE, [probe, 0, 0, 0, 0, 0]), ret(0));
+
+        // Helper to send 1 byte with SCM_RIGHTS carrying `client`.
+        let (a, b) = pair(&mut p, DGRAM, scratch + 256);
+        let payload = scratch + 512;
+        p.mm.write_user(payload, b"x").unwrap();
+        let iov = scratch + 528;
+        p.mm.write_user(iov, &payload.to_le_bytes()).unwrap();
+        p.mm.write_user(iov + 8, &1u64.to_le_bytes()).unwrap();
+        let cmsg = scratch + 560;
+        let mut cbuf = Vec::new();
+        cbuf.extend_from_slice(&(CMSGHDR_SIZE as u64 + 4).to_le_bytes());
+        cbuf.extend_from_slice(&1i32.to_le_bytes());
+        cbuf.extend_from_slice(&SCM_RIGHTS.to_le_bytes());
+        cbuf.extend_from_slice(&i32::try_from(client).unwrap().to_le_bytes());
+        cbuf.resize(cmsg_align(cbuf.len()), 0);
+        p.mm.write_user(cmsg, &cbuf).unwrap();
+        let send_msg = |p: &mut Process, control: u64, controllen: u64| {
+            let hdr = scratch + 640;
+            let mut raw = [0u8; MSGHDR_SIZE];
+            raw[16..24].copy_from_slice(&iov.to_le_bytes());
+            raw[24..32].copy_from_slice(&1u64.to_le_bytes());
+            raw[32..40].copy_from_slice(&control.to_le_bytes());
+            raw[40..48].copy_from_slice(&controllen.to_le_bytes());
+            p.mm.write_user(hdr, &raw).unwrap();
+            p.syscall(nr::SENDMSG, [a, hdr, 0, 0, 0, 0])
+        };
+
+        // sendmsg accepts controllen == OPTMEM_MAX and rejects OPTMEM_MAX + 1.
+        assert_eq!(send_msg(&mut p, 0, OPTMEM_MAX), ret(1));
+        assert_eq!(p.syscall(nr::RECVFROM, [b, payload, 1, 0, 0, 0]), ret(1));
+        assert_eq!(send_msg(&mut p, cmsg, OPTMEM_MAX + 1), err(Errno::ENOBUFS));
+
+        // Passing two fds with a non-CLOEXEC recv flag (MSG_DONTWAIT) verifies
+        // cmsg_len scales by 4 * count and cloexec is not set spuriously.
+        let cmsg2 = scratch + 800;
+        let mut cbuf2 = Vec::new();
+        cbuf2.extend_from_slice(&(CMSGHDR_SIZE as u64 + 8).to_le_bytes());
+        cbuf2.extend_from_slice(&1i32.to_le_bytes());
+        cbuf2.extend_from_slice(&SCM_RIGHTS.to_le_bytes());
+        cbuf2.extend_from_slice(&i32::try_from(client).unwrap().to_le_bytes());
+        cbuf2.extend_from_slice(&i32::try_from(listener).unwrap().to_le_bytes());
+        cbuf2.resize(cmsg_align(cbuf2.len()), 0);
+        p.mm.write_user(cmsg2, &cbuf2).unwrap();
+        assert_eq!(send_msg(&mut p, cmsg2, cbuf2.len() as u64), ret(1));
+        let recv_hdr = scratch + 720;
+        let write_recv_hdr = |p: &mut Process, control: u64, controllen: u64| {
+            let mut raw = [0u8; MSGHDR_SIZE];
+            raw[16..24].copy_from_slice(&iov.to_le_bytes());
+            raw[24..32].copy_from_slice(&1u64.to_le_bytes());
+            raw[32..40].copy_from_slice(&control.to_le_bytes());
+            raw[40..48].copy_from_slice(&controllen.to_le_bytes());
+            p.mm.write_user(recv_hdr, &raw).unwrap();
+        };
+        let recv_cmsg = scratch + 880;
+        write_recv_hdr(&mut p, recv_cmsg, 64);
+        assert_eq!(
+            p.syscall(nr::RECVMSG, [b, recv_hdr, u64::from(MSG_DONTWAIT), 0, 0, 0]),
+            ret(1)
+        );
+        let mut rlen = [0u8; 8];
+        p.mm.read_user(recv_cmsg, &mut rlen).unwrap();
+        assert_eq!(u64::from_le_bytes(rlen), CMSGHDR_SIZE as u64 + 8);
+        let mut rfds = [0u8; 8];
+        p.mm.read_user(recv_cmsg + CMSGHDR_SIZE as u64, &mut rfds)
+            .unwrap();
+        let fd0 = u64::from(u32::from_le_bytes(rfds[..4].try_into().unwrap()));
+        let fd1 = u64::from(u32::from_le_bytes(rfds[4..].try_into().unwrap()));
+        assert_eq!(p.syscall(nr::FCNTL, [fd0, 1, 0, 0, 0, 0]), ret(0));
+        assert_eq!(p.syscall(nr::CLOSE, [fd0, 0, 0, 0, 0, 0]), ret(0));
+        assert_eq!(p.syscall(nr::CLOSE, [fd1, 0, 0, 0, 0, 0]), ret(0));
+
+        // recvmsg with an unwritable control buffer must fail EFAULT and close
+        // the installed SCM_RIGHTS fd.
+        assert_eq!(send_msg(&mut p, cmsg, cbuf.len() as u64), ret(1));
+        write_recv_hdr(&mut p, 0x10, 64);
+        assert_eq!(
+            p.syscall(nr::RECVMSG, [b, recv_hdr, 0, 0, 0, 0]),
+            err(Errno::EFAULT)
+        );
+        let probe = socket(&mut p, STREAM);
+        assert_eq!(probe, b + 1, "no fd leaked on recvmsg EFAULT");
+        assert_eq!(p.syscall(nr::CLOSE, [probe, 0, 0, 0, 0, 0]), ret(0));
+
+        // recvmsg with msg_control == NULL and non-zero (even > OPTMEM_MAX)
+        // controllen succeeds, sets MSG_CTRUNC, and installs no fds.
+        assert_eq!(send_msg(&mut p, cmsg, cbuf.len() as u64), ret(1));
+        write_recv_hdr(&mut p, 0, OPTMEM_MAX + 64);
+        assert_eq!(p.syscall(nr::RECVMSG, [b, recv_hdr, 0, 0, 0, 0]), ret(1));
+        let mut out_len = [0u8; 8];
+        let mut out_flags = [0u8; 4];
+        p.mm.read_user(recv_hdr + 40, &mut out_len).unwrap();
+        p.mm.read_user(recv_hdr + 48, &mut out_flags).unwrap();
+        assert_eq!(u64::from_le_bytes(out_len), 0);
+        assert_eq!(u32::from_le_bytes(out_flags) & MSG_CTRUNC, MSG_CTRUNC);
+        let probe = socket(&mut p, STREAM);
+        assert_eq!(probe, b + 1, "no fd installed when msg_control is NULL");
     }
 }

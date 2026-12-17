@@ -189,6 +189,9 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
 
     let ram = GuestRam::new(RAM_IPA_BASE, config.ram_size).map_err(RunError::Memory)?;
     let mut mm = AddressSpace::new(Arc::new(ram))?;
+    // Tag the process with a non-zero 16-bit ASID so `TLBI ASIDE1IS` scopes
+    // invalidations to this address space (ASID 0 is left unassigned).
+    mm.set_asid(1);
     let shim_code_len = HOST_PAGE_SIZE;
     mm.map_reserved(KERNEL_BASE, shim_code_len, KERNEL_SIZE - shim_code_len)
         .map_err(|e| RunError::Internal(format!("cannot map the shim: {e:?}")))?;
@@ -795,16 +798,24 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
     /// Makes the vCPU hold the program's registers the way an exception
     /// leaves them, if it was stopped in the program rather than in the
     /// shim: pc and pstate go to `ELR_EL1` and `SPSR_EL1`, and it resumes
-    /// at an `eret`.
+    /// at an `eret`. If it was stopped inside a flush routine while guest
+    /// `x0` was parked in `TPIDR_EL1`, restores `x0` and rewinds `PC` to
+    /// the start of the flush routine so signal delivery sees the real `x0`.
     fn enter_shim(&mut self) -> Result<(), RunError> {
         let cpsr = self.vcpu.reg(Reg::CPSR)?;
+        let pc = self.vcpu.reg(Reg::PC)?;
         if cpsr & sysreg::PSTATE_MODE == sysreg::SPSR_EL0T {
-            let pc = self.vcpu.reg(Reg::PC)?;
             self.vcpu.set_sys_reg(SysReg::ELR_EL1, pc)?;
             self.vcpu.set_sys_reg(SysReg::SPSR_EL1, cpsr)?;
             self.vcpu
                 .set_reg(Reg::PC, KERNEL_BASE + shim::RETURN_OFFSET)?;
             self.vcpu.set_reg(Reg::CPSR, sysreg::CPSR_EL1H_MASKED)?;
+        } else if let Some(offset) = pc.checked_sub(KERNEL_BASE)
+            && let Some(restart) = shim::flush_scratch_start(offset)
+        {
+            let saved_x0 = self.vcpu.sys_reg(SysReg::TPIDR_EL1)?;
+            self.vcpu.set_reg(Reg::x(0), saved_x0)?;
+            self.vcpu.set_reg(Reg::PC, KERNEL_BASE + restart)?;
         }
         Ok(())
     }
@@ -827,15 +838,27 @@ impl<'env> ExitLoop<'_, '_, 'env, '_> {
     }
 
     /// Resumes the guest thread, first having it invalidate stale
-    /// translations if the call or fault asked for that.
+    /// translations (and the I-cache when new code became executable) if the
+    /// call or fault asked for that.
     fn resume(&mut self, process: &mut Process) -> Result<Next, RunError> {
         if let Some(flush) = process.mm.take_flush_request() {
-            self.vcpu
-                .set_reg(Reg::PC, KERNEL_BASE + shim::FLUSH_OFFSET)?;
-            match &mut self.flush {
-                Some(existing) => existing.extend(flush),
-                None => self.flush = Some(flush),
-            }
+            let needs_icache = match &mut self.flush {
+                Some(existing) => {
+                    existing.extend(flush);
+                    existing.needs_icache()
+                }
+                None => {
+                    let icache = flush.needs_icache();
+                    self.flush = Some(flush);
+                    icache
+                }
+            };
+            let offset = if needs_icache {
+                shim::FLUSH_ICACHE_OFFSET
+            } else {
+                shim::FLUSH_TLB_OFFSET
+            };
+            self.vcpu.set_reg(Reg::PC, KERNEL_BASE + offset)?;
         }
         Ok(Next::Resume)
     }

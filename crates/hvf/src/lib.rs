@@ -286,6 +286,7 @@ impl SysReg {
     pub const FAR_EL1: Self = Self(0xc300);
     pub const MAIR_EL1: Self = Self(0xc510);
     pub const VBAR_EL1: Self = Self(0xc600);
+    pub const TPIDR_EL1: Self = Self(0xc684);
     pub const CNTKCTL_EL1: Self = Self(0xc708);
     pub const TPIDR_EL0: Self = Self(0xde82);
     pub const SP_EL1: Self = Self(0xe208);

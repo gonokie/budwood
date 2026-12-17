@@ -6,11 +6,12 @@
 //! for anonymous memory, or filled from the file for a file mapping (a
 //! private copy, so later writes stay in the process).
 //!
-//! The guest caches translations in its TLBs and instructions in its I-cache,
-//! and only the guest can invalidate them. Whenever a change could leave
-//! either stale (a translation removed or weakened, or a frame newly mapped
-//! executable), the address space records it, and the caller must have the
-//! guest invalidate both before it resumes (see
+//! The guest caches translations in its TLBs (tagged by this address space's
+//! 16-bit ASID) and instructions in its I-cache, and only the guest can
+//! invalidate them. Whenever a change could leave either stale (a translation
+//! removed or weakened, or a frame newly mapped executable), the address space
+//! records whether only the TLB or also the I-cache must be invalidated, and
+//! the caller must have the guest run that invalidation before it resumes (see
 //! [`AddressSpace::take_flush_request`]).
 //!
 //! With several vCPUs, another one may still hold a stale translation to a
@@ -159,15 +160,27 @@ enum Mode {
     Loader,
 }
 
+/// What invalidation the guest must run before it resumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingFlush {
+    /// Nothing is stale.
+    None,
+    /// Only TLB entries for this address space's ASID may be stale.
+    Tlb,
+    /// Both TLB entries and the instruction cache may be stale.
+    TlbAndIcache,
+}
+
 /// A process address space.
 #[derive(Debug)]
 pub struct AddressSpace {
     ram: Arc<GuestRam>,
     tables: PageTables,
+    asid: u16,
     vmas: VmaSet,
     brk_start: u64,
     brk: u64,
-    needs_flush: bool,
+    pending_flush: PendingFlush,
     /// Frames unmapped since the last flush request, not yet reusable.
     retired: Vec<u64>,
     /// Where windows on shared files go, once the runtime says how: the
@@ -198,22 +211,31 @@ impl Drop for AddressSpace {
     }
 }
 
-/// A TLB and I-cache invalidation the guest must perform before it resumes,
-/// with the frames and windows that become free once it has.
+/// A TLB (and optionally I-cache) invalidation the guest must perform before
+/// it resumes, with the frames and windows that become free once it has.
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "the frames return to the allocator only through finish_flush"]
 pub struct Flush {
     frames: Vec<u64>,
     windows: Vec<Arc<Window>>,
+    icache: bool,
 }
 
 impl Flush {
+    /// Whether the instruction cache must be invalidated along with this
+    /// address space's TLB entries (a frame was newly mapped or made
+    /// executable).
+    pub fn needs_icache(&self) -> bool {
+        self.icache
+    }
+
     /// Combines another unperformed flush into this one so neither set of
-    /// frames or windows is lost if a second flush is scheduled before the
-    /// first runs.
+    /// frames or windows (nor any required I-cache invalidation) is lost if a
+    /// second flush is scheduled before the first runs.
     pub fn extend(&mut self, other: Self) {
         self.frames.extend(other.frames);
         self.windows.extend(other.windows);
+        self.icache |= other.icache;
     }
 }
 
@@ -225,10 +247,11 @@ impl AddressSpace {
         Ok(Self {
             ram,
             tables,
+            asid: 0,
             vmas: VmaSet::new(),
             brk_start: 0,
             brk: 0,
-            needs_flush: false,
+            pending_flush: PendingFlush::None,
             retired: Vec::new(),
             windows: None,
             open_windows: Vec::new(),
@@ -248,9 +271,23 @@ impl AddressSpace {
         &self.ram
     }
 
-    /// The value for `TTBR0_EL1`.
+    /// The 16-bit ASID placed in `TTBR0_EL1[63:48]` to tag this address
+    /// space's non-global TLB entries.
+    pub fn asid(&self) -> u16 {
+        self.asid
+    }
+
+    /// Sets the 16-bit ASID encoded in [`AddressSpace::translation_table_base`].
+    pub fn set_asid(&mut self, asid: u16) {
+        self.asid = asid;
+    }
+
+    /// The value for `TTBR0_EL1`: the 16-bit ASID in bits \[63:48\] and the
+    /// level-0 page table's guest physical address in bits \[47:0\].
     pub fn translation_table_base(&self) -> u64 {
-        self.tables.root()
+        let root = self.tables.root();
+        debug_assert_eq!(root >> 48, 0, "table root must fit in 48 bits");
+        (u64::from(self.asid) << 48) + root
     }
 
     /// The mapped ranges, in address order.
@@ -258,17 +295,30 @@ impl AddressSpace {
         self.vmas.iter()
     }
 
+    fn request_tlb_flush(&mut self) {
+        if self.pending_flush == PendingFlush::None {
+            self.pending_flush = PendingFlush::Tlb;
+        }
+    }
+
+    fn request_icache_flush(&mut self) {
+        self.pending_flush = PendingFlush::TlbAndIcache;
+    }
+
     /// Returns the invalidation the guest must perform before it resumes,
     /// if any, and clears the request. Once the guest has performed it (the
     /// vCPU that ran the flush exits again), pass it to
     /// [`AddressSpace::finish_flush`].
     pub fn take_flush_request(&mut self) -> Option<Flush> {
+        let pending = core::mem::replace(&mut self.pending_flush, PendingFlush::None);
         debug_assert!(
-            self.needs_flush || (self.retired.is_empty() && self.retired_windows.is_empty())
+            pending != PendingFlush::None
+                || (self.retired.is_empty() && self.retired_windows.is_empty())
         );
-        core::mem::take(&mut self.needs_flush).then(|| Flush {
+        (pending != PendingFlush::None).then(|| Flush {
             frames: core::mem::take(&mut self.retired),
             windows: core::mem::take(&mut self.retired_windows),
+            icache: pending == PendingFlush::TlbAndIcache,
         })
     }
 
@@ -286,7 +336,11 @@ impl AddressSpace {
     /// the thread that took it exits before running the invalidation) so the
     /// next thread performs it or drop releases the frames.
     pub fn return_flush(&mut self, flush: Flush) {
-        self.needs_flush = true;
+        if flush.icache {
+            self.request_icache_flush();
+        } else {
+            self.request_tlb_flush();
+        }
         self.retired.extend(flush.frames);
         self.retired_windows.extend(flush.windows);
     }
@@ -366,7 +420,7 @@ impl AddressSpace {
             });
         self.open_windows = used;
         if !unused.is_empty() {
-            self.needs_flush = true;
+            self.request_tlb_flush();
             self.retired_windows.extend(unused);
         }
     }
@@ -574,7 +628,7 @@ impl AddressSpace {
             if self.ram.contains(old.ipa) {
                 self.retired.push(old.ipa);
             }
-            self.needs_flush = true;
+            self.request_tlb_flush();
             cursor = page + PAGE_SIZE;
         }
     }
@@ -875,7 +929,7 @@ impl AddressSpace {
         };
         self.tables.map(&self.ram, to, page.ipa, page.perm)?;
         self.tables.unmap(&self.ram, from);
-        self.needs_flush = true;
+        self.request_tlb_flush();
         Ok(())
     }
 
@@ -1048,7 +1102,11 @@ impl AddressSpace {
                 let ipa = self.tables.translate(&self.ram, page).expect("present").ipa;
                 let new = self.perm_for(ipa, prot);
                 let old = self.tables.protect(&self.ram, page, new).expect("present");
-                self.needs_flush |= old.perm.is_downgraded_by(new) || (prot.exec && !vma.prot.exec);
+                if prot.exec && !vma.prot.exec {
+                    self.request_icache_flush();
+                } else if old.perm.is_downgraded_by(new) {
+                    self.request_tlb_flush();
+                }
                 cursor = page + PAGE_SIZE;
             }
         }
@@ -1136,7 +1194,9 @@ impl AddressSpace {
                 });
         }
         // Entries already changed are changed, whether or not the rest were.
-        self.needs_flush |= downgraded;
+        if downgraded {
+            self.request_tlb_flush();
+        }
         result?;
         child.open_windows = self
             .open_windows
@@ -1210,7 +1270,7 @@ impl AddressSpace {
             }
             // Otherwise the page tables already allow the access, so a stale
             // TLB entry from before a permission upgrade caused the fault.
-            self.needs_flush = true;
+            self.request_tlb_flush();
         } else if let Some(uffd) = vma.uffd.context() {
             return Ok(if uffd.raises_sigbus() {
                 FaultOutcome::Bus
@@ -1254,7 +1314,7 @@ impl AddressSpace {
         debug_assert!(self.ram.contains(ipa), "a page of a shared mapping");
         let perm = page_perm(vma.prot);
         // Either way, TLBs may hold the read-only entry, which faults again.
-        self.needs_flush = true;
+        self.request_tlb_flush();
         if self.ram.frame_refs(ipa) == 1 {
             self.tables.protect(&self.ram, page, perm).expect("present");
             return Ok(ipa);
@@ -1263,6 +1323,10 @@ impl AddressSpace {
         self.tables
             .replace(&self.ram, page, copy, perm)
             .expect("present");
+        // The fresh frame may have held other code before it was freed.
+        if vma.prot.exec {
+            self.request_icache_flush();
+        }
         // Other threads may read the old frame through their TLBs until the
         // flush, so this address space lets go of it only then.
         self.retired.push(ipa);
@@ -1308,7 +1372,9 @@ impl AddressSpace {
             Err(MapError::AlreadyMapped) => unreachable!("populating a mapped page"),
         }
         // Another mapping may have written code there.
-        self.needs_flush |= vma.prot.exec;
+        if vma.prot.exec {
+            self.request_icache_flush();
+        }
         Ok(ipa)
     }
 
@@ -1326,7 +1392,9 @@ impl AddressSpace {
             Err(MapError::AlreadyMapped) => unreachable!("populating a mapped page"),
         }
         // The frame may have held other code; the I-cache must not serve it.
-        self.needs_flush |= vma.prot.exec;
+        if vma.prot.exec {
+            self.request_icache_flush();
+        }
         Ok(frame)
     }
 
@@ -3386,6 +3454,190 @@ mod tests {
             mm.finish_flush(combined);
             assert_eq!(ram.allocated_frames(), allocated - 2);
             assert_eq!(recorder.0.lock().unwrap().len(), 0);
+        }
+
+        #[test]
+        fn asid_is_encoded_in_ttbr0() {
+            let mut mm = space();
+            let root = mm.translation_table_base();
+            assert_eq!(mm.asid(), 0);
+            assert_eq!(root >> 48, 0);
+
+            mm.set_asid(0xabcd);
+            assert_eq!(mm.asid(), 0xabcd);
+            assert_eq!(mm.translation_table_base(), (0xabcd_u64 << 48) | root);
+
+            mm.set_asid(u16::MAX);
+            assert_eq!(mm.asid(), u16::MAX);
+            assert_eq!(mm.translation_table_base(), (0xffff_u64 << 48) | root);
+
+            let child = mm.fork().unwrap();
+            assert_eq!(child.asid(), 0);
+            assert_eq!(child.translation_table_base() >> 48, 0);
+        }
+
+        #[test]
+        fn tlb_only_and_icache_flushes_are_distinguished() {
+            use crate::fs::OpenFile;
+            use crate::shared::testing::Recorder;
+
+            let mut mm = space();
+            let recorder = Recorder::default();
+            mm.set_window_space(WindowSpace::new(Box::new(recorder)));
+
+            // Populating a non-executable page needs no flush.
+            let rw = mm
+                .map_anonymous(Placement::Hint(0), PAGE_SIZE, Prot::RW, VmaKind::Anonymous)
+                .unwrap();
+            assert_eq!(
+                mm.handle_fault(rw, Access::Write),
+                Ok(FaultOutcome::Resolved)
+            );
+            assert!(mm.take_flush_request().is_none());
+
+            // Populating an executable page needs an I-cache flush.
+            let rx = mm
+                .map_anonymous(Placement::Hint(0), PAGE_SIZE, Prot::RX, VmaKind::Anonymous)
+                .unwrap();
+            assert_eq!(
+                mm.handle_fault(rx, Access::Exec),
+                Ok(FaultOutcome::Resolved)
+            );
+            let flush = mm.take_flush_request().expect("exec populate");
+            assert!(flush.needs_icache());
+            mm.finish_flush(flush);
+
+            // Populating an executable shared page also needs an I-cache flush; RW does not.
+            let memfd = Arc::new(OpenFile::memfd(b"code", 0o600, 0).unwrap());
+            memfd.truncate(PAGE_SIZE).unwrap();
+            let file: Arc<dyn SharedFile> = memfd;
+            let shared_rw = mm
+                .map_shared(
+                    Placement::Hint(0),
+                    PAGE_SIZE,
+                    Prot::RW,
+                    Arc::clone(&file),
+                    0,
+                    true,
+                )
+                .unwrap();
+            assert_eq!(
+                mm.handle_fault(shared_rw, Access::Read),
+                Ok(FaultOutcome::Resolved)
+            );
+            assert!(mm.take_flush_request().is_none());
+            let shared_rx = mm
+                .map_shared(Placement::Hint(0), PAGE_SIZE, Prot::RX, file, 0, false)
+                .unwrap();
+            assert_eq!(
+                mm.handle_fault(shared_rx, Access::Exec),
+                Ok(FaultOutcome::Resolved)
+            );
+            let flush = mm.take_flush_request().expect("shared exec populate");
+            assert!(flush.needs_icache());
+            mm.finish_flush(flush);
+
+            let prot_rwx = Prot {
+                read: true,
+                write: true,
+                exec: true,
+            };
+
+            // mprotect gaining PROT_EXEC needs an I-cache flush.
+            mm.protect(rw, PAGE_SIZE, prot_rwx).unwrap();
+            let flush = mm.take_flush_request().expect("gain exec");
+            assert!(flush.needs_icache());
+            mm.finish_flush(flush);
+
+            // mprotect downgrading RWX -> RX is TLB-only (already executable).
+            mm.protect(rw, PAGE_SIZE, Prot::RX).unwrap();
+            let flush = mm.take_flush_request().expect("drop write");
+            assert!(!flush.needs_icache());
+            mm.finish_flush(flush);
+
+            // A subsequent TLB-only op does not downgrade a pending I-cache flush.
+            mm.protect(rw, PAGE_SIZE, Prot::RW).unwrap();
+            let flush = mm.take_flush_request().expect("drop exec");
+            assert!(!flush.needs_icache());
+            mm.finish_flush(flush);
+            mm.protect(rw, PAGE_SIZE, Prot::RX).unwrap();
+            mm.unmap(rx, PAGE_SIZE).unwrap();
+            let flush = mm.take_flush_request().expect("icache + unmap");
+            assert!(flush.needs_icache());
+            mm.finish_flush(flush);
+
+            // Fork CoW downgrade is TLB-only; CoW copy on an RWX page needs I-cache,
+            // while CoW copy on an RW page is TLB-only.
+            let rwx = mm
+                .map_anonymous(Placement::Hint(0), PAGE_SIZE, prot_rwx, VmaKind::Anonymous)
+                .unwrap();
+            let rw2 = mm
+                .map_anonymous(Placement::Hint(0), PAGE_SIZE, Prot::RW, VmaKind::Anonymous)
+                .unwrap();
+            assert_eq!(
+                mm.handle_fault(rwx, Access::Write),
+                Ok(FaultOutcome::Resolved)
+            );
+            let flush = mm.take_flush_request().expect("rwx populate");
+            assert!(flush.needs_icache());
+            mm.finish_flush(flush);
+            assert_eq!(
+                mm.handle_fault(rw2, Access::Write),
+                Ok(FaultOutcome::Resolved)
+            );
+            let _child = mm.fork().unwrap();
+            let flush = mm.take_flush_request().expect("fork downgrade");
+            assert!(!flush.needs_icache());
+            mm.finish_flush(flush);
+
+            assert_eq!(
+                mm.handle_fault(rw2, Access::Write),
+                Ok(FaultOutcome::Resolved)
+            );
+            let flush = mm.take_flush_request().expect("rw cow");
+            assert!(!flush.needs_icache());
+            mm.finish_flush(flush);
+
+            assert_eq!(
+                mm.handle_fault(rwx, Access::Write),
+                Ok(FaultOutcome::Resolved)
+            );
+            let flush = mm.take_flush_request().expect("rwx cow");
+            assert!(flush.needs_icache());
+            mm.finish_flush(flush);
+        }
+
+        #[test]
+        fn flush_extend_and_return_preserve_icache_requirement() {
+            let mut mm = space();
+            let a = mm
+                .map_anonymous(Placement::Hint(0), PAGE_SIZE, Prot::RW, VmaKind::Anonymous)
+                .unwrap();
+            let b = mm
+                .map_anonymous(Placement::Hint(0), PAGE_SIZE, Prot::RX, VmaKind::Anonymous)
+                .unwrap();
+            mm.write_user(a, &[1]).unwrap();
+            mm.unmap(a, PAGE_SIZE).unwrap();
+            let mut tlb_only = mm.take_flush_request().expect("tlb");
+            assert!(!tlb_only.needs_icache());
+
+            assert_eq!(mm.handle_fault(b, Access::Exec), Ok(FaultOutcome::Resolved));
+            let icache = mm.take_flush_request().expect("icache");
+            assert!(icache.needs_icache());
+
+            // Returning a TLB-only flush keeps needs_icache false.
+            mm.return_flush(tlb_only);
+            let returned_tlb = mm.take_flush_request().expect("returned tlb");
+            assert!(!returned_tlb.needs_icache());
+
+            // Combining TLB-only with I-cache upgrades to I-cache, and returning preserves it.
+            tlb_only = returned_tlb;
+            tlb_only.extend(icache);
+            assert!(tlb_only.needs_icache());
+            mm.return_flush(tlb_only);
+            let returned_icache = mm.take_flush_request().expect("returned icache");
+            assert!(returned_icache.needs_icache());
+            mm.finish_flush(returned_icache);
         }
     }
 }

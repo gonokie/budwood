@@ -162,14 +162,18 @@ pub(crate) fn decode(frame: &[u8]) -> Result<Restored, BadFrame> {
 
     let mut fpsimd = false;
     let mut at = RESERVED;
+    // Records are 16-byte aligned and must leave room for the 8-byte
+    // terminator, so every non-terminator record ends at or before this limit.
+    let limit = RESERVED + RESERVED_SIZE - 16;
     loop {
-        // Each record starts with its magic and size, and must fit.
-        if at + 8 > RESERVED + RESERVED_SIZE {
+        let (magic, size) = (u32_at(at), to_usize(u32_at(at + 4).into()));
+        if magic == 0 && size == 0 {
+            break;
+        }
+        if size > limit - at {
             return Err(BadFrame::Records);
         }
-        let (magic, size) = (u32_at(at), to_usize(u32_at(at + 4).into()));
         match magic {
-            0 if size == 0 => break,
             FPSIMD_MAGIC if size == FPSIMD_SIZE && !fpsimd => {
                 regs.fpsr = u32_at(at + 8).into();
                 regs.fpcr = u32_at(at + 12).into();
@@ -182,9 +186,6 @@ pub(crate) fn decode(frame: &[u8]) -> Result<Restored, BadFrame> {
             }
             ESR_MAGIC if size == 16 => {}
             _ => return Err(BadFrame::Records),
-        }
-        if size == 0 || size % 16 != 0 || at + size > RESERVED + RESERVED_SIZE {
-            return Err(BadFrame::Records);
         }
         at += size;
     }
@@ -294,12 +295,35 @@ mod tests {
         };
         // An esr_context after the FP/SIMD state is fine.
         assert!(decode(&with(RESERVED + FPSIMD_SIZE, ESR_MAGIC, 16)).is_ok());
+
+        // Fill __reserved with ESR records right up to an FPSIMD record: 222
+        // leaves 16 bytes for the terminator (valid); 223 leaves none; 224
+        // runs past the end of the frame and must not panic.
+        let padded = |esr_count: usize| {
+            let mut frame = good.clone();
+            frame[RESERVED..RESERVED + RESERVED_SIZE].fill(0);
+            for i in 0..esr_count {
+                let at = RESERVED + i * 16;
+                frame[at..at + 4].copy_from_slice(&ESR_MAGIC.to_le_bytes());
+                frame[at + 4..at + 8].copy_from_slice(&16u32.to_le_bytes());
+            }
+            let at = RESERVED + esr_count * 16;
+            frame[at..at + 4].copy_from_slice(&FPSIMD_MAGIC.to_le_bytes());
+            frame[at + 4..at + 8].copy_from_slice(&528u32.to_le_bytes());
+            frame
+        };
+        assert!(decode(&padded(222)).is_ok());
+        assert_eq!(decode(&padded(223)).unwrap_err(), BadFrame::Records);
+        assert_eq!(decode(&padded(224)).unwrap_err(), BadFrame::Records);
+
         for frame in [
             with(RESERVED, 0, 0),                               // no FP/SIMD state
             with(RESERVED, FPSIMD_MAGIC, 512),                  // wrong size
             with(RESERVED + FPSIMD_SIZE, 0x1234_5678, 16),      // unknown record
             with(RESERVED + FPSIMD_SIZE, ESR_MAGIC, 0x10_0000), // runs off the end
             with(RESERVED + FPSIMD_SIZE, FPSIMD_MAGIC, 528),    // twice
+            with(RESERVED + FPSIMD_SIZE, 0, 16),                // zero magic, non-zero size
+            with(RESERVED + FPSIMD_SIZE, ESR_MAGIC, 0),         // non-zero magic, zero size
         ] {
             assert_eq!(decode(&frame).unwrap_err(), BadFrame::Records);
         }

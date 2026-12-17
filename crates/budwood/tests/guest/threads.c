@@ -475,6 +475,19 @@ static int signal_threads(void) {
         syscall0(NR_sched_yield);
     }
     join(&u);
+
+    /* Signal newly spawned threads immediately, racing against vCPU boot. */
+    for (int i = 0; i < 16; i++) {
+        handled_on = 0;
+        spinner_tid = 0;
+        struct thread b = {0};
+        spawn(&b, spin_until_handled, 0);
+        u32 tid = b.tid;
+        CHECK(syscall3(NR_tgkill, pid, tid, SIGUSR1) == 0);
+        join(&b);
+        CHECK(handled_on == tid);
+    }
+
     put("threads signalled\n");
     return 0;
 }

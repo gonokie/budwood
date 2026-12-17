@@ -100,6 +100,8 @@ pub struct Process {
     pub(crate) umask: u32,
     /// Resource limits.
     pub(crate) limits: Limits,
+    /// `membarrier(2)` commands registered for this process.
+    pub(crate) membarrier_registered: u64,
     /// Where the initial stack pointer was: `startstack` in
     /// `/proc/self/stat`.
     start_stack: u64,
@@ -158,6 +160,7 @@ impl Process {
             leader_status: None,
             umask: 0o022,
             limits: Limits::default(),
+            membarrier_registered: 0,
             start_stack: 0,
             exe: Vec::new(),
             cmdline: Vec::new(),
@@ -402,6 +405,7 @@ impl Process {
             .collect();
         self.start_stack = loaded.stack_pointer;
         self.sigreturn_trampoline = loaded.sigreturn_trampoline;
+        self.membarrier_registered = 0;
         Ok(loaded)
     }
 }

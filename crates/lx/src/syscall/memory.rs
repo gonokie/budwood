@@ -60,8 +60,7 @@ const MEMBARRIER_CMD_PRIVATE_EXPEDITED: u64 = 1 << 3;
 const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED: u64 = 1 << 4;
 const MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE: u64 = 1 << 5;
 const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: u64 = 1 << 6;
-/// The commands answered: with one thread, every barrier is already
-/// complete when the call is made.
+/// The commands supported by this runtime.
 const MEMBARRIER_SUPPORTED: u64 = MEMBARRIER_CMD_GLOBAL
     | MEMBARRIER_CMD_PRIVATE_EXPEDITED
     | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
@@ -172,13 +171,39 @@ impl Process {
         Ok(0)
     }
 
-    pub(super) fn sys_membarrier(&mut self, cmd: u64, flags: u64) -> SysResult {
+    pub(super) fn sys_membarrier(
+        &mut self,
+        cmd: u64,
+        flags: u64,
+    ) -> Result<super::SyscallResult, SysError> {
         if flags != 0 {
             return Err(Errno::EINVAL.into());
         }
         match cmd {
-            MEMBARRIER_CMD_QUERY => Ok(MEMBARRIER_SUPPORTED),
-            _ if cmd.count_ones() == 1 && cmd & MEMBARRIER_SUPPORTED != 0 => Ok(0),
+            MEMBARRIER_CMD_QUERY => Ok(super::SyscallResult::Return(MEMBARRIER_SUPPORTED)),
+            MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED => {
+                self.membarrier_registered |= MEMBARRIER_CMD_PRIVATE_EXPEDITED;
+                Ok(super::SyscallResult::Return(0))
+            }
+            MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE => {
+                self.membarrier_registered |= MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE;
+                Ok(super::SyscallResult::Return(0))
+            }
+            MEMBARRIER_CMD_PRIVATE_EXPEDITED | MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE => {
+                if self.membarrier_registered & cmd == 0 {
+                    return Err(Errno::EPERM.into());
+                }
+                Ok(if self.thread_count() <= 1 {
+                    super::SyscallResult::Return(0)
+                } else {
+                    super::SyscallResult::Membarrier
+                })
+            }
+            MEMBARRIER_CMD_GLOBAL => Ok(if self.thread_count() <= 1 {
+                super::SyscallResult::Return(0)
+            } else {
+                super::SyscallResult::Membarrier
+            }),
             _ => Err(Errno::EINVAL.into()),
         }
     }
@@ -334,17 +359,83 @@ mod tests {
             p.syscall(nr::MEMBARRIER, [MEMBARRIER_CMD_QUERY, 0, 0, 0, 0, 0]),
             ret(MEMBARRIER_SUPPORTED)
         );
+        // Expedited commands require prior registration.
+        assert_eq!(
+            p.syscall(
+                nr::MEMBARRIER,
+                [MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0, 0, 0, 0]
+            ),
+            err(Errno::EPERM)
+        );
+        assert_eq!(
+            p.syscall(
+                nr::MEMBARRIER,
+                [MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0, 0, 0, 0]
+            ),
+            err(Errno::EPERM)
+        );
+        // Registering PRIVATE_EXPEDITED does not satisfy SYNC_CORE.
+        assert_eq!(
+            p.syscall(
+                nr::MEMBARRIER,
+                [MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0, 0, 0, 0]
+            ),
+            ret(0)
+        );
+        assert_eq!(
+            p.syscall(
+                nr::MEMBARRIER,
+                [MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0, 0, 0, 0]
+            ),
+            ret(0)
+        );
+        assert_eq!(
+            p.syscall(
+                nr::MEMBARRIER,
+                [MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0, 0, 0, 0]
+            ),
+            err(Errno::EPERM)
+        );
+        assert_eq!(
+            p.syscall(
+                nr::MEMBARRIER,
+                [
+                    MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            ret(0)
+        );
+        assert_eq!(
+            p.syscall(
+                nr::MEMBARRIER,
+                [MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0, 0, 0, 0]
+            ),
+            ret(0)
+        );
+        assert_eq!(
+            p.syscall(nr::MEMBARRIER, [MEMBARRIER_CMD_GLOBAL, 0, 0, 0, 0, 0]),
+            ret(0)
+        );
+
+        // With a second thread alive, barriers ask the runtime to synchronize peers.
+        p.add_thread(0);
         for cmd in [
-            MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED,
-            MEMBARRIER_CMD_PRIVATE_EXPEDITED,
             MEMBARRIER_CMD_GLOBAL,
+            MEMBARRIER_CMD_PRIVATE_EXPEDITED,
+            MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE,
         ] {
             assert_eq!(
                 p.syscall(nr::MEMBARRIER, [cmd, 0, 0, 0, 0, 0]),
-                ret(0),
+                Ok(SyscallResult::Membarrier),
                 "{cmd:#x}"
             );
         }
+
         assert_eq!(
             p.syscall(nr::MEMBARRIER, [MEMBARRIER_CMD_GLOBAL, 1, 0, 0, 0, 0]),
             err(Errno::EINVAL)

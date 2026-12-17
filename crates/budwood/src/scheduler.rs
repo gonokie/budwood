@@ -8,7 +8,7 @@
 //! returns it to the runnable queue.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,9 @@ struct RunningSlot {
     handle: VcpuHandle,
     started_at: Instant,
     preempted: bool,
+    /// Incremented whenever the worker exits `vcpu.run()` while a `membarrier`
+    /// caller is waiting for peers to pass through EL2.
+    sync_seq: u64,
 }
 
 struct SchedState {
@@ -78,6 +81,8 @@ pub(crate) struct Scheduler {
     state: Mutex<SchedState>,
     wake_worker: Condvar,
     wake_timer: Condvar,
+    wake_barrier: Condvar,
+    barrier_waiters: AtomicUsize,
     stopping: AtomicBool,
 }
 
@@ -99,6 +104,8 @@ impl Scheduler {
             }),
             wake_worker: Condvar::new(),
             wake_timer: Condvar::new(),
+            wake_barrier: Condvar::new(),
+            barrier_waiters: AtomicUsize::new(0),
             stopping: AtomicBool::new(false),
         })
     }
@@ -210,6 +217,7 @@ impl Scheduler {
                 handle,
                 started_at: Instant::now(),
                 preempted: false,
+                sync_seq: 0,
             },
         );
         if !state.runnable.is_empty() {
@@ -220,6 +228,69 @@ impl Scheduler {
     /// Marks `tid` as no longer executing on a vCPU.
     pub(crate) fn end_running(&self, tid: Tid) {
         self.lock().running.remove(&tid);
+        if self.barrier_waiters.load(Ordering::SeqCst) > 0 {
+            self.wake_barrier.notify_all();
+        }
+    }
+
+    /// Records that `tid` has just exited `vcpu.run()` to EL2, satisfying any
+    /// in-flight [`Scheduler::membarrier`]. Fast-paths to a single atomic load
+    /// when no barrier is waiting.
+    pub(crate) fn ack_exit(&self, tid: Tid) {
+        if self.barrier_waiters.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let mut state = self.lock();
+        if let Some(slot) = state.running.get_mut(&tid) {
+            slot.sync_seq = slot.sync_seq.wrapping_add(1);
+        }
+        self.wake_barrier.notify_all();
+    }
+
+    /// Forces every other currently running vCPU through an EL2 exit (which
+    /// provides both memory ordering and AArch64 context synchronization on
+    /// exit and subsequent `eret`) and waits until all of them have exited.
+    pub(crate) fn membarrier(&self, vm: &Vm, caller: Tid) -> Result<(), hvf::Error> {
+        struct WaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.barrier_waiters.fetch_add(1, Ordering::SeqCst);
+        let _guard = WaiterGuard(&self.barrier_waiters);
+
+        let mut state = self.lock();
+        if state.stopping {
+            return Ok(());
+        }
+        let mut targets = Vec::new();
+        let mut handles = Vec::new();
+        for (&tid, slot) in &state.running {
+            if tid != caller {
+                targets.push((tid, slot.sync_seq));
+                handles.push(slot.handle);
+            }
+        }
+        if handles.is_empty() {
+            return Ok(());
+        }
+        // Holding `state` keeps every registered vCPU alive during the kick.
+        vm.exit_vcpus(&handles)?;
+        while !state.stopping
+            && targets.iter().any(|&(tid, seq)| {
+                state
+                    .running
+                    .get(&tid)
+                    .is_some_and(|slot| slot.sync_seq == seq)
+            })
+        {
+            state = self
+                .wake_barrier
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        Ok(())
     }
 
     /// Returns whether `tid` should yield its vCPU to another runnable thread,
@@ -271,6 +342,7 @@ impl Scheduler {
         };
         self.wake_worker.notify_all();
         self.wake_timer.notify_all();
+        self.wake_barrier.notify_all();
         result
     }
 

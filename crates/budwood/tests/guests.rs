@@ -259,6 +259,12 @@ fn discards_race_safely_with_writers_on_other_vcpus() {
 }
 
 #[test]
+fn more_than_64_threads_share_the_vcpu_pool() {
+    let r = run(&[], &guest("threads", Link::Static), &["many-threads"]).success();
+    assert_eq!(r.stdout, "many threads done\n");
+}
+
+#[test]
 fn info_syscalls() {
     let r = run(&[], &guest("syscalls", Link::Static), &["info"]).success();
     assert_eq!(r.stdout, "info ok\n");

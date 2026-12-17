@@ -1112,6 +1112,62 @@ static int userfaults(void) {
     return 0;
 }
 
+#define MANY_THREADS 80
+#define SPINNERS 24
+
+static volatile u32 many_ready;
+static volatile u32 many_go;
+static volatile u32 many_done;
+
+static int many_worker(void *arg) {
+    (void)arg;
+    __atomic_fetch_add(&many_ready, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&many_go, __ATOMIC_ACQUIRE) == 0) {
+        futex(&many_go, FUTEX_WAIT, 0);
+    }
+    __atomic_fetch_add(&many_done, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+static volatile u32 spinners_entered;
+static volatile u32 spinners_stop;
+
+static int pure_spinner(void *arg) {
+    (void)arg;
+    __atomic_fetch_add(&spinners_entered, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&spinners_stop, __ATOMIC_ACQUIRE) == 0) {
+        /* Pure EL0 spin with no syscalls: relies on M:N preemption. */
+    }
+    return 0;
+}
+
+static int many_threads(void) {
+    /* Part 1: 80 concurrent threads (above the 64-vCPU HVF cap) park on a
+     * futex, wake together, and join cleanly. */
+    struct thread workers[MANY_THREADS] = {0};
+    for (int i = 0; i < MANY_THREADS; i++) spawn(&workers[i], many_worker, 0);
+    while (__atomic_load_n(&many_ready, __ATOMIC_ACQUIRE) < MANY_THREADS) {
+        syscall0(NR_sched_yield);
+    }
+    __atomic_store_n(&many_go, 1, __ATOMIC_RELEASE);
+    CHECK(futex(&many_go, FUTEX_WAKE, MANY_THREADS) >= 0);
+    for (int i = 0; i < MANY_THREADS; i++) join(&workers[i]);
+    CHECK(many_done == MANY_THREADS);
+
+    /* Part 2: 24 pure-EL0 spinning threads must all make progress via
+     * preemption even when they outnumber the worker vCPU pool. */
+    struct thread spinners[SPINNERS] = {0};
+    for (int i = 0; i < SPINNERS; i++) spawn(&spinners[i], pure_spinner, 0);
+    while (__atomic_load_n(&spinners_entered, __ATOMIC_ACQUIRE) < SPINNERS) {
+        /* Wait for every spinner to be scheduled onto a vCPU. */
+    }
+    __atomic_store_n(&spinners_stop, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < SPINNERS; i++) join(&spinners[i]);
+
+    put("many threads done\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc == 2);
@@ -1135,6 +1191,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "logd")) return logd();
     if (str_eq(what, "restart")) return restart();
     if (str_eq(what, "userfaultfd")) return userfaults();
+    if (str_eq(what, "many-threads")) return many_threads();
     put_fd(2, "unknown scenario\n");
     return 2;
 }

@@ -129,6 +129,16 @@ impl Vm {
         Ok(Self { _private: () })
     }
 
+    /// The maximum number of vCPUs one VM may hold at once.
+    pub fn max_vcpu_count() -> Result<u32> {
+        let mut count = 0;
+        // SAFETY: `count` is a valid out-pointer for the duration of the call.
+        check("hv_vm_get_max_vcpu_count", unsafe {
+            ffi::hv_vm_get_max_vcpu_count(&mut count)
+        })?;
+        Ok(count)
+    }
+
     /// The number of guest physical address bits available with the default
     /// configuration (36 on current Apple Silicon, a 64 GiB space).
     pub fn default_ipa_bits() -> Result<u32> {

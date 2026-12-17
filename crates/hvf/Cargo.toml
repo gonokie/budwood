@@ -13,3 +13,7 @@ libc.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "vcpu"
+harness = false

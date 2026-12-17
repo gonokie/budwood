@@ -104,13 +104,17 @@ jobs:
 
   guests:
     name: Guest programs
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: brew install llvm lld
+      - name: Install clang and lld
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
       - name: Build and analyze
+        env:
+          BUDWOOD_GUEST_CC: clang
+          BUDWOOD_GUEST_LD: ld.lld
         run: scripts/check-guests.sh
 
   duplication:
@@ -165,7 +169,7 @@ jobs:
           fi
           # Exit status 3 means only timeouts: a mutant that hangs a test
           # was caught.
-          cargo mutants --package lx --in-diff pr.diff --no-shuffle --timeout 120 || [ $? -eq 3 ]
+          cargo mutants --package lx --in-diff pr.diff --no-shuffle --jobs 3 --timeout 30 || [ $? -eq 3 ]
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

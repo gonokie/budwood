@@ -60,6 +60,7 @@ impl Drop for HostPage {
 #[test]
 fn vm_lifecycle_and_guest_execution() {
     assert!(Vm::default_ipa_bits().expect("query IPA size") >= 36);
+    assert!(Vm::max_vcpu_count().expect("query max vCPU count") >= 1);
 
     let mut page = HostPage::new();
     page.write_code(&[MOVZ_X0_42, HVC_7]);

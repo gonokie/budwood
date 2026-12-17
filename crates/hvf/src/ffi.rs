@@ -39,6 +39,7 @@ pub(crate) const HV_EXIT_REASON_VTIMER_ACTIVATED: u32 = 2;
 
 #[link(name = "Hypervisor", kind = "framework")]
 unsafe extern "C" {
+    pub(crate) fn hv_vm_get_max_vcpu_count(max_vcpu_count: *mut u32) -> HvReturn;
     pub(crate) fn hv_vm_create(config: *mut c_void) -> HvReturn;
     pub(crate) fn hv_vm_destroy() -> HvReturn;
     pub(crate) fn hv_vm_map(addr: *mut c_void, ipa: u64, size: usize, flags: u64) -> HvReturn;

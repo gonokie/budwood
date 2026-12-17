@@ -5,7 +5,7 @@
   [The choice](#the-choice)).
 - **Date:** 2026-12-13
 - **Issues:** #6 (multiple processes), #75 (refactor), #76 and #77
-  (experiments), #83 (the choice)
+  (experiments), #83 (the choice), #90 (vCPU limit)
 
 ## Context
 
@@ -224,6 +224,52 @@ the kernel twice each way, which takes 2.7 times as long. Through shared
 memory it takes 1.2 times as long, as Binder's own mapped buffers avoid
 copies.
 
+### #90: vCPU limit and reuse cost for one VM
+
+Design B shares one VM across every guest process, and Android runs over a
+thousand threads. Measuring the VM's vCPU cap and lifecycle cost with
+`cargo bench -p hvf --bench vcpu` (Apple M3 Max, 10 performance and 4
+efficiency cores, macOS 27.0.1; 2,000 rounds after 200 warm-up rounds):
+
+- **`hv_vm_get_max_vcpu_count` returns 64**, and creating vCPUs on separate
+  host threads succeeds for **64** and fails on the 65th with
+  `HV_NO_RESOURCES`.
+- **Slots recycle immediately.** Dropping one vCPU lets another thread
+  create its replacement right away.
+- **Reusing a vCPU is over 10 times faster than creating and destroying
+  one.**
+
+| Operation | Median | p99 |
+|---|---|---|
+| `hv_vcpu_create` | 7.5–10 µs | 15–19 µs |
+| `hv_vcpu_destroy` | 4.6–5.9 µs | 12–13 µs |
+| `create + destroy` | 12–16 µs | 24–28 µs |
+| `create + first run + destroy` (`hvc #0`) | 13–14 µs | 24–29 µs |
+| Reused vCPU: save core (38 regs: `X0`–`X30`, `FPCR`, `FPSR`, `SP_EL0`, `ELR_EL1`, `SPSR_EL1`, `TPIDR_EL0`, `TTBR0_EL1`) | 0.29–0.33 µs | 0.38–0.42 µs |
+| Reused vCPU: restore core (38 regs) | 0.25–0.29 µs | 0.33–0.42 µs |
+| Reused vCPU: save SIMD (`V0`–`V31`) | 0.21 µs | 0.25–0.29 µs |
+| Reused vCPU: restore SIMD (`V0`–`V31`) | 0.17 µs | 0.21–0.25 µs |
+| Reused vCPU: full save + restore (all 70 regs) | 0.92–1.04 µs | 1.04–1.38 µs |
+| Warm `hvc` run | 0.83–0.88 µs | 0.96–1.12 µs |
+
+Three conclusions for the scheduler (#37):
+
+- **Threads must share vCPUs.** 64 is well below Android's thread count, so
+  a guest thread can hold a vCPU only while running guest code, not while
+  blocked in a system call.
+- **Keep persistent vCPUs on a fixed pool of host worker threads.** Because
+  Hypervisor.framework binds each vCPU to its creating host thread, a
+  guest-thread-per-host-thread design would pay `create + boot shim +
+  destroy` (~13–14 µs plus shim setup) on every block/wake cycle. A pool of
+  worker threads (at most `min(available_parallelism, max_vcpu_count)` so
+  the host is not oversubscribed) keeps its vCPUs booted and switches
+  between runnable guest threads in ~1 µs, with zero register traffic when
+  the same guest thread stays on its vCPU.
+- **Switch SIMD registers unconditionally.** Saving and restoring all 32
+  vector registers takes ~0.38 µs total, less than one guest exception
+  round trip (~0.82 µs), so lazy FP/SIMD trapping through `CPACR_EL1` would
+  cost more than it saves.
+
 ## The choice
 
 **Design B: one VM for every guest process.** Both experiments showed C
@@ -261,8 +307,10 @@ processes run.
   page tables with a new ASID in the same VM, sharing pages until either
   side writes. `execve` replaces a process's image in place, and `wait4`
   and exit statuses live in the kernel's process table.
-- Guest threads of every process share the VM's vCPUs, scheduled by
-  budwood (#37); switching between processes switches `TTBR0_EL1` and the
-  ASID.
+- Guest threads of every process share a pool of persistent vCPUs owned by
+  host worker threads, scheduled by budwood (#37, #90): a thread takes a
+  vCPU only while running guest code, saving and restoring its registers
+  (~1 µs) instead of creating and destroying a vCPU (~13–14 µs), and
+  switching between processes switches `TTBR0_EL1` and the ASID.
 - The experiments stay in `experiments/` as the record of how the choice
   was made, built and tested with the rest.

@@ -163,7 +163,7 @@ mod tests {
 
     #[test]
     fn one_shot_timers_expire_once() {
-        let timer = TimerFd::new(libc::CLOCK_UPTIME_RAW);
+        let timer = TimerFd::new(crate::clock::CLOCK_MONOTONIC);
         assert_eq!(read(&timer), Err(Errno::EAGAIN), "disarmed");
         assert_eq!(timer.next_instant(), None);
         let old = timer.set(20 * MS, Duration::ZERO, false);
@@ -184,7 +184,7 @@ mod tests {
 
     #[test]
     fn periodic_timers_count_every_expiration() {
-        let timer = TimerFd::new(libc::CLOCK_UPTIME_RAW);
+        let timer = TimerFd::new(crate::clock::CLOCK_MONOTONIC);
         timer.set(MS, 5 * MS, false);
         std::thread::sleep(23 * MS);
         // At 1, 6, 11, 16 and 21 ms, at least.
@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn setting_drops_unread_expirations_and_wakes_waiters() {
-        let timer = TimerFd::new(libc::CLOCK_UPTIME_RAW);
+        let timer = TimerFd::new(crate::clock::CLOCK_MONOTONIC);
         timer.set(MS, MS, false);
         std::thread::sleep(3 * MS);
         let waiter = Arc::new(Waiter::new());

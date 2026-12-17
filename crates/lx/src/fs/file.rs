@@ -286,15 +286,16 @@ pub fn linux_stat(st: &libc::stat, ids: IdMap) -> [u8; STAT_SIZE] {
     let mut out = [0u8; STAT_SIZE];
     let mut put =
         |offset: usize, bytes: &[u8]| out[offset..offset + bytes.len()].copy_from_slice(bytes);
-    put(0, &u64::from(st.st_dev.cast_unsigned()).to_le_bytes());
+    let (dev, mode, nlink, rdev, blksize) = crate::platform::stat_fields(st);
+    put(0, &dev.to_le_bytes());
     put(8, &st.st_ino.to_le_bytes());
-    put(16, &u32::from(st.st_mode).to_le_bytes());
-    put(20, &u32::from(st.st_nlink).to_le_bytes());
+    put(16, &mode.to_le_bytes());
+    put(20, &nlink.to_le_bytes());
     put(24, &ids.uid(st.st_uid).to_le_bytes());
     put(28, &ids.gid(st.st_gid).to_le_bytes());
-    put(32, &u64::from(st.st_rdev.cast_unsigned()).to_le_bytes());
+    put(32, &rdev.to_le_bytes());
     put(48, &st.st_size.to_le_bytes());
-    put(56, &st.st_blksize.to_le_bytes());
+    put(56, &blksize.to_le_bytes());
     put(64, &st.st_blocks.to_le_bytes());
     put(72, &st.st_atime.to_le_bytes());
     put(80, &st.st_atime_nsec.to_le_bytes());
@@ -359,8 +360,7 @@ impl OpenFile {
         let c_path = std::ffi::CString::new(resolved.host.as_os_str().as_bytes())
             .map_err(|_| Errno::EINVAL)?;
         let mode = libc::c_uint::from(u16::try_from(mode & 0o7777).expect("masked"));
-        // SAFETY: `c_path` is NUL-terminated; open has no other preconditions.
-        let fd = unsafe { libc::open(c_path.as_ptr(), flags.host(), mode) };
+        let fd = crate::platform::open_host(&c_path, flags.host(), mode);
         if fd < 0 {
             return Err(match Errno::last_host() {
                 // Linux opens no socket files (macOS says EOPNOTSUPP).
@@ -487,7 +487,9 @@ impl OpenFile {
         if self.is_path_only() {
             return Err(Errno::EBADF);
         }
-        if self.sealed(seal::EXEC) && (mode ^ self.host_stat()?.st_mode as u32) & 0o111 != 0 {
+        if self.sealed(seal::EXEC)
+            && (mode ^ crate::platform::stat_fields(&self.host_stat()?).1) & 0o111 != 0
+        {
             return Err(Errno::EPERM);
         }
         let mode = libc::mode_t::try_from(mode & 0o7777).expect("masked");
@@ -625,8 +627,7 @@ impl OpenFile {
         self.check_access(true)?;
         self.check_write_seals(offset, data.len())?;
         let at = i64::try_from(offset).map_err(|_| Errno::EINVAL)?;
-        // SAFETY: `data` is valid for reads of `data.len()` bytes.
-        host_result(unsafe { libc::pwrite(self.host_fd(), data.as_ptr().cast(), data.len(), at) })
+        host_result(crate::platform::pwrite_at(self.host_fd(), data, at))
     }
 
     /// Fails with `EPERM` if the seals forbid writing `len` bytes at `at`.
@@ -670,12 +671,8 @@ impl OpenFile {
         if !self.is_regular_or_directory() {
             return Err(Errno::EINVAL);
         }
-        // SAFETY: F_FULLFSYNC takes no argument.
-        if unsafe { libc::fcntl(self.host_fd(), libc::F_FULLFSYNC) } != 0 {
-            // SAFETY: fsync has no memory-safety preconditions.
-            if unsafe { libc::fsync(self.host_fd()) } != 0 {
-                return Err(Errno::last_host());
-            }
+        if crate::platform::sync_fd(self.host_fd()) != 0 {
+            return Err(Errno::last_host());
         }
         #[cfg(test)]
         super::testing::SYNCS.set(super::testing::SYNCS.get() + 1);
@@ -932,7 +929,7 @@ impl SharedFile for OpenFile {
 
     fn identity(&self) -> (u64, u64) {
         self.host_stat().map_or((0, 0), |st| {
-            (u64::try_from(st.st_dev).unwrap_or(0), st.st_ino)
+            (crate::platform::stat_fields(&st).0, st.st_ino)
         })
     }
 

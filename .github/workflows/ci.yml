@@ -1,18 +1,16 @@
-# Checks every pull request, and main once a week. The job names are the
-# required status checks of main's ruleset: rename them there too.
+# Checks every pull request, every push to main, and main once a week. The job
+# names are the required status checks of main's ruleset: rename them there too.
 #
-# There is no run on pushes to main: the ruleset requires pull requests to be
-# up to date with main and merges them by rebase, so main's tree is always
-# one a pull request has passed. If that rule is relaxed, run on pushes
-# again. The weekly run catches what changes without a pull request: new
-# Rust releases and their lints, and new advisories.
-#
-# Hosted runners allow five macOS jobs at a time per account, so jobs that
-# need macOS are few and do several things each.
+# Hosted runners allow five macOS jobs at a time per account, so only the
+# single `Test` job runs on macOS (for `hvf`, `budwood`, and `experiments/`);
+# `Lint`, `lx` coverage, and `Mutation testing` run on Linux where runners do
+# not queue.
 name: CI
 
 on:
   pull_request:
+  push:
+    branches: [main]
   schedule:
     - cron: "23 5 * * 1"
   workflow_dispatch:
@@ -32,21 +30,41 @@ env:
 jobs:
   lint:
     name: Lint
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+          # The merge base with the target branch, for the coverage gate.
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy,llvm-tools-preview && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-llvm-cov
       - name: Formatting
         run: cargo fmt --all --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Documentation
-        run: cargo doc --workspace --no-deps --document-private-items --locked
+      - name: Clippy (lx)
+        run: cargo clippy -p lx --all-targets --locked -- -D warnings
+      - name: Documentation (lx)
+        run: cargo doc -p lx --no-deps --document-private-items --locked
         env:
           RUSTDOCFLAGS: -D warnings
+      - name: Unit tests and coverage (lx)
+        run: |
+          cargo llvm-cov -p lx --lib --locked --lcov --output-path lcov.info
+          cargo llvm-cov report --summary-only >>"$GITHUB_STEP_SUMMARY"
+      - name: At least 80% of new lines covered
+        if: github.event_name == 'pull_request'
+        # Only lx: the other crates are covered by VM tests, which hosted
+        # runners cannot run.
+        run: python3 scripts/new_code.py coverage --lcov lcov.info --base "origin/$GITHUB_BASE_REF" --path crates/lx/src
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: lcov.info
+          if-no-files-found: ignore
 
   test:
     name: Test
@@ -55,31 +73,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # The merge base with the target branch, for the coverage gate.
-          fetch-depth: 0
-      - name: Install Rust, stable and the version Cargo.toml names
+      - name: Install Rust
         run: |
-          rustup toolchain install stable --profile minimal --component llvm-tools-preview
+          rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
+      - name: Install MSRV toolchain
+        if: github.event_name != 'pull_request'
+        run: |
           msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
           rustup toolchain install "$msrv" --profile minimal
           echo "MSRV=$msrv" >>"$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
-        with:
-          tool: cargo-llvm-cov
-      - name: Unit tests, with coverage
-        run: |
-          cargo llvm-cov --workspace --lib --locked --lcov --output-path lcov.info
-          cargo llvm-cov report --summary-only >>"$GITHUB_STEP_SUMMARY"
-      - name: At least 80% of new lines covered
-        if: github.event_name == 'pull_request'
-        # Only lx: the other crates are covered by VM tests, which hosted
-        # runners cannot run.
-        run: python3 scripts/new_code.py coverage --lcov lcov.info --base "origin/$GITHUB_BASE_REF" --path crates/lx/src
+      - name: Clippy (workspace)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Documentation (workspace)
+        run: cargo doc --workspace --no-deps --document-private-items --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: Unit tests
+        run: cargo test --workspace --lib --locked
       - name: Build every test and benchmark
         run: cargo test --workspace --all-targets --no-run --locked
       - name: Minimum Rust version
+        if: github.event_name != 'pull_request'
         run: cargo "+$MSRV" check --workspace --all-targets --locked
       - name: Whether the hypervisor is available
         id: hv
@@ -95,12 +111,6 @@ jobs:
       - name: VM tests
         if: steps.hv.outputs.support == '1'
         run: cargo test --workspace --locked
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: coverage
-          path: lcov.info
-          if-no-files-found: ignore
 
   guests:
     name: Guest programs
@@ -147,7 +157,7 @@ jobs:
   mutants:
     name: Mutation testing
     if: github.event_name == 'pull_request'
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -168,8 +178,8 @@ jobs:
             exit 0
           fi
           # Exit status 3 means only timeouts: a mutant that hangs a test
-          # was caught.
-          cargo mutants --package lx --in-diff pr.diff --no-shuffle --jobs 3 --timeout 30 || [ $? -eq 3 ]
+          # was caught. Exclude the macOS-only FFI shim file not compiled on Linux.
+          cargo mutants --package lx --in-diff pr.diff --exclude crates/lx/src/platform/macos.rs --no-shuffle --jobs 4 --timeout 30 || [ $? -eq 3 ]
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

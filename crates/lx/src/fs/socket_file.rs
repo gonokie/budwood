@@ -27,9 +27,9 @@ pub struct Node {
 }
 
 impl Node {
-    fn of(st: &libc::stat) -> Self {
+    pub(crate) fn of(st: &libc::stat) -> Self {
         Self {
-            dev: u64::from(st.st_dev.cast_unsigned()),
+            dev: crate::platform::stat_fields(st).0,
             ino: st.st_ino,
         }
     }
@@ -144,16 +144,12 @@ fn bind_host_socket(path: &Path) -> Result<(), Errno> {
 /// Renames `from` to `to` unless `to` exists.
 fn rename_excl(from: &Path, to: &Path) -> Result<(), Errno> {
     let (from, to) = (c_path(from)?, c_path(to)?);
-    // SAFETY: both paths are NUL-terminated.
-    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
-        return Err(match Errno::last_host() {
-            Errno::EEXIST => Errno::EADDRINUSE,
-            // Another volume: no short path there to make it at.
-            Errno::EXDEV => Errno::ENAMETOOLONG,
-            errno => errno,
-        });
-    }
-    Ok(())
+    crate::platform::rename_with_flags(&from, &to, true, false).map_err(|errno| match errno {
+        Errno::EEXIST => Errno::EADDRINUSE,
+        // Another volume: no short path there to make it at.
+        Errno::EXDEV => Errno::ENAMETOOLONG,
+        other => other,
+    })
 }
 
 /// A fresh path in `dir`.

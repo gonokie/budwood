@@ -602,7 +602,24 @@ impl AddressSpace {
     /// mappings reread the file. Like Linux, it discards what is mapped even
     /// when part of the range is not, and then reports `ENOMEM`.
     pub fn discard(&mut self, addr: u64, len: u64) -> Result<(), Errno> {
+        self.discard_range(addr, len, false)
+    }
+
+    /// Drops private anonymous pages in `addr..addr + len`, as `MADV_FREE`
+    /// allows, refusing file-backed or shared mappings with `EINVAL`.
+    pub fn discard_anonymous(&mut self, addr: u64, len: u64) -> Result<(), Errno> {
+        self.discard_range(addr, len, true)
+    }
+
+    fn discard_range(&mut self, addr: u64, len: u64, anonymous_only: bool) -> Result<(), Errno> {
         let (pieces, checked) = self.advised_pieces(addr, len)?;
+        if anonymous_only
+            && pieces
+                .iter()
+                .any(|v| !matches!(v.backing, Backing::Anonymous))
+        {
+            return Err(Errno::EINVAL);
+        }
         for vma in pieces {
             self.drop_pages(vma.start, vma.end);
         }

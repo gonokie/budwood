@@ -160,9 +160,11 @@ impl Process {
             MADV_DOFORK => self.mm.advise_fork(addr, len, ForkChange::DoFork)?,
             MADV_WIPEONFORK => self.mm.advise_fork(addr, len, ForkChange::WipeOnFork)?,
             MADV_KEEPONFORK => self.mm.advise_fork(addr, len, ForkChange::KeepOnFork)?,
-            // `MADV_FREE` lets the kernel drop the pages whenever it likes;
-            // dropping them now is one of the allowed outcomes.
-            MADV_DONTNEED | MADV_DONTNEED_LOCKED | MADV_FREE => self.mm.discard(addr, len)?,
+            // `MADV_FREE` lets the kernel drop private anonymous pages
+            // whenever it likes; dropping them now is allowed, while file
+            // and shared mappings fail with EINVAL.
+            MADV_DONTNEED | MADV_DONTNEED_LOCKED => self.mm.discard(addr, len)?,
+            MADV_FREE => self.mm.discard_anonymous(addr, len)?,
             // Pass the rest (such as `MADV_REMOVE`, `MADV_MERGEABLE`, guard
             // pages) on as missing rather than silently ignore them.
             _ => return Err(SysError::Unsupported(format!("madvise advice {advice}"))),
@@ -290,6 +292,39 @@ mod tests {
             let fork = p.mm.vmas().find(|v| v.start == addr).unwrap().fork;
             assert_eq!((fork.dont_copy, fork.wipe), (dont_copy, wipe), "{advice}");
         }
+        // MADV_FREE works on private anonymous memory.
+        p.mm.write_user(addr, &[7]).unwrap();
+        assert_eq!(
+            p.syscall(nr::MADVISE, [addr, PAGE_SIZE, MADV_FREE, 0, 0, 0]),
+            ret(0)
+        );
+        p.mm.read_user(addr, &mut byte).unwrap();
+        assert_eq!(byte, [0]);
+
+        // MADV_FREE refuses private file-backed mappings, while zero-length
+        // MADV_WIPEONFORK inside one succeeds as a no-op.
+        let (mut p, _, fd, _dir) = process_with_file(b"file-content");
+        let file = mapped(p.syscall(nr::MMAP, [0, 2 * PAGE_SIZE, RW, MAP_PRIVATE, fd, 0]));
+        p.mm.write_user(file, b"X").unwrap();
+        assert_eq!(
+            p.syscall(nr::MADVISE, [file, PAGE_SIZE, MADV_FREE, 0, 0, 0]),
+            err(Errno::EINVAL)
+        );
+        p.mm.read_user(file, &mut byte).unwrap();
+        assert_eq!(byte, *b"X", "MADV_FREE left the private file page alone");
+        assert_eq!(
+            p.syscall(nr::MADVISE, [file + PAGE_SIZE, 0, MADV_WIPEONFORK, 0, 0, 0]),
+            ret(0)
+        );
+        // No-op mremap on a prefix must not permanently split the VMA.
+        assert_eq!(
+            p.syscall(nr::MREMAP, [file, PAGE_SIZE, PAGE_SIZE, 0, 0, 0]),
+            ret(file)
+        );
+        assert_eq!(
+            p.syscall(nr::MREMAP, [file, 2 * PAGE_SIZE, 2 * PAGE_SIZE, 0, 0, 0]),
+            ret(file)
+        );
     }
 
     #[test]

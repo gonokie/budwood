@@ -358,8 +358,11 @@ impl VmaSet {
             .filter(|(_, v)| v.end == start)
             .map_or(start, |(&s, _)| s);
         let starts: Vec<u64> = self.vmas.range(first..=end).map(|(&s, _)| s).collect();
-        let mut lower = starts[0];
-        for upper in starts.into_iter().skip(1) {
+        let mut iter = starts.into_iter();
+        let Some(mut lower) = iter.next() else {
+            return;
+        };
+        for upper in iter {
             let (Some(a), Some(b)) = (self.vmas.get(&lower), self.vmas.get(&upper)) else {
                 unreachable!("both were just listed");
             };
@@ -394,6 +397,9 @@ impl VmaSet {
     /// Removes everything in `start..end`, splitting VMAs that straddle the
     /// edges. Holes in the range are allowed, as with `munmap(2)`.
     pub fn remove(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
         self.split_at(start);
         self.split_at(end);
         let doomed: Vec<u64> = self.vmas.range(start..end).map(|(&s, _)| s).collect();
@@ -471,12 +477,15 @@ impl VmaSet {
 
     /// The VMAs that intersect `start..end`.
     pub fn overlapping(&self, start: u64, end: u64) -> impl Iterator<Item = &Vma> {
-        let first = self
-            .vmas
-            .range(..start)
-            .next_back()
-            .filter(|(_, v)| v.end > start)
-            .map_or(start, |(&s, _)| s);
+        let first = if start < end {
+            self.vmas
+                .range(..start)
+                .next_back()
+                .filter(|(_, v)| v.end > start)
+                .map_or(start, |(&s, _)| s)
+        } else {
+            end
+        };
         self.vmas.range(first..end).map(|(_, vma)| vma)
     }
 
@@ -827,5 +836,18 @@ mod tests {
                 "len {len} in {lowest}..{highest}, used {used:?}"
             );
         }
+    }
+
+    #[test]
+    fn empty_ranges_do_not_yield_split_or_panic() {
+        let mut set = VmaSet::new();
+        set.insert(vma(0x1000, 0x4000, Prot::RW)).unwrap();
+        assert_eq!(set.overlapping(0x2000, 0x2000).count(), 0);
+        assert_eq!(set.overlapping(0x3000, 0x2000).count(), 0);
+        set.remove(0x2000, 0x2000);
+        assert_eq!(set.iter().count(), 1, "empty remove must not split");
+        // Advising an unmapped range must not panic in merge().
+        set.advise_fork(0x8000, 0x9000, ForkChange::DontFork);
+        assert_eq!(set.iter().count(), 1);
     }
 }

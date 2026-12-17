@@ -1552,8 +1552,14 @@ mod tests {
         assert!(!dir.path().join("escaped").exists());
         assert!(!Path::new("/escaped").exists());
 
-        // Unlinked, the path is gone, but the socket goes on.
+        // Unlinked, the path is gone (and its namespace slot freed), but the socket goes on.
+        let unlinked_node =
+            crate::fs::Node::of(&crate::fs::host_stat(&dir.path().join("sock"), false).unwrap());
         assert_eq!(p.syscall(nr::UNLINKAT, [CWD, path, 0, 0, 0, 0]), ret(0));
+        assert!(matches!(
+            p.kernel().names().lookup(&Name::Node(unlinked_node)),
+            Lookup::Missing
+        ));
         let late = socket(&mut p, STREAM);
         assert_eq!(
             p.syscall(nr::CONNECT, [late, addr, len, 0, 0, 0]),

@@ -203,15 +203,15 @@ impl Description {
         };
         // SAFETY: an all-zero `stat` is a valid value of this plain C struct.
         let mut st: libc::stat = unsafe { core::mem::zeroed() };
+        #[allow(clippy::useless_conversion)] // mode_t is u16 on macOS, u32 on Linux
+        let to_mode = |bits: u32| libc::mode_t::try_from(bits).expect("fits");
         (st.st_mode, st.st_ino) = match object {
-            Object::Pipe(end) => (u16::try_from(S_IFIFO | 0o600).expect("fits"), end.ino()),
+            Object::Pipe(end) => (to_mode(S_IFIFO + 0o600), end.ino()),
             // An anonymous inode has no file type bits.
             Object::EventFd(_) | Object::Timer(_) | Object::Epoll(_) | Object::Userfaultfd(_) => {
                 (0o600, 0)
             }
-            Object::Socket(socket) => {
-                (u16::try_from(S_IFSOCK | 0o777).expect("fits"), socket.ino())
-            }
+            Object::Socket(socket) => (to_mode(S_IFSOCK + 0o777), socket.ino()),
         };
         st.st_nlink = 1;
         // SAFETY: getuid cannot fail.
@@ -337,5 +337,24 @@ impl Description {
             Some(Object::Timer(timer)) => timer.next_instant(),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::socket::{SocketType, Ucred};
+
+    #[test]
+    fn socket_stat_reports_socket_mode() {
+        let creds = Ucred {
+            pid: 1,
+            uid: 0,
+            gid: 0,
+        };
+        let desc = Description::socket(UnixSocket::new(SocketType::Stream, creds), 0);
+        let st = desc.stat(IdMap::Identity).unwrap();
+        let mode = u32::from_le_bytes(st[16..20].try_into().unwrap());
+        assert_eq!(mode, S_IFSOCK | 0o777);
     }
 }

@@ -106,6 +106,7 @@ impl Errno {
             libc::ENOTEMPTY => Self::ENOTEMPTY,
             libc::ENOSYS => Self::ENOSYS,
             libc::EOVERFLOW => Self::EOVERFLOW,
+            #[allow(unreachable_patterns)] // ENOTSUP == EOPNOTSUPP on Linux
             libc::ENOTSUP | libc::EOPNOTSUPP => Self::EOPNOTSUPP,
             libc::ETIMEDOUT => Self::ETIMEDOUT,
             libc::EDQUOT => Self::EDQUOT,
@@ -238,10 +239,14 @@ mod tests {
         assert_eq!(Errno::from_host(libc::ENOTCONN), Errno(107));
         assert_eq!(Errno::from_host(libc::ENOTSOCK), Errno(88));
         assert_eq!(Errno::from_host(libc::EMSGSIZE), Errno(90));
+        #[cfg(target_os = "macos")]
+        let unmapped = libc::EAUTH;
+        #[cfg(not(target_os = "macos"))]
+        let unmapped = libc::EKEYEXPIRED;
         assert_eq!(
-            Errno::from_host(libc::EAUTH),
+            Errno::from_host(unmapped),
             Errno::EIO,
-            "no Linux counterpart"
+            "no mapped counterpart"
         );
         assert_eq!(Errno::from_host(0), Errno::EIO);
         assert_eq!(

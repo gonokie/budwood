@@ -8,8 +8,9 @@ exclude_re = [
     # Durability without a visible result: whether `sync()` asks the host
     # to flush is seen only after a power cut.
     "replace sys_sync -> u64 with 0",
+    "replace sync_fd -> libc::c_int with Default::default\\(\\)",
     # The fallback from F_FULLFSYNC to fsync, for file systems without
     # F_FULLFSYNC: APFS, where tests run, always has it, and either call
     # flushes.
-    "replace != with == in OpenFile::sync",
+    "replace != with == in sync_fd",
 ]

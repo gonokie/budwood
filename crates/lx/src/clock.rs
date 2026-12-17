@@ -7,6 +7,11 @@
 
 use std::time::{Duration, Instant};
 
+/// The host clock that backs Linux's `CLOCK_MONOTONIC` (stops during suspend).
+pub const CLOCK_MONOTONIC: libc::clockid_t = crate::platform::CLOCK_MONOTONIC;
+/// The host clock that backs Linux's `CLOCK_BOOTTIME` (counts during suspend).
+pub const CLOCK_BOOTTIME: libc::clockid_t = crate::platform::CLOCK_BOOTTIME;
+
 /// The host clock that implements a Linux clock ID.
 ///
 /// Linux's `CLOCK_MONOTONIC` and `CLOCK_MONOTONIC_RAW` stop during suspend, as
@@ -15,10 +20,10 @@ use std::time::{Duration, Instant};
 pub fn host_clock(linux: u64) -> Option<libc::clockid_t> {
     Some(match linux {
         0 | 5 => libc::CLOCK_REALTIME,       // REALTIME, REALTIME_COARSE
-        1 | 4 | 6 => libc::CLOCK_UPTIME_RAW, // MONOTONIC, MONOTONIC_RAW, MONOTONIC_COARSE
+        1 | 4 | 6 => CLOCK_MONOTONIC,        // MONOTONIC, MONOTONIC_RAW, MONOTONIC_COARSE
         2 => libc::CLOCK_PROCESS_CPUTIME_ID, // PROCESS_CPUTIME_ID
         3 => libc::CLOCK_THREAD_CPUTIME_ID,  // THREAD_CPUTIME_ID
-        7 => libc::CLOCK_MONOTONIC,          // BOOTTIME
+        7 => CLOCK_BOOTTIME,                 // BOOTTIME
         _ => return None,
     })
 }

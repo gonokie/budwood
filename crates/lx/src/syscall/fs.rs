@@ -7,8 +7,8 @@ use std::sync::Arc;
 use super::{SysError, SysResult};
 use crate::errno::Errno;
 use crate::fs::{
-    Description, Follow, Object, OpenFile, OpenFlags, PATH_MAX, Resolved, STAT_SIZE, fd_arg,
-    host_stat, linux_stat,
+    Description, Follow, Name, Node, Object, OpenFile, OpenFlags, PATH_MAX, Resolved, STAT_SIZE,
+    fd_arg, host_stat, linux_stat,
 };
 use crate::layout::{PAGE_SIZE, align_down, to_usize};
 use crate::process::Process;
@@ -40,11 +40,8 @@ const STATFS_SIZE: usize = 120;
 /// The file system type reported for every file: the Android images that
 /// roots come from are ext4.
 const EXT4_SUPER_MAGIC: u64 = 0xef53;
-const ST_RDONLY: u64 = 0x1;
-const ST_NOSUID: u64 = 0x2;
-const ST_NODEV: u64 = 0x4;
-const ST_NOEXEC: u64 = 0x8;
 /// Set in every `f_flags` that Linux reports.
+#[cfg(test)]
 const ST_VALID: u64 = 0x20;
 const NAME_MAX: u64 = 255;
 
@@ -74,39 +71,20 @@ fn host_ok(result: libc::c_int) -> Result<(), Errno> {
 /// Sets the mode of a host path without following a final host link (the
 /// guest's links were resolved already).
 fn chmod_host(path: &std::path::Path, mode: u32) -> Result<(), Errno> {
-    let mode = libc::mode_t::try_from(mode).expect("at most 0o7777");
     let path = c_path(path)?;
-    // SAFETY: the path is NUL-terminated.
-    host_ok(unsafe {
-        libc::fchmodat(
-            libc::AT_FDCWD,
-            path.as_ptr(),
-            mode,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    })
+    host_ok(crate::platform::chmod_nofollow(&path, mode))
 }
 
 /// Converts a host `statfs` into the guest's layout.
 fn linux_statfs(host: &libc::statfs) -> [u8; STATFS_SIZE] {
-    let mut flags = ST_VALID;
-    for (mnt, st) in [
-        (libc::MNT_RDONLY, ST_RDONLY),
-        (libc::MNT_NOSUID, ST_NOSUID),
-        (libc::MNT_NODEV, ST_NODEV),
-        (libc::MNT_NOEXEC, ST_NOEXEC),
-    ] {
-        if host.f_flags & u32::try_from(mnt).expect("flag fits") != 0 {
-            flags |= st;
-        }
-    }
+    let (host_flags, bsize) = crate::platform::statfs_flags_and_bsize(host);
     // SAFETY: `fsid_t` is `struct { int32_t val[2]; }`, whose field the
     // libc crate keeps private.
     let [fsid0, fsid1]: [i32; 2] = unsafe { core::mem::transmute(host.f_fsid) };
     let fsid = u64::from(fsid0.cast_unsigned()) | u64::from(fsid1.cast_unsigned()) << 32;
     let words = [
         EXT4_SUPER_MAGIC,
-        u64::from(host.f_bsize),
+        bsize,
         host.f_blocks,
         host.f_bfree,
         host.f_bavail,
@@ -114,8 +92,8 @@ fn linux_statfs(host: &libc::statfs) -> [u8; STATFS_SIZE] {
         host.f_ffree,
         fsid,
         NAME_MAX,
-        u64::from(host.f_bsize), // f_frsize
-        flags,
+        bsize, // f_frsize
+        host_flags,
     ];
     let mut out = [0u8; STATFS_SIZE];
     for (slot, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(words) {
@@ -360,11 +338,15 @@ impl Process {
             host_ok(unsafe { libc::rmdir(host.as_ptr()) })?;
         } else {
             // macOS says EPERM for a directory, Linux EISDIR.
-            if host_stat(&resolved.host, false)?.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            let st = host_stat(&resolved.host, false)?;
+            if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
                 return Err(Errno::EISDIR.into());
             }
             // SAFETY: the path is NUL-terminated.
             host_ok(unsafe { libc::unlink(host.as_ptr()) })?;
+            if st.st_mode & libc::S_IFMT == libc::S_IFSOCK {
+                self.kernel().names().unbind(&Name::Node(Node::of(&st)));
+            }
         }
         Ok(0)
     }
@@ -389,13 +371,12 @@ impl Process {
         let new = self.read_path(new)?;
         let from = c_path(&self.resolve_at(old_dirfd, &old, Follow::No)?.host)?;
         let to = c_path(&self.resolve_at(new_dirfd, &new, Follow::No)?.host)?;
-        let host_flags = match flags {
-            RENAME_NOREPLACE => libc::RENAME_EXCL,
-            RENAME_EXCHANGE => libc::RENAME_SWAP,
-            _ => 0,
-        };
-        // SAFETY: both paths are NUL-terminated.
-        host_ok(unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), host_flags) })?;
+        crate::platform::rename_with_flags(
+            &from,
+            &to,
+            flags == RENAME_NOREPLACE,
+            flags == RENAME_EXCHANGE,
+        )?;
         Ok(0)
     }
 

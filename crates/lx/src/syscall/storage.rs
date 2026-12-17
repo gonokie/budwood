@@ -720,6 +720,10 @@ mod tests {
         assert_eq!(f.contents("f"), b"ab\0\0ef\0\0");
         assert_eq!(f.call(nr::FALLOCATE, [fd, mode, 20, 4, 0, 0]), ret(0));
         assert_eq!(f.contents("f").len(), 8);
+        // `O_APPEND` on the host descriptor is preserved after punching holes.
+        f.p.mm.write_user(f.scratch, b"!").unwrap();
+        assert_eq!(f.call(nr::WRITE, [fd, f.scratch, 1, 0, 0, 0]), ret(1));
+        assert_eq!(f.contents("f"), b"ab\0\0ef\0\0!");
         // Zeroing extends the file unless told to keep its size.
         let fd = f.file("g", b"abcdefgh", O_RDWR);
         assert_eq!(f.call(nr::FALLOCATE, [fd, ZERO_RANGE, 6, 4, 0, 0]), ret(0));

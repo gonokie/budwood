@@ -174,6 +174,12 @@ impl Namespace {
         self.names.insert(name, Endpoint::Service(service));
     }
 
+    /// Removes `name` from the namespace (for example, when its socket file is
+    /// unlinked, so a later file reusing the inode can bind).
+    pub fn unbind(&mut self, name: &Name) {
+        self.names.remove(name);
+    }
+
     /// What `name` leads to.
     pub fn lookup(&self, name: &Name) -> Lookup {
         match self.names.get(name) {

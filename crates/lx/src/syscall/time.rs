@@ -197,7 +197,7 @@ mod tests {
             ret(0)
         );
         // 20 ms ahead on CLOCK_REALTIME and CLOCK_BOOTTIME.
-        for (linux, host) in [(0, libc::CLOCK_REALTIME), (7, libc::CLOCK_MONOTONIC)] {
+        for (linux, host) in [(0, libc::CLOCK_REALTIME), (7, crate::clock::CLOCK_BOOTTIME)] {
             let at = now(host) + Duration::from_millis(20);
             write_ts(
                 &mut p,
@@ -276,7 +276,7 @@ mod tests {
         // Absolute sleeps leave `rem` alone, and run again as they were.
         p.thread_mut().restart = None;
         write_ts(&mut p, rem, 0, 0);
-        let at = now(libc::CLOCK_UPTIME_RAW) + Duration::from_secs(10);
+        let at = now(crate::clock::CLOCK_MONOTONIC) + Duration::from_secs(10);
         write_ts(
             &mut p,
             req,

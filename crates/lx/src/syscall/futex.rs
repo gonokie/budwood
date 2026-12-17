@@ -68,7 +68,7 @@ impl Process {
                             time: at,
                         },
                         _ => Deadline::At {
-                            clock: libc::CLOCK_UPTIME_RAW,
+                            clock: crate::clock::CLOCK_MONOTONIC,
                             time: at,
                         },
                     })
@@ -249,7 +249,7 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_millis(20));
 
         // Absolute deadlines: one in the past returns at once.
-        let now = clock::now(libc::CLOCK_UPTIME_RAW);
+        let now = clock::now(clock::CLOCK_MONOTONIC);
         write_ts(&mut p, i64::try_from(now.as_secs()).unwrap() - 1, 0);
         let start = Instant::now();
         let bitset = FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG;

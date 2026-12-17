@@ -1387,29 +1387,49 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Copies user memory at `addr` into `buf` with the process's rights.
-    pub fn read_user(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), Errno> {
-        self.for_each_page(
-            addr,
-            buf.len(),
-            Mode::User(Access::Read),
-            |ram, memory, offset, range| match memory {
-                Some(Memory::Frame(ipa)) => ram.read(ipa + offset, &mut buf[range]),
-                Some(Memory::Host(page)) => {
-                    let out = &mut buf[range];
+    /// Copies user memory at `addr` into `buf` with the process's rights,
+    /// stopping at the first page that cannot be read. Returns how many bytes
+    /// were copied and the error that stopped it, if any.
+    pub fn read_user_prefix(&mut self, addr: u64, buf: &mut [u8]) -> (usize, Option<Errno>) {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let Some(cursor) = addr.checked_add(done as u64) else {
+                return (done, Some(Errno::EFAULT));
+            };
+            let page = align_down(cursor, PAGE_SIZE);
+            let memory = match self.memory_for_copy(page, Mode::User(Access::Read)) {
+                Ok(memory) => memory,
+                Err(errno) => return (done, Some(errno)),
+            };
+            let offset = cursor - page;
+            let step = to_usize(PAGE_SIZE - offset).min(buf.len() - done);
+            let out = &mut buf[done..done + step];
+            match memory {
+                Some(Memory::Frame(ipa)) => self.ram.read(ipa + offset, out),
+                Some(Memory::Host(host_page)) => {
                     // SAFETY: the page is a live shared mapping, and the
                     // copy stays inside it.
                     unsafe {
                         core::ptr::copy_nonoverlapping(
-                            page.as_ptr().wrapping_add(to_usize(offset)),
+                            host_page.as_ptr().wrapping_add(to_usize(offset)),
                             out.as_mut_ptr(),
                             out.len(),
                         );
                     }
                 }
-                None => buf[range].fill(0),
-            },
-        )
+                None => out.fill(0),
+            }
+            done += step;
+        }
+        (done, None)
+    }
+
+    /// Copies user memory at `addr` into `buf` with the process's rights.
+    pub fn read_user(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), Errno> {
+        match self.read_user_prefix(addr, buf) {
+            (_, Some(errno)) => Err(errno),
+            (_, None) => Ok(()),
+        }
     }
 
     /// Copies `data` into user memory at `addr` with the process's rights.

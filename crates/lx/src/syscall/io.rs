@@ -351,14 +351,12 @@ impl Process {
             let mut data = Vec::with_capacity(to_usize(total));
             let mut fault = None;
             for &(base, len) in &io.vectors {
-                let readable = self.accessible_prefix(base, len, Access::Read);
                 let start = data.len();
-                data.resize(start + to_usize(readable), 0);
-                self.mm
-                    .read_user(base, &mut data[start..])
-                    .expect("checked readable");
-                if readable < len {
-                    fault = Some(Errno::EFAULT);
+                data.resize(start + to_usize(len), 0);
+                let (copied, err) = self.mm.read_user_prefix(base, &mut data[start..]);
+                data.truncate(start + copied);
+                if err.is_some() {
+                    fault = err;
                     break;
                 }
             }
@@ -419,20 +417,12 @@ impl Process {
             let Some(addr) = buf.checked_add(done) else {
                 return (done, Some(Errno::EFAULT));
             };
-            let mut len = CHUNK.min(to_usize(count - done));
+            let cap = CHUNK.min(to_usize(count - done));
             // Like Linux, write what is readable before a bad page.
-            let fault = self.mm.read_user(addr, &mut chunk[..len]).err();
-            if fault.is_some() {
-                len = to_usize(self.accessible_prefix(addr, len as u64, Access::Read));
-            }
+            let (len, fault) = self.mm.read_user_prefix(addr, &mut chunk[..cap]);
             let written = if len == 0 {
                 Ok(0)
             } else {
-                if fault.is_some() {
-                    self.mm
-                        .read_user(addr, &mut chunk[..len])
-                        .expect("readable");
-                }
                 write(&chunk[..len], done)
             };
             match written {
@@ -506,6 +496,7 @@ fn write_retrying(file: &Description, data: &[u8], atomic: bool) -> Result<usize
 
 #[cfg(test)]
 mod tests {
+    use super::{PAGE_SIZE, SyscallResult};
     use crate::errno::Errno;
     use crate::syscall::table::nr;
     use crate::syscall::testing::{err, process, process_with_file, ret};
@@ -620,6 +611,85 @@ mod tests {
         assert_eq!(
             p.syscall(nr::READ, [99, scratch, 1, 0, 0, 0]),
             err(Errno::EBADF)
+        );
+    }
+
+    #[test]
+    fn writes_from_file_past_eof_or_unpopulated_userfaultfd_fail_cleanly() {
+        let (mut p, scratch, file_fd, _dir) = process_with_file(b"hello");
+        // Pipe to receive what is written before a fault.
+        assert_eq!(p.syscall(nr::PIPE2, [scratch, 0, 0, 0, 0, 0]), ret(0));
+        let mut fds = [0u8; 8];
+        p.mm.read_user(scratch, &mut fds).unwrap();
+        let read_fd = u64::from(u32::from_le_bytes(fds[..4].try_into().unwrap()));
+        let write_fd = u64::from(u32::from_le_bytes(fds[4..].try_into().unwrap()));
+
+        // Map 2 pages of a 5-byte file: page 0 is readable, page 1 is past EOF.
+        let mapped = match p.syscall(nr::MMAP, [0, 2 * PAGE_SIZE, 1, 2, file_fd, 0]) {
+            Ok(SyscallResult::Return(a)) => a,
+            other => panic!("mmap failed: {other:?}"),
+        };
+        // Short write (<= PIPE_BUF) starting past EOF fails with EFAULT.
+        assert_eq!(
+            p.syscall(nr::WRITE, [write_fd, mapped + PAGE_SIZE, 16, 0, 0, 0]),
+            err(Errno::EFAULT)
+        );
+        // Large write (> PIPE_BUF) starting past EOF fails with EFAULT.
+        assert_eq!(
+            p.syscall(
+                nr::WRITE,
+                [write_fd, mapped + PAGE_SIZE, PAGE_SIZE + 16, 0, 0, 0]
+            ),
+            err(Errno::EFAULT)
+        );
+        // Large write spanning page 0 (valid) into page 1 (past EOF) writes page 0.
+        assert_eq!(
+            p.syscall(nr::WRITE, [write_fd, mapped, PAGE_SIZE + 16, 0, 0, 0]),
+            ret(PAGE_SIZE)
+        );
+        // Drain the pipe and check the first bytes match the file.
+        assert_eq!(
+            p.syscall(nr::READ, [read_fd, scratch + 64, PAGE_SIZE, 0, 0, 0]),
+            ret(PAGE_SIZE)
+        );
+        let mut head = [0u8; 5];
+        p.mm.read_user(scratch + 64, &mut head).unwrap();
+        assert_eq!(&head, b"hello");
+
+        // Small write (<= PIPE_BUF) straddling the end of page 0 into page 1 writes the valid prefix.
+        assert_eq!(
+            p.syscall(nr::WRITE, [write_fd, mapped + PAGE_SIZE - 4, 8, 0, 0, 0]),
+            ret(4)
+        );
+
+        // Unpopulated userfaultfd-registered anonymous page fails with EFAULT instead of panicking.
+        let uffd_fd = match p.syscall(nr::USERFAULTFD, [0, 0, 0, 0, 0, 0]) {
+            Ok(SyscallResult::Return(fd)) => fd,
+            other => panic!("userfaultfd failed: {other:?}"),
+        };
+        let mut api = [0u8; 24];
+        api[..8].copy_from_slice(&0xAAu64.to_le_bytes());
+        p.mm.write_user(scratch, &api).unwrap();
+        assert_eq!(
+            p.syscall(nr::IOCTL, [uffd_fd, 0xc018_aa3f, scratch, 0, 0, 0]),
+            ret(0)
+        );
+        let anon = match p.syscall(nr::MMAP, [0, PAGE_SIZE, 3, 0x22, u64::MAX, 0]) {
+            Ok(SyscallResult::Return(a)) => a,
+            other => panic!("mmap anon failed: {other:?}"),
+        };
+        let mut reg = [0u8; 32];
+        reg[..8].copy_from_slice(&anon.to_le_bytes());
+        reg[8..16].copy_from_slice(&PAGE_SIZE.to_le_bytes());
+        reg[16..24].copy_from_slice(&1u64.to_le_bytes()); // UFFDIO_REGISTER_MODE_MISSING
+        p.mm.write_user(scratch, &reg).unwrap();
+        assert_eq!(
+            p.syscall(nr::IOCTL, [uffd_fd, 0xc020_aa00, scratch, 0, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            p.syscall(nr::WRITE, [write_fd, anon, 16, 0, 0, 0]),
+            err(Errno::EFAULT)
         );
     }
 }

@@ -295,6 +295,16 @@ impl Process {
         Ok(0)
     }
 
+    /// Resolves `dirfd` itself for `*at` calls with `AT_EMPTY_PATH` and an
+    /// empty path.
+    fn empty_path_host(&self, dirfd: u64, call: &str) -> Result<std::path::PathBuf, SysError> {
+        if dirfd_arg(dirfd) == AT_FDCWD {
+            Ok(self.root().resolve(b"/", self.cwd(), Follow::Yes)?.host)
+        } else {
+            Ok(self.host_file(dirfd, call)?.host_path().to_path_buf())
+        }
+    }
+
     pub(super) fn sys_fchmodat(
         &mut self,
         dirfd: u64,
@@ -310,11 +320,7 @@ impl Process {
         if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
             // The descriptor's file itself, which works even through an
             // O_PATH descriptor (unlike fchmod).
-            let host = if dirfd_arg(dirfd) == AT_FDCWD {
-                self.root().resolve(b"/", self.cwd(), Follow::Yes)?.host
-            } else {
-                self.host_file(dirfd, "fchmodat")?.host_path().to_path_buf()
-            };
+            let host = self.empty_path_host(dirfd, "fchmodat")?;
             chmod_host(&host, mode)?;
             return Ok(0);
         }
@@ -479,18 +485,31 @@ impl Process {
                 Err(Errno::EACCES.into())
             };
         }
-        let follow = if flags & AT_SYMLINK_NOFOLLOW == 0 {
-            Follow::Yes
+        let host = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+            self.empty_path_host(dirfd, "faccessat")?
         } else {
-            Follow::No
+            let follow = if flags & AT_SYMLINK_NOFOLLOW == 0 {
+                Follow::Yes
+            } else {
+                Follow::No
+            };
+            self.resolve_at(dirfd, &path, follow)?.host
         };
-        let resolved = self.resolve_at(dirfd, &path, follow)?;
-        let c_path =
-            CString::new(resolved.host.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
+        let c_path = CString::new(host.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
         // R_OK, W_OK and X_OK have the same values on both systems.
         let host_mode = i32::try_from(mode).expect("masked");
+        // `resolve_at` already resolved every symlink that should be followed
+        // inside the guest root, so never let the host follow one.
         // SAFETY: `c_path` is NUL-terminated.
-        if unsafe { libc::access(c_path.as_ptr(), host_mode) } != 0 {
+        if unsafe {
+            libc::faccessat(
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                host_mode,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
             return Err(Errno::last_host().into());
         }
         Ok(0)
@@ -978,6 +997,59 @@ mod tests {
             g.call(nr::FACCESSAT2, [CWD, hosts, 8, 0, 0, 0]),
             err(Errno::EINVAL)
         );
+        // AT_EMPTY_PATH checks the descriptor (or cwd for AT_FDCWD).
+        assert_eq!(
+            g.call(nr::FACCESSAT2, [fd, empty, 4, AT_EMPTY_PATH, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            g.call(nr::FACCESSAT2, [CWD, empty, 4, AT_EMPTY_PATH, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            g.call(nr::FACCESSAT2, [fd, empty, 0, 0, 0, 0]),
+            err(Errno::ENOENT)
+        );
+        // AT_SYMLINK_NOFOLLOW checks the symlink itself without dereferencing
+        // it, so a dangling link exists (F_OK) and an absolute guest link to a
+        // host-only path does not escape the guest root.
+        symlink("/etc/no-such-target", g._dir.path().join("etc/dangling")).unwrap();
+        let dangling = g.string(4, "/etc/dangling");
+        assert_eq!(
+            g.call(
+                nr::FACCESSAT2,
+                [CWD, dangling, 0, AT_SYMLINK_NOFOLLOW, 0, 0]
+            ),
+            ret(0)
+        );
+        assert_eq!(
+            g.call(nr::FACCESSAT2, [CWD, dangling, 0, 0, 0, 0]),
+            err(Errno::ENOENT)
+        );
+        symlink("/etc/passwd", g._dir.path().join("etc/escape")).unwrap();
+        let escape = g.string(5, "/etc/escape");
+        assert_eq!(
+            g.call(nr::FACCESSAT2, [CWD, escape, 0, 0, 0, 0]),
+            err(Errno::ENOENT)
+        );
+        assert_eq!(
+            g.call(nr::FACCESSAT2, [CWD, escape, 2, AT_SYMLINK_NOFOLLOW, 0, 0]),
+            ret(0)
+        );
+        // A symlink to a read-only target still checks the symlink itself (not
+        // the target's permissions) under AT_SYMLINK_NOFOLLOW.
+        assert_eq!(g.call(nr::FCHMODAT, [CWD, hosts, 0o444, 0, 0, 0]), ret(0));
+        symlink("/etc/hosts", g._dir.path().join("etc/ro-link")).unwrap();
+        let ro_link = g.string(6, "/etc/ro-link");
+        assert_eq!(
+            g.call(nr::FACCESSAT2, [CWD, ro_link, 2, 0, 0, 0]),
+            err(Errno::EACCES)
+        );
+        assert_eq!(
+            g.call(nr::FACCESSAT2, [CWD, ro_link, 2, AT_SYMLINK_NOFOLLOW, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(g.call(nr::FCHMODAT, [CWD, hosts, 0o644, 0, 0, 0]), ret(0));
     }
 
     #[test]

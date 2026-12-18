@@ -8,8 +8,10 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 **Run Android's userspace on Apple silicon Macs, without an Android or Linux
-kernel.** budwood runs Linux programs in a Hypervisor.framework VM with no
-kernel inside, and implements the Linux system calls in Rust on the host. The goal is APKs that run as ordinary macOS processes.
+kernel.** budwood runs AArch64 Linux and Android programs inside a
+Hypervisor.framework VM with no guest kernel, implementing Linux system calls
+in Rust on the host. The goal is APKs running as ordinary macOS apps and
+processes, without booting a virtual phone.
 
 ![budwood running a Linux program, with its system-call trace, then Android 16's toybox, then ART running Java code from a DEX file](docs/demo/demo.gif)
 
@@ -24,18 +26,24 @@ macOS is the rootstock.
 
 ## Status
 
-**Alpha**: for trying out and contributing, not yet for real use. budwood
-grows one system call at a time, and today runs:
+**Alpha**: for trying out and contributing, not yet for everyday app use.
+budwood grows one milestone and system call at a time, and today runs:
 
 - AArch64 Linux programs, static or position-independent;
-- Android's own programs, unmodified, through Android's dynamic linker
-  (`linker64`), such as `toybox`;
-- ART (`dalvikvm64`) running DEX files, including its compacting garbage
-  collector.
+- Android's own binaries, unmodified, through Android's dynamic linker
+  (`linker64`): `toybox`, `getprop`, and `/system/bin/sh` running scripts and
+  pipelines;
+- Multiple guest processes (`fork` with copy-on-write, `execve`/`execveat`,
+  `wait4`/`waitid`, process groups/sessions, pipes and Unix sockets across
+  processes, cross-process `memfd` seals, job control) and >64 guest threads on
+  an M:N vCPU worker pool;
+- ART (`dalvikvm64`) running DEX files, including its `userfaultfd` compacting
+  garbage collector and dual-view JIT (`memfd` seals).
 
-Not yet: APKs, Binder, graphics, input, networking, and more than one
-process (`fork`, `execve`). An unimplemented system call stops the program
-with a message naming it. See the [roadmap](#roadmap) and the
+Not yet: Binder (`/dev/binder` and `servicemanager`, [#8](https://github.com/gonokie/budwood/issues/8)), the Android framework
+(Zygote, `system_server`, APKs), graphics and input, and IP networking ([#1](https://github.com/gonokie/budwood/issues/1)).
+An unimplemented system call stops the program with a message naming it (or
+returns `ENOSYS` under `--permissive`). See the [roadmap](#roadmap) and the
 [open issues](https://github.com/gonokie/budwood/issues).
 
 ## Install
@@ -129,7 +137,7 @@ name in [`docs/demo`](docs/demo), typing exactly these commands.
 
 | | Runs on | Runs | Kernel in the guest | Linux system calls handled by |
 |---|---|---|---|---|
-| **budwood** | macOS, Apple silicon | AArch64 Linux and Android programs | None | Rust code on the host, one VM for every process |
+| **budwood** | macOS, Apple silicon | AArch64 Linux and Android programs | None | Rust code on the host, in one Hypervisor.framework VM per guest session |
 | [Android Emulator](https://developer.android.com/studio/run/emulator) | macOS, Linux, Windows | A whole Android device | Android's Linux kernel | The guest kernel, in a QEMU-based VM |
 | [Waydroid](https://waydro.id) | Linux | A whole Android system, in a container | None: the host's | The host's Linux kernel, with Binder enabled |
 | [Lima](https://lima-vm.io), [UTM](https://mac.getutm.app), [OrbStack](https://orbstack.dev) | macOS | A Linux distribution | Linux | The guest kernel, in a VM |
@@ -144,17 +152,17 @@ What budwood's approach gives:
   M3 Max.
 - **The Mac's own files.** Programs see a host directory (`--root`) as `/`,
   with no disk image to build or keep in sync.
-- **Ordinary processes.** Each program is one macOS process, which Activity
-  Monitor and `kill` see like any other, and its memory is only what the
-  program itself uses.
+- **Ordinary processes.** Each guest session is one macOS process, which
+  Activity Monitor and `kill` see like any other, and its memory is only what
+  the guest processes use.
 
 What it gives up:
 
 - **Every system call is written by hand.** Programs that need a call
   budwood lacks stop until it is added; compatibility grows issue by issue.
-- **What a kernel brings for free has to be built:** Binder, graphics and
-  input, networking (#1) and multiple processes (#6); see the
-  [roadmap](#roadmap).
+- **What a kernel brings for free has to be built:** Binder ([#8](https://github.com/gonokie/budwood/issues/8)), framework
+  services ([#68](https://github.com/gonokie/budwood/issues/68), [#69](https://github.com/gonokie/budwood/issues/69)), graphics and input (M2d), and IP networking ([#1](https://github.com/gonokie/budwood/issues/1)); see
+  the [roadmap](#roadmap).
 - **It is not a sandbox.** Programs act with your permissions; see
   [SECURITY.md](SECURITY.md).
 
@@ -179,14 +187,14 @@ flowchart TB
         direction TB
         subgraph vm["A Hypervisor.framework VM, with no kernel inside"]
             direction LR
-            prog["<b>EL0: the program</b><br/>unmodified AArch64 Linux or Android code"]
-            shim["<b>EL1: the shim</b><br/>every exception vector is hvc, then eret"]
+            prog["<b>EL0: guest processes</b><br/>unmodified AArch64 Linux or Android code<br/>(separate ASID-tagged stage-1 page tables)"]
+            shim["<b>EL1: the shim</b><br/>exception vectors forward to EL2 + TLB/I-cache flush"]
             prog -- "system calls, faults" --> shim
         end
-        subgraph host["Host threads: one per guest thread, each running a vCPU"]
+        subgraph host["Persistent vCPU worker pool (M:N scheduler)"]
             direction LR
-            exits["<b>Exit loop</b><br/>crates/budwood"]
-            lx["<b>Linux personality</b><br/>crates/lx: system calls, memory,<br/>signals, files, futexes"]
+            exits["<b>Scheduler & exit loop</b><br/>crates/budwood"]
+            lx["<b>Linux personality</b><br/>crates/lx: kernel, processes, memory,<br/>signals, files, sockets, futexes"]
             exits --> lx
         end
         shim -- "hvc exits to the host" --> exits
@@ -194,9 +202,13 @@ flowchart TB
     end
     lx --> macos["macOS: files, sockets, clocks, threads"]
 ```
- A ~40-instruction EL1
-shim forwards each exception to the host, where Rust code implements the
-Linux system call ABI. The design follows
+ A small EL1 shim forwards each exception to the host, where Rust code
+implements the Linux system call ABI. Multiple guest processes share the VM's
+guest RAM and stage-2 windows while isolating virtual memory via separate
+16-bit ASID-tagged stage-1 page tables (see
+[`docs/design/0001-multiple-processes.md`](docs/design/0001-multiple-processes.md)).
+Guest threads are multiplexed M:N onto a pool of persistent vCPU workers so
+sleeping threads hold no vCPUs. The design follows
 [gVisor's KVM platform](https://gvisor.dev/docs/architecture_guide/platforms/),
 [noah](https://github.com/linux-noah/noah),
 [elfuse](https://github.com/sysprog21/elfuse) and
@@ -206,9 +218,9 @@ Linux system call ABI. The design follows
 
 | Crate | What it holds |
 |---|---|
-| `crates/hvf` | Safe bindings to Hypervisor.framework (VM, memory, vCPU) |
-| `crates/lx` | The Linux personality: guest RAM, page tables, VMAs, ELF loader, initial stack, exception classification, system calls. It never calls the hypervisor, so it is unit-tested on its own |
-| `crates/budwood` | The EL1 shim, vCPU setup, the exit loop and the CLI |
+| `crates/hvf` | Safe bindings to Hypervisor.framework (VM, stage-2 memory, vCPUs) |
+| `crates/lx` | The Linux personality: kernel process tree, ASID/PID allocators, guest RAM, page tables, VMAs, ELF loader, initial stack, exception classification, system calls. It never calls the hypervisor, so it is unit-tested and mutation-tested on its own |
+| `crates/budwood` | The EL1 shim, M:N vCPU worker scheduler, exit loop, Android property/logd support, and the CLI |
 
 How a system call works:
 
@@ -253,7 +265,8 @@ Requirements:
 - For the guest test programs, `brew install llvm lld`. To use other tools, set `BUDWOOD_GUEST_CC` and `BUDWOOD_GUEST_LD`.
 
 ```
-scripts/check.sh          # fmt, clippy -D warnings, all tests
+scripts/check.sh          # fmt, clippy -D warnings, docs, guest analyzer, all workspace tests
+scripts/check.sh --fast   # same checks for budwood/hvf/lx only (skips experiment crates)
 cargo run -- [--trace] [--permissive] [--memory MIB] <program> [args...]
 ```
 
@@ -273,45 +286,66 @@ Tests:
 
 ## Roadmap
 
-- **M0**:
-  1. ✅ Run static AArch64 Linux programs and measure the syscall round trip.
-  2. ✅ Run Android's `linker64` and `dalvikvm64` unmodified, logging every system call.
-  3. ✅ Print "hello" from a DEX file.
-- **M1** ✅: the system calls Android's runtime needs, listed below.
-- **M2**: Android's framework and a first APK, in four steps, each ending
-  with something you can run:
-  - [**M2a: Processes**](https://github.com/gonokie/budwood/milestone/1):
-    `fork`, `execve` and `wait4`, more than 64 threads, job control. Done
-    when Android's `sh` runs scripts and pipelines.
-  - [**M2b: Binder**](https://github.com/gonokie/budwood/milestone/2):
-    Android's inter-process messaging. Done when `servicemanager` runs and
-    two processes talk through it.
-  - [**M2c: Framework without a screen**](https://github.com/gonokie/budwood/milestone/3):
-    Zygote and `system_server` start, and a first APK runs its `onCreate`.
-  - [**M2d: Screen and input**](https://github.com/gonokie/budwood/milestone/4):
-    graphics through gfxstream, and input. Done when an APK draws a window
-    on the Mac and responds to clicks.
+The path from running a single Linux binary to running Android APKs in native
+macOS windows is split into concrete milestones. Each milestone ends with a
+verifiable program or workload you can run.
 
-### What M1 implements
+| Milestone | Status | Goal ("done when...") | Tracking |
+|---|---|---|---|
+| **M0: Proof of concept** | ✅ Done | Static AArch64 binaries, `linker64`, and `dalvikvm64` print from a DEX file | Completed |
+| **M1: ART & single-process Linux ABI** | ✅ Done | Unmodified `toybox`, `getprop`, and ART (including compacting GC and JIT) run end to end | Completed |
+| **M2a: Processes & scheduling** | ✅ Done | Multi-process `fork`/`execve`/`wait4`, >64 threads, job control, and Android `/system/bin/sh` pipelines work | [Milestone 1](https://github.com/gonokie/budwood/milestone/1) |
+| **M2b: Binder** | 🔜 Next | `servicemanager` runs and two guest processes discover and call a service through `/dev/binder` | [Milestone 2](https://github.com/gonokie/budwood/milestone/2) |
+| **M2c: Framework without a screen** | 📋 Planned | Zygote and `system_server` start, and a first APK runs its `onCreate` | [Milestone 3](https://github.com/gonokie/budwood/milestone/3) |
+| **M2d: Screen, input & native windows** | 📋 Planned | An APK draws into a native macOS window and responds to mouse and keyboard input | [Milestone 4](https://github.com/gonokie/budwood/milestone/4) |
 
-- **Files** and Android's `/system` image.
-- **Threads** (`clone`) and **futexes**.
-- **Signals:** handlers, fault handlers, alternate stacks,
-  `rt_sigtimedwait`, `SA_RESTART` and `restart_syscall`.
-- **Sleeps, pipes, eventfds, timerfds**, `ppoll`, and **epoll**
-  (level- and edge-triggered, one-shot).
-- **Unix domain sockets:** streams, datagrams, sequenced packets and
-  descriptor passing. Android's log messages are printed to stderr as
-  `logcat` lines.
-- **`userfaultfd`:** missing-page faults, as signals or waits, which ART's
-  compacting collector uses.
-- **Shared memory:** `MAP_SHARED` mappings of files and anonymous memory are
-  the host file's own pages, mapped into the VM. `memfd_create` with seals,
-  which ART's JIT uses for its dual-view code cache.
-- **Storage:** `fsync` and `fdatasync` (to stable storage, with
-  `F_FULLFSYNC`), `msync`, `fallocate` (allocating, punching holes, zeroing
-  ranges), `flock`, `ftruncate`, `pwrite64`, `preadv`/`pwritev` and their
-  `2` variants, `sendfile` and `copy_file_range`.
+### Completed milestones
+
+<details>
+<summary><strong>M0 &amp; M1: Proof of concept, ART, and single-process Linux ABI (✅ Done)</strong></summary>
+
+- **Execution &amp; loading:** static and PIE AArch64 ELF binaries, Android `linker64`, APEX namespaces, system properties from `build.prop`.
+- **Files &amp; storage:** host-backed `--root` filesystem, `fsync`/`fdatasync` (`F_FULLFSYNC`), `msync`, `fallocate` (allocate, punch hole, zero range), `flock`, `ftruncate`, `pwrite64`, `preadv`/`pwritev` (`2` variants), `sendfile`, `copy_file_range`.
+- **Threads &amp; synchronization:** `clone` threads, futexes (wait, wake, requeue, bitset).
+- **Signals:** handlers, fault handlers, alternate stacks, `rt_sigtimedwait`, `SA_RESTART`, `restart_syscall`.
+- **I/O &amp; IPC:** sleeps, pipes, `eventfd`, `timerfd`, `ppoll`, `epoll` (level/edge-triggered, one-shot), Unix domain sockets (stream, datagram, seqpacket, `SCM_RIGHTS`), and `logd` messages formatted as `logcat` lines on stderr.
+- **Memory &amp; ART runtime support:** `userfaultfd` missing-page faults (for ART's compacting GC), `MAP_SHARED` file and anonymous windows, and `memfd_create` with seals (for ART's dual-view JIT code cache).
+
+</details>
+
+<details open>
+<summary><strong>M2a: Processes &amp; scheduling (✅ Done)</strong></summary>
+
+- **Address spaces &amp; TLB isolation:** 16-bit ASID-tagged stage-1 page tables and split ASID-scoped TLB vs I-cache flushes ([#102](https://github.com/gonokie/budwood/issues/102)).
+- **M:N scheduler:** persistent vCPU worker pool with preemption and shared deadline timer, supporting >64 guest threads ([#37](https://github.com/gonokie/budwood/issues/37)) and cross-vCPU `membarrier` synchronization ([#99](https://github.com/gonokie/budwood/issues/99)).
+- **Multiple processes:** `fork` (`clone` without `CLONE_VM`) with copy-on-write, `execve`/`execveat` (including `#!` shebang resolution and `O_CLOEXEC`), `wait4`/`waitid`, `SIGCHLD` and `SA_NOCLDWAIT`, process groups and sessions (`setpgid`, `setsid`), cross-process `kill`, and pipes/Unix sockets crossing processes ([#6](https://github.com/gonokie/budwood/issues/6)).
+- **Cross-process `memfd` seals:** seals and live writable `MAP_SHARED` mapping counts shared across `fork`, `SCM_RIGHTS`, and `/proc/self/fd` reopens ([#11](https://github.com/gonokie/budwood/issues/11)).
+- **Job control &amp; startup hygiene:** stopping and continuing thread groups on `SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`/`SIGCONT` with `WUNTRACED`/`WSTOPPED`/`WCONTINUED` and `SA_NOCLDSTOP` ([#26](https://github.com/gonokie/budwood/issues/26)), plus stale `/dev/socket` cleanup on rooted startup ([#7](https://github.com/gonokie/budwood/issues/7)).
+
+</details>
+
+### Up next
+
+- **M2b: Binder** ([Milestone 2](https://github.com/gonokie/budwood/milestone/2), [#8](https://github.com/gonokie/budwood/issues/8))
+  - Implement `/dev/binder` (plus `/dev/hwbinder` and `/dev/vndbinder` as needed): `BINDER_WRITE_READ`, `BINDER_VERSION`, `BINDER_SET_MAX_THREADS`, mmap'd receive buffers, binder object and file-descriptor translation, reference counting, and death notifications.
+  - Run Android's `servicemanager` and verify service registration and cross-process calls end to end.
+- **M2c: Framework without a screen** ([Milestone 3](https://github.com/gonokie/budwood/milestone/3))
+  - Start Zygote and `system_server` ([#68](https://github.com/gonokie/budwood/issues/68)).
+  - Run a first APK through `onCreate` ([#69](https://github.com/gonokie/budwood/issues/69)), adding IP networking ([#1](https://github.com/gonokie/budwood/issues/1)) and any remaining framework syscalls as needed.
+- **M2d: Screen, input, and native macOS windows** ([Milestone 4](https://github.com/gonokie/budwood/milestone/4))
+  - Graphics (gfxstream / Metal-backed rendering) and input forwarding.
+  - Seamless per-app native macOS windows with on-demand rendering rather than a virtual phone shell ([#107](https://github.com/gonokie/budwood/issues/107)).
+
+### Apple Silicon performance and ergonomics track
+
+Alongside the Android milestones, several open issues target Apple Silicon
+performance and developer ergonomics directly:
+
+- **Native 16 KiB guest page tables** (`TCR_EL1.TG0 = 16 KiB`) to match Apple Silicon hardware and cut page-table walks ([#103](https://github.com/gonokie/budwood/issues/103)).
+- **Arm64 vDSO** for zero-exit `clock_gettime`, `gettimeofday`, and `clock_getres` ([#104](https://github.com/gonokie/budwood/issues/104)).
+- **Per-vCPU EL1 register save slot** to eliminate per-syscall Hypervisor.framework register FFI calls ([#105](https://github.com/gonokie/budwood/issues/105)).
+- **Guest RAM reclamation** so macOS reclaims freed guest pages and avoids double-counting VM memory ([#106](https://github.com/gonokie/budwood/issues/106)).
+- **Direct EROFS and ext4 image mounting** alongside `--root`, removing the need to unpack Android system images ([#108](https://github.com/gonokie/budwood/issues/108)).
 
 ## Contributing
 
@@ -328,7 +362,7 @@ Bugs and limitations are tracked as GitHub issues; each change lands through a p
 - **Unused dependencies** ([cargo-machete](https://github.com/bnjbvr/cargo-machete)); unused code already fails clippy.
 - **CodeQL**: security and quality analysis of the Rust, C, Python and workflows; new errors and high-severity alerts block merging.
 
-Run `scripts/check.sh` on Apple silicon before opening a pull request: it runs the same checks and the VM tests.
+Run `scripts/check.sh` (or `scripts/check.sh --fast` during iteration) on Apple silicon before opening a pull request: it runs the same checks and the VM tests.
 
 ## License
 

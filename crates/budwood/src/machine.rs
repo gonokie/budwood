@@ -16,6 +16,8 @@ use core::fmt;
 use std::collections::HashSet;
 use std::io::{self, Write as _};
 use std::num::NonZeroUsize;
+use std::os::unix::fs::FileTypeExt as _;
+use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::Scope;
@@ -24,7 +26,7 @@ use hvf::{MemFlags, Reg, Stage2, SysReg, Vcpu, VcpuExit, Vm};
 use lx::arch::{esr, sysreg};
 use lx::errno::Errno;
 use lx::exception::{self, SignalAddress, Trap};
-use lx::fs::{DatagramService, IdMap, Root};
+use lx::fs::{DatagramService, Follow, IdMap, Root};
 use lx::kernel::{Kernel, PidInUse};
 use lx::layout::{HOST_PAGE_SIZE, KERNEL_BASE, KERNEL_SIZE, RAM_IPA_BASE};
 use lx::loader::LoadError;
@@ -59,7 +61,7 @@ const HWCAP_FP_ASIMD: u64 = 0b11;
 #[derive(Debug)]
 pub struct Launch<'a> {
     /// The host directory that is the guest's `/`.
-    pub root: &'a std::path::Path,
+    pub root: &'a Path,
     /// The guest's starting directory.
     pub cwd: &'a [u8],
     /// The program's guest path.
@@ -205,6 +207,7 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
         kernel.serve_datagrams(path, Arc::clone(service));
     }
     let root = Root::new(launch.root).with_ids(launch.owners);
+    clean_dev_socket(launch.root, &root);
     let mut process =
         Process::new(&kernel, mm, launch.ids, root, launch.cwd).map_err(RunError::Root)?;
     let exec = ExecArgs {
@@ -297,6 +300,32 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
         *abort_message = lock(&process).abort_message();
     }
     Ok(outcome)
+}
+
+/// Removes stale Unix socket files left under `/dev/socket` by earlier runs
+/// of a rooted guest (matching Android's init starting with a fresh tmpfs for
+/// `/dev/socket`). Non-socket entries and the host root `/` are never touched.
+fn clean_dev_socket(root_path: &Path, root: &Root) {
+    if root_path == Path::new("/") {
+        return;
+    }
+    let Ok(resolved) = root.resolve(b"/", b"/dev/socket", Follow::No) else {
+        return;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&resolved.host) else {
+        return;
+    };
+    if !meta.file_type().is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&resolved.host) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_socket()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn map_guest_memory(vm: &Vm, ram: &GuestRam, shim: &GuestRam) -> Result<(), RunError> {

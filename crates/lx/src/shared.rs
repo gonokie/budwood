@@ -17,10 +17,36 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::errno::Errno;
 use crate::layout::{WINDOW_IPA_BASE, WINDOW_IPA_END};
+
+/// Tracks a live writable shared VMA backed by a file (such as a memfd),
+/// decrementing the file's shared counter when the VMA is unmapped or dropped.
+#[derive(Debug)]
+pub struct WriteMapGuard(Arc<AtomicUsize>);
+
+impl WriteMapGuard {
+    /// Records one live writable mapping in `counter`.
+    pub fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Clone for WriteMapGuard {
+    fn clone(&self) -> Self {
+        Self::new(Arc::clone(&self.0))
+    }
+}
+
+impl Drop for WriteMapGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// A file whose pages can be mapped shared.
 pub trait SharedFile: fmt::Debug + Send + Sync {
@@ -39,6 +65,12 @@ pub trait SharedFile: fmt::Debug + Send + Sync {
 
     /// Flushes the file to stable storage, as `fsync`.
     fn sync(&self) -> Result<(), Errno>;
+
+    /// Records a live writable shared VMA on this file, if the file tracks
+    /// them across processes (as a memfd does for `F_SEAL_WRITE`).
+    fn track_writable_map(&self) -> Option<WriteMapGuard> {
+        None
+    }
 }
 
 /// Host memory from `mmap`, unmapped when dropped.

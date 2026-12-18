@@ -380,10 +380,7 @@ impl AddressSpace {
         }
         let len = align_up(len, PAGE_SIZE).ok_or(Errno::ENOMEM)?;
         let window = self.open_window(file, offset, len, writable)?;
-        let backing = Backing::Shared {
-            window: Arc::clone(&window),
-            offset,
-        };
+        let backing = Backing::shared(Arc::clone(&window), offset);
         match self.map(placement, len, prot, VmaKind::File, backing) {
             Ok(addr) => {
                 self.open_windows.push(window);
@@ -440,7 +437,7 @@ impl AddressSpace {
             .vmas
             .iter()
             .filter_map(|vma| match &vma.backing {
-                Backing::Shared { window, offset } if window.file().identity() == identity => {
+                Backing::Shared { window, offset, .. } if window.file().identity() == identity => {
                     let start = vma.start.saturating_add(kept.saturating_sub(*offset));
                     (start < vma.end).then_some((start, vma.end))
                 }
@@ -471,15 +468,6 @@ impl AddressSpace {
             return Err(Errno::ENOMEM);
         }
         Ok(())
-    }
-
-    /// Whether the file `identity` is mapped shared through a descriptor
-    /// open for writing, so the mapping may write it now or later.
-    pub fn is_writably_mapped(&self, identity: (u64, u64)) -> bool {
-        self.vmas.iter().any(|vma| {
-            matches!(&vma.backing, Backing::Shared { window, .. }
-                if window.writable() && window.file().identity() == identity)
-        })
     }
 
     /// Identity-maps runtime memory at guest physical address `base`
@@ -851,7 +839,7 @@ impl AddressSpace {
         new_len: u64,
         keep_old: bool,
     ) -> Result<u64, Errno> {
-        let Backing::Shared { window, offset } = &vma.backing else {
+        let Backing::Shared { window, offset, .. } = &vma.backing else {
             unreachable!("a shared mapping");
         };
         let (file, writable) = (Arc::clone(window.file()), window.writable());
@@ -860,6 +848,7 @@ impl AddressSpace {
         // The old window can close once its VMAs go.
         drop(vma);
         let window = self.open_window(file, offset, new_len, writable)?;
+        let backing = Backing::shared(Arc::clone(&window), offset);
         if !keep_old {
             self.release(old, old + old_len);
         }
@@ -870,10 +859,7 @@ impl AddressSpace {
                 end: new + new_len,
                 prot,
                 kind,
-                backing: Backing::Shared {
-                    window: Arc::clone(&window),
-                    offset,
-                },
+                backing,
                 name: None,
                 uffd: Registration::default(),
                 fork,
@@ -1373,7 +1359,7 @@ impl AddressSpace {
     fn populate(&mut self, page: u64, vma: &Vma) -> Result<u64, PopulateError> {
         let mut contents = [0u8; to_usize(PAGE_SIZE)];
         let filled = match &vma.backing {
-            Backing::Shared { window, offset } => {
+            Backing::Shared { window, offset, .. } => {
                 return self.map_shared_page(page, vma, window, offset + (page - vma.start));
             }
             Backing::Anonymous => 0,
@@ -3088,8 +3074,8 @@ mod tests {
 
         #[test]
         fn writable_mappings_are_known() {
-            let (mut mm, _, file) = setup(1);
-            assert!(!mm.is_writably_mapped(file.identity()));
+            let (mut mm, _, file) = setup(2);
+            assert!(!file.is_writably_mapped());
             mm.map_shared(
                 Placement::Hint(0),
                 PAGE_SIZE,
@@ -3100,13 +3086,20 @@ mod tests {
             )
             .unwrap();
             assert!(
-                !mm.is_writably_mapped(file.identity()),
+                !file.is_writably_mapped(),
                 "through a read-only description"
             );
-            let at = map(&mut mm, &file, PAGE_SIZE, 0);
-            assert!(mm.is_writably_mapped(file.identity()));
+            let at = map(&mut mm, &file, 2 * PAGE_SIZE, 0);
+            assert!(file.is_writably_mapped());
+            // Splitting the mapping and unmapping half keeps it tracked.
             mm.unmap(at, PAGE_SIZE).unwrap();
-            assert!(!mm.is_writably_mapped(file.identity()));
+            assert!(file.is_writably_mapped());
+            // Forking shares the writable mapping until both address spaces drop it.
+            let mut child = mm.fork().unwrap();
+            drop(mm);
+            assert!(file.is_writably_mapped());
+            child.unmap(at + PAGE_SIZE, PAGE_SIZE).unwrap();
+            assert!(!file.is_writably_mapped());
         }
 
         #[test]

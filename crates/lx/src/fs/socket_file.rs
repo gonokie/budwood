@@ -204,10 +204,15 @@ mod tests {
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o555))
             .unwrap();
         assert_eq!(socket_at(&path), Err(Errno::EACCES));
-        // Unlinked, the path is free again, for a new inode.
+        // Two live socket files have distinct identities.
+        let other = create_socket_file(&dir.path().join("s2"), 0o700).unwrap();
+        assert_ne!(other, node);
+        // Unlinked, the path is free again (the host filesystem may reuse the
+        // freed inode number, so verify the fresh file's mode and lookup).
         std::fs::remove_file(&path).unwrap();
         let again = create_socket_file(&path, 0o777).unwrap();
-        assert_ne!(again, node);
+        assert_eq!(socket_at(&path), Ok(Some(again)));
+        assert_eq!(host_stat(&path, false).unwrap().st_mode & 0o7777, 0o777);
     }
 
     #[test]

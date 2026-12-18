@@ -1,13 +1,14 @@
 //! The EL1 shim: the only code that runs in the guest besides the program.
 //!
-//! It preserves every general-purpose register across exceptions (the flush
-//! routines temporarily borrow `x0` to read the active ASID from `TTBR0_EL1`
-//! and park the guest's `x0` in EL1-only `TPIDR_EL1`). Every exception vector
-//! is `hvc #<vector index>; eret`: the host handles the exception while the
-//! vCPU is stopped, reading and writing guest registers directly, and the
-//! `eret` returns to the program (`ELR_EL1` already points past an `svc`, or
-//! at a faulting instruction to retry). This keeps the guest side minimal and
-//! the exit path as short as Hypervisor.framework allows.
+//! For synchronous exceptions from EL0 (`VECTOR_LOWER_EL_SYNC`, covering system
+//! calls and user faults), the vector stores `x0`–`x5`, `x8`, `ESR_EL1`,
+//! `FAR_EL1`, and `SP_EL0` into a per-vCPU [`TrapSlot`] addressed by `SP_EL1`
+//! inside the shim's EL1 data page, executes `hvc #8`, then reloads `x0` from
+//! the slot and runs `eret`. On the common syscall and page-fault fast paths
+//! the host reads trap state and writes the syscall return value directly in
+//! host memory, reducing Hypervisor.framework FFI to `hv_vcpu_run` alone. All
+//! other general-purpose and SIMD registers stay untouched in the vCPU across
+//! the trap.
 //!
 //! Three entry points exist besides the vectors:
 //!
@@ -23,12 +24,14 @@
 //!   it resumes here to invalidate both the active ASID's TLB entries and the
 //!   instruction cache (`IC IALLUIS`).
 //!
-//! The shim page is identity mapped (virtual address == guest physical
+//! The shim region is identity mapped (virtual address == guest physical
 //! address), so the instruction after the boot code's `msr sctlr_el1` fetches
 //! correctly once translation is on.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use lx::arch::insn;
-use lx::layout::{PAGE_SIZE, to_usize};
+use lx::layout::{HOST_PAGE_SIZE, KERNEL_BASE, KERNEL_SIZE, PAGE_SIZE, to_usize};
 
 /// Offset of the boot code in the shim page.
 pub const BOOT_OFFSET: u64 = 0x000;
@@ -46,6 +49,100 @@ const VECTOR_STRIDE: u64 = 0x80;
 /// Number of vector table entries.
 const VECTOR_COUNT: u16 = 16;
 
+/// Offset of the per-vCPU [`TrapSlot`] array inside the shim's EL1 RW data page.
+pub const TRAP_SLOTS_OFFSET: u64 = HOST_PAGE_SIZE;
+/// Byte stride between adjacent [`TrapSlot`] entries (two Apple Silicon cache
+/// lines to prevent false sharing between worker vCPUs).
+pub const TRAP_SLOT_STRIDE: usize = 128;
+/// Maximum number of per-vCPU trap slots that fit in the EL1 data page.
+pub const MAX_TRAP_SLOTS: usize = to_usize(KERNEL_SIZE - TRAP_SLOTS_OFFSET) / TRAP_SLOT_STRIDE;
+
+/// Per-vCPU EL1 register save slot written by `LOWER_EL_SYNC` before `hvc #8`
+/// and read/updated directly in host memory by the owning worker thread.
+#[repr(C, align(128))]
+#[derive(Debug, Default)]
+pub struct TrapSlot {
+    /// Guest `x0` on trap entry; reloaded into `x0` right before `eret` so the
+    /// host writes syscall return values here on the fast path.
+    x0: AtomicU64,
+    /// Guest `x1` (syscall arg 1).
+    x1: AtomicU64,
+    /// Guest `x2` (syscall arg 2).
+    x2: AtomicU64,
+    /// Guest `x3` (syscall arg 3).
+    x3: AtomicU64,
+    /// Guest `x4` (syscall arg 4).
+    x4: AtomicU64,
+    /// Guest `x5` (syscall arg 5).
+    x5: AtomicU64,
+    /// Guest `x8` (syscall number).
+    x8: AtomicU64,
+    /// `ESR_EL1` captured on trap entry.
+    esr_el1: AtomicU64,
+    /// `FAR_EL1` captured on trap entry.
+    far_el1: AtomicU64,
+    /// `SP_EL0` captured on trap entry.
+    sp_el0: AtomicU64,
+    _pad: [u64; 6],
+}
+
+impl TrapSlot {
+    /// Reads the saved `ESR_EL1`.
+    pub fn esr_el1(&self) -> u64 {
+        self.esr_el1.load(Ordering::Relaxed)
+    }
+
+    /// Reads the saved `FAR_EL1`.
+    pub fn far_el1(&self) -> u64 {
+        self.far_el1.load(Ordering::Relaxed)
+    }
+
+    /// Reads the saved `SP_EL0`.
+    pub fn sp_el0(&self) -> u64 {
+        self.sp_el0.load(Ordering::Relaxed)
+    }
+
+    /// Reads the saved syscall number (`x8`).
+    pub fn syscall_number(&self) -> u64 {
+        self.x8.load(Ordering::Relaxed)
+    }
+
+    /// Reads the saved syscall argument registers (`x0`–`x5`).
+    pub fn syscall_args(&self) -> [u64; 6] {
+        [
+            self.x0.load(Ordering::Relaxed),
+            self.x1.load(Ordering::Relaxed),
+            self.x2.load(Ordering::Relaxed),
+            self.x3.load(Ordering::Relaxed),
+            self.x4.load(Ordering::Relaxed),
+            self.x5.load(Ordering::Relaxed),
+        ]
+    }
+
+    /// Reads guest `x0` from the slot.
+    pub fn x0(&self) -> u64 {
+        self.x0.load(Ordering::Relaxed)
+    }
+
+    /// Writes guest `x0` in the slot (reloaded into `x0` right before `eret`).
+    pub fn set_x0(&self, value: u64) {
+        self.x0.store(value, Ordering::Relaxed);
+    }
+}
+
+const _: () = {
+    assert!(size_of::<TrapSlot>() == TRAP_SLOT_STRIDE);
+    assert!(align_of::<TrapSlot>() == TRAP_SLOT_STRIDE);
+    assert!(MAX_TRAP_SLOTS >= 64);
+};
+
+/// Guest virtual (and physical) address of worker `slot`'s [`TrapSlot`],
+/// installed into that worker's `SP_EL1`.
+pub const fn trap_slot_guest_addr(slot: usize) -> u64 {
+    assert!(slot < MAX_TRAP_SLOTS, "worker slot index out of range");
+    KERNEL_BASE + TRAP_SLOTS_OFFSET + (slot * TRAP_SLOT_STRIDE) as u64
+}
+
 /// Vector index of "synchronous exception from a lower EL in AArch64 state",
 /// the entry for system calls and user faults. Other indices are interrupts,
 /// `SError`s, or exceptions taken in the shim itself, none of which should
@@ -59,11 +156,45 @@ pub const VECTOR_BOOT_DONE: u16 = VECTOR_COUNT;
 /// HVC immediate emitted by `FLUSH_TLB_SYNC` once `TLBI ASIDE1IS; DSB ISH; ISB`
 /// has completed and guest `x0` has been restored.
 pub const VECTOR_FLUSH_DONE: u16 = VECTOR_COUNT + 1;
-/// Offset of an `eret` that returns to the program: the one after the
-/// system call vector's `hvc`. The host resumes a vCPU it stopped in the
-/// program here, after moving the program's pc and pstate to `ELR_EL1` and
-/// `SPSR_EL1`.
-pub const RETURN_OFFSET: u64 = VECTORS_OFFSET + VECTOR_LOWER_EL_SYNC as u64 * VECTOR_STRIDE + 4;
+/// Offset of `VECTOR_LOWER_EL_SYNC` within the shim page.
+const LOWER_EL_SYNC_OFFSET: u64 = VECTORS_OFFSET + VECTOR_LOWER_EL_SYNC as u64 * VECTOR_STRIDE;
+/// Offset of `ldr x0, [sp]; eret` right after `VECTOR_LOWER_EL_SYNC`'s `hvc #8`.
+pub const RELOAD_RETURN_OFFSET: u64 = LOWER_EL_SYNC_OFFSET + 4 * (LOWER_EL_SYNC.len() as u64 - 2);
+/// Offset of an `eret` that returns directly to EL0 using the vCPU's current
+/// `x0` (skipping the slot reload).
+pub const RETURN_OFFSET: u64 = LOWER_EL_SYNC_OFFSET + 4 * (LOWER_EL_SYNC.len() as u64 - 1);
+
+// AArch64 encodings for `LOWER_EL_SYNC` (checked with `llvm-mc -triple=aarch64 -show-encoding`).
+const STP_X0_X1_SP_0: u32 = 0xa900_07e0;
+const STP_X2_X3_SP_16: u32 = 0xa901_0fe2;
+const STP_X4_X5_SP_32: u32 = 0xa902_17e4;
+const STR_X8_SP_48: u32 = 0xf900_1be8;
+const MRS_X0_ESR_EL1: u32 = 0xd538_5200;
+const STR_X0_SP_56: u32 = 0xf900_1fe0;
+const MRS_X0_FAR_EL1: u32 = 0xd538_6000;
+const STR_X0_SP_64: u32 = 0xf900_23e0;
+const MRS_X0_SP_EL0: u32 = 0xd538_4100;
+const STR_X0_SP_72: u32 = 0xf900_27e0;
+const LDR_X0_SP_0: u32 = 0xf940_03e0;
+
+/// Vector 8 (`VECTOR_LOWER_EL_SYNC`): saves syscall/fault registers into this
+/// vCPU's [`TrapSlot`] at `SP_EL1`, traps to EL2 via `hvc #8`, then reloads
+/// `x0` from the slot and returns to EL0.
+const LOWER_EL_SYNC: [u32; 13] = [
+    STP_X0_X1_SP_0,
+    STP_X2_X3_SP_16,
+    STP_X4_X5_SP_32,
+    STR_X8_SP_48,
+    MRS_X0_ESR_EL1,
+    STR_X0_SP_56,
+    MRS_X0_FAR_EL1,
+    STR_X0_SP_64,
+    MRS_X0_SP_EL0,
+    STR_X0_SP_72,
+    insn::hvc(VECTOR_LOWER_EL_SYNC),
+    LDR_X0_SP_0,
+    insn::ERET,
+];
 
 const BOOT: [u32; 7] = [
     insn::IC_IALLU, // discard instructions cached before the program was loaded
@@ -128,6 +259,14 @@ pub const fn flush_scratch_start(offset: u64) -> Option<u64> {
     None
 }
 
+/// Whether `offset` (relative to `KERNEL_BASE`) lies inside the
+/// `LOWER_EL_SYNC` save prologue before `hvc #8` has executed. A `Canceled`
+/// exit here must resume so the guest finishes saving its trap state and hits
+/// `hvc #8` rather than dropping a syscall or fault.
+pub const fn in_trap_entry(offset: u64) -> bool {
+    offset >= LOWER_EL_SYNC_OFFSET && offset < RELOAD_RETURN_OFFSET
+}
+
 fn place(page: &mut [u8], offset: u64, code: &[u32]) {
     for (i, word) in code.iter().enumerate() {
         let at = to_usize(offset) + i * 4;
@@ -144,7 +283,11 @@ pub fn assemble() -> Vec<u8> {
     place(&mut page, FLUSH_TLB_SYNC_OFFSET, &FLUSH_TLB_SYNC);
     for index in 0..VECTOR_COUNT {
         let entry = VECTORS_OFFSET + u64::from(index) * VECTOR_STRIDE;
-        place(&mut page, entry, &[insn::hvc(index), insn::ERET]);
+        if index == VECTOR_LOWER_EL_SYNC {
+            place(&mut page, entry, &LOWER_EL_SYNC);
+        } else {
+            place(&mut page, entry, &[insn::hvc(index), insn::ERET]);
+        }
     }
     page
 }
@@ -173,13 +316,46 @@ mod tests {
         let page = assemble();
         for index in 0..VECTOR_COUNT {
             let entry = VECTORS_OFFSET + u64::from(index) * VECTOR_STRIDE;
-            assert_eq!(word(&page, entry), insn::hvc(index));
-            assert_eq!(word(&page, entry + 4), insn::ERET);
+            if index == VECTOR_LOWER_EL_SYNC {
+                assert!(4 * LOWER_EL_SYNC.len() as u64 <= VECTOR_STRIDE);
+                assert_eq!(
+                    word(&page, RELOAD_RETURN_OFFSET - 4),
+                    insn::hvc(VECTOR_LOWER_EL_SYNC)
+                );
+                assert_eq!(word(&page, RELOAD_RETURN_OFFSET), LDR_X0_SP_0);
+                assert_eq!(word(&page, RETURN_OFFSET), insn::ERET);
+            } else {
+                assert_eq!(word(&page, entry), insn::hvc(index));
+                assert_eq!(word(&page, entry + 4), insn::ERET);
+            }
         }
         assert_eq!(
             VECTORS_OFFSET + u64::from(VECTOR_LOWER_EL_SYNC) * VECTOR_STRIDE,
             VECTORS_OFFSET + 0x400
         );
+    }
+
+    #[test]
+    fn trap_slot_offsets_and_entry_window() {
+        assert_eq!(core::mem::offset_of!(TrapSlot, x0), 0);
+        assert_eq!(core::mem::offset_of!(TrapSlot, x1), 8);
+        assert_eq!(core::mem::offset_of!(TrapSlot, x2), 16);
+        assert_eq!(core::mem::offset_of!(TrapSlot, x3), 24);
+        assert_eq!(core::mem::offset_of!(TrapSlot, x4), 32);
+        assert_eq!(core::mem::offset_of!(TrapSlot, x5), 40);
+        assert_eq!(core::mem::offset_of!(TrapSlot, x8), 48);
+        assert_eq!(core::mem::offset_of!(TrapSlot, esr_el1), 56);
+        assert_eq!(core::mem::offset_of!(TrapSlot, far_el1), 64);
+        assert_eq!(core::mem::offset_of!(TrapSlot, sp_el0), 72);
+        assert_eq!(trap_slot_guest_addr(0), KERNEL_BASE + HOST_PAGE_SIZE);
+        assert_eq!(
+            trap_slot_guest_addr(1),
+            KERNEL_BASE + HOST_PAGE_SIZE + TRAP_SLOT_STRIDE as u64
+        );
+        assert!(in_trap_entry(LOWER_EL_SYNC_OFFSET));
+        assert!(in_trap_entry(RELOAD_RETURN_OFFSET - 4));
+        assert!(!in_trap_entry(RELOAD_RETURN_OFFSET));
+        assert!(!in_trap_entry(RETURN_OFFSET));
     }
 
     #[test]

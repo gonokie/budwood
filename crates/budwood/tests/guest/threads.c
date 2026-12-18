@@ -1226,6 +1226,17 @@ static int membarrier_test(void) {
     return 0;
 }
 
+static int bind_dev_socket(void) {
+    i64 fd = syscall3(NR_socket, AF_UNIX, SOCK_STREAM, 0);
+    CHECK(fd >= 0);
+    struct sockaddr_un addr = {AF_UNIX, "/dev/socket/budwood_test"};
+    CHECK(syscall3(NR_bind, fd, &addr, 2 + str_len(addr.path) + 1) == 0);
+    CHECK(syscall2(NR_listen, fd, 1) == 0);
+    CHECK(syscall1(NR_close, fd) == 0);
+    put("bound\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc == 2);
@@ -1251,6 +1262,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "userfaultfd")) return userfaults();
     if (str_eq(what, "many-threads")) return many_threads();
     if (str_eq(what, "membarrier")) return membarrier_test();
+    if (str_eq(what, "bind-dev-socket")) return bind_dev_socket();
     put_fd(2, "unknown scenario\n");
     return 2;
 }

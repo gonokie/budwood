@@ -417,3 +417,28 @@ fn usage_errors() {
     assert_eq!(r.code, 2);
     assert!(r.stderr.contains("unknown option --bogus"));
 }
+
+#[test]
+fn stale_dev_socket_files_are_cleared_between_runs() {
+    let root = std::env::temp_dir().join(format!("budwood-dev-socket-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dev_socket = root.join("dev/socket");
+    std::fs::create_dir_all(&dev_socket).unwrap();
+    // A regular file under /dev/socket must survive cleanup; only socket files go.
+    let keep = dev_socket.join("keep");
+    std::fs::write(&keep, b"stay").unwrap();
+    std::fs::copy(guest("threads", Link::Static), root.join("threads")).unwrap();
+
+    let root_str = root.to_str().unwrap();
+    for attempt in 1..=2 {
+        let r = run(
+            &["--root", root_str],
+            std::path::Path::new("/threads"),
+            &["bind-dev-socket"],
+        )
+        .success();
+        assert_eq!(r.stdout, "bound\n", "attempt {attempt}");
+        assert!(keep.exists(), "regular file kept on attempt {attempt}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}

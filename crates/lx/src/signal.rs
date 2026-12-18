@@ -17,7 +17,16 @@ impl Signal {
     pub const SIGSEGV: Self = Self(11);
     pub const SIGPIPE: Self = Self(13);
     pub const SIGCHLD: Self = Self(17);
+    pub const SIGCONT: Self = Self(18);
     pub const SIGSTOP: Self = Self(19);
+    pub const SIGTSTP: Self = Self(20);
+    pub const SIGTTIN: Self = Self(21);
+    pub const SIGTTOU: Self = Self(22);
+    /// Mask of every job-control stop signal (`SIGSTOP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`).
+    pub const STOP_MASK: u64 = Self::SIGSTOP.mask_bit()
+        | Self::SIGTSTP.mask_bit()
+        | Self::SIGTTIN.mask_bit()
+        | Self::SIGTTOU.mask_bit();
     /// The first real-time signal number (`SIGRTMIN` as the kernel counts).
     pub const FIRST_REALTIME: u8 = 32;
 }
@@ -140,6 +149,10 @@ mod tests {
         assert_eq!(Signal::from_number(6), Some(Signal::SIGABRT));
         assert_eq!(Signal::SIGKILL.mask_bit(), 1 << 8);
         assert_eq!(Signal(64).mask_bit(), 1 << 63);
+        assert_eq!(
+            Signal::STOP_MASK,
+            (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21)
+        );
     }
 
     #[test]

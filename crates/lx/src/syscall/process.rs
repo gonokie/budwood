@@ -9,7 +9,7 @@ use super::thread::Block;
 use super::{SysError, SysResult, SyscallResult};
 use crate::errno::Errno;
 use crate::fs::{Description, Follow, fd_arg};
-use crate::kernel::{ReapedChild, WaitTarget};
+use crate::kernel::{ReapedChild, WaitEvents, WaitTarget};
 use crate::process::Process;
 use crate::sigframe::SIGINFO_SIZE;
 use crate::signal::Signal;
@@ -188,7 +188,20 @@ impl Process {
             raw @ 1.. => WaitTarget::Pid(raw.cast_unsigned()),
             raw => WaitTarget::Pgid(raw.unsigned_abs()),
         };
-        self.wait_for_child(target, options & WNOHANG != 0, true, false, wstatus, rusage)
+        let events = WaitEvents {
+            exited: true,
+            stopped: options & WUNTRACED != 0,
+            continued: options & WCONTINUED != 0,
+        };
+        self.wait_for_child(
+            target,
+            events,
+            options & WNOHANG != 0,
+            true,
+            false,
+            wstatus,
+            rusage,
+        )
     }
 
     /// `waitid(idtype, id, infop, options, rusage)`.
@@ -221,8 +234,14 @@ impl Process {
             }
             _ => return Err(Errno::EINVAL.into()),
         };
+        let events = WaitEvents {
+            exited: options & WEXITED != 0,
+            stopped: options & WSTOPPED != 0,
+            continued: options & WCONTINUED != 0,
+        };
         self.wait_for_child(
             target,
+            events,
             options & WNOHANG != 0,
             options & WNOWAIT == 0,
             true,
@@ -233,9 +252,11 @@ impl Process {
 
     /// Shared blocking/non-blocking wait loop for `wait4` (`is_waitid = false`)
     /// and `waitid` (`is_waitid = true`).
+    #[allow(clippy::too_many_arguments)]
     fn wait_for_child(
         &mut self,
         target: WaitTarget,
+        events: WaitEvents,
         nohang: bool,
         consume: bool,
         is_waitid: bool,
@@ -243,7 +264,7 @@ impl Process {
         rusage: u64,
     ) -> Result<SyscallResult, SysError> {
         let my_pid = self.ids().pid;
-        if let Some(child) = self.kernel().reap_child(my_pid, target, consume)? {
+        if let Some(child) = self.kernel().reap_child(my_pid, target, events, consume)? {
             return report_wait(self, child, is_waitid, out_addr, rusage);
         }
         if nohang {
@@ -259,7 +280,7 @@ impl Process {
         self.kernel().add_wait_waiter(my_pid, Arc::clone(&waiter));
         // Re-check after registering so an exit between the first check and
         // `add_wait_waiter` cannot be missed.
-        match self.kernel().reap_child(my_pid, target, consume) {
+        match self.kernel().reap_child(my_pid, target, events, consume) {
             Ok(Some(child)) => {
                 self.kernel().remove_wait_waiter(my_pid, &waiter);
                 return report_wait(self, child, is_waitid, out_addr, rusage);
@@ -278,13 +299,14 @@ impl Process {
             Box::new(move |p, end| {
                 p.kernel().remove_wait_waiter(my_pid, &registered);
                 if end == WaitEnd::Interrupted {
-                    // A child may have exited at the same time a signal arrived.
-                    if let Ok(Some(child)) = p.kernel().reap_child(my_pid, target, consume) {
+                    // A child may have changed state at the same time a signal arrived.
+                    if let Ok(Some(child)) = p.kernel().reap_child(my_pid, target, events, consume)
+                    {
                         return report_wait(p, child, is_waitid, out_addr, rusage);
                     }
                     return Err(Errno::ERESTARTSYS.into());
                 }
-                p.wait_for_child(target, false, consume, is_waitid, out_addr, rusage)
+                p.wait_for_child(target, events, false, consume, is_waitid, out_addr, rusage)
             }),
         )))
     }
@@ -543,7 +565,7 @@ mod tests {
         let _grand_arc = kernel.add(grand).unwrap();
         let _ = kernel.record_exit(g_pid, ExitStatus::Exited(0));
         assert_eq!(
-            kernel.reap_child(ign_pid, WaitTarget::Any, true),
+            kernel.reap_child(ign_pid, WaitTarget::Any, WaitEvents::EXITED, true),
             Err(Errno::ECHILD),
             "auto_reap inherited on kernel.add"
         );
@@ -1051,14 +1073,17 @@ mod tests {
                 other => panic!("expected Signal for -pgid, got {other:?}"),
             };
             assert_eq!(pg_kill.targets, vec![child_pid]);
-            assert_eq!(pg_kill.self_killed, None);
+            assert_eq!(pg_kill.self_outcome, SignalOutcome::Delivered);
 
             let all_kill = match p.syscall(nr::KILL, [u64::from(u32::MAX), 15, 0, 0, 0, 0]) {
                 Ok(SyscallResult::Signal(ext)) => ext,
                 other => panic!("expected Signal for -1, got {other:?}"),
             };
             assert_eq!(all_kill.targets, vec![child_pid]);
-            assert_eq!(all_kill.self_killed, Some(Signal::from_number(15).unwrap()));
+            assert_eq!(
+                all_kill.self_outcome,
+                SignalOutcome::Killed(Signal::from_number(15).unwrap())
+            );
 
             match p.syscall(nr::KILL, [child_pid.into(), 15, 0, 0, 0, 0]) {
                 Ok(SyscallResult::Signal(ext)) => ext,
@@ -1066,7 +1091,7 @@ mod tests {
             }
         };
         assert_eq!(ext.targets, vec![child_pid]);
-        assert_eq!(ext.self_killed, None);
+        assert_eq!(ext.self_outcome, SignalOutcome::Delivered);
         {
             let mut c = child.lock().unwrap();
             let scratch = c.mm.vmas().next().unwrap().start;
@@ -1116,7 +1141,10 @@ mod tests {
             }
         };
         assert_eq!(grp_ext.targets, vec![child2_pid]);
-        assert_eq!(grp_ext.self_killed, Some(Signal::from_number(15).unwrap()));
+        assert_eq!(
+            grp_ext.self_outcome,
+            SignalOutcome::Killed(Signal::from_number(15).unwrap())
+        );
 
         // Wait by PGID (wait4 and waitid P_PGID) and wait4(-1) across different PGIDs.
         let _ = kernel.record_exit(child2_pid, ExitStatus::Exited(3));
@@ -1143,6 +1171,274 @@ mod tests {
                 ret(child_pid.into()),
                 "wait4(-1) reaps child in another PGID"
             );
+        }
+    }
+
+    #[test]
+    fn job_control_stop_continue_wait_and_signal_rules() {
+        use crate::kernel::{CLD_CONTINUED, CLD_STOPPED};
+        use crate::sigframe::UserRegs;
+        use crate::syscall::Delivery;
+        use crate::syscall::signal::{SA_NOCLDSTOP, SIG_DFL, SIG_IGN};
+
+        const SIG_BLOCK: u64 = 0;
+        const SIG_SETMASK: u64 = 2;
+
+        let read_waitid = |p: &mut Process, pid: u32, info_addr: u64, opts: u64| -> (i32, i32) {
+            assert_eq!(
+                p.syscall(nr::WAITID, [P_PID, pid.into(), info_addr, opts, 0, 0]),
+                ret(0)
+            );
+            let mut info = [0u8; SIGINFO_SIZE];
+            p.mm.read_user(info_addr, &mut info).unwrap();
+            (
+                i32::from_le_bytes(info[8..12].try_into().unwrap()),
+                i32::from_le_bytes(info[24..28].try_into().unwrap()),
+            )
+        };
+        let wait4_status = |p: &mut Process, pid: u32, st_addr: u64, opts: u64| -> i32 {
+            assert_eq!(
+                p.syscall(nr::WAIT4, [pid.into(), st_addr, opts, 0, 0, 0]),
+                ret(pid.into())
+            );
+            let mut raw = [0u8; 4];
+            p.mm.read_user(st_addr, &mut raw).unwrap();
+            i32::from_le_bytes(raw)
+        };
+        let set_sigmask = |p: &mut Process, addr: u64, how: u64, mask: u64| {
+            p.mm.write_user(addr, &mask.to_le_bytes()).unwrap();
+            assert_eq!(
+                p.syscall(nr::RT_SIGPROCMASK, [how, addr, 0, 8, 0, 0]),
+                ret(0)
+            );
+        };
+
+        let dir = TempDir::new();
+        let kernel = Kernel::new();
+        let (parent, scratch) = process_of(&kernel, IDS, dir.path());
+        let parent_arc = kernel.add(parent).unwrap();
+        let child_arc = {
+            let mut p = parent_arc.lock().unwrap();
+            let _ = p.syscall(nr::CLONE, [17, 0, 0, 0, 0, 0]).unwrap();
+            kernel.add(p.take_forked_child().unwrap()).unwrap()
+        };
+        let child_pid = child_arc.lock().unwrap().ids().pid;
+        let st_addr = scratch + 0x100;
+        let info_addr = scratch + 0x200;
+
+        // Continuing a non-stopped child produces no event or notice.
+        assert!(kernel.record_continue(child_pid).is_none());
+
+        // Stopping a child wakes wait waiters and returns a CLD_STOPPED notice.
+        let waiter = Arc::new(Waiter::new());
+        kernel.add_wait_waiter(IDS.pid, Arc::clone(&waiter));
+        let stop_notice = kernel
+            .record_stop(child_pid, Signal::SIGSTOP)
+            .expect("stop notice");
+        assert_eq!(stop_notice.parent_pid, IDS.pid);
+        assert_eq!(stop_notice.signal, Signal::SIGCHLD);
+        assert_eq!(waiter.ended(), Some(WaitEnd::Woken));
+        kernel.remove_wait_waiter(IDS.pid, &waiter);
+        // Stopping an already-stopped child is a no-op.
+        assert!(kernel.record_stop(child_pid, Signal::SIGTSTP).is_none());
+
+        // wait4 without WUNTRACED and waitid without WSTOPPED ignore the stop.
+        {
+            let mut p = parent_arc.lock().unwrap();
+            assert_eq!(
+                p.syscall(nr::WAIT4, [child_pid.into(), 0, WNOHANG, 0, 0, 0]),
+                ret(0)
+            );
+            assert_eq!(
+                read_waitid(&mut p, child_pid, info_addr, WEXITED | WNOHANG),
+                (0, 0)
+            );
+            assert_eq!(
+                read_waitid(&mut p, child_pid, info_addr, WCONTINUED | WNOHANG),
+                (0, 0)
+            );
+            // waitid with WSTOPPED | WNOWAIT peeks CLD_STOPPED without consuming.
+            assert_eq!(
+                read_waitid(&mut p, child_pid, info_addr, WSTOPPED | WNOWAIT),
+                (CLD_STOPPED, 19)
+            );
+            // wait4 with WUNTRACED consumes the stop event and reports (SIGSTOP << 8) + 0x7f.
+            assert_eq!(
+                wait4_status(&mut p, child_pid, st_addr, WUNTRACED),
+                (19 << 8) | 0x7f
+            );
+            // Event was consumed, but the child is still alive (not ECHILD).
+            assert_eq!(
+                p.syscall(
+                    nr::WAIT4,
+                    [child_pid.into(), 0, WUNTRACED | WNOHANG, 0, 0, 0]
+                ),
+                ret(0)
+            );
+        }
+
+        // Continuing a stopped child returns CLD_CONTINUED and wait4(WCONTINUED) sees 0xffff.
+        let cont_notice = kernel.record_continue(child_pid).expect("continue notice");
+        assert_eq!(cont_notice.signal, Signal::SIGCHLD);
+        {
+            let mut p = parent_arc.lock().unwrap();
+            assert_eq!(
+                p.syscall(nr::WAIT4, [child_pid.into(), 0, WNOHANG, 0, 0, 0]),
+                ret(0)
+            );
+            assert_eq!(
+                read_waitid(&mut p, child_pid, info_addr, WEXITED | WNOHANG),
+                (0, 0)
+            );
+            assert_eq!(
+                read_waitid(&mut p, child_pid, info_addr, WSTOPPED | WNOHANG),
+                (0, 0)
+            );
+            assert_eq!(
+                read_waitid(&mut p, child_pid, info_addr, WCONTINUED | WNOWAIT),
+                (CLD_CONTINUED, 18)
+            );
+            assert_eq!(wait4_status(&mut p, child_pid, st_addr, WCONTINUED), 0xffff);
+            assert_eq!(
+                p.syscall(
+                    nr::WAIT4,
+                    [child_pid.into(), 0, WCONTINUED | WNOHANG, 0, 0, 0]
+                ),
+                ret(0)
+            );
+
+            // SA_NOCLDSTOP suppresses SIGCHLD on stop/continue and is inherited on fork.
+            install_action(&mut p, scratch, 17, SIG_DFL, SA_NOCLDSTOP);
+            let _ = p.syscall(nr::CLONE, [17, 0, 0, 0, 0, 0]).unwrap();
+            let mid_arc = kernel.add(p.take_forked_child().unwrap()).unwrap();
+            let grand_arc = {
+                let mut mid = mid_arc.lock().unwrap();
+                let _ = mid.syscall(nr::CLONE, [17, 0, 0, 0, 0, 0]).unwrap();
+                kernel.add(mid.take_forked_child().unwrap()).unwrap()
+            };
+            let grand_pid = grand_arc.lock().unwrap().ids().pid;
+            assert!(
+                kernel.record_stop(grand_pid, Signal::SIGSTOP).is_none(),
+                "SA_NOCLDSTOP inherited across fork"
+            );
+            let _ = kernel.record_exit(grand_pid, ExitStatus::Exited(0));
+            drop(grand_arc);
+            let mid_pid = mid_arc.lock().unwrap().ids().pid;
+            let _ = kernel.record_exit(mid_pid, ExitStatus::Exited(0));
+            let _ = p.syscall(nr::WAIT4, [mid_pid.into(), 0, 0, 0, 0, 0]);
+        }
+        assert!(kernel.record_stop(child_pid, Signal::SIGTSTP).is_none());
+        assert!(kernel.record_continue(child_pid).is_none());
+
+        // Signal generation & discard rules on the child (including a worker thread).
+        {
+            let mut c = child_arc.lock().unwrap();
+            let c_scratch = c.mm.vmas().next().unwrap().start;
+            let worker = c.add_thread(0);
+            let usr1 = Signal::from_number(10).unwrap();
+            let mask = Signal::SIGTSTP.mask_bit() | Signal::SIGCONT.mask_bit() | usr1.mask_bit();
+            set_sigmask(&mut c, c_scratch, SIG_BLOCK, mask);
+            c.switch_to(worker);
+            set_sigmask(&mut c, c_scratch, SIG_BLOCK, mask);
+            // Queue SIGTSTP and unrelated SIGUSR1 on worker and process; SIGCONT discards only STOP_MASK.
+            assert_eq!(
+                c.syscall(nr::TGKILL, [child_pid.into(), worker.into(), 20, 0, 0, 0]),
+                ret(0)
+            );
+            assert_eq!(
+                c.syscall(nr::KILL, [child_pid.into(), 20, 0, 0, 0, 0]),
+                ret(0)
+            );
+            assert_eq!(
+                c.syscall(nr::KILL, [child_pid.into(), 10, 0, 0, 0, 0]),
+                ret(0)
+            );
+            assert_eq!(
+                c.receive_signal(SigInfo::child(Signal::SIGCONT, IDS.pid, 0, 0, 0)),
+                SignalOutcome::Continued
+            );
+            // Unblock stop/cont while keeping SIGUSR1 blocked: worker has nothing; SIGUSR1 survived!
+            set_sigmask(&mut c, c_scratch, SIG_SETMASK, usr1.mask_bit());
+            assert_eq!(
+                c.deliver_signal(&mut UserRegs::default(), None),
+                Delivery::Nothing
+            );
+            c.switch_to(child_pid);
+            set_sigmask(&mut c, c_scratch, SIG_SETMASK, 0);
+            assert_eq!(
+                c.deliver_signal(&mut UserRegs::default(), None),
+                Delivery::Killed(usr1),
+                "unrelated SIGUSR1 survives Pending::discard(STOP_MASK)"
+            );
+
+            // Unblocked SIGCONT with SIG_DFL or SIG_IGN must not queue a deliverable signal.
+            install_action(&mut c, c_scratch, 18, SIG_IGN, 0);
+            assert_eq!(
+                c.receive_signal(SigInfo::child(Signal::SIGCONT, IDS.pid, 0, 0, 0)),
+                SignalOutcome::Continued
+            );
+            assert!(!c.has_deliverable_signal());
+            install_action(&mut c, c_scratch, 18, SIG_DFL, 0);
+            assert_eq!(
+                c.receive_signal(SigInfo::child(Signal::SIGCONT, IDS.pid, 0, 0, 0)),
+                SignalOutcome::Continued
+            );
+            assert!(!c.has_deliverable_signal());
+
+            // SIGCONT with a handler queues the handler AND returns Continued.
+            install_action(&mut c, c_scratch, 18, 0x2000, 0);
+            assert_eq!(
+                c.receive_signal(SigInfo::child(Signal::SIGCONT, IDS.pid, 0, 0, 0)),
+                SignalOutcome::Continued
+            );
+            assert!(c.has_deliverable_signal());
+            // A stop signal discards pending SIGCONT.
+            install_action(&mut c, c_scratch, 20, SIG_IGN, 0);
+            assert_eq!(
+                c.syscall(nr::KILL, [child_pid.into(), 20, 0, 0, 0, 0]),
+                ret(0)
+            );
+            assert!(!c.has_deliverable_signal());
+
+            // Unblocking a pending default SIGTSTP delivers Delivery::Stopped(SIGTSTP)
+            // and rewrites ERESTART_RESTARTBLOCK to RESTART_SYSCALL.
+            install_action(&mut c, c_scratch, 20, SIG_DFL, 0);
+            set_sigmask(&mut c, c_scratch, SIG_BLOCK, Signal::SIGTSTP.mask_bit());
+            assert_eq!(
+                c.syscall(
+                    nr::TGKILL,
+                    [child_pid.into(), child_pid.into(), 20, 0, 0, 0]
+                ),
+                ret(0)
+            );
+            set_sigmask(&mut c, c_scratch, SIG_SETMASK, 0);
+            let mut regs = UserRegs {
+                pc: 0x1004,
+                ..UserRegs::default()
+            };
+            regs.x[0] = Errno::ERESTART_RESTARTBLOCK.as_syscall_return();
+            assert_eq!(
+                c.deliver_signal(&mut regs, Some(77)),
+                Delivery::Stopped(Signal::SIGTSTP)
+            );
+            assert_eq!(regs.x[8], nr::RESTART_SYSCALL);
+            assert_eq!(regs.x[0], 77);
+            assert_eq!(regs.pc, 0x1000);
+        }
+
+        // Exiting a stopped child supersedes stop events and leaves job transitions returning None.
+        let _ = kernel.record_stop(child_pid, Signal::SIGSTOP);
+        let _ = kernel.record_exit(child_pid, ExitStatus::Signaled(Signal::SIGKILL));
+        assert!(kernel.record_stop(child_pid, Signal::SIGSTOP).is_none());
+        assert!(kernel.record_continue(child_pid).is_none());
+        {
+            let mut p = parent_arc.lock().unwrap();
+            // waitid(WSTOPPED | WNOHANG) must not reap an exited child.
+            assert_eq!(
+                read_waitid(&mut p, child_pid, info_addr, WSTOPPED | WNOHANG),
+                (0, 0)
+            );
+            assert_eq!(wait4_status(&mut p, child_pid, st_addr, WUNTRACED), 9);
         }
     }
 }

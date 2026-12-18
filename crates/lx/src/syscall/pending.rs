@@ -128,6 +128,11 @@ impl Pending {
         let index = self.0.iter().position(|info| info.signo() == lowest)?;
         Some(self.0.remove(index))
     }
+
+    /// Discards every queued signal whose bit is set in `set`.
+    pub(super) fn discard(&mut self, set: u64) {
+        self.0.retain(|info| info.signal().mask_bit() & set == 0);
+    }
 }
 
 /// How a signal was sent.
@@ -198,6 +203,16 @@ impl Process {
             .pending
             .take(set)
             .or_else(|| self.signals.pending.take(set))
+    }
+
+    /// Discards pending signals in `set` from the process queue and every
+    /// thread queue (e.g. `SIGCONT` discards pending stop signals, and vice
+    /// versa).
+    pub(super) fn discard_pending(&mut self, set: u64) {
+        self.signals.pending.discard(set);
+        for thread in self.threads_mut() {
+            thread.signals.pending.discard(set);
+        }
     }
 
     /// `rt_sigtimedwait(set, info, timeout, sigsetsize)`.

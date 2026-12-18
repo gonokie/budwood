@@ -14,8 +14,11 @@
 #define NR_exit 93
 #define NR_waitid 95
 #define NR_futex 98
+#define NR_nanosleep 101
 #define NR_kill 129
+#define NR_tgkill 131
 #define NR_rt_sigaction 134
+#define NR_rt_sigprocmask 135
 #define NR_setpgid 154
 #define NR_getpgid 155
 #define NR_setsid 157
@@ -37,17 +40,30 @@
 #define FUTEX_WAKE 1
 #define FUTEX_PRIVATE 128
 
+#define SIGKILL 9
 #define SIGTERM 15
 #define SIGCHLD 17
+#define SIGCONT 18
+#define SIGSTOP 19
+#define SIGTSTP 20
 #define CLD_EXITED 1
+#define CLD_STOPPED 5
+#define CLD_CONTINUED 6
 
 #define O_CLOEXEC 02000000
+#define SA_NOCLDSTOP 0x00000001UL
 #define SA_NOCLDWAIT 0x00000002UL
 #define SA_SIGINFO 0x00000004UL
 #define SA_RESTART 0x10000000UL
 
+#define SIG_BLOCK 0
+#define SIG_UNBLOCK 1
+
 #define P_PID 1
+#define WUNTRACED 2
+#define WSTOPPED 2
 #define WEXITED 4
+#define WCONTINUED 8
 #define WNOWAIT 0x01000000
 #define ECHILD 10
 #define EBUSY 16
@@ -415,7 +431,7 @@ static int test_socket_ipc(void) {
 static volatile u32 mt_ready = 0;
 static volatile u32 mt_stop = 0;
 
-static void spawn_sleeper(void) {
+static void spawn_thread(void (*fn)(void)) {
     i64 stack = sys_mmap(0, 64 * 1024, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
     CHECK(stack > 0);
     register i64 x8 __asm__("x8") = NR_clone;
@@ -432,16 +448,22 @@ static void spawn_sleeper(void) {
                      : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4)
                      : "memory");
     if (x0 == 1) {
-        __atomic_store_n(&mt_ready, 1, __ATOMIC_SEQ_CST);
-        syscall6(NR_futex, (i64)&mt_ready, FUTEX_WAKE | FUTEX_PRIVATE, 1, 0, 0, 0);
-        while (__atomic_load_n(&mt_stop, __ATOMIC_SEQ_CST) == 0) {
-            syscall6(NR_futex, (i64)&mt_stop, FUTEX_WAIT | FUTEX_PRIVATE, 0, 0, 0, 0);
-        }
+        fn();
         syscall1(NR_exit, 0);
         __builtin_unreachable();
     }
     CHECK(x0 > 0);
 }
+
+static void sleeper_main(void) {
+    __atomic_store_n(&mt_ready, 1, __ATOMIC_SEQ_CST);
+    syscall6(NR_futex, (i64)&mt_ready, FUTEX_WAKE | FUTEX_PRIVATE, 1, 0, 0, 0);
+    while (__atomic_load_n(&mt_stop, __ATOMIC_SEQ_CST) == 0) {
+        syscall6(NR_futex, (i64)&mt_stop, FUTEX_WAIT | FUTEX_PRIVATE, 0, 0, 0, 0);
+    }
+}
+
+static void spawn_sleeper(void) { spawn_thread(sleeper_main); }
 
 static int test_mt_fork_exec(const char *program) {
     spawn_sleeper();
@@ -560,6 +582,141 @@ static int test_memfd_seals(void) {
     return 0;
 }
 
+struct timespec_k {
+    i64 sec;
+    i64 nsec;
+};
+
+static volatile u32 *jc_ticks = 0;
+static volatile u32 jc_cont_hits = 0;
+static volatile u32 jc_chld_hits = 0;
+
+static void on_sigcont(int sig) {
+    if (sig == SIGCONT) __atomic_fetch_add(&jc_cont_hits, 1, __ATOMIC_SEQ_CST);
+}
+
+static void on_jc_sigchld(int sig) {
+    if (sig == SIGCHLD) __atomic_fetch_add(&jc_chld_hits, 1, __ATOMIC_SEQ_CST);
+}
+
+static void ticker_main(void) {
+    for (;;) __atomic_fetch_add(jc_ticks, 1, __ATOMIC_RELAXED);
+}
+
+/* Spawns a sibling thread that continuously increments *jc_ticks until killed. */
+static void spawn_ticker(void) { spawn_thread(ticker_main); }
+
+/* Job control: stopping a multi-threaded child, SIGCONT + handler, SIGTSTP unblock,
+ * SIGKILL of a stopped child, and SA_NOCLDSTOP. */
+static int test_job_control(void) {
+    i64 shared = sys_mmap(0, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS);
+    CHECK(shared > 0);
+    jc_ticks = (volatile u32 *)shared;
+    volatile u32 *cont_seen = jc_ticks + 1;
+    volatile u32 *proceed = jc_ticks + 2;
+    *jc_ticks = 0;
+    *cont_seen = 0;
+    *proceed = 0;
+
+    i64 child = do_fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        struct sigaction_k cont_act = {(u64)on_sigcont, SA_RESTART, 0, 0};
+        CHECK(syscall4(NR_rt_sigaction, SIGCONT, &cont_act, 0, 8) == 0);
+        spawn_ticker();
+        while (__atomic_load_n(&jc_cont_hits, __ATOMIC_SEQ_CST) == 0) {
+            struct timespec_k ts = {0, 1000000};
+            syscall2(NR_nanosleep, &ts, 0);
+        }
+        __atomic_store_n(cont_seen, 1, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(proceed, __ATOMIC_SEQ_CST) == 0) {
+            struct timespec_k ts = {0, 500000};
+            syscall2(NR_nanosleep, &ts, 0);
+        }
+        /* Block SIGTSTP, queue it, then unblock so deliver_signal stops us. */
+        u64 tstp = 1UL << (SIGTSTP - 1);
+        CHECK(syscall4(NR_rt_sigprocmask, SIG_BLOCK, &tstp, 0, 8) == 0);
+        i64 me = syscall0(NR_getpid);
+        CHECK(syscall3(NR_tgkill, me, me, SIGTSTP) == 0);
+        CHECK(syscall4(NR_rt_sigprocmask, SIG_UNBLOCK, &tstp, 0, 8) == 0);
+        exit_group(99);
+    }
+
+    /* Wait until the child's ticker thread has actually started running. */
+    while (__atomic_load_n(jc_ticks, __ATOMIC_RELAXED) == 0) {
+        struct timespec_k ts = {0, 500000};
+        syscall2(NR_nanosleep, &ts, 0);
+    }
+
+    /* Stop the whole thread group with SIGSTOP. */
+    CHECK(syscall2(NR_kill, child, SIGSTOP) == 0);
+    i32 st = 0;
+    CHECK(syscall4(NR_wait4, child, &st, WUNTRACED, 0) == child);
+    CHECK((st & 0xff) == 0x7f && ((st >> 8) & 0xff) == SIGSTOP);
+
+    /* Ticker thread must not advance while the process is stopped. */
+    u32 frozen = __atomic_load_n(jc_ticks, __ATOMIC_SEQ_CST);
+    struct timespec_k nap = {0, 15000000};
+    CHECK(syscall2(NR_nanosleep, &nap, 0) == 0);
+    CHECK(__atomic_load_n(jc_ticks, __ATOMIC_SEQ_CST) == frozen);
+
+    /* Continue with SIGCONT and verify WCONTINUED + SIGCONT handler + resumed ticker. */
+    CHECK(syscall2(NR_kill, child, SIGCONT) == 0);
+    st = 0;
+    CHECK(syscall4(NR_wait4, child, &st, WCONTINUED, 0) == child);
+    CHECK(st == 0xffff);
+    while (__atomic_load_n(cont_seen, __ATOMIC_SEQ_CST) == 0 ||
+           __atomic_load_n(jc_ticks, __ATOMIC_SEQ_CST) == frozen) {
+        struct timespec_k ts = {0, 500000};
+        syscall2(NR_nanosleep, &ts, 0);
+    }
+    __atomic_store_n(proceed, 1, __ATOMIC_SEQ_CST);
+
+    /* Child unblocks SIGTSTP -> waitid(WSTOPPED | WNOWAIT) peeks CLD_STOPPED. */
+    struct siginfo_k info;
+    memset(&info, 0, sizeof info);
+    CHECK(syscall6(NR_waitid, P_PID, child, (i64)&info, WSTOPPED | WNOWAIT, 0, 0) == 0);
+    CHECK(info.si_code == CLD_STOPPED && info.si_status == SIGTSTP);
+    CHECK(syscall6(NR_waitid, P_PID, child, (i64)&info, WSTOPPED, 0, 0) == 0);
+
+    /* SIGKILL terminates the stopped multi-threaded child cleanly. */
+    CHECK(syscall2(NR_kill, child, SIGKILL) == 0);
+    st = 0;
+    CHECK(syscall4(NR_wait4, child, &st, 0, 0) == child);
+    CHECK((st & 0x7f) == SIGKILL);
+
+    /* Verify SA_NOCLDSTOP suppresses SIGCHLD on stop/continue while firing on exit. */
+    struct sigaction_k nocldstop = {(u64)on_jc_sigchld, SA_NOCLDSTOP | SA_RESTART, 0, 0};
+    CHECK(syscall4(NR_rt_sigaction, SIGCHLD, &nocldstop, 0, 8) == 0);
+    int gate[2] = {-1, -1};
+    CHECK(syscall2(NR_pipe2, gate, 0) == 0);
+    i64 c2 = do_fork();
+    CHECK(c2 >= 0);
+    if (c2 == 0) {
+        CHECK(syscall1(NR_close, gate[1]) == 0);
+        CHECK(syscall2(NR_kill, syscall0(NR_getpid), SIGSTOP) == 0);
+        u8 b = 0;
+        CHECK(syscall3(NR_read, gate[0], &b, 1) == 0);
+        CHECK(syscall1(NR_close, gate[0]) == 0);
+        exit_group(0);
+    }
+    CHECK(syscall1(NR_close, gate[0]) == 0);
+    CHECK(syscall4(NR_wait4, c2, &st, WUNTRACED, 0) == c2);
+    CHECK((st & 0xff) == 0x7f && ((st >> 8) & 0xff) == SIGSTOP);
+    CHECK(__atomic_load_n(&jc_chld_hits, __ATOMIC_SEQ_CST) == 0);
+    CHECK(syscall2(NR_kill, c2, SIGCONT) == 0);
+    CHECK(syscall4(NR_wait4, c2, &st, WCONTINUED, 0) == c2);
+    CHECK(st == 0xffff);
+    CHECK(__atomic_load_n(&jc_chld_hits, __ATOMIC_SEQ_CST) == 0);
+    CHECK(syscall1(NR_close, gate[1]) == 0);
+    CHECK(syscall4(NR_wait4, c2, &st, 0, 0) == c2);
+    CHECK(st == 0);
+    CHECK(__atomic_load_n(&jc_chld_hits, __ATOMIC_SEQ_CST) > 0);
+
+    put("job-control ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc >= 2);
@@ -576,5 +733,6 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(argv[1], "sigchld")) return test_sigchld();
     if (str_eq(argv[1], "socket-ipc")) return test_socket_ipc();
     if (str_eq(argv[1], "memfd-seals")) return test_memfd_seals();
+    if (str_eq(argv[1], "job-control")) return test_job_control();
     return 2;
 }

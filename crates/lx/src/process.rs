@@ -214,6 +214,11 @@ impl Process {
         self.signals.auto_reap()
     }
 
+    /// Whether `SIGCHLD` has `SA_NOCLDSTOP`.
+    pub(crate) fn no_cldstop(&self) -> bool {
+        self.signals.no_cldstop()
+    }
+
     /// Takes a newly forked child produced by `clone` (without `CLONE_VM`).
     pub fn take_forked_child(&mut self) -> Option<Self> {
         self.forked_child.take().map(|child| *child)
@@ -260,6 +265,11 @@ impl Process {
     /// The live threads.
     pub(crate) fn threads(&self) -> impl Iterator<Item = &Thread> {
         self.threads.values()
+    }
+
+    /// Mutable access to every live thread.
+    pub(crate) fn threads_mut(&mut self) -> impl Iterator<Item = &mut Thread> {
+        self.threads.values_mut()
     }
 
     /// The live threads' IDs, in order.

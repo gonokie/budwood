@@ -93,6 +93,18 @@ pub enum LoadError {
     Stack(StackError),
 }
 
+impl LoadError {
+    /// Maps a load failure to the Linux errno `execve` returns.
+    pub fn to_errno(&self) -> Errno {
+        match self {
+            Self::Read(errno) | Self::Memory(errno) => *errno,
+            Self::Elf(_) | Self::Layout(_) => Errno::ENOEXEC,
+            Self::Interpreter { error, .. } => error.to_errno(),
+            Self::Stack(_) => Errno::E2BIG,
+        }
+    }
+}
+
 impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

@@ -26,6 +26,7 @@ pub(super) const SIG_DFL: u64 = 0;
 pub(super) const SIG_IGN: u64 = 1;
 
 /// `sa_flags` bits the runtime acts on.
+pub(super) const SA_NOCLDWAIT: u64 = 0x0000_0002;
 pub(super) const SA_ONSTACK: u64 = 0x0800_0000;
 pub(super) const SA_RESTORER: u64 = 0x0400_0000;
 pub(super) const SA_RESTART: u64 = 0x1000_0000;
@@ -35,6 +36,35 @@ pub(super) const SA_RESETHAND: u64 = 0x8000_0000;
 const SIG_BLOCK: u64 = 0;
 const SIG_UNBLOCK: u64 = 1;
 const SIG_SETMASK: u64 = 2;
+
+/// The result of delivering a signal to another process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignalOutcome {
+    /// Queued, ignored, or scheduled for a handler (check `take_kicks()`).
+    Delivered,
+    /// The signal's default action terminated the process.
+    Killed(Signal),
+    /// The signal's default action (such as `SIGSTOP`) is not implemented.
+    Unsupported(String),
+}
+
+/// Signals aimed at other processes, to be delivered by the runtime after
+/// dropping the sender's process lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalSignal {
+    /// Process IDs to deliver the signal to (never includes the caller).
+    pub targets: Vec<u32>,
+    /// If the call also killed the calling process (e.g. `kill(0, SIGTERM)`).
+    pub self_killed: Option<Signal>,
+    pub(crate) info: SigInfo,
+}
+
+impl ExternalSignal {
+    /// Delivers this signal to `target` (caller must not hold the sender's lock).
+    pub fn deliver(&self, target: &mut Process) -> SignalOutcome {
+        target.receive_signal(self.info.clone())
+    }
+}
 
 /// Who a signal is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,6 +231,34 @@ impl SignalState {
         self.actions[usize::from(signal.number() - 1)] = SigAction::default();
     }
 
+    /// Clones signal dispositions for a forked child, clearing pending signals
+    /// and waiters as Linux does.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            actions: self.actions,
+            pending: Pending::default(),
+            waiters: BTreeMap::new(),
+        }
+    }
+
+    /// Resets caught signal handlers to `SIG_DFL` on `execve`, keeping
+    /// `SIG_IGN` and pending signals as POSIX and Linux specify.
+    pub(crate) fn reset_for_exec(&mut self) {
+        for action in &mut self.actions {
+            if action.handler > SIG_IGN {
+                *action = SigAction::default();
+            }
+        }
+        self.waiters.clear();
+    }
+
+    /// Whether `SIGCHLD` is set to `SIG_IGN` or `SA_NOCLDWAIT` (auto-reaping
+    /// exited children without leaving zombies).
+    pub(crate) fn auto_reap(&self) -> bool {
+        let action = self.action(Signal::SIGCHLD);
+        action.handler == SIG_IGN || action.flags & SA_NOCLDWAIT != 0
+    }
+
     /// The signals whose disposition is `handler` (`SIG_DFL`, `SIG_IGN`) or,
     /// with `None`, a function: a mask like `/proc/self/stat` shows.
     pub fn with_handler(&self, handler: Option<u64>) -> u64 {
@@ -248,6 +306,10 @@ impl Process {
         if let Some(mut new) = new {
             new.mask &= !UNBLOCKABLE;
             self.signals.actions[index] = new;
+            if signal == Signal::SIGCHLD {
+                self.kernel()
+                    .set_auto_reap(self.ids().pid, self.signals.auto_reap());
+            }
         }
         Ok(0)
     }
@@ -287,6 +349,91 @@ impl Process {
             self.thread_mut().signals.mask = mask & !UNBLOCKABLE;
         }
         Ok(0)
+    }
+
+    /// Delivers a signal sent from another process or the kernel (such as
+    /// cross-process `kill` or `SIGCHLD` on child exit).
+    pub(crate) fn receive_signal(&mut self, info: SigInfo) -> SignalOutcome {
+        let signal = info.signal();
+        if self.queue_if_blocked(Target::Process, info.clone()) {
+            return SignalOutcome::Delivered;
+        }
+        match self.signals.action(signal).handler {
+            SIG_IGN => SignalOutcome::Delivered,
+            SIG_DFL => match signal.default_action() {
+                DefaultAction::Terminate => SignalOutcome::Killed(signal),
+                DefaultAction::Ignore | DefaultAction::Continue => SignalOutcome::Delivered,
+                DefaultAction::Stop => {
+                    SignalOutcome::Unsupported(format!("stopping on {}", signal.name()))
+                }
+            },
+            _ => {
+                self.queue_for_handler(Target::Process, info);
+                SignalOutcome::Delivered
+            }
+        }
+    }
+
+    /// `kill(pid, sig)` supporting self, another process, a process group
+    /// (`0` or `-pgid`), or all processes (`-1`).
+    pub(super) fn sys_kill(&mut self, pid: u64, signal: u64) -> Result<SyscallResult, SysError> {
+        let raw = i64::from(((pid & 0xffff_ffff) as u32).cast_signed());
+        let own = self.ids().pid;
+        let (include_self, others) = self.resolve_kill_targets(raw, own);
+        if !include_self && others.is_empty() {
+            return Err(Errno::ESRCH.into());
+        }
+        if signal == 0 {
+            return Ok(SyscallResult::Return(0));
+        }
+        let sig = Signal::from_number(signal).ok_or(Errno::EINVAL)?;
+        if others.is_empty() {
+            return self.send_self(signal, Some(Target::Process), Sender::Kill);
+        }
+        let info = self.siginfo(sig, Sender::Kill);
+        let self_killed = if include_self {
+            match self.receive_signal(info.clone()) {
+                SignalOutcome::Delivered => None,
+                SignalOutcome::Killed(killed) => Some(killed),
+                SignalOutcome::Unsupported(msg) => return Err(SysError::Unsupported(msg)),
+            }
+        } else {
+            None
+        };
+        Ok(SyscallResult::Signal(ExternalSignal {
+            targets: others,
+            self_killed,
+            info,
+        }))
+    }
+
+    fn resolve_kill_targets(&self, raw: i64, own: u32) -> (bool, Vec<u32>) {
+        if raw > 0 {
+            let target = u32::try_from(raw).expect("positive i32");
+            if target == own {
+                return (true, Vec::new());
+            }
+            let exists = self.kernel().process(target).is_some();
+            return (false, if exists { vec![target] } else { Vec::new() });
+        }
+        let (mut pids, fallback_self) = match raw {
+            0 => (self.kernel().pids_in_pgid(self.pgid()), true),
+            -1 => (
+                self.kernel()
+                    .all_live_pids()
+                    .into_iter()
+                    .filter(|&p| p != 1)
+                    .collect(),
+                own != 1,
+            ),
+            _ => {
+                let pgid = u32::try_from(-raw).unwrap_or(0);
+                (self.kernel().pids_in_pgid(pgid), pgid == self.pgid())
+            }
+        };
+        let include_self = pids.contains(&own) || fallback_self;
+        pids.retain(|&p| p != own);
+        (include_self, pids)
     }
 
     /// `kill`, `tkill`, `tgkill` and `rt_tgsigqueueinfo` aimed at this
@@ -367,15 +514,6 @@ impl Process {
         let mut siginfo = [0u8; 128];
         self.mm.read_user(info, &mut siginfo)?;
         self.send_self(signal, target, Sender::Queue(Box::new(siginfo)))
-    }
-
-    /// The target of `kill(pid)`, if it includes this process: itself, its
-    /// process group (0 or its negated ID, as it leads its own group), or
-    /// every process (-1).
-    pub(super) fn kill_target(&self, pid: u64) -> Option<Target> {
-        let pid = i64::from(((pid & 0xffff_ffff) as u32).cast_signed());
-        let own = i64::from(self.ids().pid);
-        (pid == own || pid == 0 || pid == -1 || pid == -own).then_some(Target::Process)
     }
 
     /// The target of `tkill(tid)`: one of this process's threads.

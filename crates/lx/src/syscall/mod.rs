@@ -17,6 +17,7 @@ mod memory;
 mod objects;
 mod pending;
 mod poll;
+mod process;
 mod signal;
 mod socket;
 mod storage;
@@ -30,6 +31,7 @@ mod userfaultfd;
 use core::fmt;
 
 use crate::errno::Errno;
+use crate::loader::Loaded;
 use crate::process::Process;
 use crate::signal::Signal;
 use pending::Sender;
@@ -37,8 +39,10 @@ use table::nr;
 
 pub use deliver::{Delivery, Fault};
 pub(crate) use limits::Limits;
+pub(crate) use pending::SigInfo;
+pub use process::NewProcess;
 pub(crate) use signal::ThreadSignals;
-pub use signal::{SigAction, SignalState};
+pub use signal::{ExternalSignal, SigAction, SignalOutcome, SignalState};
 pub(crate) use thread::RestartBlock;
 pub use thread::{Block, NewThread};
 
@@ -66,6 +70,15 @@ pub enum SyscallResult {
     /// this process through a host-side barrier and context-synchronizing
     /// exit/entry before returning 0 to the caller.
     Membarrier,
+    /// `clone` without `CLONE_VM`: a new child process was created (take it
+    /// with [`Process::take_forked_child`]); the parent gets `pid` in `x0`.
+    Fork(NewProcess),
+    /// `execve` / `execveat`: the process's image was replaced in place; the
+    /// runtime must reset registers to this entry point and stack pointer.
+    Exec(Loaded),
+    /// `kill` targeting other processes: the runtime delivers the signal to
+    /// each target after dropping the sender's lock.
+    Signal(ExternalSignal),
 }
 
 /// A system call the runtime cannot perform faithfully.
@@ -216,9 +229,7 @@ impl Process {
             nr::GETRLIMIT => self.sys_prlimit64(0, a0, 0, a1),
             nr::SETRLIMIT => self.sys_prlimit64(0, a0, a1, 0),
             nr::GETTIMEOFDAY => self.sys_gettimeofday(a0, a1),
-            nr::KILL => {
-                return outcome(self.send_self(a1, self.kill_target(a0), Sender::Kill));
-            }
+            nr::KILL => return outcome(self.sys_kill(a0, a1)),
             nr::TKILL => {
                 let target = self.tkill_target(a0);
                 return outcome(
@@ -239,6 +250,14 @@ impl Process {
             nr::EXIT => return Ok(self.sys_exit(a0)),
             nr::EXIT_GROUP => return Ok(SyscallResult::Exit(a0.to_le_bytes()[0])),
             nr::CLONE => return outcome(self.sys_clone(a0, a1, a2, a3, a4)),
+            nr::EXECVE => return outcome(self.sys_execve(a0, a1, a2)),
+            nr::EXECVEAT => return outcome(self.sys_execveat(a0, a1, a2, a3, a4)),
+            nr::WAIT4 => return outcome(self.sys_wait4(a0, a1, a2, a3)),
+            nr::WAITID => return outcome(self.sys_waitid(a0, a1, a2, a3, a4)),
+            nr::SETPGID => self.sys_setpgid(a0, a1),
+            nr::GETPGID => self.sys_getpgid(a0),
+            nr::GETSID => self.sys_getsid(a0),
+            nr::SETSID => self.sys_setsid(),
             nr::GETPID => Ok(ids.pid.into()),
             nr::GETTID => Ok(self.current_tid().into()),
             nr::SET_TID_ADDRESS => Ok(self.sys_set_tid_address(a0)),

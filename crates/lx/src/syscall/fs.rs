@@ -17,10 +17,10 @@ use crate::process::Process;
 const AT_FDCWD: i32 = -100;
 /// `AT_FDCWD` as a raw argument.
 const CWD: u64 = (AT_FDCWD as i64).cast_unsigned();
-const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+pub(super) const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_EACCESS: u64 = 0x200;
 const AT_NO_AUTOMOUNT: u64 = 0x800;
-const AT_EMPTY_PATH: u64 = 0x1000;
+pub(super) const AT_EMPTY_PATH: u64 = 0x1000;
 const AT_REMOVEDIR: u64 = 0x200;
 
 const RENAME_NOREPLACE: u64 = 1;
@@ -130,10 +130,17 @@ impl Process {
         Ok(Arc::clone(host))
     }
 
-    /// Copies a NUL-terminated path from the guest. Reads stop at page
-    /// boundaries, so a path ending just before unmapped memory is fine.
-    pub(super) fn read_path(&mut self, addr: u64) -> Result<Vec<u8>, Errno> {
-        let mut path = Vec::new();
+    /// Copies a NUL-terminated string from the guest up to `max_len` bytes
+    /// (excluding the NUL), returning `too_long` if it reaches `max_len`.
+    /// Reads stop at page boundaries so a string ending just before unmapped
+    /// memory succeeds.
+    pub(super) fn read_cstr(
+        &mut self,
+        addr: u64,
+        max_len: usize,
+        too_long: Errno,
+    ) -> Result<Vec<u8>, Errno> {
+        let mut out = Vec::new();
         let mut cursor = addr;
         loop {
             let page_end = align_down(cursor, PAGE_SIZE)
@@ -142,19 +149,25 @@ impl Process {
             let mut chunk = vec![0u8; to_usize(page_end - cursor)];
             self.mm.read_user(cursor, &mut chunk)?;
             if let Some(nul) = chunk.iter().position(|&b| b == 0) {
-                path.extend_from_slice(&chunk[..nul]);
-                return if path.len() < PATH_MAX {
-                    Ok(path)
+                out.extend_from_slice(&chunk[..nul]);
+                return if out.len() < max_len {
+                    Ok(out)
                 } else {
-                    Err(Errno::ENAMETOOLONG)
+                    Err(too_long)
                 };
             }
-            path.extend_from_slice(&chunk);
-            if path.len() >= PATH_MAX {
-                return Err(Errno::ENAMETOOLONG);
+            out.extend_from_slice(&chunk);
+            if out.len() >= max_len {
+                return Err(too_long);
             }
             cursor = page_end;
         }
+    }
+
+    /// Copies a NUL-terminated path from the guest. Reads stop at page
+    /// boundaries, so a path ending just before unmapped memory is fine.
+    pub(super) fn read_path(&mut self, addr: u64) -> Result<Vec<u8>, Errno> {
+        self.read_cstr(addr, PATH_MAX, Errno::ENAMETOOLONG)
     }
 
     /// The directory a `*at` call resolves `path` against: irrelevant for an
@@ -181,7 +194,12 @@ impl Process {
     /// Resolves `path` relative to `dirfd`, as the `*at` calls do. A
     /// followed `/proc/self` link leads to what it names, as on Linux, even
     /// if that has been renamed.
-    fn resolve_at(&self, dirfd: u64, path: &[u8], follow: Follow) -> Result<Resolved, Errno> {
+    pub(super) fn resolve_at(
+        &self,
+        dirfd: u64,
+        path: &[u8],
+        follow: Follow,
+    ) -> Result<Resolved, Errno> {
         let base = self.at_base(dirfd, path)?;
         if follow == Follow::Yes
             && let Some(entry) = self.proc_entry(path)

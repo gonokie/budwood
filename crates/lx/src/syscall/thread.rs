@@ -14,10 +14,12 @@ use std::time::{Duration, Instant};
 
 use super::io::Io;
 use super::poll::Poll;
+use super::process::NewProcess;
 use super::{SysError, SyscallResult};
 use crate::errno::Errno;
 use crate::layout::to_usize;
 use crate::process::{Process, Tid};
+use crate::signal::Signal;
 use crate::wait::{WaitEnd, Waiter};
 
 const CLONE_VM: u64 = 0x100;
@@ -49,6 +51,9 @@ const THREAD_EXTRAS: u64 = CLONE_SYSVSEM
     | CLONE_CHILD_CLEARTID
     | CLONE_CHILD_SETTID
     | CLONE_DETACHED;
+/// Extra flags supported when creating a new process (fork).
+const FORK_EXTRAS: u64 =
+    CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID | CLONE_DETACHED;
 
 /// A thread `clone` created, for the runtime to start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,10 +259,13 @@ impl Process {
         {
             return Err(Errno::EINVAL.into());
         }
+        if flags & CLONE_VM == 0 {
+            return self.sys_fork(flags, stack, parent_tid, tls, child_tid);
+        }
         if flags & THREAD_FLAGS != THREAD_FLAGS {
             return Err(SysError::Unsupported(format!(
-                "clone with flags {flags:#x}: only threads (CLONE_VM | CLONE_FS | CLONE_FILES | \
-                 CLONE_SIGHAND | CLONE_THREAD) can be created"
+                "clone with flags {flags:#x}: only fork (without CLONE_VM) and threads \
+                 (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD) are supported"
             )));
         }
         let unknown = flags & !(THREAD_FLAGS | THREAD_EXTRAS | CSIGNAL);
@@ -283,6 +291,49 @@ impl Process {
         }
         Ok(SyscallResult::Spawn(NewThread {
             tid,
+            stack: (stack != 0).then_some(stack),
+            tls: (flags & CLONE_SETTLS != 0).then_some(tls),
+        }))
+    }
+
+    /// Creates a new process (`clone` without `CLONE_VM`).
+    fn sys_fork(
+        &mut self,
+        flags: u64,
+        stack: u64,
+        parent_tid: u64,
+        tls: u64,
+        child_tid: u64,
+    ) -> Result<SyscallResult, SysError> {
+        let unknown = flags & !(FORK_EXTRAS + CSIGNAL);
+        if unknown != 0 {
+            return Err(SysError::Unsupported(format!(
+                "clone flags {unknown:#x} for a process"
+            )));
+        }
+        let sig_num = flags & CSIGNAL;
+        let exit_signal = if sig_num == 0 {
+            None
+        } else {
+            Some(Signal::from_number(sig_num).ok_or(Errno::EINVAL)?)
+        };
+        let clear_child_tid = if flags & CLONE_CHILD_CLEARTID != 0 {
+            child_tid
+        } else {
+            0
+        };
+        let mut child = self.fork_process(exit_signal, clear_child_tid)?;
+        let pid = child.ids().pid;
+        let id = pid.to_le_bytes();
+        if flags & CLONE_PARENT_SETTID != 0 {
+            let _ = self.mm.write_user(parent_tid, &id);
+        }
+        if flags & CLONE_CHILD_SETTID != 0 {
+            let _ = child.mm.write_user(child_tid, &id);
+        }
+        self.forked_child = Some(Box::new(child));
+        Ok(SyscallResult::Fork(NewProcess {
+            pid,
             stack: (stack != 0).then_some(stack),
             tls: (flags & CLONE_SETTLS != 0).then_some(tls),
         }))
@@ -555,11 +606,17 @@ mod tests {
                 "{flags:#x}"
             );
         }
-        // fork, and threads with flags not handled yet, are reported.
+        // Shared-VM non-thread clones and unknown flags are reported.
         assert!(matches!(
-            p.syscall(nr::CLONE, [17, 0, 0, 0, 0, 0]),
+            p.syscall(nr::CLONE, [CLONE_VM | 17, 0, 0, 0, 0, 0]),
             Err(SyscallError::Unsupported(_))
         ));
+        assert_eq!(
+            p.syscall(nr::CLONE, [CLONE_NEWNS | 17, 0, 0, 0, 0, 0]),
+            Err(SyscallError::Unsupported(
+                "clone flags 0x20000 for a process".into()
+            ))
+        );
         assert_eq!(
             p.syscall(nr::CLONE, [THREAD_FLAGS | 0x8000_0000, 0, 0, 0, 0, 0]),
             Err(SyscallError::Unsupported(
@@ -660,9 +717,7 @@ mod tests {
         // A fatal signal for any thread ends the process.
         assert_eq!(
             p.syscall(nr::TGKILL, [pid, tid, 15, 0, 0, 0]),
-            Ok(SyscallResult::Killed(
-                crate::signal::Signal::from_number(15).unwrap()
-            ))
+            Ok(SyscallResult::Killed(Signal::from_number(15).unwrap()))
         );
     }
 }

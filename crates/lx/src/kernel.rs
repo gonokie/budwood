@@ -12,11 +12,194 @@
 //! process's lock, and may then take one of the kernel's, never the other
 //! way round: the kernel's locks are taken last and held briefly.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
+use crate::errno::Errno;
 use crate::fs::{DatagramService, Name, Namespace};
 use crate::process::Process;
+use crate::signal::Signal;
+use crate::syscall::{SigInfo, SignalOutcome};
+use crate::wait::Waiter;
+
+/// `si_code` for a child that exited normally (`CLD_EXITED`).
+pub const CLD_EXITED: i32 = 1;
+/// `si_code` for a child killed by a signal (`CLD_KILLED`).
+pub const CLD_KILLED: i32 = 2;
+
+/// How a guest process ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitStatus {
+    /// Exited with status code (low 8 bits).
+    Exited(u8),
+    /// Terminated by a signal.
+    Signaled(Signal),
+}
+
+impl ExitStatus {
+    /// Encodes the status as Linux's `wait4` `wstatus` word.
+    pub fn wait_status(self) -> i32 {
+        match self {
+            Self::Exited(code) => i32::from(code) << 8,
+            Self::Signaled(signal) => i32::from(signal.number()),
+        }
+    }
+
+    /// Returns `(si_code, si_status)` for `SIGCHLD` and `waitid`.
+    pub fn siginfo_code_and_status(self) -> (i32, i32) {
+        match self {
+            Self::Exited(code) => (CLD_EXITED, i32::from(code)),
+            Self::Signaled(signal) => (CLD_KILLED, i32::from(signal.number())),
+        }
+    }
+}
+
+/// Which children `wait4` or `waitid` matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitTarget {
+    /// Any child of the calling process.
+    Any,
+    /// A specific child process ID.
+    Pid(u32),
+    /// Any child in this process group.
+    Pgid(u32),
+}
+
+/// An exited child returned by `wait4` or `waitid`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReapedChild {
+    /// Child process ID.
+    pub pid: u32,
+    /// Child real user ID.
+    pub uid: u32,
+    /// How the child ended.
+    pub status: ExitStatus,
+}
+
+/// A signal notification produced for a parent when a child exits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitNotice {
+    /// Parent process ID to receive `signal`.
+    pub parent_pid: u32,
+    /// Signal to deliver (usually `SIGCHLD`).
+    pub signal: Signal,
+    pub(crate) info: SigInfo,
+}
+
+impl ExitNotice {
+    /// Delivers this exit notification to `parent` (caller must not hold the
+    /// exiting child's lock).
+    pub fn deliver(&self, parent: &mut Process) -> SignalOutcome {
+        parent.receive_signal(self.info.clone())
+    }
+}
+
+/// System-wide PID/TID allocator (Linux shares one ID space across processes
+/// and threads).
+#[derive(Debug)]
+struct IdAllocator {
+    next: u32,
+    in_use: HashSet<u32>,
+}
+
+impl Default for IdAllocator {
+    fn default() -> Self {
+        Self {
+            next: 1,
+            in_use: HashSet::new(),
+        }
+    }
+}
+
+impl IdAllocator {
+    fn reserve(&mut self, id: u32) {
+        self.in_use.insert(id);
+        if id >= self.next {
+            self.next = id.wrapping_add(1);
+        }
+    }
+
+    fn alloc(&mut self) -> u32 {
+        while self.next == 0 || self.in_use.contains(&self.next) {
+            self.next = self.next.wrapping_add(1);
+        }
+        let id = self.next;
+        self.next = id.wrapping_add(1);
+        self.in_use.insert(id);
+        id
+    }
+
+    fn release(&mut self, id: u32) {
+        self.in_use.remove(&id);
+    }
+}
+
+/// Allocates 16-bit ASIDs (`1..=65535`; `0` is left unassigned).
+#[derive(Debug)]
+struct AsidAllocator {
+    next: u16,
+    free: Vec<u16>,
+}
+
+impl Default for AsidAllocator {
+    fn default() -> Self {
+        Self {
+            next: 1,
+            free: Vec::new(),
+        }
+    }
+}
+
+impl AsidAllocator {
+    /// Returns `(asid, reused)`. When `reused` is `true`, the caller must mark
+    /// the address space for a TLB flush before running in it.
+    fn alloc(&mut self) -> Option<(u16, bool)> {
+        if self.next != 0 {
+            let asid = self.next;
+            self.next = asid.wrapping_add(1);
+            return Some((asid, false));
+        }
+        self.free.pop().map(|asid| (asid, true))
+    }
+
+    fn free(&mut self, asid: u16) {
+        if asid != 0 {
+            self.free.push(asid);
+        }
+    }
+}
+
+/// Process-tree metadata kept in the kernel so parent/child relationships,
+/// process groups, zombies, and `wait4` waiters do not require cross-process
+/// locking.
+#[derive(Debug)]
+struct ProcessNode {
+    ppid: u32,
+    pgid: u32,
+    sid: u32,
+    uid: u32,
+    exit_signal: Option<Signal>,
+    auto_reap: bool,
+    did_exec: bool,
+    exited: Option<ExitStatus>,
+    waiters: Vec<Arc<Waiter>>,
+}
+
+#[derive(Debug, Default)]
+struct ProcessTree {
+    init_pid: Option<u32>,
+    nodes: BTreeMap<u32, ProcessNode>,
+}
+
+impl ProcessTree {
+    fn wake_waiters(&self, pid: u32) {
+        if let Some(node) = self.nodes.get(&pid) {
+            for waiter in &node.waiters {
+                waiter.wake();
+            }
+        }
+    }
+}
 
 /// What every process of one guest system shares.
 #[derive(Debug, Default)]
@@ -24,6 +207,12 @@ pub struct Kernel {
     /// The live processes by ID. Whoever runs a process owns it; the table
     /// does not keep it alive.
     processes: Mutex<BTreeMap<u32, Weak<Mutex<Process>>>>,
+    /// Process hierarchy, process groups, zombies, and `wait4`/`waitid` waiters.
+    tree: Mutex<ProcessTree>,
+    /// System-wide PID and TID allocator.
+    ids: Mutex<IdAllocator>,
+    /// 16-bit ASID allocator shared by every address space in the VM.
+    asids: Mutex<AsidAllocator>,
     /// The names Unix sockets are bound to, and the sockets in messages.
     names: Mutex<Namespace>,
     /// Read-only files the runtime provides, by canonical guest path.
@@ -51,13 +240,38 @@ impl Kernel {
             Arc::ptr_eq(process.kernel(), self),
             "the process was made for another kernel"
         );
-        let pid = process.ids().pid;
+        let ids = process.ids();
+        let pid = ids.pid;
+        let pgid = process.pgid();
+        let sid = process.sid();
+        let exit_signal = process.exit_signal();
+        let auto_reap = process.auto_reap();
         let mut processes = lock(&self.processes);
         if processes.get(&pid).is_some_and(|p| p.strong_count() > 0) {
             return Err(PidInUse(pid));
         }
         let process = Arc::new(Mutex::new(process));
         processes.insert(pid, Arc::downgrade(&process));
+        drop(processes);
+        lock(&self.ids).reserve(pid);
+        let mut tree = lock(&self.tree);
+        if tree.init_pid.is_none() {
+            tree.init_pid = Some(pid);
+        }
+        tree.nodes.insert(
+            pid,
+            ProcessNode {
+                ppid: ids.ppid,
+                pgid,
+                sid,
+                uid: ids.uid,
+                exit_signal,
+                auto_reap,
+                did_exec: false,
+                exited: None,
+                waiters: Vec::new(),
+            },
+        );
         Ok(process)
     }
 
@@ -69,6 +283,332 @@ impl Kernel {
             processes.remove(&pid);
         }
         process
+    }
+
+    /// The initial (root) process ID registered in this kernel.
+    pub fn init_pid(&self) -> Option<u32> {
+        lock(&self.tree).init_pid
+    }
+
+    /// Allocates a 16-bit ASID (`1..=65535`). Returns `(asid, reused)`: when
+    /// `reused` is `true`, the caller must schedule a TLB flush before running
+    /// in the address space.
+    pub fn alloc_asid(&self) -> Option<(u16, bool)> {
+        lock(&self.asids).alloc()
+    }
+
+    /// Releases a previously allocated ASID back to the pool.
+    pub fn free_asid(&self, asid: u16) {
+        lock(&self.asids).free(asid);
+    }
+
+    /// Marks `id` as allocated in the system-wide PID/TID namespace.
+    pub(crate) fn reserve_id(&self, id: u32) {
+        lock(&self.ids).reserve(id);
+    }
+
+    /// Allocates a fresh system-wide PID or TID.
+    pub(crate) fn alloc_id(&self) -> u32 {
+        lock(&self.ids).alloc()
+    }
+
+    /// Releases a PID or TID back to the system-wide namespace.
+    pub(crate) fn release_id(&self, id: u32) {
+        lock(&self.ids).release(id);
+    }
+
+    /// Overrides the next ID to try, for unit tests of wrap-around and
+    /// collision skipping.
+    #[cfg(test)]
+    pub(crate) fn set_next_id_for_test(&self, next: u32) {
+        lock(&self.ids).next = next;
+    }
+
+    /// Called when a `Process` is dropped without going through
+    /// [`Kernel::record_exit`] (for instance in unit tests): removes its live
+    /// tree node and releases its PID. Zombies stay until reaped.
+    pub(crate) fn drop_unexited(&self, pid: u32) {
+        let release = {
+            let mut tree = lock(&self.tree);
+            match tree.nodes.get(&pid) {
+                Some(node) if node.exited.is_some() => false,
+                Some(_) => {
+                    tree.nodes.remove(&pid);
+                    true
+                }
+                None => true,
+            }
+        };
+        if release {
+            lock(&self.processes).remove(&pid);
+            lock(&self.ids).release(pid);
+        }
+    }
+
+    /// Records that process `pid` exited with `status`: reparents any children
+    /// to `init_pid`, keeps a zombie unless the parent auto-reaps, wakes the
+    /// parent's `wait4`/`waitid` waiters, and returns an [`ExitNotice`] if the
+    /// parent should receive an exit signal (such as `SIGCHLD`).
+    pub fn record_exit(&self, pid: u32, status: ExitStatus) -> Option<ExitNotice> {
+        lock(&self.processes).remove(&pid);
+        let mut released_id = None;
+        let notice = {
+            let mut tree = lock(&self.tree);
+            let init_pid = tree.init_pid;
+            // Reparent surviving children (alive or zombie) to init.
+            let mut reparented_zombie = false;
+            if Some(pid) != init_pid
+                && let Some(init) = init_pid
+            {
+                for node in tree.nodes.values_mut() {
+                    if node.ppid == pid {
+                        node.ppid = init;
+                        if node.exited.is_some() {
+                            reparented_zombie = true;
+                        }
+                    }
+                }
+                if reparented_zombie {
+                    tree.wake_waiters(init);
+                }
+            }
+
+            let Some(node) = tree.nodes.get_mut(&pid) else {
+                drop(tree);
+                lock(&self.ids).release(pid);
+                return None;
+            };
+            node.exited = Some(status);
+            node.waiters.clear();
+            let ppid = node.ppid;
+            let uid = node.uid;
+            let exit_signal = node.exit_signal;
+
+            let parent_alive = tree
+                .nodes
+                .get(&ppid)
+                .is_some_and(|parent| parent.exited.is_none());
+            if !parent_alive {
+                tree.nodes.remove(&pid);
+                released_id = Some(pid);
+                None
+            } else {
+                let auto_reap = tree.nodes[&ppid].auto_reap && exit_signal == Some(Signal::SIGCHLD);
+                if auto_reap {
+                    tree.nodes.remove(&pid);
+                    released_id = Some(pid);
+                }
+                tree.wake_waiters(ppid);
+                exit_signal.map(|signal| {
+                    let (code, si_status) = status.siginfo_code_and_status();
+                    ExitNotice {
+                        parent_pid: ppid,
+                        signal,
+                        info: SigInfo::child(signal, pid, uid, code, si_status),
+                    }
+                })
+            }
+        };
+        if let Some(id) = released_id {
+            lock(&self.ids).release(id);
+        }
+        notice
+    }
+
+    /// Updates whether `pid` automatically reaps exited children (`SIG_IGN` or
+    /// `SA_NOCLDWAIT` on `SIGCHLD`). Enabling auto-reap immediately reaps any
+    /// existing zombie children of `pid`.
+    pub(crate) fn set_auto_reap(&self, pid: u32, auto_reap: bool) {
+        let mut reaped = Vec::new();
+        {
+            let mut tree = lock(&self.tree);
+            if let Some(node) = tree.nodes.get_mut(&pid) {
+                node.auto_reap = auto_reap;
+            }
+            if auto_reap {
+                tree.nodes.retain(|&child_pid, node| {
+                    if node.ppid == pid && node.exited.is_some() {
+                        reaped.push(child_pid);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !reaped.is_empty() {
+                    tree.wake_waiters(pid);
+                }
+            }
+        }
+        for id in reaped {
+            lock(&self.ids).release(id);
+        }
+    }
+
+    /// Records that `pid` performed `execve` (preventing its parent from
+    /// changing its process group afterwards).
+    pub(crate) fn mark_exec(&self, pid: u32) {
+        if let Some(node) = lock(&self.tree).nodes.get_mut(&pid) {
+            node.did_exec = true;
+        }
+    }
+
+    /// Searches for a child of `parent_pid` matching `target`.
+    ///
+    /// Returns `Err(ECHILD)` if no matching child exists, `Ok(None)` if matching
+    /// children exist but none has exited yet, or `Ok(Some(child))` for an
+    /// exited child (removing its zombie and freeing its PID when `consume` is
+    /// `true`).
+    pub(crate) fn reap_child(
+        &self,
+        parent_pid: u32,
+        target: WaitTarget,
+        consume: bool,
+    ) -> Result<Option<ReapedChild>, Errno> {
+        let mut found_match = false;
+        let mut ready = None;
+        {
+            let mut tree = lock(&self.tree);
+            for (&child_pid, node) in &tree.nodes {
+                if node.ppid != parent_pid {
+                    continue;
+                }
+                let matches = match target {
+                    WaitTarget::Any => true,
+                    WaitTarget::Pid(want) => child_pid == want,
+                    WaitTarget::Pgid(want) => node.pgid == want,
+                };
+                if !matches {
+                    continue;
+                }
+                found_match = true;
+                if let Some(status) = node.exited {
+                    ready = Some(ReapedChild {
+                        pid: child_pid,
+                        uid: node.uid,
+                        status,
+                    });
+                    break;
+                }
+            }
+            if consume && let Some(child) = ready {
+                tree.nodes.remove(&child.pid);
+            }
+        }
+        if consume && let Some(child) = ready {
+            lock(&self.ids).release(child.pid);
+        }
+        if ready.is_some() {
+            Ok(ready)
+        } else if found_match {
+            Ok(None)
+        } else {
+            Err(Errno::ECHILD)
+        }
+    }
+
+    /// Registers a `wait4`/`waitid` waiter on `parent_pid`.
+    pub(crate) fn add_wait_waiter(&self, parent_pid: u32, waiter: Arc<Waiter>) {
+        if let Some(node) = lock(&self.tree).nodes.get_mut(&parent_pid) {
+            node.waiters.push(waiter);
+        }
+    }
+
+    /// Removes a finished `wait4`/`waitid` waiter from `parent_pid`.
+    pub(crate) fn remove_wait_waiter(&self, parent_pid: u32, waiter: &Arc<Waiter>) {
+        if let Some(node) = lock(&self.tree).nodes.get_mut(&parent_pid) {
+            node.waiters.retain(|w| !Arc::ptr_eq(w, waiter));
+        }
+    }
+
+    /// `(pgid, sid)` of `pid`, if known and alive.
+    fn group_ids(&self, pid: u32) -> Option<(u32, u32)> {
+        lock(&self.tree)
+            .nodes
+            .get(&pid)
+            .filter(|n| n.exited.is_none())
+            .map(|n| (n.pgid, n.sid))
+    }
+
+    /// The process group ID of `pid`, if known and alive.
+    pub(crate) fn pgid(&self, pid: u32) -> Option<u32> {
+        self.group_ids(pid).map(|(pgid, _)| pgid)
+    }
+
+    /// The session ID of `pid`, if known and alive.
+    pub(crate) fn sid(&self, pid: u32) -> Option<u32> {
+        self.group_ids(pid).map(|(_, sid)| sid)
+    }
+
+    /// Implements `setpgid(target, pgid)` on behalf of `caller`.
+    pub(crate) fn setpgid(&self, caller: u32, target: u32, pgid: u32) -> Result<(), Errno> {
+        let mut tree = lock(&self.tree);
+        let caller_sid = tree.nodes.get(&caller).map_or(caller, |n| n.sid);
+        let Some(target_node) = tree.nodes.get(&target).filter(|n| n.exited.is_none()) else {
+            return Err(Errno::ESRCH);
+        };
+        if target != caller && target_node.ppid != caller {
+            return Err(Errno::ESRCH);
+        }
+        if target != caller && target_node.did_exec {
+            return Err(Errno::EACCES);
+        }
+        // Session leaders cannot change process group; target must be in
+        // caller's session.
+        if target_node.sid == target || target_node.sid != caller_sid {
+            return Err(Errno::EPERM);
+        }
+        // When joining an existing process group other than `target`'s own,
+        // that group must exist in the same session.
+        if pgid != target {
+            let group_ok = tree
+                .nodes
+                .values()
+                .any(|n| n.exited.is_none() && n.pgid == pgid && n.sid == caller_sid);
+            if !group_ok {
+                return Err(Errno::EPERM);
+            }
+        }
+        if let Some(node) = tree.nodes.get_mut(&target) {
+            node.pgid = pgid;
+        }
+        Ok(())
+    }
+
+    /// Implements `setsid()` on behalf of `caller`, returning the new session ID.
+    pub(crate) fn setsid(&self, caller: u32) -> Result<u32, Errno> {
+        let mut tree = lock(&self.tree);
+        let already_leader = tree
+            .nodes
+            .values()
+            .any(|n| n.exited.is_none() && n.pgid == caller);
+        if already_leader {
+            return Err(Errno::EPERM);
+        }
+        if let Some(node) = tree.nodes.get_mut(&caller) {
+            node.pgid = caller;
+            node.sid = caller;
+        }
+        Ok(caller)
+    }
+
+    /// Live process IDs currently in process group `pgid`.
+    pub(crate) fn pids_in_pgid(&self, pgid: u32) -> Vec<u32> {
+        lock(&self.tree)
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.exited.is_none() && n.pgid == pgid)
+            .map(|(&pid, _)| pid)
+            .collect()
+    }
+
+    /// All live process IDs registered in the kernel.
+    pub(crate) fn all_live_pids(&self) -> Vec<u32> {
+        lock(&self.tree)
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.exited.is_none())
+            .map(|(&pid, _)| pid)
+            .collect()
     }
 
     /// Makes `contents` the file at the canonical guest path `path`, in
@@ -268,5 +808,242 @@ mod tests {
             );
             assert!(p.kernel().provided_file(b"/etc/other").is_none());
         }
+    }
+
+    #[test]
+    fn asid_allocator_mints_recycles_and_exhausts() {
+        let kernel = Kernel::new();
+        assert_eq!(kernel.alloc_asid(), Some((1, false)));
+        assert_eq!(kernel.alloc_asid(), Some((2, false)));
+        // Freeing ASID 0 is a no-op; freed non-zero ASIDs wait until fresh IDs wrap.
+        kernel.free_asid(0);
+        kernel.free_asid(1);
+        assert_eq!(kernel.alloc_asid(), Some((3, false)));
+
+        // Fast-forward allocator to exhaustion to test recycling and None.
+        {
+            let mut asids = lock(&kernel.asids);
+            asids.next = u16::MAX;
+        }
+        assert_eq!(kernel.alloc_asid(), Some((u16::MAX, false)));
+        assert_eq!(kernel.alloc_asid(), Some((1, true)));
+        assert_eq!(kernel.alloc_asid(), None);
+    }
+
+    #[test]
+    fn exit_status_encoding_and_reparenting_to_init() {
+        assert_eq!(ExitStatus::Exited(42).wait_status(), 42 << 8);
+        assert_eq!(
+            ExitStatus::Exited(42).siginfo_code_and_status(),
+            (CLD_EXITED, 42)
+        );
+        assert_eq!(
+            ExitStatus::Signaled(Signal::SIGKILL).wait_status(),
+            i32::from(Signal::SIGKILL.number())
+        );
+        assert_eq!(
+            ExitStatus::Signaled(Signal::SIGKILL).siginfo_code_and_status(),
+            (CLD_KILLED, 9)
+        );
+
+        let kernel = Kernel::new();
+        let (init, _) = process_of(&kernel, IDS, Path::new("/"));
+        let init_arc = kernel.add(init).unwrap();
+        assert_eq!(kernel.init_pid(), Some(IDS.pid));
+
+        let mid_ids = Identity {
+            pid: IDS.pid + 1,
+            ppid: IDS.pid,
+            ..IDS
+        };
+        let (mid, _) = process_of(&kernel, mid_ids, Path::new("/"));
+        let mid_arc = kernel.add(mid).unwrap();
+
+        let grand_ids = Identity {
+            pid: IDS.pid + 2,
+            ppid: mid_ids.pid,
+            ..IDS
+        };
+        let (grand, _) = process_of(&kernel, grand_ids, Path::new("/"));
+        let grand_arc = kernel.add(grand).unwrap();
+
+        // Grandchild exits first (zombie under mid), then mid exits -> grandchild
+        // reparents to init and wakes init's waiter.
+        let init_waiter = Arc::new(Waiter::new());
+        kernel.add_wait_waiter(IDS.pid, Arc::clone(&init_waiter));
+        let notice = kernel
+            .record_exit(grand_ids.pid, ExitStatus::Exited(7))
+            .expect("mid receives SIGCHLD");
+        assert_eq!(notice.parent_pid, mid_ids.pid);
+        assert_eq!(notice.signal, Signal::SIGCHLD);
+        drop(grand_arc);
+
+        let mid_notice = kernel
+            .record_exit(mid_ids.pid, ExitStatus::Exited(0))
+            .expect("init receives SIGCHLD");
+        assert_eq!(mid_notice.parent_pid, IDS.pid);
+        drop(mid_arc);
+        assert_eq!(
+            init_waiter.wait(Some(std::time::Instant::now())),
+            crate::wait::WaitEnd::Woken
+        );
+        kernel.remove_wait_waiter(IDS.pid, &init_waiter);
+
+        // Init can now reap both mid and the reparented grandchild.
+        let reaped_mid = kernel
+            .reap_child(IDS.pid, WaitTarget::Pid(mid_ids.pid), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reaped_mid.status, ExitStatus::Exited(0));
+        let reaped_grand = kernel
+            .reap_child(IDS.pid, WaitTarget::Pid(grand_ids.pid), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reaped_grand.status, ExitStatus::Exited(7));
+        assert_eq!(
+            kernel.reap_child(IDS.pid, WaitTarget::Any, true),
+            Err(Errno::ECHILD)
+        );
+        drop(init_arc);
+    }
+
+    #[test]
+    fn id_release_drop_unexited_and_auto_reap_existing_zombies() {
+        let kernel = Kernel::new();
+        let (init, _) = process_of(&kernel, IDS, Path::new("/"));
+        let _init_arc = kernel.add(init).unwrap();
+
+        // Dropping an unexited process removes its tree node and releases its PID.
+        let temp_pid = kernel.alloc_id();
+        let temp_ids = Identity {
+            pid: temp_pid,
+            ppid: IDS.pid,
+            ..IDS
+        };
+        let (temp, _) = process_of(&kernel, temp_ids, Path::new("/"));
+        let temp_arc = kernel.add(temp).unwrap();
+        assert_eq!(kernel.pgid(temp_pid), Some(temp_pid));
+        drop(temp_arc);
+        assert_eq!(kernel.pgid(temp_pid), None);
+        kernel.set_next_id_for_test(temp_pid);
+        assert_eq!(kernel.alloc_id(), temp_pid, "dropped live PID was released");
+        kernel.release_id(temp_pid);
+
+        // Two children of init (c1 exits as zombie, c2 stays alive) + one child of c2 (z2 exits).
+        let c1_ids = Identity {
+            pid: kernel.alloc_id(),
+            ppid: IDS.pid,
+            ..IDS
+        };
+        let c2_ids = Identity {
+            pid: kernel.alloc_id(),
+            ppid: IDS.pid,
+            ..IDS
+        };
+        let z2_ids = Identity {
+            pid: kernel.alloc_id(),
+            ppid: c2_ids.pid,
+            ..IDS
+        };
+        let c1 = kernel
+            .add(process_of(&kernel, c1_ids, Path::new("/")).0)
+            .unwrap();
+        let _c2 = kernel
+            .add(process_of(&kernel, c2_ids, Path::new("/")).0)
+            .unwrap();
+        let z2 = kernel
+            .add(process_of(&kernel, z2_ids, Path::new("/")).0)
+            .unwrap();
+
+        let _ = kernel.record_exit(c1_ids.pid, ExitStatus::Exited(1));
+        let _ = kernel.record_exit(z2_ids.pid, ExitStatus::Exited(2));
+        // Dropping the exited Process handles must keep zombies until reaped.
+        drop(c1);
+        drop(z2);
+        kernel.set_next_id_for_test(c1_ids.pid);
+        assert_ne!(kernel.alloc_id(), c1_ids.pid, "zombie PID stays reserved");
+
+        // Register two waiters on init, remove w1, then enable auto_reap on init:
+        // c1 is reaped and released, w2 wakes, w1 stays unwoken, c2 stays alive,
+        // and z2 (c2's zombie) is untouched.
+        let w1 = Arc::new(Waiter::new());
+        let w2 = Arc::new(Waiter::new());
+        kernel.add_wait_waiter(IDS.pid, Arc::clone(&w1));
+        kernel.add_wait_waiter(IDS.pid, Arc::clone(&w2));
+        kernel.remove_wait_waiter(IDS.pid, &w1);
+        kernel.set_auto_reap(IDS.pid, true);
+        assert_eq!(w1.ended(), None, "removed waiter not woken");
+        assert_eq!(w2.ended(), Some(crate::wait::WaitEnd::Woken));
+        kernel.set_next_id_for_test(c1_ids.pid);
+        assert_eq!(
+            kernel.alloc_id(),
+            c1_ids.pid,
+            "auto-reaped zombie PID freed"
+        );
+        assert!(kernel.pgid(c2_ids.pid).is_some(), "live child untouched");
+        assert!(
+            kernel
+                .reap_child(c2_ids.pid, WaitTarget::Pid(z2_ids.pid), true)
+                .unwrap()
+                .is_some(),
+            "other parent's zombie untouched"
+        );
+    }
+
+    #[test]
+    fn setpgid_rules_and_errors() {
+        let kernel = Kernel::new();
+        let (init, _) = process_of(&kernel, IDS, Path::new("/"));
+        let _init = kernel.add(init).unwrap();
+
+        let spawn_in_parent_session = |ppid: u32, pgid: u32, sid: u32| {
+            let pid = kernel.alloc_id();
+            let (p, _) = process_of(&kernel, Identity { pid, ppid, ..IDS }, Path::new("/"));
+            let arc = kernel.add(p).unwrap();
+            {
+                let mut tree = lock(&kernel.tree);
+                let node = tree.nodes.get_mut(&pid).unwrap();
+                node.pgid = pgid;
+                node.sid = sid;
+            }
+            (pid, arc)
+        };
+
+        let (c1, _c1_arc) = spawn_in_parent_session(IDS.pid, IDS.pid, IDS.pid);
+        let (c2, _c2_arc) = spawn_in_parent_session(IDS.pid, IDS.pid, IDS.pid);
+        let (other_sess, _os_arc) = spawn_in_parent_session(IDS.pid, IDS.pid, IDS.pid);
+        assert_eq!(kernel.setsid(other_sess), Ok(other_sess));
+        let (in_other_sess, _ios_arc) = spawn_in_parent_session(IDS.pid, other_sess, other_sess);
+
+        // Session leader cannot change its own pgid.
+        assert_eq!(kernel.setpgid(IDS.pid, IDS.pid, IDS.pid), Err(Errno::EPERM));
+        // Parent cannot change pgid of a child in another session (session leader or not).
+        assert_eq!(
+            kernel.setpgid(IDS.pid, other_sess, other_sess),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            kernel.setpgid(IDS.pid, in_other_sess, in_other_sess),
+            Err(Errno::EPERM)
+        );
+        // Unrelated caller cannot change c1's pgid.
+        assert_eq!(kernel.setpgid(c2, c1, c1), Err(Errno::ESRCH));
+        // Joining a pgid in a different session or nonexistent pgid fails EPERM.
+        assert_eq!(kernel.setpgid(c1, c1, other_sess), Err(Errno::EPERM));
+        assert_eq!(kernel.setpgid(c1, c1, 999_999), Err(Errno::EPERM));
+        // Parent moves c1 to its own pgid, then c2 joins c1's live pgid.
+        assert_eq!(kernel.setpgid(IDS.pid, c1, c1), Ok(()));
+        assert_eq!(kernel.setpgid(IDS.pid, c2, c1), Ok(()));
+        // After c1 exits, c2 cannot join a dead-only pgid (create c3 to test dead group).
+        let (c3, c3_arc) = spawn_in_parent_session(IDS.pid, IDS.pid, IDS.pid);
+        assert_eq!(kernel.setpgid(IDS.pid, c3, c3), Ok(()));
+        let _ = kernel.record_exit(c3, ExitStatus::Exited(0));
+        drop(c3_arc);
+        assert_eq!(kernel.setpgid(c2, c2, c3), Err(Errno::EPERM));
+
+        // After mark_exec, parent gets EACCES on child, but child can still change itself.
+        kernel.mark_exec(c2);
+        assert_eq!(kernel.setpgid(IDS.pid, c2, c2), Err(Errno::EACCES));
+        assert_eq!(kernel.setpgid(c2, c2, c2), Ok(()));
     }
 }

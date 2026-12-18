@@ -18,7 +18,7 @@ struct Entry {
 /// Maps descriptor numbers to open files. Duplicates share the open file
 /// (and so its offset and status flags); the close-on-exec flag belongs to
 /// the descriptor.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct FdTable {
     entries: Vec<Option<Entry>>,
 }
@@ -117,6 +117,15 @@ impl FdTable {
         entry.cloexec = cloexec;
         Ok(())
     }
+
+    /// Closes every descriptor marked close-on-exec, as `execve` does.
+    pub fn close_cloexec(&mut self) {
+        for slot in &mut self.entries {
+            if slot.as_ref().is_some_and(|e| e.cloexec) {
+                *slot = None;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -202,5 +211,27 @@ mod tests {
             Err(Errno::EBADF),
             "AT_FDCWD is not a descriptor"
         );
+    }
+
+    #[test]
+    fn clone_and_close_cloexec() {
+        let dir = TempDir::new();
+        let f = file(&dir);
+        let mut parent = FdTable::new();
+        let kept = parent.insert(Arc::clone(&f), false).unwrap();
+        let closed = parent.insert(f, true).unwrap();
+
+        let mut child = parent.clone();
+        assert!(Arc::ptr_eq(
+            parent.get(kept).unwrap(),
+            child.get(kept).unwrap()
+        ));
+        assert_eq!(child.cloexec(kept), Ok(false));
+        assert_eq!(child.cloexec(closed), Ok(true));
+
+        child.close_cloexec();
+        assert!(child.get(kept).is_ok());
+        assert_eq!(child.get(closed).unwrap_err(), Errno::EBADF);
+        assert!(parent.get(closed).is_ok(), "parent table untouched");
     }
 }

@@ -14,7 +14,10 @@ impl Errno {
     pub const EINTR: Self = Self(4);
     pub const EIO: Self = Self(5);
     pub const ENXIO: Self = Self(6);
+    pub const E2BIG: Self = Self(7);
+    pub const ENOEXEC: Self = Self(8);
     pub const EBADF: Self = Self(9);
+    pub const ECHILD: Self = Self(10);
     pub const EAGAIN: Self = Self(11);
     pub const ENOMEM: Self = Self(12);
     pub const EACCES: Self = Self(13);
@@ -149,7 +152,10 @@ impl Errno {
             4 => "EINTR",
             5 => "EIO",
             6 => "ENXIO",
+            7 => "E2BIG",
+            8 => "ENOEXEC",
             9 => "EBADF",
+            10 => "ECHILD",
             11 => "EAGAIN",
             12 => "ENOMEM",
             13 => "EACCES",
@@ -269,6 +275,9 @@ mod tests {
     #[test]
     fn debug_uses_names() {
         assert_eq!(format!("{:?}", Errno::ENOENT), "ENOENT");
+        assert_eq!(format!("{:?}", Errno::E2BIG), "E2BIG");
+        assert_eq!(format!("{:?}", Errno::ENOEXEC), "ENOEXEC");
+        assert_eq!(format!("{:?}", Errno::ECHILD), "ECHILD");
         assert_eq!(format!("{:?}", Errno::EFBIG), "EFBIG");
         assert_eq!(format!("{:?}", Errno(200)), "Errno(200)");
     }

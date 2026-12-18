@@ -257,3 +257,27 @@ fn art_compacts_its_heap_with_userfaultfd() {
         r.stderr
     );
 }
+
+#[test]
+fn shell_forks_pipes_and_runs_android_programs() {
+    let Some(root) = android_root() else { return };
+    let dir = root.join("data/local/tmp/budwood-tests");
+    std::fs::create_dir_all(&dir).expect("create the test directory in the root");
+    std::fs::write(
+        dir.join("hello.dex"),
+        support::dex::hello("hello from forked art"),
+    )
+    .expect("write hello.dex");
+    let r = android(
+        &root,
+        environment(&root),
+        "/system/bin/sh",
+        &[
+            "-c",
+            "/system/bin/toybox echo piped | /system/bin/toybox cat && \
+             /apex/com.android.art/bin/dalvikvm64 -Xint -cp /data/local/tmp/budwood-tests/hello.dex Hello",
+        ],
+    )
+    .success();
+    assert_eq!(r.stdout, "piped\nhello from forked art\n");
+}

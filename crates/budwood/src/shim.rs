@@ -36,6 +36,9 @@ pub const BOOT_OFFSET: u64 = 0x000;
 pub const FLUSH_TLB_OFFSET: u64 = 0x100;
 /// Offset of the ASID-scoped TLB + I-cache flush routine.
 pub const FLUSH_ICACHE_OFFSET: u64 = 0x180;
+/// Offset of the synchronous ASID-scoped TLB flush routine, which exits via
+/// [`VECTOR_FLUSH_DONE`] instead of `eret` (used before starting a forked child).
+pub const FLUSH_TLB_SYNC_OFFSET: u64 = 0x200;
 /// Offset of the vector table (`VBAR_EL1` requires 2 KiB alignment).
 pub const VECTORS_OFFSET: u64 = 0x800;
 /// Bytes per vector table entry.
@@ -53,6 +56,9 @@ pub const VECTOR_LOWER_EL_SYNC: u16 = 8;
 /// vCPU to cross-thread kicks so a signal cannot overwrite `x0` while it
 /// still holds `SCTLR_EL1`.
 pub const VECTOR_BOOT_DONE: u16 = VECTOR_COUNT;
+/// HVC immediate emitted by `FLUSH_TLB_SYNC` once `TLBI ASIDE1IS; DSB ISH; ISB`
+/// has completed and guest `x0` has been restored.
+pub const VECTOR_FLUSH_DONE: u16 = VECTOR_COUNT + 1;
 /// Offset of an `eret` that returns to the program: the one after the
 /// system call vector's `hvc`. The host resumes a vCPU it stopped in the
 /// program here, after moving the program's pc and pstate to `ELR_EL1` and
@@ -94,6 +100,18 @@ const FLUSH_ICACHE: [u32; 10] = [
     insn::ERET,
 ];
 
+const FLUSH_TLB_SYNC: [u32; 9] = [
+    insn::MSR_TPIDR_EL1_X0,
+    insn::MRS_X0_TTBR0_EL1,
+    insn::AND_X0_ASID_MASK,
+    insn::DSB_ISH,
+    insn::TLBI_ASIDE1IS_X0,
+    insn::DSB_ISH,
+    insn::ISB,
+    insn::MRS_X0_TPIDR_EL1,
+    insn::hvc(VECTOR_FLUSH_DONE),
+];
+
 /// If `offset` (relative to `KERNEL_BASE`) lies inside a flush routine after
 /// guest `x0` has been parked in `TPIDR_EL1` and before its final `eret`,
 /// returns the starting offset of that routine so the host can restore `x0`
@@ -123,6 +141,7 @@ pub fn assemble() -> Vec<u8> {
     place(&mut page, BOOT_OFFSET, &BOOT);
     place(&mut page, FLUSH_TLB_OFFSET, &FLUSH_TLB);
     place(&mut page, FLUSH_ICACHE_OFFSET, &FLUSH_ICACHE);
+    place(&mut page, FLUSH_TLB_SYNC_OFFSET, &FLUSH_TLB_SYNC);
     for index in 0..VECTOR_COUNT {
         let entry = VECTORS_OFFSET + u64::from(index) * VECTOR_STRIDE;
         place(&mut page, entry, &[insn::hvc(index), insn::ERET]);
@@ -143,7 +162,8 @@ mod tests {
     fn routines_do_not_overlap() {
         assert!(BOOT_OFFSET + 4 * BOOT.len() as u64 <= FLUSH_TLB_OFFSET);
         assert!(FLUSH_TLB_OFFSET + 4 * FLUSH_TLB.len() as u64 <= FLUSH_ICACHE_OFFSET);
-        assert!(FLUSH_ICACHE_OFFSET + 4 * FLUSH_ICACHE.len() as u64 <= VECTORS_OFFSET);
+        assert!(FLUSH_ICACHE_OFFSET + 4 * FLUSH_ICACHE.len() as u64 <= FLUSH_TLB_SYNC_OFFSET);
+        assert!(FLUSH_TLB_SYNC_OFFSET + 4 * FLUSH_TLB_SYNC.len() as u64 <= VECTORS_OFFSET);
         assert_eq!(VECTORS_OFFSET % 0x800, 0, "VBAR_EL1 alignment");
         assert!(VECTORS_OFFSET + u64::from(VECTOR_COUNT) * VECTOR_STRIDE <= PAGE_SIZE);
     }
@@ -181,6 +201,13 @@ mod tests {
             insn::ERET
         );
         assert_eq!(word(&page, BOOT_OFFSET + 8), insn::MSR_SCTLR_EL1_X0);
+        assert_eq!(
+            word(
+                &page,
+                FLUSH_TLB_SYNC_OFFSET + 4 * (FLUSH_TLB_SYNC.len() as u64 - 1)
+            ),
+            insn::hvc(VECTOR_FLUSH_DONE)
+        );
         assert_eq!(word(&page, RETURN_OFFSET), insn::ERET);
     }
 

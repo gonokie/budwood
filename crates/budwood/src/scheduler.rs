@@ -90,8 +90,9 @@ struct SchedState {
     /// All live worker vCPUs, so [`Scheduler::stop`] can kick every one while
     /// holding the lock that prevents them from being destroyed.
     workers: Vec<VcpuHandle>,
-    /// Total worker threads claimed (including the calling thread's worker).
-    spawned_workers: usize,
+    /// Unclaimed worker slot indices (`1..max_workers`); slot 0 belongs to the
+    /// main worker.
+    free_worker_slots: Vec<usize>,
     /// Hard cap on worker threads (`<= Vm::max_vcpu_count()`).
     max_workers: usize,
     /// Guest threads not yet exited (running + runnable + blocked).
@@ -126,6 +127,7 @@ impl Scheduler {
     /// Creates a scheduler whose worker pool grows up to `max_workers`
     /// (always at least 1), with slot 0 already claimed by the main worker.
     pub(crate) fn new(max_workers: usize) -> Arc<Self> {
+        let max_workers = max_workers.max(1);
         Arc::new(Self {
             state: Mutex::new(SchedState {
                 runnable: VecDeque::new(),
@@ -133,8 +135,8 @@ impl Scheduler {
                 dead_processes: HashSet::new(),
                 stopped_processes: HashMap::new(),
                 workers: Vec::new(),
-                spawned_workers: 1,
-                max_workers: max_workers.max(1),
+                free_worker_slots: (1..max_workers).rev().collect(),
+                max_workers,
                 live_threads: 0,
                 deadlines: BTreeMap::new(),
                 next_seq: 0,
@@ -167,24 +169,21 @@ impl Scheduler {
         self.lock().workers.retain(|&h| h != handle);
     }
 
-    /// Claims a new worker slot if the pool has not reached `max_workers` and
-    /// there are more live guest threads than workers.
-    pub(crate) fn try_claim_worker_slot(&self) -> bool {
+    /// Claims a unique worker slot index (`1..max_workers`) if the pool has not
+    /// reached `max_workers` and there are more live guest threads than
+    /// workers.
+    pub(crate) fn try_claim_worker_slot(&self) -> Option<usize> {
         let mut state = self.lock();
-        if state.stopping
-            || state.spawned_workers >= state.max_workers
-            || state.live_threads <= state.spawned_workers
-        {
-            return false;
+        let spawned_workers = state.max_workers - state.free_worker_slots.len();
+        if state.stopping || state.live_threads <= spawned_workers {
+            return None;
         }
-        state.spawned_workers += 1;
-        true
+        state.free_worker_slots.pop()
     }
 
     /// Returns a claimed worker slot if spawning the host thread failed.
-    pub(crate) fn release_worker_slot(&self) {
-        let mut state = self.lock();
-        state.spawned_workers = state.spawned_workers.saturating_sub(1);
+    pub(crate) fn release_worker_slot(&self, slot: usize) {
+        self.lock().free_worker_slots.push(slot);
     }
 
     /// Adds a newly created guest thread to the live count and runnable queue.
@@ -696,17 +695,17 @@ mod tests {
         let sched = Scheduler::new(2);
         // Only 1 live thread and 1 worker already claimed: no second worker needed.
         sched.add_thread(Ready::Run(dummy_ctx(1)));
-        assert!(!sched.try_claim_worker_slot());
+        assert_eq!(sched.try_claim_worker_slot(), None);
 
-        // Second live thread claims slot 2; third thread hits cap of 2.
+        // Second live thread claims slot 1; third thread hits cap of 2.
         sched.add_thread(Ready::Run(dummy_ctx(2)));
-        assert!(sched.try_claim_worker_slot());
+        assert_eq!(sched.try_claim_worker_slot(), Some(1));
         sched.add_thread(Ready::Run(dummy_ctx(3)));
-        assert!(!sched.try_claim_worker_slot());
+        assert_eq!(sched.try_claim_worker_slot(), None);
 
-        // Releasing a failed spawn makes slot 2 claimable again.
-        sched.release_worker_slot();
-        assert!(sched.try_claim_worker_slot());
+        // Releasing a failed spawn makes slot 1 claimable again.
+        sched.release_worker_slot(1);
+        assert_eq!(sched.try_claim_worker_slot(), Some(1));
     }
 
     #[test]

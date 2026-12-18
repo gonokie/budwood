@@ -442,3 +442,41 @@ fn stale_dev_socket_files_are_cleared_between_runs() {
     }
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn fork_cow_wait4_waitid_and_cross_process_kill() {
+    for link in [Link::Static, Link::Pie] {
+        let r = run(&[], &guest("processes", link), &["fork-wait"]).success();
+        assert_eq!(r.stdout, "fork-wait ok\n", "{link:?}");
+    }
+}
+
+#[test]
+fn pipes_and_unix_sockets_cross_processes() {
+    let exe = guest("processes", Link::Static);
+    let r = run(&[], &exe, &["pipe-ipc"]).success();
+    assert_eq!(r.stdout, "pipe-ipc ok\n");
+    let r = run(&[], &exe, &["socket-ipc"]).success();
+    assert_eq!(r.stdout, "socket-ipc ok\n");
+}
+
+#[test]
+fn fork_execve_runs_another_guest_binary_and_closes_cloexec() {
+    let exe = guest("processes", Link::Static);
+    let exit_code = guest("exit_code", Link::Pie);
+    let r = run(&[], &exe, &["fork-exec", exit_code.to_str().unwrap(), "37"]).success();
+    assert_eq!(r.stdout, "fork-exec status=37\n");
+
+    let hello = guest("hello", Link::Pie);
+    let r = run(&[], &exe, &["fork-exec", hello.to_str().unwrap(), "unused"]).success();
+    assert_eq!(r.stdout, "hello from the guest\nfork-exec status=0\n");
+
+    let r = run(&[], &exe, &["mt-fork-exec", exit_code.to_str().unwrap()]).success();
+    assert_eq!(r.stdout, "mt-fork-exec ok\n");
+}
+
+#[test]
+fn sigchld_handler_and_sa_nocldwait_work_across_processes() {
+    let r = run(&[], &guest("processes", Link::Static), &["sigchld"]).success();
+    assert_eq!(r.stdout, "sigchld ok\n");
+}

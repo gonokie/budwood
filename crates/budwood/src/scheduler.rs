@@ -7,13 +7,13 @@
 //! occupying a vCPU or host thread; when woken or timed out, the callback
 //! returns it to the runnable queue.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use hvf::{VcpuHandle, Vm};
-use lx::process::Tid;
+use lx::process::{Process, Tid};
 use lx::sigframe::UserRegs;
 use lx::syscall::Block;
 use lx::wait::{WaitEnd, Waiter};
@@ -25,7 +25,9 @@ const PREEMPT_QUANTUM: Duration = Duration::from_millis(5);
 /// Saved EL0 state of a guest thread when it is not loaded on a vCPU.
 #[derive(Debug)]
 pub(crate) struct ThreadContext {
+    pub(crate) pid: u32,
     pub(crate) tid: Tid,
+    pub(crate) process: Arc<Mutex<Process>>,
     pub(crate) regs: Box<UserRegs>,
     pub(crate) tpidr_el0: u64,
     pub(crate) ttbr0: u64,
@@ -48,8 +50,27 @@ pub(crate) enum Ready {
     FinishPageWait { ctx: ThreadContext },
 }
 
+impl Ready {
+    fn pid(&self) -> u32 {
+        match self {
+            Self::Run(ctx) | Self::FinishSyscall { ctx, .. } | Self::FinishPageWait { ctx } => {
+                ctx.pid
+            }
+        }
+    }
+
+    fn tid(&self) -> Tid {
+        match self {
+            Self::Run(ctx) | Self::FinishSyscall { ctx, .. } | Self::FinishPageWait { ctx } => {
+                ctx.tid
+            }
+        }
+    }
+}
+
 /// A guest thread currently loaded on a worker's vCPU.
 struct RunningSlot {
+    pid: u32,
     handle: VcpuHandle,
     started_at: Instant,
     preempted: bool,
@@ -61,6 +82,8 @@ struct RunningSlot {
 struct SchedState {
     runnable: VecDeque<Ready>,
     running: HashMap<Tid, RunningSlot>,
+    /// Processes whose exit has been initiated: queued/woken threads drop cleanly.
+    dead_processes: HashSet<u32>,
     /// All live worker vCPUs, so [`Scheduler::stop`] can kick every one while
     /// holding the lock that prevents them from being destroyed.
     workers: Vec<VcpuHandle>,
@@ -74,6 +97,16 @@ struct SchedState {
     deadlines: BTreeMap<(Instant, u64), Arc<Waiter>>,
     next_seq: u64,
     stopping: bool,
+}
+
+/// Decrements `barrier_waiters` on drop so `ack_exit` / `end_running` return
+/// to the fast path once a barrier wait finishes or unwinds.
+struct BarrierWaiterGuard<'a>(&'a AtomicUsize);
+
+impl Drop for BarrierWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Coordinates runnable guest threads, running vCPUs, and waiter deadlines.
@@ -94,6 +127,7 @@ impl Scheduler {
             state: Mutex::new(SchedState {
                 runnable: VecDeque::new(),
                 running: HashMap::new(),
+                dead_processes: HashSet::new(),
                 workers: Vec::new(),
                 spawned_workers: 1,
                 max_workers: max_workers.max(1),
@@ -169,10 +203,99 @@ impl Scheduler {
         if state.stopping {
             return;
         }
+        if state.dead_processes.contains(&ready.pid()) {
+            state.live_threads = state.live_threads.saturating_sub(1);
+            if state.live_threads == 0 {
+                self.wake_worker.notify_all();
+                self.wake_timer.notify_all();
+            }
+            return;
+        }
         state.runnable.push_back(ready);
         self.wake_worker.notify_one();
         if !state.running.is_empty() {
             self.wake_timer.notify_one();
+        }
+    }
+
+    /// Whether process `pid` has exited and its remaining threads should stop.
+    pub(crate) fn is_process_dead(&self, pid: u32) -> bool {
+        self.lock().dead_processes.contains(&pid)
+    }
+
+    /// Marks process `pid` as dead, drops its queued runnable threads, and
+    /// kicks every running vCPU executing a thread of `pid`.
+    pub(crate) fn stop_process(
+        &self,
+        vm: &Vm,
+        pid: u32,
+        caller: Option<Tid>,
+    ) -> Result<(), hvf::Error> {
+        let mut state = self.lock();
+        state.dead_processes.insert(pid);
+        let before = state.runnable.len();
+        state.runnable.retain(|ready| ready.pid() != pid);
+        let dropped = before - state.runnable.len();
+        state.live_threads = state.live_threads.saturating_sub(dropped);
+        let handles: Vec<VcpuHandle> = state
+            .running
+            .iter()
+            .filter(|&(&tid, slot)| slot.pid == pid && Some(tid) != caller)
+            .map(|(_, slot)| slot.handle)
+            .collect();
+        let result = if handles.is_empty() {
+            Ok(())
+        } else {
+            vm.exit_vcpus(&handles)
+        };
+        if state.live_threads == 0 {
+            self.wake_worker.notify_all();
+            self.wake_timer.notify_all();
+        }
+        self.wake_barrier.notify_all();
+        result
+    }
+
+    fn enter_barrier_wait(&self) -> BarrierWaiterGuard<'_> {
+        self.barrier_waiters.fetch_add(1, Ordering::SeqCst);
+        BarrierWaiterGuard(&self.barrier_waiters)
+    }
+
+    /// Stops every sibling thread of `pid` except `survivor` (for `execve`) and
+    /// waits until no sibling remains loaded on a vCPU.
+    pub(crate) fn stop_other_threads(
+        &self,
+        vm: &Vm,
+        pid: u32,
+        survivor: Tid,
+    ) -> Result<(), hvf::Error> {
+        let _guard = self.enter_barrier_wait();
+
+        let mut state = self.lock();
+        let before = state.runnable.len();
+        state
+            .runnable
+            .retain(|ready| ready.pid() != pid || ready.tid() == survivor);
+        let dropped = before - state.runnable.len();
+        state.live_threads = state.live_threads.saturating_sub(dropped);
+        loop {
+            if state.stopping {
+                return Ok(());
+            }
+            let handles: Vec<VcpuHandle> = state
+                .running
+                .iter()
+                .filter(|&(&tid, slot)| slot.pid == pid && tid != survivor)
+                .map(|(_, slot)| slot.handle)
+                .collect();
+            if handles.is_empty() {
+                return Ok(());
+            }
+            vm.exit_vcpus(&handles)?;
+            state = self
+                .wake_barrier
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -207,13 +330,14 @@ impl Scheduler {
         }
     }
 
-    /// Marks `tid` as currently executing on `handle` (called before checking
-    /// pending signals so no cross-thread kick can be missed).
-    pub(crate) fn begin_running(&self, tid: Tid, handle: VcpuHandle) {
+    /// Marks `tid` (belonging to process `pid`) as currently executing on
+    /// `handle` (called before checking pending signals so no kick is missed).
+    pub(crate) fn begin_running(&self, pid: u32, tid: Tid, handle: VcpuHandle) {
         let mut state = self.lock();
         state.running.insert(
             tid,
             RunningSlot {
+                pid,
                 handle,
                 started_at: Instant::now(),
                 preempted: false,
@@ -247,18 +371,12 @@ impl Scheduler {
         self.wake_barrier.notify_all();
     }
 
-    /// Forces every other currently running vCPU through an EL2 exit (which
-    /// provides both memory ordering and AArch64 context synchronization on
-    /// exit and subsequent `eret`) and waits until all of them have exited.
-    pub(crate) fn membarrier(&self, vm: &Vm, caller: Tid) -> Result<(), hvf::Error> {
-        struct WaiterGuard<'a>(&'a AtomicUsize);
-        impl Drop for WaiterGuard<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-        self.barrier_waiters.fetch_add(1, Ordering::SeqCst);
-        let _guard = WaiterGuard(&self.barrier_waiters);
+    /// Forces every other currently running vCPU of process `pid` through an
+    /// EL2 exit (which provides both memory ordering and AArch64 context
+    /// synchronization on exit and subsequent `eret`) and waits until all of
+    /// them have exited.
+    pub(crate) fn membarrier(&self, vm: &Vm, pid: u32, caller: Tid) -> Result<(), hvf::Error> {
+        let _guard = self.enter_barrier_wait();
 
         let mut state = self.lock();
         if state.stopping {
@@ -267,7 +385,7 @@ impl Scheduler {
         let mut targets = Vec::new();
         let mut handles = Vec::new();
         for (&tid, slot) in &state.running {
-            if tid != caller {
+            if slot.pid == pid && tid != caller {
                 targets.push((tid, slot.sync_seq));
                 handles.push(slot.handle);
             }
@@ -463,8 +581,27 @@ mod tests {
     use super::*;
 
     fn dummy_ctx(tid: Tid) -> ThreadContext {
+        let kernel = lx::kernel::Kernel::new();
+        let ram = Arc::new(lx::mem::GuestRam::new(lx::layout::RAM_IPA_BASE, 64 * 4096).unwrap());
+        let mm = lx::mm::AddressSpace::new(ram).unwrap();
+        let ids = lx::process::Identity {
+            pid: tid,
+            ppid: 1,
+            uid: 0,
+            gid: 0,
+        };
+        let proc = Process::new(
+            &kernel,
+            mm,
+            ids,
+            lx::fs::Root::new(std::path::Path::new("/")),
+            b"/",
+        )
+        .unwrap();
         ThreadContext {
+            pid: tid,
             tid,
+            process: Arc::new(Mutex::new(proc)),
             regs: Box::new(UserRegs::default()),
             tpidr_el0: 0,
             ttbr0: 0,
@@ -504,6 +641,29 @@ mod tests {
         }
         sched.finish_thread();
         sched.finish_thread();
+        assert!(sched.next_ready().is_none());
+    }
+
+    #[test]
+    fn dead_process_threads_drop_on_enqueue() {
+        let sched = Scheduler::new(2);
+        let mut ctx1 = dummy_ctx(10);
+        ctx1.pid = 10;
+        let mut ctx2 = dummy_ctx(11);
+        ctx2.pid = 10;
+        sched.add_thread(Ready::Run(ctx1));
+        sched.add_thread(Ready::Run(ctx2));
+        // Pop ctx1, mark pid 10 dead, re-enqueue ctx1: both drop and live_threads reaches 0.
+        let popped = sched.next_ready().unwrap();
+        {
+            let mut state = sched.lock();
+            state.dead_processes.insert(10);
+            let before = state.runnable.len();
+            state.runnable.retain(|r| r.pid() != 10);
+            state.live_threads -= before - state.runnable.len();
+        }
+        assert!(sched.is_process_dead(10));
+        sched.enqueue(popped);
         assert!(sched.next_ready().is_none());
     }
 }

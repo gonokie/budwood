@@ -1,0 +1,437 @@
+/*
+ * Multi-process end-to-end tests: fork (clone without CLONE_VM), copy-on-write
+ * memory isolation, wait4/waitid, pipes and Unix sockets across processes,
+ * execve with O_CLOEXEC, SIGCHLD handler delivery, SA_NOCLDWAIT, and
+ * cross-process kill. argv[1] picks the scenario.
+ */
+#include "rt.h"
+
+#define NR_close 57
+#define NR_pipe2 59
+#define NR_read 63
+#define NR_exit 93
+#define NR_waitid 95
+#define NR_futex 98
+#define NR_kill 129
+#define NR_rt_sigaction 134
+#define NR_setpgid 154
+#define NR_getpgid 155
+#define NR_setsid 157
+#define NR_socketpair 199
+#define NR_clone 220
+#define NR_execve 221
+#define NR_wait4 260
+
+#define CLONE_VM 0x100
+#define CLONE_FS 0x200
+#define CLONE_FILES 0x400
+#define CLONE_SIGHAND 0x800
+#define CLONE_THREAD 0x10000
+#define THREAD_FLAGS (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD)
+#define FUTEX_WAIT 0
+#define FUTEX_WAKE 1
+#define FUTEX_PRIVATE 128
+
+#define SIGTERM 15
+#define SIGCHLD 17
+#define CLD_EXITED 1
+
+#define O_CLOEXEC 02000000
+#define SA_NOCLDWAIT 0x00000002UL
+#define SA_SIGINFO 0x00000004UL
+#define SA_RESTART 0x10000000UL
+
+#define P_PID 1
+#define WEXITED 4
+#define WNOWAIT 0x01000000
+#define ECHILD 10
+#define ENOENT 2
+
+#define AF_UNIX 1
+#define SOCK_STREAM 1
+
+struct sigaction_k {
+    u64 handler;
+    u64 flags;
+    u64 restorer;
+    u64 mask;
+};
+
+struct siginfo_k {
+    i32 si_signo;
+    i32 si_errno;
+    i32 si_code;
+    i32 _pad;
+    i32 si_pid;
+    u32 si_uid;
+    i32 si_status;
+    u8 _rest[128 - 28];
+};
+
+static i64 do_fork(void) { return syscall6(NR_clone, SIGCHLD, 0, 0, 0, 0, 0); }
+
+static i64 write_all(int fd, const u8 *buf, size_t n) {
+    size_t done = 0;
+    while (done < n) {
+        i64 r = syscall3(NR_write, fd, buf + done, n - done);
+        if (r <= 0) return r;
+        done += (size_t)r;
+    }
+    return (i64)done;
+}
+
+static i64 read_all(int fd, u8 *buf, size_t n) {
+    size_t done = 0;
+    while (done < n) {
+        i64 r = syscall3(NR_read, fd, buf + done, n - done);
+        if (r < 0) return r;
+        if (r == 0) break;
+        done += (size_t)r;
+    }
+    return (i64)done;
+}
+
+/* fork + CoW isolation + wait4 exit status + cross-process kill + waitid. */
+static int test_fork_wait(void) {
+    i64 parent_pid = syscall0(NR_getpid);
+    i64 page = sys_mmap(0, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    CHECK(page > 0);
+    volatile u8 *mem = (volatile u8 *)page;
+    for (size_t i = 0; i < PAGE; i++) mem[i] = 0x11;
+
+    i64 child = do_fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(syscall0(NR_getppid) == parent_pid);
+        CHECK(syscall0(NR_getpid) != parent_pid);
+        for (size_t i = 0; i < PAGE; i++) CHECK(mem[i] == 0x11);
+        /* Mutate every byte; parent must not see this. */
+        for (size_t i = 0; i < PAGE; i++) mem[i] = 0x22;
+        for (size_t i = 0; i < PAGE; i++) CHECK(mem[i] == 0x22);
+        exit_group(42);
+    }
+
+    /* Peek with waitid(WNOWAIT), then reap with wait4. */
+    struct siginfo_k info;
+    memset(&info, 0, sizeof info);
+    CHECK(syscall6(NR_waitid, P_PID, child, (i64)&info, WEXITED | WNOWAIT, 0, 0) == 0);
+    CHECK(info.si_signo == SIGCHLD);
+    CHECK(info.si_code == CLD_EXITED);
+    CHECK(info.si_pid == (i32)child);
+    CHECK(info.si_status == 42);
+
+    i32 status = 0;
+    CHECK(syscall4(NR_wait4, child, &status, 0, 0) == child);
+    CHECK((status & 0x7f) == 0);
+    CHECK(((status >> 8) & 0xff) == 42);
+    /* Parent's CoW page was untouched by child. */
+    for (size_t i = 0; i < PAGE; i++) CHECK(mem[i] == 0x11);
+    mem[0] = 0x33;
+    CHECK(mem[0] == 0x33);
+
+    /* Second child: parent kills it with SIGTERM across processes. */
+    int ready_pipe[2] = {-1, -1};
+    CHECK(syscall2(NR_pipe2, ready_pipe, 0) == 0);
+    i64 victim = do_fork();
+    CHECK(victim >= 0);
+    if (victim == 0) {
+        CHECK(syscall1(NR_close, ready_pipe[0]) == 0);
+        /* Create its own session and signal parent that it is running. */
+        CHECK(syscall0(NR_setsid) == syscall0(NR_getpid));
+        u8 b = 1;
+        CHECK(write_all(ready_pipe[1], &b, 1) == 1);
+        for (;;) {
+            /* Wait to be killed by parent. */
+            u8 dummy = 0;
+            syscall3(NR_read, ready_pipe[1], &dummy, 1);
+        }
+    }
+    CHECK(syscall1(NR_close, ready_pipe[1]) == 0);
+    u8 b = 0;
+    CHECK(read_all(ready_pipe[0], &b, 1) == 1);
+    CHECK(syscall1(NR_close, ready_pipe[0]) == 0);
+    CHECK(syscall2(NR_kill, victim, SIGTERM) == 0);
+    status = 0;
+    CHECK(syscall4(NR_wait4, victim, &status, 0, 0) == victim);
+    CHECK((status & 0x7f) == SIGTERM);
+
+    put("fork-wait ok\n");
+    return 0;
+}
+
+/* 64 KiB round trip over pipes between parent and forked child. */
+static int test_pipe_ipc(void) {
+    int p2c[2] = {-1, -1};
+    int c2p[2] = {-1, -1};
+    CHECK(syscall2(NR_pipe2, p2c, 0) == 0);
+    CHECK(syscall2(NR_pipe2, c2p, 0) == 0);
+
+    const size_t total = 65536;
+    i64 child = do_fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(syscall1(NR_close, p2c[1]) == 0);
+        CHECK(syscall1(NR_close, c2p[0]) == 0);
+        u8 buf[1024] = {0};
+        size_t seen = 0;
+        while (seen < total) {
+            i64 r = syscall3(NR_read, p2c[0], buf, sizeof buf);
+            CHECK(r > 0);
+            for (i64 i = 0; i < r; i++) buf[i] ^= 0x5a;
+            CHECK(write_all(c2p[1], buf, (size_t)r) == r);
+            seen += (size_t)r;
+        }
+        CHECK(syscall3(NR_read, p2c[0], buf, 1) == 0);
+        CHECK(syscall1(NR_close, p2c[0]) == 0);
+        CHECK(syscall1(NR_close, c2p[1]) == 0);
+        exit_group(0);
+    }
+
+    CHECK(syscall1(NR_close, p2c[0]) == 0);
+    CHECK(syscall1(NR_close, c2p[1]) == 0);
+    /* Fork a second helper to write while parent reads (avoids pipe buffer deadlock). */
+    i64 writer = do_fork();
+    CHECK(writer >= 0);
+    if (writer == 0) {
+        CHECK(syscall1(NR_close, c2p[0]) == 0);
+        u8 buf[1024] = {0};
+        for (size_t off = 0; off < total; off += sizeof buf) {
+            for (size_t i = 0; i < sizeof buf; i++) buf[i] = (u8)((off + i) & 0xff);
+            CHECK(write_all(p2c[1], buf, sizeof buf) == (i64)sizeof buf);
+        }
+        CHECK(syscall1(NR_close, p2c[1]) == 0);
+        exit_group(0);
+    }
+    CHECK(syscall1(NR_close, p2c[1]) == 0);
+
+    u8 in[1024] = {0};
+    size_t got = 0;
+    while (got < total) {
+        i64 r = syscall3(NR_read, c2p[0], in, sizeof in);
+        CHECK(r > 0);
+        for (i64 i = 0; i < r; i++) {
+            u8 expected = (u8)(((got + (size_t)i) & 0xff) ^ 0x5a);
+            CHECK(in[i] == expected);
+        }
+        got += (size_t)r;
+    }
+    CHECK(syscall3(NR_read, c2p[0], in, 1) == 0);
+    CHECK(syscall1(NR_close, c2p[0]) == 0);
+
+    i32 st = 0;
+    CHECK(syscall4(NR_wait4, child, &st, 0, 0) == child);
+    CHECK(st == 0);
+    CHECK(syscall4(NR_wait4, writer, &st, 0, 0) == writer);
+    CHECK(st == 0);
+    put("pipe-ipc ok\n");
+    return 0;
+}
+
+/* fork + failed execve preserves child + successful execve closes O_CLOEXEC. */
+static int test_fork_exec(const char *program, const char *arg) {
+    int cloexec_pipe[2] = {-1, -1};
+    CHECK(syscall2(NR_pipe2, cloexec_pipe, O_CLOEXEC) == 0);
+
+    i64 child = do_fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(syscall1(NR_close, cloexec_pipe[0]) == 0);
+        const char *bad_argv[2] = {"/no/such/binary", 0};
+        const char *envp[1] = {0};
+        CHECK(syscall3(NR_execve, "/no/such/binary", bad_argv, envp) == -ENOENT);
+
+        const char *argv[3] = {program, arg, 0};
+        syscall3(NR_execve, program, argv, envp);
+        exit_group(98);
+    }
+    CHECK(syscall1(NR_close, cloexec_pipe[1]) == 0);
+    /* Once the child execs, cloexec_pipe[1] closes and this read returns EOF (0). */
+    u8 b = 0;
+    CHECK(syscall3(NR_read, cloexec_pipe[0], &b, 1) == 0);
+    CHECK(syscall1(NR_close, cloexec_pipe[0]) == 0);
+
+    i32 status = 0;
+    CHECK(syscall4(NR_wait4, child, &status, 0, 0) == child);
+    CHECK((status & 0x7f) == 0);
+    put("fork-exec status=");
+    put_dec((status >> 8) & 0xff);
+    put("\n");
+    return 0;
+}
+
+static volatile i32 sigchld_hits = 0;
+static volatile i32 last_chld_code = 0;
+
+static void on_sigchld(int sig, struct siginfo_k *info, void *uctx) {
+    (void)uctx;
+    if (sig == SIGCHLD && info) {
+        last_chld_code = info->si_code;
+        __atomic_fetch_add(&sigchld_hits, 1, __ATOMIC_SEQ_CST);
+    }
+}
+
+/* SIGCHLD handler delivery + SA_NOCLDWAIT auto-reap. */
+static int test_sigchld(void) {
+    struct sigaction_k act = {
+        .handler = (u64)on_sigchld,
+        .flags = SA_SIGINFO | SA_RESTART,
+        .restorer = 0,
+        .mask = 0,
+    };
+    CHECK(syscall4(NR_rt_sigaction, SIGCHLD, &act, 0, 8) == 0);
+
+    for (int i = 0; i < 4; i++) {
+        i64 pid = do_fork();
+        CHECK(pid >= 0);
+        if (pid == 0) exit_group(10 + i);
+    }
+
+    int sum = 0;
+    for (int i = 0; i < 4; i++) {
+        i32 status = 0;
+        i64 reaped = syscall4(NR_wait4, -1, &status, 0, 0);
+        CHECK(reaped > 0);
+        CHECK((status & 0x7f) == 0);
+        sum += (status >> 8) & 0xff;
+    }
+    CHECK(sum == 10 + 11 + 12 + 13);
+    CHECK(__atomic_load_n(&sigchld_hits, __ATOMIC_SEQ_CST) > 0);
+    CHECK(last_chld_code == CLD_EXITED);
+
+    /* Now enable SA_NOCLDWAIT and verify exited child is auto-reaped. */
+    struct sigaction_k nocld = {
+        .handler = 0,
+        .flags = SA_NOCLDWAIT,
+        .restorer = 0,
+        .mask = 0,
+    };
+    CHECK(syscall4(NR_rt_sigaction, SIGCHLD, &nocld, 0, 8) == 0);
+    int sync_pipe[2] = {-1, -1};
+    CHECK(syscall2(NR_pipe2, sync_pipe, 0) == 0);
+    i64 child = do_fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(syscall1(NR_close, sync_pipe[0]) == 0);
+        CHECK(syscall1(NR_close, sync_pipe[1]) == 0);
+        exit_group(7);
+    }
+    CHECK(syscall1(NR_close, sync_pipe[1]) == 0);
+    u8 b = 0;
+    CHECK(syscall3(NR_read, sync_pipe[0], &b, 1) == 0);
+    CHECK(syscall1(NR_close, sync_pipe[0]) == 0);
+    /* Wait blocks until child exits and is auto-reaped, then returns -ECHILD. */
+    CHECK(syscall4(NR_wait4, -1, 0, 0, 0) == -ECHILD);
+
+    put("sigchld ok\n");
+    return 0;
+}
+
+/* Unix stream socketpair crossing parent and forked child. */
+static int test_socket_ipc(void) {
+    int sv[2] = {-1, -1};
+    CHECK(syscall4(NR_socketpair, AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    i64 child = do_fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(syscall1(NR_close, sv[0]) == 0);
+        u8 msg[4] = {0};
+        CHECK(read_all(sv[1], msg, 4) == 4);
+        CHECK(msg[0] == 'p' && msg[1] == 'i' && msg[2] == 'n' && msg[3] == 'g');
+        const u8 reply[4] = {'p', 'o', 'n', 'g'};
+        CHECK(write_all(sv[1], reply, 4) == 4);
+        CHECK(syscall1(NR_close, sv[1]) == 0);
+        exit_group(0);
+    }
+    CHECK(syscall1(NR_close, sv[1]) == 0);
+    const u8 req[4] = {'p', 'i', 'n', 'g'};
+    CHECK(write_all(sv[0], req, 4) == 4);
+    u8 resp[4] = {0};
+    CHECK(read_all(sv[0], resp, 4) == 4);
+    CHECK(resp[0] == 'p' && resp[1] == 'o' && resp[2] == 'n' && resp[3] == 'g');
+    CHECK(syscall1(NR_close, sv[0]) == 0);
+    i32 st = 0;
+    CHECK(syscall4(NR_wait4, child, &st, 0, 0) == child);
+    CHECK(st == 0);
+    put("socket-ipc ok\n");
+    return 0;
+}
+
+/* Multi-threaded fork + multi-threaded execve (kills sibling threads cleanly). */
+static volatile u32 mt_ready = 0;
+static volatile u32 mt_stop = 0;
+
+static void spawn_sleeper(void) {
+    i64 stack = sys_mmap(0, 64 * 1024, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    CHECK(stack > 0);
+    register i64 x8 __asm__("x8") = NR_clone;
+    register i64 x0 __asm__("x0") = THREAD_FLAGS;
+    register i64 x1 __asm__("x1") = stack + 64 * 1024;
+    register i64 x2 __asm__("x2") = 0;
+    register i64 x3 __asm__("x3") = 0;
+    register i64 x4 __asm__("x4") = 0;
+    __asm__ volatile("svc #0\n"
+                     "cbnz x0, 1f\n"
+                     "mov x0, #1\n"
+                     "1:\n"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4)
+                     : "memory");
+    if (x0 == 1) {
+        __atomic_store_n(&mt_ready, 1, __ATOMIC_SEQ_CST);
+        syscall6(NR_futex, (i64)&mt_ready, FUTEX_WAKE | FUTEX_PRIVATE, 1, 0, 0, 0);
+        while (__atomic_load_n(&mt_stop, __ATOMIC_SEQ_CST) == 0) {
+            syscall6(NR_futex, (i64)&mt_stop, FUTEX_WAIT | FUTEX_PRIVATE, 0, 0, 0, 0);
+        }
+        syscall1(NR_exit, 0);
+        __builtin_unreachable();
+    }
+    CHECK(x0 > 0);
+}
+
+static int test_mt_fork_exec(const char *program) {
+    spawn_sleeper();
+    while (__atomic_load_n(&mt_ready, __ATOMIC_SEQ_CST) == 0) {
+        syscall6(NR_futex, (i64)&mt_ready, FUTEX_WAIT | FUTEX_PRIVATE, 0, 0, 0, 0);
+    }
+    i64 child = do_fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        /* Spawn a sibling thread in the child too, then execve to verify it stops cleanly. */
+        mt_ready = 0;
+        mt_stop = 0;
+        spawn_sleeper();
+        while (__atomic_load_n(&mt_ready, __ATOMIC_SEQ_CST) == 0) {
+            syscall6(NR_futex, (i64)&mt_ready, FUTEX_WAIT | FUTEX_PRIVATE, 0, 0, 0, 0);
+        }
+        const char *argv[3] = {program, "23", 0};
+        const char *envp[1] = {0};
+        syscall3(NR_execve, program, argv, envp);
+        exit_group(97);
+    }
+    i32 st = 0;
+    CHECK(syscall4(NR_wait4, child, &st, 0, 0) == child);
+    CHECK((st & 0x7f) == 0);
+    CHECK(((st >> 8) & 0xff) == 23);
+    __atomic_store_n(&mt_stop, 1, __ATOMIC_SEQ_CST);
+    syscall6(NR_futex, (i64)&mt_stop, FUTEX_WAKE | FUTEX_PRIVATE, 1, 0, 0, 0);
+    put("mt-fork-exec ok\n");
+    return 0;
+}
+
+int main(int argc, char **argv, char **envp) {
+    (void)envp;
+    CHECK(argc >= 2);
+    if (str_eq(argv[1], "fork-wait")) return test_fork_wait();
+    if (str_eq(argv[1], "pipe-ipc")) return test_pipe_ipc();
+    if (str_eq(argv[1], "fork-exec")) {
+        CHECK(argc >= 4);
+        return test_fork_exec(argv[2], argv[3]);
+    }
+    if (str_eq(argv[1], "mt-fork-exec")) {
+        CHECK(argc >= 3);
+        return test_mt_fork_exec(argv[2]);
+    }
+    if (str_eq(argv[1], "sigchld")) return test_sigchld();
+    if (str_eq(argv[1], "socket-ipc")) return test_socket_ipc();
+    return 2;
+}

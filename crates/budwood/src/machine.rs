@@ -27,7 +27,7 @@ use lx::arch::{esr, sysreg};
 use lx::errno::Errno;
 use lx::exception::{self, SignalAddress, Trap};
 use lx::fs::{DatagramService, Follow, IdMap, Root};
-use lx::kernel::{ExitStatus, Kernel, PidInUse};
+use lx::kernel::{ExitNotice, ExitStatus, Kernel, PidInUse};
 use lx::layout::{HOST_PAGE_SIZE, KERNEL_BASE, KERNEL_SIZE, RAM_IPA_BASE};
 use lx::loader::LoadError;
 use lx::mem::{GuestRam, OutOfMemory};
@@ -492,29 +492,62 @@ impl Shared<'_> {
             Outcome::Exited(code) => ExitStatus::Exited(code),
             Outcome::Signaled { signal, .. } => ExitStatus::Signaled(signal),
         };
-        if let Some(notice) = self.kernel.record_exit(pid, status)
-            && let Some(parent_arc) = self.kernel.process(notice.parent_pid)
-        {
-            let delivery = {
-                let mut parent = lock(&parent_arc);
-                let result = notice.deliver(&mut parent);
-                let kicks = parent.take_kicks();
-                (result, kicks)
-            };
-            self.scheduler.kick_threads(self.vm, &delivery.1)?;
-            match delivery.0 {
-                SignalOutcome::Delivered => {}
-                SignalOutcome::Killed(sig) => {
-                    return self.handle_process_exit(
-                        notice.parent_pid,
-                        Outcome::signaled(sig, format!("killed by {}", sig.name())),
-                        None,
-                    );
-                }
-                SignalOutcome::Unsupported(msg) => return Err(RunError::Internal(msg)),
-            }
+        self.deliver_notice(self.kernel.record_exit(pid, status))
+    }
+
+    /// Stops every thread of process `pid` until `SIGCONT`, records the stop
+    /// transition in the kernel, and notifies its parent (unless `SA_NOCLDSTOP`).
+    /// Must not be called with any process lock held.
+    fn handle_process_stop(
+        &self,
+        pid: u32,
+        signal: Signal,
+        caller: Option<Tid>,
+    ) -> Result<Option<Outcome>, RunError> {
+        self.scheduler.stop_job(self.vm, pid, caller)?;
+        self.deliver_notice(self.kernel.record_stop(pid, signal))
+    }
+
+    /// Resumes every stopped thread of process `pid` on `SIGCONT`, records the
+    /// continue transition in the kernel, and notifies its parent (unless
+    /// `SA_NOCLDSTOP`). Must not be called with any process lock held.
+    fn handle_process_continue(&self, pid: u32) -> Result<Option<Outcome>, RunError> {
+        self.scheduler.continue_job(pid);
+        self.deliver_notice(self.kernel.record_continue(pid))
+    }
+
+    fn deliver_notice(&self, notice: Option<ExitNotice>) -> Result<Option<Outcome>, RunError> {
+        let Some(notice) = notice else {
+            return Ok(None);
+        };
+        let Some(parent_arc) = self.kernel.process(notice.parent_pid) else {
+            return Ok(None);
+        };
+        let (outcome, kicks) = {
+            let mut parent = lock(&parent_arc);
+            let outcome = notice.deliver(&mut parent);
+            let kicks = parent.take_kicks();
+            (outcome, kicks)
+        };
+        self.scheduler.kick_threads(self.vm, &kicks)?;
+        self.apply_signal_outcome(notice.parent_pid, outcome)
+    }
+
+    fn apply_signal_outcome(
+        &self,
+        pid: u32,
+        outcome: SignalOutcome,
+    ) -> Result<Option<Outcome>, RunError> {
+        match outcome {
+            SignalOutcome::Delivered => Ok(None),
+            SignalOutcome::Killed(sig) => self.handle_process_exit(
+                pid,
+                Outcome::signaled(sig, format!("killed by {}", sig.name())),
+                None,
+            ),
+            SignalOutcome::Stopped(sig) => self.handle_process_stop(pid, sig, None),
+            SignalOutcome::Continued => self.handle_process_continue(pid),
         }
-        Ok(None)
     }
 
     /// Delivers a cross-process signal to every target process (caller must not
@@ -531,18 +564,8 @@ impl Shared<'_> {
                 (outcome, kicks)
             };
             self.scheduler.kick_threads(self.vm, &kicks)?;
-            match outcome {
-                SignalOutcome::Delivered => {}
-                SignalOutcome::Killed(sig) => {
-                    if let Some(root_outcome) = self.handle_process_exit(
-                        target_pid,
-                        Outcome::signaled(sig, format!("killed by {}", sig.name())),
-                        None,
-                    )? {
-                        return Ok(Some(root_outcome));
-                    }
-                }
-                SignalOutcome::Unsupported(msg) => return Err(RunError::Internal(msg)),
+            if let Some(root_outcome) = self.apply_signal_outcome(target_pid, outcome)? {
+                return Ok(Some(root_outcome));
             }
         }
         Ok(None)
@@ -848,7 +871,8 @@ impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
                     }
                     Ok(SyscallResult::Block(_)) => unreachable!("handled above"),
                     Ok(
-                        SyscallResult::Spawn(_)
+                        SyscallResult::Stopped(_)
+                        | SyscallResult::Spawn(_)
                         | SyscallResult::SigReturn
                         | SyscallResult::Membarrier
                         | SyscallResult::Fork(_)
@@ -893,6 +917,16 @@ struct ExitLoop<'a, 'scope, 'env, 'vm> {
     flush: Option<Flush>,
     /// Whether `self.tid` is currently registered in `scheduler.running`.
     registered_running: bool,
+}
+
+/// Result of delivering pending signals before resuming guest code.
+enum SignalAction {
+    /// Resume guest execution.
+    Continue,
+    /// The process ended with `Outcome`.
+    Stop(Outcome),
+    /// A stop signal stopped the process until `SIGCONT`.
+    JobStop(Signal),
 }
 
 /// What to do after handling an exit.
@@ -996,6 +1030,36 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
         Some(process)
     }
 
+    /// Parks this thread while its process is stopped by job control (caller
+    /// must already be unmarked from `running` and hold no process lock).
+    fn park_unlocked(&mut self, stop_signal: Option<Signal>) -> Result<Next, RunError> {
+        if let Some(signal) = stop_signal
+            && let Some(root_outcome) =
+                self.shared
+                    .handle_process_stop(self.pid, signal, Some(self.tid))?
+        {
+            return Ok(Next::Stop(root_outcome));
+        }
+        let ctx = self.save_context()?;
+        self.shared.scheduler.enqueue(Ready::Run(ctx));
+        Ok(Next::Leave)
+    }
+
+    /// Parks this thread while its process is stopped by job control. If
+    /// `stop_signal` is `Some`, initiates the process-wide stop first.
+    fn park_for_job_stop(
+        &mut self,
+        mut process: MutexGuard<'_, Process>,
+        stop_signal: Option<Signal>,
+    ) -> Result<Next, RunError> {
+        if let Some(flush) = self.flush.take() {
+            process.mm.return_flush(flush);
+        }
+        self.unmark_running();
+        drop(process);
+        self.park_unlocked(stop_signal)
+    }
+
     fn run_loaded(&mut self) -> Result<Option<Outcome>, RunError> {
         if self.shared.stopping() {
             return Ok(None);
@@ -1007,7 +1071,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
         // Register in `running` before checking signals so any signal sent
         // after we unlock `process` is guaranteed to kick this vCPU.
         self.mark_running();
-        let stopped = {
+        let next = {
             let mut process = lock(self.process);
             if !process.has_thread(self.tid) {
                 drop(process);
@@ -1016,17 +1080,23 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                 return Ok(None);
             }
             process.switch_to(self.tid);
-            if let Some(outcome) = self.deliver_signals(&mut process, None)? {
-                Some(outcome)
+            if self.shared.scheduler.is_process_stopped(self.pid) {
+                self.park_for_job_stop(process, None)?
             } else {
-                self.resume(&mut process)?;
-                None
+                match self.deliver_signals(&mut process, None)? {
+                    SignalAction::Continue => self.resume(&mut process)?,
+                    SignalAction::Stop(outcome) => Next::Stop(outcome),
+                    SignalAction::JobStop(signal) => {
+                        self.park_for_job_stop(process, Some(signal))?
+                    }
+                }
             }
         };
-        if let Some(outcome) = stopped {
-            return self.stop_this_process(outcome);
+        match next {
+            Next::Resume => self.run_loop(),
+            Next::Leave => Ok(None),
+            Next::Stop(outcome) => self.stop_this_process(outcome),
         }
-        self.run_loop()
     }
 
     fn run_after_block(
@@ -1051,6 +1121,16 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                 self.unmark_running();
                 self.shared.scheduler.finish_thread();
                 return Ok(None);
+            }
+            if self.shared.scheduler.is_process_stopped(self.pid) {
+                let Some(process) = self.relock_live() else {
+                    return Ok(None);
+                };
+                match self.park_for_job_stop(process, None)? {
+                    Next::Leave => return Ok(None),
+                    Next::Stop(outcome) => return self.stop_this_process(outcome),
+                    Next::Resume => {}
+                }
             }
             match self.handle_exit()? {
                 Next::Resume => {}
@@ -1187,26 +1267,31 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
         match process.deliver_fault(&mut regs, fault) {
             Delivery::Killed(signal) => Ok(Next::Stop(Outcome::signaled(signal, detail(pc)))),
             delivery => match self.enter(delivery, &regs)? {
-                Some(outcome) => Ok(Next::Stop(outcome)),
-                None => self.resume(process),
+                SignalAction::Stop(outcome) => Ok(Next::Stop(outcome)),
+                SignalAction::Continue => self.resume(process),
+                SignalAction::JobStop(_) => unreachable!("faults never job-stop"),
             },
         }
     }
 
     /// Carries out a delivery whose registers are `regs`: writes them back
-    /// for a handler, or says how the process ended.
-    fn enter(&mut self, delivery: Delivery, regs: &UserRegs) -> Result<Option<Outcome>, RunError> {
+    /// for a handler, says how the process ended, or requests a job stop.
+    fn enter(&mut self, delivery: Delivery, regs: &UserRegs) -> Result<SignalAction, RunError> {
         Ok(match delivery {
-            Delivery::Nothing => None,
+            Delivery::Nothing => SignalAction::Continue,
             Delivery::Handler | Delivery::Restart => {
                 write_user_regs(self.vcpu, regs)?;
-                None
+                SignalAction::Continue
             }
-            Delivery::Killed(signal) => Some(Outcome::signaled(
+            Delivery::Killed(signal) => SignalAction::Stop(Outcome::signaled(
                 signal,
                 format!("sent by the program itself, pending at pc {:#x}", regs.pc),
             )),
-            Delivery::BadStack(signal) => Some(Outcome::signaled(
+            Delivery::Stopped(signal) => {
+                write_user_regs(self.vcpu, regs)?;
+                SignalAction::JobStop(signal)
+            }
+            Delivery::BadStack(signal) => SignalAction::Stop(Outcome::signaled(
                 Signal::SIGSEGV,
                 format!(
                     "no room for a {} handler's frame below sp {:#x}",
@@ -1224,11 +1309,11 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
         &mut self,
         process: &mut Process,
         syscall: Option<u64>,
-    ) -> Result<Option<Outcome>, RunError> {
+    ) -> Result<SignalAction, RunError> {
         let restarting = syscall.is_some()
             && Errno::from_syscall_return(self.vcpu.reg(Reg::x(0))?).is_some_and(Errno::is_restart);
         if !restarting && !process.has_deliverable_signal() {
-            return Ok(None);
+            return Ok(SignalAction::Continue);
         }
         let mut regs = read_user_regs(self.vcpu)?;
         let delivery = process.deliver_signal(&mut regs, syscall);
@@ -1236,32 +1321,35 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
     }
 
     /// Handles a `Canceled` exit: unless the program is ending, another
-    /// thread sent this one a signal or the scheduler preempted it so a
-    /// waiting thread can run.
+    /// thread sent this one a signal, the process was job-stopped, or the
+    /// scheduler preempted it so a waiting thread can run.
     fn kicked(&mut self) -> Result<Next, RunError> {
         let Some(mut process) = self.relock_live() else {
             return Ok(Next::Leave);
         };
+        let stopped = self.shared.scheduler.is_process_stopped(self.pid);
         let has_signal = process.has_deliverable_signal();
         let yield_vcpu = self.shared.scheduler.should_yield(self.tid);
-        if !has_signal && !yield_vcpu {
+        if !stopped && !has_signal && !yield_vcpu {
             return Ok(Next::Resume);
         }
         self.enter_shim()?;
+        if stopped {
+            return self.park_for_job_stop(process, None);
+        }
         // Any flush stays with `self.flush` or the address space: this exit
         // proves nothing about it.
-        if has_signal && let Some(outcome) = self.deliver_signals(&mut process, None)? {
-            return Ok(Next::Stop(outcome));
+        if has_signal {
+            match self.deliver_signals(&mut process, None)? {
+                SignalAction::Continue => {}
+                SignalAction::Stop(outcome) => return Ok(Next::Stop(outcome)),
+                SignalAction::JobStop(signal) => {
+                    return self.park_for_job_stop(process, Some(signal));
+                }
+            }
         }
         if yield_vcpu {
-            if let Some(flush) = self.flush.take() {
-                process.mm.return_flush(flush);
-            }
-            self.unmark_running();
-            drop(process);
-            let ctx = self.save_context()?;
-            self.shared.scheduler.enqueue(Ready::Run(ctx));
-            return Ok(Next::Leave);
+            return self.park_for_job_stop(process, None);
         }
         self.resume(&mut process)
     }
@@ -1366,6 +1454,10 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                     format!("sent by the program itself at pc {pc:#x}"),
                 )));
             }
+            Ok(SyscallResult::Stopped(signal)) => {
+                self.vcpu.set_reg(Reg::x(0), 0)?;
+                return self.park_for_job_stop(process, Some(signal));
+            }
             Ok(SyscallResult::Spawn(thread)) => self.spawn(&process, thread)?,
             Ok(SyscallResult::Block(_)) => unreachable!("sleeps are parked above"),
             Ok(SyscallResult::SigReturn) => {
@@ -1439,17 +1531,31 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                 return self.resume(&mut process);
             }
             Ok(SyscallResult::Signal(ext)) => {
+                // Leave `running` before delivering cross-process signals so
+                // concurrent mutual job-stop calls never wait on each other.
+                self.unmark_running();
                 drop(process);
                 if let Some(root_outcome) = self.shared.deliver_external_signal(&ext)? {
                     return Ok(Next::Stop(root_outcome));
                 }
-                if let Some(sig) = ext.self_killed {
-                    let pc = self.vcpu.sys_reg(SysReg::ELR_EL1)?;
-                    return Ok(Next::Stop(Outcome::signaled(
-                        sig,
-                        format!("sent by the program itself at pc {pc:#x}"),
-                    )));
+                match ext.self_outcome {
+                    SignalOutcome::Killed(sig) => {
+                        let pc = self.vcpu.sys_reg(SysReg::ELR_EL1)?;
+                        return Ok(Next::Stop(Outcome::signaled(
+                            sig,
+                            format!("sent by the program itself at pc {pc:#x}"),
+                        )));
+                    }
+                    SignalOutcome::Stopped(sig) => {
+                        self.vcpu.set_reg(Reg::x(0), 0)?;
+                        if let Some(flush) = self.flush.take() {
+                            lock(self.process).mm.return_flush(flush);
+                        }
+                        return self.park_unlocked(Some(sig));
+                    }
+                    SignalOutcome::Delivered | SignalOutcome::Continued => {}
                 }
+                self.mark_running();
                 let Some(relocked) = self.relock_live() else {
                     return Ok(Next::Leave);
                 };
@@ -1499,14 +1605,15 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
     ) -> Result<Next, RunError> {
         self.kick(&process.take_kicks())?;
         if let Delivery::Killed(_) | Delivery::BadStack(_) = delivery
-            && let Some(outcome) = self.enter(delivery, regs)?
+            && let SignalAction::Stop(outcome) = self.enter(delivery, regs)?
         {
             return Ok(Next::Stop(outcome));
         }
-        if let Some(outcome) = self.deliver_signals(&mut process, syscall)? {
-            return Ok(Next::Stop(outcome));
+        match self.deliver_signals(&mut process, syscall)? {
+            SignalAction::Continue => self.resume(&mut process),
+            SignalAction::Stop(outcome) => Ok(Next::Stop(outcome)),
+            SignalAction::JobStop(signal) => self.park_for_job_stop(process, Some(signal)),
         }
-        self.resume(&mut process)
     }
 
     /// Enqueues a thread `clone` created as a copy of this one, growing the
@@ -1647,6 +1754,7 @@ fn format_trace(
         Ok(SyscallResult::Exit(status)) => format!("exit {status}"),
         Ok(SyscallResult::ThreadExit) => "thread exit".into(),
         Ok(SyscallResult::Killed(signal)) => format!("killed by {signal}"),
+        Ok(SyscallResult::Stopped(signal)) => format!("stopped by {signal}"),
         Ok(SyscallResult::Spawn(thread)) => format!("{:#x} (new thread)", thread.tid),
         Ok(SyscallResult::Block(_)) => "blocked".into(),
         Ok(SyscallResult::SigReturn) => "registers restored".into(),

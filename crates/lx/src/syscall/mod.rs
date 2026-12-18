@@ -57,6 +57,8 @@ pub enum SyscallResult {
     ThreadExit,
     /// The process sent itself a signal that ended it.
     Killed(Signal),
+    /// The process sent itself a job-control signal that stopped it until `SIGCONT`.
+    Stopped(Signal),
     /// The calling thread created this thread, whose ID it gets in `x0`;
     /// the runtime starts it.
     Spawn(NewThread),

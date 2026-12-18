@@ -15,8 +15,6 @@
 //! on through `restart_syscall` with what is left of it.
 //!
 //! Differences from Linux, none of which Android relies on:
-//! - With no job control, stop signals that would stop the process when
-//!   delivered are discarded, as if it were continued at once.
 //! - If the frame cannot be written, the process dies of `SIGSEGV`; Linux
 //!   would first try a `SIGSEGV` handler.
 
@@ -45,6 +43,8 @@ pub enum Delivery {
     Handler,
     /// The signal's action ends the process.
     Killed(Signal),
+    /// The signal's default action stops the process until `SIGCONT`.
+    Stopped(Signal),
     /// Running a handler for the signal needed a frame on a stack that
     /// cannot take it, so the process dies of `SIGSEGV`.
     BadStack(Signal),
@@ -119,7 +119,13 @@ impl Process {
                 SIG_IGN => {}
                 SIG_DFL => match signal.default_action() {
                     DefaultAction::Terminate => return Delivery::Killed(signal),
-                    DefaultAction::Ignore | DefaultAction::Continue | DefaultAction::Stop => {}
+                    DefaultAction::Stop => {
+                        if restart == Some(Errno::ERESTART_RESTARTBLOCK) {
+                            regs.x[8] = nr::RESTART_SYSCALL;
+                        }
+                        return Delivery::Stopped(signal);
+                    }
+                    DefaultAction::Ignore | DefaultAction::Continue => {}
                 },
                 _ => {
                     if let Some(code) = restart

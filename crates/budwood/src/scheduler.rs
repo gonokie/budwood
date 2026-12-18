@@ -84,6 +84,9 @@ struct SchedState {
     running: HashMap<Tid, RunningSlot>,
     /// Processes whose exit has been initiated: queued/woken threads drop cleanly.
     dead_processes: HashSet<u32>,
+    /// Processes paused by a job-control stop signal, holding their parked threads
+    /// until `SIGCONT` (or `SIGKILL`).
+    stopped_processes: HashMap<u32, Vec<Ready>>,
     /// All live worker vCPUs, so [`Scheduler::stop`] can kick every one while
     /// holding the lock that prevents them from being destroyed.
     workers: Vec<VcpuHandle>,
@@ -128,6 +131,7 @@ impl Scheduler {
                 runnable: VecDeque::new(),
                 running: HashMap::new(),
                 dead_processes: HashSet::new(),
+                stopped_processes: HashMap::new(),
                 workers: Vec::new(),
                 spawned_workers: 1,
                 max_workers: max_workers.max(1),
@@ -197,18 +201,24 @@ impl Scheduler {
         }
     }
 
-    /// Pushes an existing guest thread back onto the runnable queue.
+    /// Pushes an existing guest thread back onto the runnable queue, or parks
+    /// it if its process is currently stopped by job control.
     pub(crate) fn enqueue(&self, ready: Ready) {
         let mut state = self.lock();
         if state.stopping {
             return;
         }
-        if state.dead_processes.contains(&ready.pid()) {
+        let pid = ready.pid();
+        if state.dead_processes.contains(&pid) {
             state.live_threads = state.live_threads.saturating_sub(1);
             if state.live_threads == 0 {
                 self.wake_worker.notify_all();
                 self.wake_timer.notify_all();
             }
+            return;
+        }
+        if let Some(parked) = state.stopped_processes.get_mut(&pid) {
+            parked.push(ready);
             return;
         }
         state.runnable.push_back(ready);
@@ -223,7 +233,64 @@ impl Scheduler {
         self.lock().dead_processes.contains(&pid)
     }
 
-    /// Marks process `pid` as dead, drops its queued runnable threads, and
+    /// Whether process `pid` is currently paused by a job-control stop signal.
+    pub(crate) fn is_process_stopped(&self, pid: u32) -> bool {
+        self.lock().stopped_processes.contains_key(&pid)
+    }
+
+    /// Pauses process `pid`, moving its queued runnable threads into the
+    /// stopped bucket and waiting until every running vCPU of `pid` (except
+    /// `caller`) has exited and parked.
+    pub(crate) fn stop_job(
+        &self,
+        vm: &Vm,
+        pid: u32,
+        caller: Option<Tid>,
+    ) -> Result<(), hvf::Error> {
+        let _guard = self.enter_barrier_wait();
+        let mut state = self.lock();
+        if state.stopping || state.dead_processes.contains(&pid) {
+            return Ok(());
+        }
+        let mut moved = Vec::new();
+        let mut kept = VecDeque::with_capacity(state.runnable.len());
+        while let Some(ready) = state.runnable.pop_front() {
+            if ready.pid() == pid {
+                moved.push(ready);
+            } else {
+                kept.push_back(ready);
+            }
+        }
+        state.runnable = kept;
+        state
+            .stopped_processes
+            .entry(pid)
+            .or_default()
+            .extend(moved);
+        self.drain_running(state, vm, pid, caller)
+    }
+
+    /// Resumes process `pid` after `SIGCONT`, returning every parked thread to
+    /// the runnable queue.
+    pub(crate) fn continue_job(&self, pid: u32) {
+        let mut state = self.lock();
+        if state.stopping {
+            return;
+        }
+        let Some(parked) = state.stopped_processes.remove(&pid) else {
+            return;
+        };
+        if parked.is_empty() {
+            return;
+        }
+        state.runnable.extend(parked);
+        self.wake_worker.notify_all();
+        if !state.running.is_empty() {
+            self.wake_timer.notify_one();
+        }
+    }
+
+    /// Marks process `pid` as dead, drops its queued and stopped threads, and
     /// kicks every running vCPU executing a thread of `pid`.
     pub(crate) fn stop_process(
         &self,
@@ -233,9 +300,13 @@ impl Scheduler {
     ) -> Result<(), hvf::Error> {
         let mut state = self.lock();
         state.dead_processes.insert(pid);
+        let stopped_dropped = state
+            .stopped_processes
+            .remove(&pid)
+            .map_or(0, |parked| parked.len());
         let before = state.runnable.len();
         state.runnable.retain(|ready| ready.pid() != pid);
-        let dropped = before - state.runnable.len();
+        let dropped = (before - state.runnable.len()) + stopped_dropped;
         state.live_threads = state.live_threads.saturating_sub(dropped);
         let handles: Vec<VcpuHandle> = state
             .running
@@ -261,6 +332,36 @@ impl Scheduler {
         BarrierWaiterGuard(&self.barrier_waiters)
     }
 
+    /// Kicks every running vCPU of `pid` (except `exclude`) and waits until
+    /// none remains loaded on a vCPU. Caller must hold a [`BarrierWaiterGuard`].
+    fn drain_running(
+        &self,
+        mut state: MutexGuard<'_, SchedState>,
+        vm: &Vm,
+        pid: u32,
+        exclude: Option<Tid>,
+    ) -> Result<(), hvf::Error> {
+        loop {
+            if state.stopping {
+                return Ok(());
+            }
+            let handles: Vec<VcpuHandle> = state
+                .running
+                .iter()
+                .filter(|&(&tid, slot)| slot.pid == pid && Some(tid) != exclude)
+                .map(|(_, slot)| slot.handle)
+                .collect();
+            if handles.is_empty() {
+                return Ok(());
+            }
+            vm.exit_vcpus(&handles)?;
+            state = self
+                .wake_barrier
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
     /// Stops every sibling thread of `pid` except `survivor` (for `execve`) and
     /// waits until no sibling remains loaded on a vCPU.
     pub(crate) fn stop_other_threads(
@@ -278,25 +379,7 @@ impl Scheduler {
             .retain(|ready| ready.pid() != pid || ready.tid() == survivor);
         let dropped = before - state.runnable.len();
         state.live_threads = state.live_threads.saturating_sub(dropped);
-        loop {
-            if state.stopping {
-                return Ok(());
-            }
-            let handles: Vec<VcpuHandle> = state
-                .running
-                .iter()
-                .filter(|&(&tid, slot)| slot.pid == pid && tid != survivor)
-                .map(|(_, slot)| slot.handle)
-                .collect();
-            if handles.is_empty() {
-                return Ok(());
-            }
-            vm.exit_vcpus(&handles)?;
-            state = self
-                .wake_barrier
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
+        self.drain_running(state, vm, pid, Some(survivor))
     }
 
     /// Records that a guest thread has exited.
@@ -664,6 +747,32 @@ mod tests {
         }
         assert!(sched.is_process_dead(10));
         sched.enqueue(popped);
+        assert!(sched.next_ready().is_none());
+    }
+
+    #[test]
+    fn stopped_job_parks_and_resumes_on_continue() {
+        let sched = Scheduler::new(2);
+        let mut ctx1 = dummy_ctx(20);
+        ctx1.pid = 20;
+        let mut ctx2 = dummy_ctx(21);
+        ctx2.pid = 20;
+        sched.add_thread(Ready::Run(ctx1));
+        sched.add_thread(Ready::Run(ctx2));
+        let popped = sched.next_ready().unwrap();
+        // Mark pid 20 stopped and park both threads via enqueue.
+        sched.lock().stopped_processes.insert(20, Vec::new());
+        assert!(sched.is_process_stopped(20));
+        let second = sched.next_ready().unwrap();
+        sched.enqueue(popped);
+        sched.enqueue(second);
+        // Continuing restores both threads to the runnable queue.
+        sched.continue_job(20);
+        assert!(!sched.is_process_stopped(20));
+        assert!(sched.next_ready().is_some());
+        assert!(sched.next_ready().is_some());
+        sched.finish_thread();
+        sched.finish_thread();
         assert!(sched.next_ready().is_none());
     }
 }

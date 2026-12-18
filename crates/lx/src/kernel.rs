@@ -26,6 +26,10 @@ use crate::wait::Waiter;
 pub const CLD_EXITED: i32 = 1;
 /// `si_code` for a child killed by a signal (`CLD_KILLED`).
 pub const CLD_KILLED: i32 = 2;
+/// `si_code` for a child stopped by a signal (`CLD_STOPPED`).
+pub const CLD_STOPPED: i32 = 5;
+/// `si_code` for a stopped child continued by `SIGCONT` (`CLD_CONTINUED`).
+pub const CLD_CONTINUED: i32 = 6;
 
 /// How a guest process ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,12 +40,36 @@ pub enum ExitStatus {
     Signaled(Signal),
 }
 
-impl ExitStatus {
+/// A child state change reported by `wait4` or `waitid`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitStatus {
+    /// Exited with status code (low 8 bits).
+    Exited(u8),
+    /// Terminated by a signal.
+    Signaled(Signal),
+    /// Stopped by a job-control signal.
+    Stopped(Signal),
+    /// Continued by `SIGCONT`.
+    Continued,
+}
+
+impl From<ExitStatus> for WaitStatus {
+    fn from(status: ExitStatus) -> Self {
+        match status {
+            ExitStatus::Exited(code) => Self::Exited(code),
+            ExitStatus::Signaled(signal) => Self::Signaled(signal),
+        }
+    }
+}
+
+impl WaitStatus {
     /// Encodes the status as Linux's `wait4` `wstatus` word.
     pub fn wait_status(self) -> i32 {
         match self {
             Self::Exited(code) => i32::from(code) << 8,
             Self::Signaled(signal) => i32::from(signal.number()),
+            Self::Stopped(signal) => (i32::from(signal.number()) << 8) + 0x7f,
+            Self::Continued => 0xffff,
         }
     }
 
@@ -50,8 +78,30 @@ impl ExitStatus {
         match self {
             Self::Exited(code) => (CLD_EXITED, i32::from(code)),
             Self::Signaled(signal) => (CLD_KILLED, i32::from(signal.number())),
+            Self::Stopped(signal) => (CLD_STOPPED, i32::from(signal.number())),
+            Self::Continued => (CLD_CONTINUED, i32::from(Signal::SIGCONT.number())),
         }
     }
+}
+
+/// Which child state changes `wait4` or `waitid` looks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitEvents {
+    /// Report exited or killed children (`WEXITED`; always true for `wait4`).
+    pub exited: bool,
+    /// Report stopped children (`WUNTRACED` / `WSTOPPED`).
+    pub stopped: bool,
+    /// Report continued children (`WCONTINUED`).
+    pub continued: bool,
+}
+
+impl WaitEvents {
+    /// Exited children only (default `wait4` with `options = 0`).
+    pub const EXITED: Self = Self {
+        exited: true,
+        stopped: false,
+        continued: false,
+    };
 }
 
 /// Which children `wait4` or `waitid` matches.
@@ -65,15 +115,22 @@ pub enum WaitTarget {
     Pgid(u32),
 }
 
-/// An exited child returned by `wait4` or `waitid`.
+/// A child state change returned by `wait4` or `waitid`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReapedChild {
     /// Child process ID.
     pub pid: u32,
     /// Child real user ID.
     pub uid: u32,
-    /// How the child ended.
-    pub status: ExitStatus,
+    /// The reported state change.
+    pub status: WaitStatus,
+}
+
+/// An unconsumed stop or continue transition on a live child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobEvent {
+    Stopped(Signal),
+    Continued,
 }
 
 /// A signal notification produced for a parent when a child exits.
@@ -180,7 +237,10 @@ struct ProcessNode {
     uid: u32,
     exit_signal: Option<Signal>,
     auto_reap: bool,
+    no_cldstop: bool,
     did_exec: bool,
+    stopped: Option<Signal>,
+    job_event: Option<JobEvent>,
     exited: Option<ExitStatus>,
     waiters: Vec<Arc<Waiter>>,
 }
@@ -246,6 +306,7 @@ impl Kernel {
         let sid = process.sid();
         let exit_signal = process.exit_signal();
         let auto_reap = process.auto_reap();
+        let no_cldstop = process.no_cldstop();
         let mut processes = lock(&self.processes);
         if processes.get(&pid).is_some_and(|p| p.strong_count() > 0) {
             return Err(PidInUse(pid));
@@ -267,7 +328,10 @@ impl Kernel {
                 uid: ids.uid,
                 exit_signal,
                 auto_reap,
+                no_cldstop,
                 did_exec: false,
+                stopped: None,
+                job_event: None,
                 exited: None,
                 waiters: Vec::new(),
             },
@@ -379,6 +443,8 @@ impl Kernel {
                 return None;
             };
             node.exited = Some(status);
+            node.stopped = None;
+            node.job_event = None;
             node.waiters.clear();
             let ppid = node.ppid;
             let uid = node.uid;
@@ -400,7 +466,7 @@ impl Kernel {
                 }
                 tree.wake_waiters(ppid);
                 exit_signal.map(|signal| {
-                    let (code, si_status) = status.siginfo_code_and_status();
+                    let (code, si_status) = WaitStatus::from(status).siginfo_code_and_status();
                     ExitNotice {
                         parent_pid: ppid,
                         signal,
@@ -415,15 +481,67 @@ impl Kernel {
         notice
     }
 
-    /// Updates whether `pid` automatically reaps exited children (`SIG_IGN` or
-    /// `SA_NOCLDWAIT` on `SIGCHLD`). Enabling auto-reap immediately reaps any
-    /// existing zombie children of `pid`.
-    pub(crate) fn set_auto_reap(&self, pid: u32, auto_reap: bool) {
+    /// Records that `pid` stopped on job-control signal `signal`, waking its
+    /// parent's `wait4`/`waitid` waiters and returning a `SIGCHLD` notice
+    /// unless the parent set `SA_NOCLDSTOP`.
+    pub fn record_stop(&self, pid: u32, signal: Signal) -> Option<ExitNotice> {
+        self.record_job_transition(pid, JobEvent::Stopped(signal))
+    }
+
+    /// Records that a stopped process `pid` continued on `SIGCONT`, waking its
+    /// parent's `wait4`/`waitid` waiters and returning a `SIGCHLD` notice
+    /// unless the parent set `SA_NOCLDSTOP`.
+    pub fn record_continue(&self, pid: u32) -> Option<ExitNotice> {
+        self.record_job_transition(pid, JobEvent::Continued)
+    }
+
+    fn record_job_transition(&self, pid: u32, event: JobEvent) -> Option<ExitNotice> {
+        let mut tree = lock(&self.tree);
+        let node = tree.nodes.get_mut(&pid)?;
+        if node.exited.is_some() {
+            return None;
+        }
+        let status = match event {
+            JobEvent::Stopped(signal) => {
+                if node.stopped.is_some() {
+                    return None;
+                }
+                node.stopped = Some(signal);
+                WaitStatus::Stopped(signal)
+            }
+            JobEvent::Continued => {
+                node.stopped.take()?;
+                WaitStatus::Continued
+            }
+        };
+        node.job_event = Some(event);
+        let (ppid, uid) = (node.ppid, node.uid);
+        let parent = tree.nodes.get(&ppid)?;
+        if parent.exited.is_some() {
+            return None;
+        }
+        let notify = !parent.no_cldstop;
+        tree.wake_waiters(ppid);
+        notify.then(|| {
+            let (code, si_status) = status.siginfo_code_and_status();
+            ExitNotice {
+                parent_pid: ppid,
+                signal: Signal::SIGCHLD,
+                info: SigInfo::child(Signal::SIGCHLD, pid, uid, code, si_status),
+            }
+        })
+    }
+
+    /// Updates `SIGCHLD` flags for `pid` (`auto_reap` from `SIG_IGN` or
+    /// `SA_NOCLDWAIT`, and `no_cldstop` from `SA_NOCLDSTOP`). Enabling
+    /// `auto_reap` immediately reaps any existing zombie children of `pid`.
+    pub(crate) fn set_sigchld_flags(&self, pid: u32, auto_reap: bool, no_cldstop: bool) {
         let mut reaped = Vec::new();
         {
             let mut tree = lock(&self.tree);
             if let Some(node) = tree.nodes.get_mut(&pid) {
                 node.auto_reap = auto_reap;
+                node.no_cldstop = no_cldstop;
             }
             if auto_reap {
                 tree.nodes.retain(|&child_pid, node| {
@@ -452,20 +570,23 @@ impl Kernel {
         }
     }
 
-    /// Searches for a child of `parent_pid` matching `target`.
+    /// Searches for a child of `parent_pid` matching `target` with a state
+    /// change selected by `events`.
     ///
-    /// Returns `Err(ECHILD)` if no matching child exists, `Ok(None)` if matching
-    /// children exist but none has exited yet, or `Ok(Some(child))` for an
-    /// exited child (removing its zombie and freeing its PID when `consume` is
-    /// `true`).
+    /// Returns `Err(ECHILD)` if no matching child exists, `Ok(None)` if
+    /// matching children exist but none has a matching event yet, or
+    /// `Ok(Some(child))` for a matching exit, stop, or continue event
+    /// (consuming the zombie or job event when `consume` is `true`).
     pub(crate) fn reap_child(
         &self,
         parent_pid: u32,
         target: WaitTarget,
+        events: WaitEvents,
         consume: bool,
     ) -> Result<Option<ReapedChild>, Errno> {
         let mut found_match = false;
         let mut ready = None;
+        let mut release_pid = None;
         {
             let mut tree = lock(&self.tree);
             for (&child_pid, node) in &tree.nodes {
@@ -481,7 +602,22 @@ impl Kernel {
                     continue;
                 }
                 found_match = true;
-                if let Some(status) = node.exited {
+                let status = if events.exited
+                    && let Some(exited) = node.exited
+                {
+                    Some(WaitStatus::from(exited))
+                } else {
+                    match node.job_event {
+                        Some(JobEvent::Stopped(sig)) if events.stopped => {
+                            Some(WaitStatus::Stopped(sig))
+                        }
+                        Some(JobEvent::Continued) if events.continued => {
+                            Some(WaitStatus::Continued)
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(status) = status {
                     ready = Some(ReapedChild {
                         pid: child_pid,
                         uid: node.uid,
@@ -491,11 +627,21 @@ impl Kernel {
                 }
             }
             if consume && let Some(child) = ready {
-                tree.nodes.remove(&child.pid);
+                match child.status {
+                    WaitStatus::Exited(_) | WaitStatus::Signaled(_) => {
+                        tree.nodes.remove(&child.pid);
+                        release_pid = Some(child.pid);
+                    }
+                    WaitStatus::Stopped(_) | WaitStatus::Continued => {
+                        if let Some(node) = tree.nodes.get_mut(&child.pid) {
+                            node.job_event = None;
+                        }
+                    }
+                }
             }
         }
-        if consume && let Some(child) = ready {
-            lock(&self.ids).release(child.pid);
+        if let Some(pid) = release_pid {
+            lock(&self.ids).release(pid);
         }
         if ready.is_some() {
             Ok(ready)
@@ -832,18 +978,31 @@ mod tests {
 
     #[test]
     fn exit_status_encoding_and_reparenting_to_init() {
-        assert_eq!(ExitStatus::Exited(42).wait_status(), 42 << 8);
+        assert_eq!(WaitStatus::Exited(42).wait_status(), 42 << 8);
         assert_eq!(
-            ExitStatus::Exited(42).siginfo_code_and_status(),
+            WaitStatus::Exited(42).siginfo_code_and_status(),
             (CLD_EXITED, 42)
         );
         assert_eq!(
-            ExitStatus::Signaled(Signal::SIGKILL).wait_status(),
+            WaitStatus::Signaled(Signal::SIGKILL).wait_status(),
             i32::from(Signal::SIGKILL.number())
         );
         assert_eq!(
-            ExitStatus::Signaled(Signal::SIGKILL).siginfo_code_and_status(),
+            WaitStatus::Signaled(Signal::SIGKILL).siginfo_code_and_status(),
             (CLD_KILLED, 9)
+        );
+        assert_eq!(
+            WaitStatus::Stopped(Signal::SIGSTOP).wait_status(),
+            (19 << 8) | 0x7f
+        );
+        assert_eq!(
+            WaitStatus::Stopped(Signal::SIGTSTP).siginfo_code_and_status(),
+            (CLD_STOPPED, 20)
+        );
+        assert_eq!(WaitStatus::Continued.wait_status(), 0xffff);
+        assert_eq!(
+            WaitStatus::Continued.siginfo_code_and_status(),
+            (CLD_CONTINUED, 18)
         );
 
         let kernel = Kernel::new();
@@ -891,17 +1050,27 @@ mod tests {
 
         // Init can now reap both mid and the reparented grandchild.
         let reaped_mid = kernel
-            .reap_child(IDS.pid, WaitTarget::Pid(mid_ids.pid), true)
+            .reap_child(
+                IDS.pid,
+                WaitTarget::Pid(mid_ids.pid),
+                WaitEvents::EXITED,
+                true,
+            )
             .unwrap()
             .unwrap();
-        assert_eq!(reaped_mid.status, ExitStatus::Exited(0));
+        assert_eq!(reaped_mid.status, WaitStatus::Exited(0));
         let reaped_grand = kernel
-            .reap_child(IDS.pid, WaitTarget::Pid(grand_ids.pid), true)
+            .reap_child(
+                IDS.pid,
+                WaitTarget::Pid(grand_ids.pid),
+                WaitEvents::EXITED,
+                true,
+            )
             .unwrap()
             .unwrap();
-        assert_eq!(reaped_grand.status, ExitStatus::Exited(7));
+        assert_eq!(reaped_grand.status, WaitStatus::Exited(7));
         assert_eq!(
-            kernel.reap_child(IDS.pid, WaitTarget::Any, true),
+            kernel.reap_child(IDS.pid, WaitTarget::Any, WaitEvents::EXITED, true),
             Err(Errno::ECHILD)
         );
         drop(init_arc);
@@ -971,7 +1140,7 @@ mod tests {
         kernel.add_wait_waiter(IDS.pid, Arc::clone(&w1));
         kernel.add_wait_waiter(IDS.pid, Arc::clone(&w2));
         kernel.remove_wait_waiter(IDS.pid, &w1);
-        kernel.set_auto_reap(IDS.pid, true);
+        kernel.set_sigchld_flags(IDS.pid, true, false);
         assert_eq!(w1.ended(), None, "removed waiter not woken");
         assert_eq!(w2.ended(), Some(crate::wait::WaitEnd::Woken));
         kernel.set_next_id_for_test(c1_ids.pid);
@@ -983,7 +1152,12 @@ mod tests {
         assert!(kernel.pgid(c2_ids.pid).is_some(), "live child untouched");
         assert!(
             kernel
-                .reap_child(c2_ids.pid, WaitTarget::Pid(z2_ids.pid), true)
+                .reap_child(
+                    c2_ids.pid,
+                    WaitTarget::Pid(z2_ids.pid),
+                    WaitEvents::EXITED,
+                    true
+                )
                 .unwrap()
                 .is_some(),
             "other parent's zombie untouched"

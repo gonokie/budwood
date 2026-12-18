@@ -486,3 +486,9 @@ fn memfd_seals_and_writable_mappings_cross_processes() {
     let r = run(&[], &guest("processes", Link::Static), &["memfd-seals"]).success();
     assert_eq!(r.stdout, "memfd-seals ok\n");
 }
+
+#[test]
+fn job_control_stops_and_continues_thread_groups() {
+    let r = run(&[], &guest("processes", Link::Static), &["job-control"]).success();
+    assert_eq!(r.stdout, "job-control ok\n");
+}

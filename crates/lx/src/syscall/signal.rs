@@ -26,6 +26,7 @@ pub(super) const SIG_DFL: u64 = 0;
 pub(super) const SIG_IGN: u64 = 1;
 
 /// `sa_flags` bits the runtime acts on.
+pub(super) const SA_NOCLDSTOP: u64 = 0x0000_0001;
 pub(super) const SA_NOCLDWAIT: u64 = 0x0000_0002;
 pub(super) const SA_ONSTACK: u64 = 0x0800_0000;
 pub(super) const SA_RESTORER: u64 = 0x0400_0000;
@@ -37,15 +38,17 @@ const SIG_BLOCK: u64 = 0;
 const SIG_UNBLOCK: u64 = 1;
 const SIG_SETMASK: u64 = 2;
 
-/// The result of delivering a signal to another process.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The result of delivering a signal to a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignalOutcome {
     /// Queued, ignored, or scheduled for a handler (check `take_kicks()`).
     Delivered,
     /// The signal's default action terminated the process.
     Killed(Signal),
-    /// The signal's default action (such as `SIGSTOP`) is not implemented.
-    Unsupported(String),
+    /// A job-control stop signal stopped the process until `SIGCONT`.
+    Stopped(Signal),
+    /// `SIGCONT` continued the process (and may also have queued a handler).
+    Continued,
 }
 
 /// Signals aimed at other processes, to be delivered by the runtime after
@@ -54,8 +57,8 @@ pub enum SignalOutcome {
 pub struct ExternalSignal {
     /// Process IDs to deliver the signal to (never includes the caller).
     pub targets: Vec<u32>,
-    /// If the call also killed the calling process (e.g. `kill(0, SIGTERM)`).
-    pub self_killed: Option<Signal>,
+    /// Outcome for the calling process when it was also targeted (e.g. `kill(0, sig)`).
+    pub self_outcome: SignalOutcome,
     pub(crate) info: SigInfo,
 }
 
@@ -259,6 +262,12 @@ impl SignalState {
         action.handler == SIG_IGN || action.flags & SA_NOCLDWAIT != 0
     }
 
+    /// Whether `SIGCHLD` has `SA_NOCLDSTOP` (suppressing `SIGCHLD` when
+    /// children stop or continue).
+    pub(crate) fn no_cldstop(&self) -> bool {
+        self.action(Signal::SIGCHLD).flags & SA_NOCLDSTOP != 0
+    }
+
     /// The signals whose disposition is `handler` (`SIG_DFL`, `SIG_IGN`) or,
     /// with `None`, a function: a mask like `/proc/self/stat` shows.
     pub fn with_handler(&self, handler: Option<u64>) -> u64 {
@@ -307,8 +316,11 @@ impl Process {
             new.mask &= !UNBLOCKABLE;
             self.signals.actions[index] = new;
             if signal == Signal::SIGCHLD {
-                self.kernel()
-                    .set_auto_reap(self.ids().pid, self.signals.auto_reap());
+                self.kernel().set_sigchld_flags(
+                    self.ids().pid,
+                    self.signals.auto_reap(),
+                    self.signals.no_cldstop(),
+                );
             }
         }
         Ok(0)
@@ -351,11 +363,25 @@ impl Process {
         Ok(0)
     }
 
-    /// Delivers a signal sent from another process or the kernel (such as
-    /// cross-process `kill` or `SIGCHLD` on child exit).
-    pub(crate) fn receive_signal(&mut self, info: SigInfo) -> SignalOutcome {
+    /// Applies a generated signal `info` to `target` in this process,
+    /// handling job-control discard rules (`SIGCONT` vs stop signals).
+    fn deliver_to_target(&mut self, target: Target, info: SigInfo) -> SignalOutcome {
         let signal = info.signal();
-        if self.queue_if_blocked(Target::Process, info.clone()) {
+        if signal == Signal::SIGCONT {
+            self.discard_pending(Signal::STOP_MASK);
+            if !self.queue_if_blocked(target, info.clone())
+                && self.signals.action(signal).handler > SIG_IGN
+            {
+                self.queue_for_handler(target, info);
+            }
+            return SignalOutcome::Continued;
+        }
+        if signal.default_action() == DefaultAction::Stop {
+            self.discard_pending(Signal::SIGCONT.mask_bit());
+        }
+        // A blocked signal waits, even one that would be ignored: the
+        // disposition may change before it is unblocked.
+        if self.queue_if_blocked(target, info.clone()) {
             return SignalOutcome::Delivered;
         }
         match self.signals.action(signal).handler {
@@ -363,15 +389,19 @@ impl Process {
             SIG_DFL => match signal.default_action() {
                 DefaultAction::Terminate => SignalOutcome::Killed(signal),
                 DefaultAction::Ignore | DefaultAction::Continue => SignalOutcome::Delivered,
-                DefaultAction::Stop => {
-                    SignalOutcome::Unsupported(format!("stopping on {}", signal.name()))
-                }
+                DefaultAction::Stop => SignalOutcome::Stopped(signal),
             },
             _ => {
-                self.queue_for_handler(Target::Process, info);
+                self.queue_for_handler(target, info);
                 SignalOutcome::Delivered
             }
         }
+    }
+
+    /// Delivers a signal sent from another process or the kernel (such as
+    /// cross-process `kill` or `SIGCHLD` on child exit).
+    pub(crate) fn receive_signal(&mut self, info: SigInfo) -> SignalOutcome {
+        self.deliver_to_target(Target::Process, info)
     }
 
     /// `kill(pid, sig)` supporting self, another process, a process group
@@ -391,18 +421,14 @@ impl Process {
             return self.send_self(signal, Some(Target::Process), Sender::Kill);
         }
         let info = self.siginfo(sig, Sender::Kill);
-        let self_killed = if include_self {
-            match self.receive_signal(info.clone()) {
-                SignalOutcome::Delivered => None,
-                SignalOutcome::Killed(killed) => Some(killed),
-                SignalOutcome::Unsupported(msg) => return Err(SysError::Unsupported(msg)),
-            }
+        let self_outcome = if include_self {
+            self.receive_signal(info.clone())
         } else {
-            None
+            SignalOutcome::Delivered
         };
         Ok(SyscallResult::Signal(ExternalSignal {
             targets: others,
-            self_killed,
+            self_outcome,
             info,
         }))
     }
@@ -454,26 +480,10 @@ impl Process {
         }
         let signal = Signal::from_number(signal).ok_or(Errno::EINVAL)?;
         let info = self.siginfo(signal, sender);
-        // A blocked signal waits, even one that would be ignored: the
-        // disposition may change before it is unblocked.
-        if self.queue_if_blocked(target, info.clone()) {
-            return Ok(SyscallResult::Return(0));
-        }
-        match self.signals.action(signal).handler {
-            SIG_IGN => Ok(SyscallResult::Return(0)),
-            SIG_DFL => match signal.default_action() {
-                // Whichever thread receives it, the whole process dies.
-                DefaultAction::Terminate => Ok(SyscallResult::Killed(signal)),
-                DefaultAction::Ignore | DefaultAction::Continue => Ok(SyscallResult::Return(0)),
-                DefaultAction::Stop => Err(SysError::Unsupported(format!(
-                    "stopping on {}",
-                    signal.name()
-                ))),
-            },
-            _ => {
-                self.queue_for_handler(target, info);
-                Ok(SyscallResult::Return(0))
-            }
+        match self.deliver_to_target(target, info) {
+            SignalOutcome::Delivered | SignalOutcome::Continued => Ok(SyscallResult::Return(0)),
+            SignalOutcome::Killed(sig) => Ok(SyscallResult::Killed(sig)),
+            SignalOutcome::Stopped(sig) => Ok(SyscallResult::Stopped(sig)),
         }
     }
 
@@ -696,7 +706,7 @@ mod tests {
         assert_eq!(p.signals.pending.set(), Signal::SIGABRT.mask_bit());
         assert_eq!(
             p.syscall(nr::KILL, [pid, 19, 0, 0, 0, 0]),
-            Err(SyscallError::Unsupported("stopping on SIGSTOP".into()))
+            Ok(SyscallResult::Stopped(Signal::SIGSTOP))
         );
         assert_eq!(
             p.syscall(nr::RT_TGSIGQUEUEINFO, [pid, pid, 9, scratch, 0, 0]),

@@ -10,7 +10,7 @@ use std::fmt;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use crate::shared::Window;
+use crate::shared::{Window, WriteMapGuard};
 use crate::userfaultfd::Registration;
 
 /// Memory protection, as in `mmap(2)` and `mprotect(2)`.
@@ -151,10 +151,26 @@ pub enum Backing {
         window: Arc<Window>,
         /// The file offset of the VMA's first page.
         offset: u64,
+        /// Tracks a live writable shared mapping on files that care (memfds).
+        write_guard: Option<WriteMapGuard>,
     },
 }
 
 impl Backing {
+    /// Builds a [`Backing::Shared`], tracking a live writable mapping when
+    /// `window` may write to its file.
+    pub fn shared(window: Arc<Window>, offset: u64) -> Self {
+        let write_guard = window
+            .writable()
+            .then(|| window.file().track_writable_map())
+            .flatten();
+        Self::Shared {
+            window,
+            offset,
+            write_guard,
+        }
+    }
+
     /// The backing of the part of a VMA that starts `bytes` further in.
     pub fn advanced(&self, bytes: u64) -> Self {
         match self {
@@ -163,9 +179,14 @@ impl Backing {
                 file: Arc::clone(file),
                 offset: offset + bytes,
             },
-            Self::Shared { window, offset } => Self::Shared {
+            Self::Shared {
+                window,
+                offset,
+                write_guard,
+            } => Self::Shared {
                 window: Arc::clone(window),
                 offset: offset + bytes,
+                write_guard: write_guard.clone(),
             },
         }
     }
@@ -182,10 +203,12 @@ impl PartialEq for Backing {
                 Self::Shared {
                     window: a,
                     offset: x,
+                    ..
                 },
                 Self::Shared {
                     window: b,
                     offset: y,
+                    ..
                 },
             ) => Arc::ptr_eq(a, b) && x == y,
             _ => false,
@@ -331,10 +354,12 @@ impl VmaSet {
                 Backing::Shared {
                     window: a,
                     offset: x,
+                    ..
                 },
                 Backing::Shared {
                     window: b,
                     offset: y,
+                    ..
                 },
             ) => Arc::ptr_eq(a, b) && x + (lower.end - lower.start) == *y,
             _ => false,
@@ -849,5 +874,43 @@ mod tests {
         // Advising an unmapped range must not panic in merge().
         set.advise_fork(0x8000, 0x9000, ForkChange::DontFork);
         assert_eq!(set.iter().count(), 1);
+    }
+
+    #[test]
+    fn shared_backing_equality_and_merging() {
+        use crate::fs::OpenFile;
+        use crate::layout::HOST_PAGE_SIZE;
+        use crate::shared::{WindowSpace, testing::Recorder};
+
+        let file = Arc::new(OpenFile::memfd(b"m", 0o600, 0).unwrap());
+        file.truncate(HOST_PAGE_SIZE).unwrap();
+        let space = WindowSpace::new(Box::new(Recorder::default()));
+        let window = space.open(file.clone(), 0, HOST_PAGE_SIZE, true).unwrap();
+
+        let a = Backing::shared(Arc::clone(&window), 0);
+        let b = Backing::shared(Arc::clone(&window), 0);
+        let c = Backing::shared(Arc::clone(&window), 0x1000);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, Backing::Anonymous);
+
+        let mut set = VmaSet::new();
+        set.insert(Vma {
+            backing: a,
+            kind: VmaKind::File,
+            ..vma(0x1000, 0x2000, Prot::RW)
+        })
+        .unwrap();
+        set.insert(Vma {
+            backing: c,
+            kind: VmaKind::File,
+            ..vma(0x2000, 0x3000, Prot::RW)
+        })
+        .unwrap();
+        assert_eq!(ranges(&set), vec![(0x1000, 0x3000)]);
+        drop(b);
+        assert!(file.is_writably_mapped());
+        set.remove(0x1000, 0x3000);
+        assert!(!file.is_writably_mapped());
     }
 }

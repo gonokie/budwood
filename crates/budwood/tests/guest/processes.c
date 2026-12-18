@@ -6,6 +6,8 @@
  */
 #include "rt.h"
 
+#define NR_fcntl 25
+#define NR_ftruncate 46
 #define NR_close 57
 #define NR_pipe2 59
 #define NR_read 63
@@ -18,9 +20,12 @@
 #define NR_getpgid 155
 #define NR_setsid 157
 #define NR_socketpair 199
+#define NR_sendmsg 211
+#define NR_recvmsg 212
 #define NR_clone 220
 #define NR_execve 221
 #define NR_wait4 260
+#define NR_memfd_create 279
 
 #define CLONE_VM 0x100
 #define CLONE_FS 0x200
@@ -45,10 +50,45 @@
 #define WEXITED 4
 #define WNOWAIT 0x01000000
 #define ECHILD 10
+#define EBUSY 16
 #define ENOENT 2
 
 #define AF_UNIX 1
 #define SOCK_STREAM 1
+#define SOL_SOCKET 1
+#define SCM_RIGHTS 1
+
+#define MAP_SHARED 0x01
+#define MFD_ALLOW_SEALING 0x2
+#define F_ADD_SEALS 1033
+#define F_GET_SEALS 1034
+#define F_SEAL_SEAL 0x1
+#define F_SEAL_SHRINK 0x2
+#define F_SEAL_GROW 0x4
+#define F_SEAL_WRITE 0x8
+
+struct iovec_k {
+    void *base;
+    size_t len;
+};
+
+struct msghdr_k {
+    void *name;
+    u32 namelen;
+    u32 _pad0;
+    struct iovec_k *iov;
+    size_t iovlen;
+    void *control;
+    size_t controllen;
+    i32 flags;
+    u32 _pad1;
+};
+
+struct cmsghdr_k {
+    size_t len;
+    i32 level;
+    i32 type;
+};
 
 struct sigaction_k {
     u64 handler;
@@ -326,32 +366,47 @@ static int test_sigchld(void) {
     return 0;
 }
 
-/* Unix stream socketpair crossing parent and forked child. */
-static int test_socket_ipc(void) {
+static i64 fork_with_socketpair(int *peer_fd) {
     int sv[2] = {-1, -1};
     CHECK(syscall4(NR_socketpair, AF_UNIX, SOCK_STREAM, 0, sv) == 0);
     i64 child = do_fork();
     CHECK(child >= 0);
     if (child == 0) {
         CHECK(syscall1(NR_close, sv[0]) == 0);
-        u8 msg[4] = {0};
-        CHECK(read_all(sv[1], msg, 4) == 4);
-        CHECK(msg[0] == 'p' && msg[1] == 'i' && msg[2] == 'n' && msg[3] == 'g');
-        const u8 reply[4] = {'p', 'o', 'n', 'g'};
-        CHECK(write_all(sv[1], reply, 4) == 4);
+        *peer_fd = sv[1];
+    } else {
         CHECK(syscall1(NR_close, sv[1]) == 0);
-        exit_group(0);
+        *peer_fd = sv[0];
     }
-    CHECK(syscall1(NR_close, sv[1]) == 0);
-    const u8 req[4] = {'p', 'i', 'n', 'g'};
-    CHECK(write_all(sv[0], req, 4) == 4);
-    u8 resp[4] = {0};
-    CHECK(read_all(sv[0], resp, 4) == 4);
-    CHECK(resp[0] == 'p' && resp[1] == 'o' && resp[2] == 'n' && resp[3] == 'g');
-    CHECK(syscall1(NR_close, sv[0]) == 0);
+    return child;
+}
+
+static void close_and_reap(int fd, i64 child) {
+    CHECK(syscall1(NR_close, fd) == 0);
     i32 st = 0;
     CHECK(syscall4(NR_wait4, child, &st, 0, 0) == child);
     CHECK(st == 0);
+}
+
+/* Unix stream socketpair crossing parent and forked child. */
+static int test_socket_ipc(void) {
+    int sock = -1;
+    i64 child = fork_with_socketpair(&sock);
+    if (child == 0) {
+        u8 msg[4] = {0};
+        CHECK(read_all(sock, msg, 4) == 4);
+        CHECK(msg[0] == 'p' && msg[1] == 'i' && msg[2] == 'n' && msg[3] == 'g');
+        const u8 reply[4] = {'p', 'o', 'n', 'g'};
+        CHECK(write_all(sock, reply, 4) == 4);
+        CHECK(syscall1(NR_close, sock) == 0);
+        exit_group(0);
+    }
+    const u8 req[4] = {'p', 'i', 'n', 'g'};
+    CHECK(write_all(sock, req, 4) == 4);
+    u8 resp[4] = {0};
+    CHECK(read_all(sock, resp, 4) == 4);
+    CHECK(resp[0] == 'p' && resp[1] == 'o' && resp[2] == 'n' && resp[3] == 'g');
+    close_and_reap(sock, child);
     put("socket-ipc ok\n");
     return 0;
 }
@@ -418,6 +473,93 @@ static int test_mt_fork_exec(const char *program) {
     return 0;
 }
 
+/* Pass a memfd over SCM_RIGHTS and verify seals + writable mapping tracking cross processes. */
+static int test_memfd_seals(void) {
+    int sock = -1;
+    i64 child = fork_with_socketpair(&sock);
+    if (child == 0) {
+        u8 tag = 0;
+        struct iovec_k iov = {&tag, 1};
+        u8 cbuf[32] = {0};
+        struct msghdr_k msg = {0, 0, 0, &iov, 1, cbuf, sizeof cbuf, 0, 0};
+        CHECK(syscall3(NR_recvmsg, sock, &msg, 0) == 1);
+        CHECK(tag == 'm');
+        struct cmsghdr_k *cm = (struct cmsghdr_k *)cbuf;
+        CHECK(cm->level == SOL_SOCKET && cm->type == SCM_RIGHTS);
+        i32 fd = -1;
+        memcpy(&fd, cbuf + sizeof *cm, sizeof fd);
+        CHECK(fd >= 0);
+
+        /* Hold a writable MAP_SHARED mapping while the parent tries F_SEAL_WRITE. */
+        i64 mapping = syscall6(NR_mmap, 0, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        CHECK(mapping > 0);
+        u8 step = '1';
+        CHECK(write_all(sock, &step, 1) == 1);
+        CHECK(read_all(sock, &step, 1) == 1);
+        CHECK(step == 'u');
+        CHECK(syscall2(NR_munmap, mapping, PAGE) == 0);
+        step = '2';
+        CHECK(write_all(sock, &step, 1) == 1);
+
+        /* Wait until the parent finishes sealing, then verify enforcement here. */
+        CHECK(read_all(sock, &step, 1) == 1);
+        CHECK(step == 's');
+        i64 expected = F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE | F_SEAL_SEAL;
+        CHECK(syscall3(NR_fcntl, fd, F_GET_SEALS, 0) == expected);
+        const u8 nope = 'x';
+        CHECK(syscall3(NR_write, fd, &nope, 1) == -EPERM);
+        CHECK(syscall2(NR_ftruncate, fd, 2 * PAGE) == -EPERM);
+        CHECK(syscall2(NR_ftruncate, fd, 4) == -EPERM);
+        CHECK(syscall6(NR_mmap, 0, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == -EPERM);
+        i64 ro = syscall6(NR_mmap, 0, PAGE, PROT_READ, MAP_SHARED, fd, 0);
+        CHECK(ro > 0);
+        const char *text = (const char *)ro;
+        CHECK(text[0] == 's' && text[1] == 'e' && text[2] == 'a' && text[3] == 'l');
+        CHECK(syscall2(NR_munmap, ro, PAGE) == 0);
+        CHECK(syscall1(NR_close, fd) == 0);
+        CHECK(syscall1(NR_close, sock) == 0);
+        exit_group(0);
+    }
+
+    i64 mfd = syscall2(NR_memfd_create, "cross-proc", MFD_ALLOW_SEALING);
+    CHECK(mfd >= 0);
+    CHECK(syscall2(NR_ftruncate, mfd, PAGE) == 0);
+    const u8 payload[4] = {'s', 'e', 'a', 'l'};
+    CHECK(write_all((int)mfd, payload, 4) == 4);
+    CHECK(syscall3(NR_fcntl, mfd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK) == 0);
+
+    u8 tag = 'm';
+    struct iovec_k iov = {&tag, 1};
+    u8 cbuf[32] = {0};
+    struct cmsghdr_k *cm = (struct cmsghdr_k *)cbuf;
+    cm->len = sizeof *cm + sizeof(i32);
+    cm->level = SOL_SOCKET;
+    cm->type = SCM_RIGHTS;
+    i32 send_fd = (i32)mfd;
+    memcpy(cbuf + sizeof *cm, &send_fd, sizeof send_fd);
+    struct msghdr_k msg = {0, 0, 0, &iov, 1, cbuf, sizeof *cm + sizeof(i32), 0, 0};
+    CHECK(syscall3(NR_sendmsg, sock, &msg, 0) == 1);
+
+    /* Wait until child maps it writably; F_SEAL_WRITE must fail with EBUSY. */
+    u8 step = 0;
+    CHECK(read_all(sock, &step, 1) == 1);
+    CHECK(step == '1');
+    CHECK(syscall3(NR_fcntl, mfd, F_ADD_SEALS, F_SEAL_WRITE) == -EBUSY);
+    step = 'u';
+    CHECK(write_all(sock, &step, 1) == 1);
+    CHECK(read_all(sock, &step, 1) == 1);
+    CHECK(step == '2');
+
+    /* Now child unmapped it; sealing succeeds. */
+    CHECK(syscall3(NR_fcntl, mfd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SEAL) == 0);
+    step = 's';
+    CHECK(write_all(sock, &step, 1) == 1);
+    CHECK(syscall1(NR_close, mfd) == 0);
+    close_and_reap(sock, child);
+    put("memfd-seals ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc >= 2);
@@ -433,5 +575,6 @@ int main(int argc, char **argv, char **envp) {
     }
     if (str_eq(argv[1], "sigchld")) return test_sigchld();
     if (str_eq(argv[1], "socket-ipc")) return test_socket_ipc();
+    if (str_eq(argv[1], "memfd-seals")) return test_memfd_seals();
     return 2;
 }

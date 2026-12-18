@@ -25,7 +25,7 @@ fn maps_line(vma: &Vma) -> Option<String> {
             *offset,
             Some(String::from_utf8_lossy(file.name()).into_owned()),
         ),
-        (_, Backing::Shared { window, offset }) => (
+        (_, Backing::Shared { window, offset, .. }) => (
             *offset,
             Some(String::from_utf8_lossy(window.file().name()).into_owned()),
         ),

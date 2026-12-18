@@ -480,3 +480,9 @@ fn sigchld_handler_and_sa_nocldwait_work_across_processes() {
     let r = run(&[], &guest("processes", Link::Static), &["sigchld"]).success();
     assert_eq!(r.stdout, "sigchld ok\n");
 }
+
+#[test]
+fn memfd_seals_and_writable_mappings_cross_processes() {
+    let r = run(&[], &guest("processes", Link::Static), &["memfd-seals"]).success();
+    assert_eq!(r.stdout, "memfd-seals ok\n");
+}

@@ -5,12 +5,13 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::{DirEntryExt as _, FileTypeExt as _, MetadataExt as _};
 use std::path::Path;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::ids::IdMap;
 use super::path::Resolved;
 use crate::errno::Errno;
-use crate::shared::{HostMapping, SharedFile};
+use crate::shared::{HostMapping, SharedFile, WriteMapGuard};
 use crate::vma::FileContents;
 
 /// The seals a memfd can carry (`F_SEAL_*`), as `fcntl(2)` describes.
@@ -340,6 +341,14 @@ fn host_result(n: isize) -> Result<usize, Errno> {
     usize::try_from(n).map_err(|_| Errno::last_host())
 }
 
+/// State shared by every open file description of one memfd across processes.
+#[derive(Debug)]
+struct MemfdState {
+    seals: Mutex<u32>,
+    /// Live writable `MAP_SHARED` VMAs referencing this memfd in any process.
+    writable_mappings: Arc<AtomicUsize>,
+}
+
 /// An open file description, shared by duplicated descriptors (so they
 /// share the file offset, as on Linux).
 #[derive(Debug)]
@@ -349,9 +358,9 @@ pub struct OpenFile {
     path: Vec<u8>,
     status: Mutex<u32>,
     directory: Mutex<Directory>,
-    /// A memfd's seals, shared by every description of it; `None` for
-    /// other files.
-    seals: Option<Arc<Mutex<u32>>>,
+    /// A memfd's seals and writable-mapping count, shared by every description
+    /// of it across processes; `None` for other files.
+    memfd: Option<Arc<MemfdState>>,
 }
 
 impl OpenFile {
@@ -381,7 +390,7 @@ impl OpenFile {
             path: resolved.guest.clone(),
             status: Mutex::new(flags.0 & OpenFlags::STATUS | OpenFlags::LARGEFILE),
             directory: Mutex::new(Directory::default()),
-            seals: None,
+            memfd: None,
         })
     }
 
@@ -437,7 +446,12 @@ impl OpenFile {
             path: path.to_vec(),
             status: Mutex::new(access | OpenFlags::LARGEFILE),
             directory: Mutex::new(Directory::default()),
-            seals: seals.map(|seals| Arc::new(Mutex::new(seals))),
+            memfd: seals.map(|seals| {
+                Arc::new(MemfdState {
+                    seals: Mutex::new(seals),
+                    writable_mappings: Arc::new(AtomicUsize::new(0)),
+                })
+            }),
         }
     }
 
@@ -464,7 +478,7 @@ impl OpenFile {
             path: path.to_vec(),
             status: Mutex::new(access | OpenFlags::LARGEFILE),
             directory: Mutex::new(Directory::default()),
-            seals: None,
+            memfd: None,
         })
     }
 
@@ -713,17 +727,17 @@ impl OpenFile {
         Ok(())
     }
 
-    /// Makes this description of a file share the seals of `other`, a
-    /// description of the same file.
+    /// Makes this description of a file share the seals and mapping state of
+    /// `other`, a description of the same file.
     pub fn share_seals(&mut self, other: &Self) {
-        self.seals.clone_from(&other.seals);
+        self.memfd.clone_from(&other.memfd);
     }
 
     /// A memfd's seals, or `None` for another file.
     pub fn seals(&self) -> Option<u32> {
-        self.seals
+        self.memfd
             .as_ref()
-            .map(|seals| *seals.lock().expect("not poisoned"))
+            .map(|memfd| *memfd.seals.lock().expect("not poisoned"))
     }
 
     /// Whether any of `seals` is set.
@@ -731,25 +745,29 @@ impl OpenFile {
         self.seals().is_some_and(|set| set & seals != 0)
     }
 
+    /// Whether any process currently holds a writable `MAP_SHARED` mapping of
+    /// this memfd.
+    pub fn is_writably_mapped(&self) -> bool {
+        self.memfd
+            .as_ref()
+            .is_some_and(|memfd| memfd.writable_mappings.load(Ordering::Acquire) > 0)
+    }
+
     /// Adds `seals` to a memfd, as `F_ADD_SEALS`. Sealing against writes
-    /// fails with `EBUSY` while the file is `writably_mapped`.
-    pub fn add_seals(&self, seals: u32, writably_mapped: bool) -> Result<(), Errno> {
+    /// fails with `EBUSY` while any process holds a writable shared mapping.
+    pub fn add_seals(&self, seals: u32) -> Result<(), Errno> {
         if !self.is_writable() {
             return Err(Errno::EPERM);
         }
         if seals & !seal::ALL != 0 {
             return Err(Errno::EINVAL);
         }
-        let mut set = self
-            .seals
-            .as_ref()
-            .ok_or(Errno::EINVAL)?
-            .lock()
-            .expect("not poisoned");
+        let memfd = self.memfd.as_ref().ok_or(Errno::EINVAL)?;
+        let mut set = memfd.seals.lock().expect("not poisoned");
         if *set & seal::SEAL != 0 {
             return Err(Errno::EPERM);
         }
-        if seals & seal::WRITE != 0 && writably_mapped {
+        if seals & seal::WRITE != 0 && self.is_writably_mapped() {
             return Err(Errno::EBUSY);
         }
         *set |= seals;
@@ -939,6 +957,12 @@ impl SharedFile for OpenFile {
 
     fn sync(&self) -> Result<(), Errno> {
         OpenFile::sync(self)
+    }
+
+    fn track_writable_map(&self) -> Option<WriteMapGuard> {
+        self.memfd
+            .as_ref()
+            .map(|memfd| WriteMapGuard::new(Arc::clone(&memfd.writable_mappings)))
     }
 }
 

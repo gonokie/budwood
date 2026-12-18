@@ -66,8 +66,7 @@ impl Process {
             return Ok(file.seals().ok_or(Errno::EINVAL)?.into());
         }
         let seals = u32::try_from(seals).map_err(|_| Errno::EINVAL)?;
-        let mapped = self.mm.is_writably_mapped(file.identity());
-        file.add_seals(seals, mapped)?;
+        file.add_seals(seals)?;
         Ok(0)
     }
 
@@ -309,5 +308,117 @@ mod tests {
         // A status flag change keeps it writable.
         assert_eq!(call(&mut p, nr::FCNTL, [fd, F_SETFL, 0o4000]), ret(0));
         assert_eq!(call(&mut p, nr::FTRUNCATE, [fd, 0, 0]), ret(0));
+    }
+
+    #[test]
+    fn seals_and_writable_mappings_cross_processes() {
+        use crate::layout::PAGE_SIZE;
+        use crate::shared::{WindowSpace, testing::Recorder};
+
+        const PROT_READ: u64 = 1;
+        const PROT_WRITE: u64 = 2;
+        const MAP_SHARED: u64 = 1;
+        const SIGCHLD: u64 = 17;
+
+        let (mut parent, scratch) = process();
+        parent
+            .mm
+            .set_window_space(WindowSpace::new(Box::new(Recorder::default())));
+
+        let fd = created(memfd(&mut parent, scratch, b"shared", MFD_ALLOW_SEALING));
+        assert_eq!(call(&mut parent, nr::FTRUNCATE, [fd, PAGE_SIZE, 0]), ret(0));
+        parent.mm.write_user(scratch, b"hello").unwrap();
+        assert_eq!(call(&mut parent, nr::WRITE, [fd, scratch, 5]), ret(5));
+
+        // Fork a child sharing the open memfd description and window space.
+        let Ok(SyscallResult::Fork(_)) = parent.syscall(nr::CLONE, [SIGCHLD, 0, 0, 0, 0, 0]) else {
+            panic!("fork failed");
+        };
+        let mut child = parent.take_forked_child().unwrap();
+
+        // While the child maps the memfd writably, the parent cannot add F_SEAL_WRITE.
+        let Ok(SyscallResult::Return(child_map)) = child.syscall(
+            nr::MMAP,
+            [0, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0],
+        ) else {
+            panic!("child mmap failed");
+        };
+        assert_eq!(
+            call(
+                &mut parent,
+                nr::FCNTL,
+                [fd, F_ADD_SEALS, seal::WRITE.into()]
+            ),
+            err(Errno::EBUSY)
+        );
+
+        // Once the child unmaps it, the parent seals it and the child enforces every seal.
+        assert_eq!(
+            child.syscall(nr::MUNMAP, [child_map, PAGE_SIZE, 0, 0, 0, 0]),
+            ret(0)
+        );
+        let all = u64::from(seal::WRITE | seal::GROW | seal::SHRINK | seal::SEAL);
+        assert_eq!(call(&mut parent, nr::FCNTL, [fd, F_ADD_SEALS, all]), ret(0));
+        assert_eq!(call(&mut child, nr::FCNTL, [fd, F_GET_SEALS, 0]), ret(all));
+        assert_eq!(
+            call(&mut child, nr::WRITE, [fd, scratch, 1]),
+            err(Errno::EPERM)
+        );
+        assert_eq!(
+            call(&mut child, nr::FTRUNCATE, [fd, 2 * PAGE_SIZE, 0]),
+            err(Errno::EPERM)
+        );
+        assert_eq!(
+            call(&mut child, nr::FTRUNCATE, [fd, 1, 0]),
+            err(Errno::EPERM)
+        );
+        assert_eq!(
+            child.syscall(
+                nr::MMAP,
+                [0, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0],
+            ),
+            err(Errno::EPERM)
+        );
+        let Ok(SyscallResult::Return(ro_map)) =
+            child.syscall(nr::MMAP, [0, PAGE_SIZE, PROT_READ, MAP_SHARED, fd, 0])
+        else {
+            panic!("read-only mmap failed");
+        };
+        let mut got = [0u8; 5];
+        child.mm.read_user(ro_map, &mut got).unwrap();
+        assert_eq!(&got, b"hello");
+
+        // A read-only mapping in the child does not block F_SEAL_WRITE in the parent.
+        let fd2 = created(memfd(&mut parent, scratch, b"ro", MFD_ALLOW_SEALING));
+        assert_eq!(
+            call(&mut parent, nr::FTRUNCATE, [fd2, PAGE_SIZE, 0]),
+            ret(0)
+        );
+        parent
+            .mm
+            .write_user(scratch, format!("/proc/self/fd/{fd2}\0").as_bytes())
+            .unwrap();
+        let Ok(SyscallResult::Return(ro_fd)) =
+            parent.syscall(nr::OPENAT, [(-100i64).cast_unsigned(), scratch, 0, 0, 0, 0])
+        else {
+            panic!("reopen failed");
+        };
+        let Ok(SyscallResult::Fork(_)) = parent.syscall(nr::CLONE, [SIGCHLD, 0, 0, 0, 0, 0]) else {
+            panic!("second fork failed");
+        };
+        let mut child2 = parent.take_forked_child().unwrap();
+        let Ok(SyscallResult::Return(_)) =
+            child2.syscall(nr::MMAP, [0, PAGE_SIZE, PROT_READ, MAP_SHARED, ro_fd, 0])
+        else {
+            panic!("ro mmap failed");
+        };
+        assert_eq!(
+            call(
+                &mut parent,
+                nr::FCNTL,
+                [fd2, F_ADD_SEALS, seal::WRITE.into()]
+            ),
+            ret(0)
+        );
     }
 }

@@ -654,7 +654,10 @@ impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
                     Ok(
                         SyscallResult::Spawn(_)
                         | SyscallResult::SigReturn
-                        | SyscallResult::Membarrier,
+                        | SyscallResult::Membarrier
+                        | SyscallResult::Fork(_)
+                        | SyscallResult::Exec(_)
+                        | SyscallResult::Signal(_),
                     )
                     | Err(_) => {
                         unreachable!(
@@ -1139,6 +1142,11 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                 }
                 0
             }
+            Ok(SyscallResult::Fork(_) | SyscallResult::Exec(_) | SyscallResult::Signal(_)) => {
+                return Err(RunError::Internal(
+                    "multi-process execution is not wired into the VM runtime yet".into(),
+                ));
+            }
             Err(error) if self.shared.config.permissive => {
                 if lock(&self.shared.warned).insert(number) {
                     let name = syscall::name(number).unwrap_or("unknown");
@@ -1244,7 +1252,9 @@ fn format_trace(
         Ok(SyscallResult::Spawn(thread)) => format!("{:#x} (new thread)", thread.tid),
         Ok(SyscallResult::Block(_)) => "blocked".into(),
         Ok(SyscallResult::SigReturn) => "registers restored".into(),
-        Ok(SyscallResult::Membarrier) => "0x0".into(),
+        Ok(SyscallResult::Membarrier | SyscallResult::Signal(_)) => "0x0".into(),
+        Ok(SyscallResult::Fork(child)) => format!("{:#x} (new process)", child.pid),
+        Ok(SyscallResult::Exec(loaded)) => format!("exec entry {:#x}", loaded.entry),
         Err(error) => error.to_string(),
     };
     match thread {

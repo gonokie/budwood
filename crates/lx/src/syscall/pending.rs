@@ -67,7 +67,18 @@ impl SigInfo {
         Self(bytes)
     }
 
-    pub(super) fn bytes(&self) -> &[u8; SIGINFO_SIZE] {
+    /// What `SIGCHLD` and `waitid` record for an exited child.
+    pub(crate) fn child(signal: Signal, pid: u32, uid: u32, code: i32, status: i32) -> Self {
+        let mut bytes = [0u8; SIGINFO_SIZE];
+        bytes[..4].copy_from_slice(&i32::from(signal.number()).to_le_bytes());
+        bytes[8..12].copy_from_slice(&code.to_le_bytes());
+        bytes[16..20].copy_from_slice(&pid.to_le_bytes());
+        bytes[20..24].copy_from_slice(&uid.to_le_bytes());
+        bytes[24..28].copy_from_slice(&status.to_le_bytes());
+        Self(bytes)
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8; SIGINFO_SIZE] {
         &self.0
     }
 

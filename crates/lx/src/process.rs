@@ -14,6 +14,7 @@ use crate::fs::{FdTable, Follow, OpenFile, Root};
 use crate::kernel::Kernel;
 use crate::loader::{self, AuxInfo, Exec, LoadError, Loaded};
 use crate::mm::AddressSpace;
+use crate::signal::Signal;
 use crate::syscall::{Limits, RestartBlock, SignalState, ThreadSignals};
 use crate::wait::Waiter;
 
@@ -83,8 +84,18 @@ pub struct Process {
     threads: BTreeMap<Tid, Thread>,
     /// The thread whose call is being handled.
     current: Tid,
-    /// The ID the next thread gets, unless it is taken.
-    next_tid: Tid,
+    /// Initial process group ID before [`Kernel::add`] (live value lives in `Kernel`).
+    initial_pgid: u32,
+    /// Initial session ID before [`Kernel::add`] (live value lives in `Kernel`).
+    initial_sid: u32,
+    /// Signal sent to parent when this process exits (`SIGCHLD` by default).
+    exit_signal: Option<Signal>,
+    /// `AT_HWCAP` preserved for subsequent `execve` calls.
+    hwcap: u64,
+    /// Newly forked child awaiting handover to the runtime via `take_forked_child`.
+    pub(crate) forked_child: Option<Box<Self>>,
+    /// Replaced address space from `execve` awaiting safe drop by the runtime.
+    retired_mm: Option<AddressSpace>,
     /// Futex waiters by address, in arrival order, with their wake bitsets.
     pub(crate) futexes: HashMap<u64, VecDeque<(Arc<Waiter>, u32)>>,
     /// Every thread blocked in a call, so the runtime can interrupt them.
@@ -132,6 +143,7 @@ impl Process {
                 fds.insert_at(fd.try_into().expect("small"), Arc::new(file.into()), false)?;
             }
         }
+        kernel.reserve_id(ids.pid);
         Ok(Self {
             kernel: Arc::clone(kernel),
             mm,
@@ -152,7 +164,12 @@ impl Process {
                 },
             )]),
             current: ids.pid,
-            next_tid: ids.pid.wrapping_add(1),
+            initial_pgid: ids.pid,
+            initial_sid: ids.pid,
+            exit_signal: Some(Signal::SIGCHLD),
+            hwcap: 0,
+            forked_child: None,
+            retired_mm: None,
             futexes: HashMap::new(),
             blocked: BTreeMap::new(),
             kicks: Vec::new(),
@@ -175,6 +192,39 @@ impl Process {
     /// The process's identity.
     pub fn ids(&self) -> Identity {
         self.ids
+    }
+
+    /// The process group ID.
+    pub fn pgid(&self) -> u32 {
+        self.kernel.pgid(self.ids.pid).unwrap_or(self.initial_pgid)
+    }
+
+    /// The session ID.
+    pub fn sid(&self) -> u32 {
+        self.kernel.sid(self.ids.pid).unwrap_or(self.initial_sid)
+    }
+
+    /// The signal delivered to the parent when this process exits.
+    pub(crate) fn exit_signal(&self) -> Option<Signal> {
+        self.exit_signal
+    }
+
+    /// Whether `SIGCHLD` is set to `SIG_IGN` or `SA_NOCLDWAIT`.
+    pub(crate) fn auto_reap(&self) -> bool {
+        self.signals.auto_reap()
+    }
+
+    /// Takes a newly forked child produced by `clone` (without `CLONE_VM`).
+    pub fn take_forked_child(&mut self) -> Option<Self> {
+        self.forked_child.take().map(|child| *child)
+    }
+
+    /// Takes the previous address space replaced by `execve`, to drop once no
+    /// sibling vCPU can still reference its page tables.
+    pub fn take_retired_mm(&mut self) -> Option<AddressSpace> {
+        let mm = self.retired_mm.take()?;
+        self.kernel.free_asid(mm.asid());
+        Some(mm)
     }
 
     /// Makes `tid` the thread whose calls and faults are handled next.
@@ -233,7 +283,7 @@ impl Process {
     }
 
     /// Whether `tid` is one of this process's live threads.
-    pub(crate) fn has_thread(&self, tid: Tid) -> bool {
+    pub fn has_thread(&self, tid: Tid) -> bool {
         self.threads.contains_key(&tid)
     }
 
@@ -254,11 +304,7 @@ impl Process {
     /// Adds a thread that starts with a copy of the current thread's
     /// signal mask and name, and returns its ID.
     pub(crate) fn add_thread(&mut self, clear_child_tid: u64) -> Tid {
-        while self.next_tid == 0 || self.threads.contains_key(&self.next_tid) {
-            self.next_tid = self.next_tid.wrapping_add(1);
-        }
-        let tid = self.next_tid;
-        self.next_tid = tid.wrapping_add(1);
+        let tid = self.kernel.alloc_id();
         let parent = self.thread();
         let thread = Thread {
             signals: parent.signals.inherit(),
@@ -276,7 +322,9 @@ impl Process {
     /// before it ran: the creator's call then fails.
     pub fn abandon_thread(&mut self, tid: Tid) {
         assert_ne!(tid, self.current, "a running thread cannot be abandoned");
-        self.threads.remove(&tid);
+        if self.threads.remove(&tid).is_some() {
+            self.kernel.release_id(tid);
+        }
     }
 
     /// Removes the current thread, which has exited.
@@ -284,6 +332,9 @@ impl Process {
         self.threads.remove(&self.current);
         self.blocked.remove(&self.current);
         self.kicks.retain(|&tid| tid != self.current);
+        if self.current != self.ids.pid {
+            self.kernel.release_id(self.current);
+        }
     }
 
     /// Records that the current thread sleeps on `waiter`.
@@ -343,7 +394,7 @@ impl Process {
     /// Sets the next thread ID to try, for tests of ID allocation.
     #[cfg(test)]
     pub(crate) fn next_tid_for_test(&mut self, tid: Tid) {
-        self.next_tid = tid;
+        self.kernel.set_next_id_for_test(tid);
     }
 
     /// Changes the user and group IDs, for tests of root-only behavior.
@@ -361,35 +412,137 @@ impl Process {
     /// Loads the program at guest path `path` (and its interpreter) into the
     /// address space, which must be empty apart from reserved regions.
     pub fn execve(&mut self, path: &[u8], exec: &ExecArgs<'_>) -> Result<Loaded, LoadError> {
-        let resolved = self
-            .root
-            .resolve(&self.cwd, path, Follow::Yes)
-            .map_err(LoadError::Read)?;
-        let image = read_executable(&resolved.host).map_err(LoadError::Read)?;
-        let root = &self.root;
-        let mut read_interpreter = |interpreter: &str| {
-            let resolved = root.resolve(b"/", interpreter.as_bytes(), Follow::Yes)?;
-            read_executable(&resolved.host)
+        self.hwcap = exec.hwcap;
+        let (loaded, resolved_guest, cmdline) =
+            load_into(&self.root, &self.cwd, &mut self.mm, self.ids, path, exec)?;
+        self.apply_exec_metadata(loaded, resolved_guest, cmdline);
+        Ok(loaded)
+    }
+
+    /// Creates a child process by copy-on-write forking this address space and
+    /// duplicating descriptors, signal dispositions, and calling-thread state.
+    pub(crate) fn fork_process(
+        &mut self,
+        exit_signal: Option<Signal>,
+        clear_child_tid: u64,
+    ) -> Result<Self, Errno> {
+        let mut child_mm = self.mm.fork().map_err(|_| Errno::ENOMEM)?;
+        let Some((asid, reused)) = self.kernel.alloc_asid() else {
+            return Err(Errno::ENOMEM);
         };
-        let loaded = loader::load(
-            &mut self.mm,
-            &Exec {
-                image: &image,
-                path,
-                args: exec.args,
-                env: exec.env,
-                aux: AuxInfo {
-                    uid: self.ids.uid,
-                    gid: self.ids.gid,
-                    hwcap: exec.hwcap,
-                },
-                random: exec.random,
-            },
-            &mut read_interpreter,
-        )?;
+        child_mm.set_asid(asid);
+        if reused {
+            child_mm.mark_tlb_flush();
+        }
+        let child_pid = self.kernel.alloc_id();
+        let mut child_thread = self.thread().clone();
+        child_thread.signals.pending = Default::default();
+        child_thread.clear_child_tid = clear_child_tid;
+        child_thread.restart = None;
+        let ids = Identity {
+            pid: child_pid,
+            ppid: self.ids.pid,
+            uid: self.ids.uid,
+            gid: self.ids.gid,
+        };
+        Ok(Self {
+            kernel: Arc::clone(&self.kernel),
+            mm: child_mm,
+            ids,
+            root: self.root.clone(),
+            cwd: self.cwd.clone(),
+            fds: self.fds.clone(),
+            signals: self.signals.fork(),
+            threads: BTreeMap::from([(child_pid, child_thread)]),
+            current: child_pid,
+            initial_pgid: self.pgid(),
+            initial_sid: self.sid(),
+            exit_signal,
+            hwcap: self.hwcap,
+            forked_child: None,
+            retired_mm: None,
+            futexes: HashMap::new(),
+            blocked: BTreeMap::new(),
+            kicks: Vec::new(),
+            sigreturn_trampoline: self.sigreturn_trampoline,
+            leader_status: None,
+            umask: self.umask,
+            limits: self.limits.clone(),
+            membarrier_registered: self.membarrier_registered,
+            start_stack: self.start_stack,
+            exe: self.exe.clone(),
+            cmdline: self.cmdline.clone(),
+        })
+    }
+
+    /// Replaces the running program in place, leaving the caller untouched if
+    /// loading fails.
+    pub(crate) fn exec_in_place(
+        &mut self,
+        path: &[u8],
+        args: &[Vec<u8>],
+        env: &[Vec<u8>],
+    ) -> Result<Loaded, Errno> {
+        let mut fresh = self.mm.empty_for_exec().map_err(|_| Errno::ENOMEM)?;
+        let mut random = [0u8; 16];
+        // SAFETY: `random` is valid for 16 bytes, well within getentropy's 256-byte limit.
+        let _ = unsafe { libc::getentropy(random.as_mut_ptr().cast(), random.len()) };
+        let exec = ExecArgs {
+            args,
+            env,
+            hwcap: self.hwcap,
+            random,
+        };
+        let (loaded, resolved_guest, cmdline) =
+            load_into(&self.root, &self.cwd, &mut fresh, self.ids, path, &exec)
+                .map_err(|err| err.to_errno())?;
+
+        // Commit point: give the new address space a fresh ASID if available,
+        // else transfer the current ASID with a pending flush.
+        if let Some((new_asid, reused)) = self.kernel.alloc_asid() {
+            fresh.set_asid(new_asid);
+            if reused {
+                fresh.mark_tlb_flush();
+            }
+        } else {
+            fresh.set_asid(self.mm.asid());
+            self.mm.set_asid(0);
+            fresh.mark_tlb_flush();
+        }
+        let old_mm = std::mem::replace(&mut self.mm, fresh);
+        if let Some(prev) = self.retired_mm.replace(old_mm) {
+            self.kernel.free_asid(prev.asid());
+        }
+
+        // Collapse to a single thread with TID == PID, keeping the caller's
+        // signal mask, nice value, and no_new_privs.
+        let mut survivor = self.thread().clone();
+        survivor.signals.altstack = Default::default();
+        survivor.clear_child_tid = 0;
+        survivor.restart = None;
+        for &tid in self.threads.keys() {
+            if tid != self.ids.pid {
+                self.kernel.release_id(tid);
+            }
+        }
+        self.threads.clear();
+        self.threads.insert(self.ids.pid, survivor);
+        self.current = self.ids.pid;
+        self.interrupt_all();
+        self.blocked.clear();
+        self.futexes.clear();
+        self.kicks.clear();
+        self.leader_status = None;
+        self.fds.close_cloexec();
+        self.signals.reset_for_exec();
+        self.apply_exec_metadata(loaded, resolved_guest, cmdline);
+        self.kernel.mark_exec(self.ids.pid);
+        Ok(loaded)
+    }
+
+    fn apply_exec_metadata(&mut self, loaded: Loaded, resolved_guest: Vec<u8>, cmdline: Vec<u8>) {
         // Linux names the thread after the file's last path component.
-        let base = resolved
-            .guest
+        let base = resolved_guest
             .rsplit(|&b| b == b'/')
             .next()
             .unwrap_or_default();
@@ -397,17 +550,124 @@ impl Process {
         let mut name = [0; 16];
         name[..len].copy_from_slice(&base[..len]);
         self.thread_mut().name = name;
-        self.exe = resolved.guest;
-        self.cmdline = exec
-            .args
-            .iter()
-            .flat_map(|a| a.iter().copied().chain([0]))
-            .collect();
+        self.exe = resolved_guest;
+        self.cmdline = cmdline;
         self.start_stack = loaded.stack_pointer;
         self.sigreturn_trampoline = loaded.sigreturn_trampoline;
         self.membarrier_registered = 0;
-        Ok(loaded)
     }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        for &tid in self.threads.keys() {
+            if tid != self.ids.pid {
+                self.kernel.release_id(tid);
+            }
+        }
+        self.kernel.drop_unexited(self.ids.pid);
+        self.kernel.free_asid(self.mm.asid());
+        if let Some(retired) = self.retired_mm.take() {
+            self.kernel.free_asid(retired.asid());
+        }
+    }
+}
+
+/// Maximum `#!` shebang indirection depth, matching Linux's `BINPRM_MAX_RECURSION`.
+const MAX_SHEBANG_DEPTH: usize = 4;
+
+/// Parses a `#!` line (`#!interpreter [arg]`), returning `(interpreter, optional_arg)`.
+fn parse_shebang(image: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    if !image.starts_with(b"#!") {
+        return None;
+    }
+    let header = &image[2..image.len().min(256)];
+    let line = header.split(|&b| b == b'\n').next().unwrap_or(header);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let trimmed = line
+        .iter()
+        .position(|&b| b != b' ' && b != b'\t')
+        .map_or(&[][..], |start| &line[start..]);
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.iter().position(|&b| b == b' ' || b == b'\t') {
+        None => Some((trimmed.to_vec(), None)),
+        Some(sep) => {
+            let interp = trimmed[..sep].to_vec();
+            let rest = &trimmed[sep..];
+            let arg_start = rest.iter().position(|&b| b != b' ' && b != b'\t');
+            let arg = arg_start.map(|s| {
+                let s = &rest[s..];
+                let end = s
+                    .iter()
+                    .rposition(|&b| b != b' ' && b != b'\t')
+                    .map_or(0, |i| i + 1);
+                s[..end].to_vec()
+            });
+            Some((interp, arg.filter(|a| !a.is_empty())))
+        }
+    }
+}
+
+/// Resolves and loads `path` (following `#!` scripts up to [`MAX_SHEBANG_DEPTH`])
+/// into `mm`, returning `(loaded, canonical_guest_exe, cmdline)`.
+fn load_into(
+    root: &Root,
+    cwd: &[u8],
+    mm: &mut AddressSpace,
+    ids: Identity,
+    path: &[u8],
+    exec: &ExecArgs<'_>,
+) -> Result<(Loaded, Vec<u8>, Vec<u8>), LoadError> {
+    let mut cur_path = path.to_vec();
+    let mut cur_args: Vec<Vec<u8>> = exec.args.to_vec();
+    for depth in 0..=MAX_SHEBANG_DEPTH {
+        let resolved = root
+            .resolve(cwd, &cur_path, Follow::Yes)
+            .map_err(LoadError::Read)?;
+        let image = read_executable(&resolved.host).map_err(LoadError::Read)?;
+        if let Some((interp, opt_arg)) = parse_shebang(&image) {
+            if depth == MAX_SHEBANG_DEPTH {
+                return Err(LoadError::Read(Errno::ELOOP));
+            }
+            let mut next_args = vec![interp.clone()];
+            if let Some(arg) = opt_arg {
+                next_args.push(arg);
+            }
+            next_args.push(cur_path);
+            next_args.extend(cur_args.into_iter().skip(1));
+            cur_path = interp;
+            cur_args = next_args;
+            continue;
+        }
+        let mut read_interpreter = |interpreter: &str| {
+            let resolved = root.resolve(b"/", interpreter.as_bytes(), Follow::Yes)?;
+            read_executable(&resolved.host)
+        };
+        let loaded = loader::load(
+            mm,
+            &Exec {
+                image: &image,
+                path: &cur_path,
+                args: &cur_args,
+                env: exec.env,
+                aux: AuxInfo {
+                    uid: ids.uid,
+                    gid: ids.gid,
+                    hwcap: exec.hwcap,
+                },
+                random: exec.random,
+            },
+            &mut read_interpreter,
+        )?;
+        let cmdline = cur_args
+            .iter()
+            .flat_map(|a| a.iter().copied().chain([0]))
+            .collect();
+        return Ok((loaded, resolved.guest, cmdline));
+    }
+    Err(LoadError::Read(Errno::ELOOP))
 }
 
 /// Reads an executable file, which must be a regular file.

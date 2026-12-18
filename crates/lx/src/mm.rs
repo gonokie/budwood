@@ -301,6 +301,12 @@ impl AddressSpace {
         }
     }
 
+    /// Marks this address space as needing a TLB invalidation before it runs
+    /// (for example, when given a recycled ASID).
+    pub fn mark_tlb_flush(&mut self) {
+        self.request_tlb_flush();
+    }
+
     fn request_icache_flush(&mut self) {
         self.pending_flush = PendingFlush::TlbAndIcache;
     }
@@ -1209,6 +1215,36 @@ impl AddressSpace {
             .cloned()
             .collect();
         Ok(child)
+    }
+
+    /// Creates a fresh empty address space sharing guest RAM, window space,
+    /// and reserved (shim) mappings with `self`, for `execve`.
+    pub fn empty_for_exec(&mut self) -> Result<Self, OutOfMemory> {
+        let mut fresh = Self::new(Arc::clone(&self.ram))?;
+        fresh.windows.clone_from(&self.windows);
+        let reserved: Vec<Vma> = self
+            .vmas
+            .iter()
+            .filter(|vma| vma.kind == VmaKind::Reserved)
+            .cloned()
+            .collect();
+        for vma in &reserved {
+            fresh
+                .vmas
+                .insert(vma.clone())
+                .expect("copied from a valid set");
+            self.tables.copy_to(
+                &mut fresh.tables,
+                &self.ram,
+                vma.start,
+                vma.end,
+                |_, page| Copied {
+                    here: page.perm,
+                    child: page.perm,
+                },
+            )?;
+        }
+        Ok(fresh)
     }
 
     /// Sets the initial program break, just above the executable.
@@ -3638,6 +3674,30 @@ mod tests {
             let returned_icache = mm.take_flush_request().expect("returned icache");
             assert!(returned_icache.needs_icache());
             mm.finish_flush(returned_icache);
+        }
+
+        #[test]
+        fn empty_for_exec_keeps_reserved_and_mark_tlb_flush_is_tlb_only() {
+            let mut mm = space();
+            mm.map_reserved(0x0000_0000_2000_0000, PAGE_SIZE, PAGE_SIZE)
+                .unwrap();
+            let user = mm
+                .map_anonymous(Placement::Hint(0), PAGE_SIZE, Prot::RW, VmaKind::Anonymous)
+                .unwrap();
+            mm.write_user(user, &[7]).unwrap();
+
+            let mut fresh = mm.empty_for_exec().unwrap();
+            let vmas: Vec<_> = fresh.vmas().collect();
+            assert_eq!(vmas.len(), 1);
+            assert_eq!(vmas[0].kind, VmaKind::Reserved);
+            assert_eq!(vmas[0].start, 0x0000_0000_2000_0000);
+            assert_eq!(vmas[0].end, 0x0000_0000_2000_0000 + 2 * PAGE_SIZE);
+            assert!(fresh.take_flush_request().is_none());
+
+            fresh.mark_tlb_flush();
+            let flush = fresh.take_flush_request().expect("tlb flush");
+            assert!(!flush.needs_icache());
+            fresh.finish_flush(flush);
         }
     }
 }

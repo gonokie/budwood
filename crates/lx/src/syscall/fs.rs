@@ -1536,16 +1536,16 @@ mod tests {
     fn chown_to_root_is_the_host_user_under_a_root() {
         let mut g = rooted_guest();
         let hosts = g.string(0, "/etc/hosts");
-        for (uid, gid) in [
+        for (owner, group) in [
             (0, 0),
             (UNCHANGED, 0),
             (0, UNCHANGED),
             (UNCHANGED, UNCHANGED),
         ] {
             assert_eq!(
-                g.call(nr::FCHOWNAT, [CWD, hosts, uid, gid, 0, 0]),
+                g.call(nr::FCHOWNAT, [CWD, hosts, owner, group, 0, 0]),
                 ret(0),
-                "{uid} {gid}"
+                "{owner} {group}"
             );
         }
         // Only the low 32 bits count.
@@ -1554,11 +1554,11 @@ mod tests {
             ret(0)
         );
         // Android's other users are not mapped.
-        for (uid, gid) in [(1000, 0), (0, 1000), (1000, UNCHANGED)] {
+        for (owner, group) in [(1000, 0), (0, 1000), (1000, UNCHANGED)] {
             assert_eq!(
-                g.call(nr::FCHOWNAT, [CWD, hosts, uid, gid, 0, 0]),
+                g.call(nr::FCHOWNAT, [CWD, hosts, owner, group, 0, 0]),
                 err(Errno::EINVAL),
-                "{uid} {gid}"
+                "{owner} {group}"
             );
         }
         // The path is looked up first.
@@ -1636,15 +1636,15 @@ mod tests {
     fn chown_without_a_root_is_the_hosts_to_allow() {
         let mut g = Guest::new();
         // SAFETY: getuid has no preconditions.
-        let uid = unsafe { libc::getuid() };
+        let owner = unsafe { libc::getuid() };
         // SAFETY: getgid has no preconditions.
-        let gid = unsafe { libc::getgid() };
+        let group = unsafe { libc::getgid() };
         let hosts = g.string(0, "/etc/hosts");
         assert_eq!(
-            g.call(nr::FCHOWNAT, [CWD, hosts, uid.into(), gid.into(), 0, 0]),
+            g.call(nr::FCHOWNAT, [CWD, hosts, owner.into(), group.into(), 0, 0]),
             ret(0)
         );
-        if uid != 0 {
+        if owner != 0 {
             assert_eq!(
                 g.call(nr::FCHOWNAT, [CWD, hosts, 0, UNCHANGED, 0, 0]),
                 err(Errno::EPERM),

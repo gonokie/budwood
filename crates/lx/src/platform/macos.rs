@@ -15,6 +15,22 @@ pub(crate) const MNT_NOSUID: u64 = libc::MNT_NOSUID.cast_unsigned() as u64;
 pub(crate) const MNT_NODEV: u64 = libc::MNT_NODEV.cast_unsigned() as u64;
 pub(crate) const MNT_NOEXEC: u64 = libc::MNT_NOEXEC.cast_unsigned() as u64;
 
+/// Tells macOS the host pages at `ptr..ptr + len` hold nothing worth keeping:
+/// they leave the process footprint and may be reclaimed, reading back as
+/// zero or old contents until [`reuse_host_pages`] is called.
+pub(crate) fn discard_host_pages(ptr: *mut u8, len: usize) {
+    // SAFETY: the caller passes a page-aligned range inside a live private
+    // anonymous mapping whose contents it no longer needs.
+    unsafe { libc::madvise(ptr.cast(), len, libc::MADV_FREE_REUSABLE) };
+}
+
+/// Undoes [`discard_host_pages`] before the range is used again, so its pages
+/// count toward the process footprint once more.
+pub(crate) fn reuse_host_pages(ptr: *mut u8, len: usize) {
+    // SAFETY: as for `discard_host_pages`; this changes only accounting.
+    unsafe { libc::madvise(ptr.cast(), len, libc::MADV_FREE_REUSE) };
+}
+
 /// Changes `path`'s mode without following a final host symlink.
 pub(crate) fn chmod_nofollow(path: &CStr, mode: u32) -> libc::c_int {
     let mode = libc::mode_t::try_from(mode).expect("at most 0o7777");

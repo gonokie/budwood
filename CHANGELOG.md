@@ -8,6 +8,47 @@ then beta.
 
 ## [Unreleased]
 
+### Added
+
+- More than one guest process in one VM: `fork` (copy-on-write),
+  `execve`, `wait4` and `kill`, with the processes sharing one guest RAM
+  and one kernel for what they share.
+- Job control: `SIGSTOP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU` and `SIGCONT`.
+- memfd seals and counts of writable shared mappings, kept across
+  processes.
+- `membarrier` registration, enforced, with peer vCPUs synchronized.
+- `faccessat` with `AT_EMPTY_PATH` and `AT_SYMLINK_NOFOLLOW`.
+
+### Changed
+
+- Guest threads are scheduled M:N on a pool of persistent vCPU workers,
+  so a program is no longer limited to 64 threads
+  ([#37](https://github.com/gonokie/budwood/issues/37)).
+- Guest RAM that processes free goes back to macOS in 1 MiB batches, so
+  the runtime's footprint drops when a process exits or unmaps memory
+  instead of staying at its peak
+  ([#106](https://github.com/gonokie/budwood/issues/106)).
+- Faster system calls and context switches: 16-bit ASIDs with
+  ASID-scoped TLB and I-cache flushes, and register state passed through
+  a per-vCPU slot in guest memory instead of host calls.
+- `sched_*` and `prlimit64` accept worker thread IDs.
+- Stale socket files under `/dev/socket` are removed when starting from
+  an Android root.
+
+### Fixed
+
+- `--root` given as a symlink to a directory
+  ([#58](https://github.com/gonokie/budwood/issues/58)).
+- `write` and `writev` from unreadable guest pages fail with an error
+  instead of stopping the runtime.
+- Signal frames: record bounds are checked before FPSIMD state is read.
+- `sendfile` raises `SIGPIPE` on `EPIPE`.
+- `accept` and `recvmsg` close the descriptors they installed when
+  copying the result out fails.
+- Empty memory ranges, and `MADV_FREE` limited to anonymous memory.
+- `prctl` keeps the `no_new_privs` flag.
+- A vCPU finishes booting before it accepts kicks.
+
 ## [0.1.0-alpha.1] - 2026-12-13
 
 The first alpha, for trying out and contributing rather than real use:

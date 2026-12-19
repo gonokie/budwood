@@ -210,6 +210,27 @@ static __attribute__((noinline)) u64 deep(int depth) {
     return deep(depth - 1) + frame[4095];
 }
 
+/* Memory unmapped goes back to the host and comes back zeroed, round after
+ * round, with every page keeping what the program wrote. */
+static void test_reclaim(void) {
+    const u64 size = 16UL << 20;
+    for (u64 round = 1; round <= 4; round++) {
+        i64 a = sys_mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+        CHECK(a > 0);
+        for (u64 off = 0; off < size; off += PAGE) {
+            CHECK(*(volatile u64 *)(a + off) == 0);
+            CHECK(*(volatile u64 *)(a + off + PAGE - 8) == 0);
+            *(volatile u64 *)(a + off) = round << 32 | off;
+            *(volatile u64 *)(a + off + PAGE - 8) = ~(round << 32 | off);
+        }
+        for (u64 off = 0; off < size; off += PAGE) {
+            CHECK(*(volatile u64 *)(a + off) == (round << 32 | off));
+            CHECK(*(volatile u64 *)(a + off + PAGE - 8) == ~(round << 32 | off));
+        }
+        CHECK(syscall2(NR_munmap, a, size) == 0);
+    }
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)argc, (void)argv, (void)envp;
     test_brk();
@@ -217,6 +238,7 @@ int main(int argc, char **argv, char **envp) {
     test_mprotect();
     test_jit();
     test_shared();
+    test_reclaim();
     u64 expected = 0;
     for (int d = 1; d <= 1500; d++) expected += (u8)d;
     CHECK(deep(1500) == expected); /* touches ~6 MiB of stack */

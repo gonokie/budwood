@@ -127,11 +127,15 @@ impl PipeEnd {
 
     /// The end's readiness, as `poll` reports it.
     pub fn poll(&self) -> u32 {
-        let state = self.pipe.lock();
+        self.readiness(&self.pipe.lock(), 1)
+    }
+
+    /// The end's readiness, counting it writable with `room` bytes free.
+    fn readiness(&self, state: &State, room: usize) -> u32 {
         if self.write {
             match state.readers {
                 0 => events::OUT | events::WRNORM | events::ERR,
-                _ if state.buffer.len() < CAPACITY => events::OUT | events::WRNORM,
+                _ if CAPACITY - state.buffer.len() >= room => events::OUT | events::WRNORM,
                 _ => 0,
             }
         } else {
@@ -145,13 +149,31 @@ impl PipeEnd {
         }
     }
 
-    /// Wakes `waiter` when any of `wanted` may have happened.
+    /// Wakes `waiter` when any of `wanted` may have happened, at once if
+    /// one already has: the caller looked before queueing it, and a peer in
+    /// another process may have changed the pipe in between, notifying no
+    /// one.
     pub fn wait(&self, waiter: &Arc<Waiter>, wanted: u32) {
-        // A closed peer is always reported, as Linux does.
-        self.pipe
-            .lock()
-            .queue
-            .add(waiter, wanted | events::ERR | events::HUP);
+        let (state, watched) = self.watch_locked(waiter, wanted);
+        // Writable with room for any atomic write, as Linux wakes writers
+        // for a free page: a writer woken for less would try in vain.
+        if self.readiness(&state, PIPE_BUF) & watched != 0 {
+            waiter.wake();
+        }
+    }
+
+    /// Wakes `waiter` when any of `wanted` may happen from now on.
+    pub fn watch(&self, waiter: &Arc<Waiter>, wanted: u32) {
+        drop(self.watch_locked(waiter, wanted));
+    }
+
+    /// Queues `waiter`, and returns the pipe, still locked, and what it
+    /// watches.
+    fn watch_locked(&self, waiter: &Arc<Waiter>, wanted: u32) -> (MutexGuard<'_, State>, u32) {
+        let watched = events::watched(wanted);
+        let mut state = self.pipe.lock();
+        state.queue.add(waiter, watched);
+        (state, watched)
     }
 }
 
@@ -219,9 +241,10 @@ mod tests {
         let (r, w) = pipe();
         let (reader, writer) = (Arc::new(Waiter::new()), Arc::new(Waiter::new()));
         r.wait(&reader, events::IN);
+        w.write(&[1; CAPACITY - 1], false).unwrap();
+        assert_eq!(reader.ended(), Some(WaitEnd::Woken));
         w.wait(&writer, events::OUT);
         w.write(b"x", true).unwrap();
-        assert_eq!(reader.ended(), Some(WaitEnd::Woken));
         assert_eq!(writer.ended(), None, "writing does not make room");
         r.read(&mut [0]).unwrap();
         assert_eq!(writer.ended(), Some(WaitEnd::Woken));
@@ -230,5 +253,72 @@ mod tests {
         r.wait(&reader, events::IN);
         drop(w);
         assert_eq!(reader.ended(), Some(WaitEnd::Woken));
+    }
+
+    #[test]
+    fn a_waiter_queued_after_a_change_is_woken_at_once() {
+        // The change came from another process between the caller's try
+        // and its wait, and notified no one.
+        let (r, w) = pipe();
+        w.write(b"x", true).unwrap();
+        let reader = Arc::new(Waiter::new());
+        r.watch(&reader, events::IN);
+        assert_eq!(reader.ended(), None, "watching sees changes only");
+        r.wait(&reader, events::IN);
+        assert_eq!(reader.ended(), Some(WaitEnd::Woken), "data came first");
+
+        // A writer waits for room for any atomic write, as Linux's page.
+        w.write(&[1; CAPACITY], false).unwrap();
+        r.read(&mut [0; PIPE_BUF - 1]).unwrap();
+        let writer = Arc::new(Waiter::new());
+        w.wait(&writer, events::OUT);
+        assert_eq!(writer.ended(), None, "less than PIPE_BUF free");
+        r.read(&mut [0; 1]).unwrap();
+        assert_eq!(writer.ended(), Some(WaitEnd::Woken));
+        let writer = Arc::new(Waiter::new());
+        w.wait(&writer, events::OUT);
+        assert_eq!(writer.ended(), Some(WaitEnd::Woken), "PIPE_BUF free");
+
+        // A peer gone first is reported too.
+        drop(r);
+        let writer = Arc::new(Waiter::new());
+        w.wait(&writer, events::OUT);
+        assert_eq!(writer.ended(), Some(WaitEnd::Woken), "no reader left");
+        let (r, w) = pipe();
+        drop(w);
+        let reader = Arc::new(Waiter::new());
+        r.wait(&reader, events::IN);
+        assert_eq!(reader.ended(), Some(WaitEnd::Woken), "no writer left");
+    }
+
+    #[test]
+    fn a_closed_peer_wakes_whatever_was_asked_for() {
+        // Errors and hang-ups are always watched, as on Linux.
+        for (wanted, close_reader) in [
+            (0, false),
+            (events::HUP, false),
+            (0, true),
+            (events::ERR, true),
+            (events::OUT, true),
+        ] {
+            let (r, w) = pipe();
+            let waiter = Arc::new(Waiter::new());
+            if close_reader {
+                w.write(&[1; CAPACITY], false).unwrap();
+                w.watch(&waiter, wanted);
+                drop(r);
+            } else {
+                r.watch(&waiter, wanted);
+                drop(w);
+            }
+            assert_eq!(waiter.ended(), Some(WaitEnd::Woken), "{wanted:#x}");
+        }
+        // A full pipe with no reader left is ready for its writer.
+        let (r, w) = pipe();
+        w.write(&[1; CAPACITY], false).unwrap();
+        drop(r);
+        let writer = Arc::new(Waiter::new());
+        w.wait(&writer, events::OUT);
+        assert_eq!(writer.ended(), Some(WaitEnd::Woken));
     }
 }

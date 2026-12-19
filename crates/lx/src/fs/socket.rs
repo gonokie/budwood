@@ -43,6 +43,8 @@ const MIN_RECEIVE_BUFFER: usize = 2304;
 /// How many datagrams wait for a reader that is not connected back to the
 /// sender (`net.unix.max_dgram_qlen`).
 const MAX_DATAGRAM_QUEUE: usize = 10;
+/// The events of room to write.
+const WRITABLE: u32 = events::OUT | events::WRNORM;
 /// The longest a listen queue gets (`net.core.somaxconn`).
 const SOMAXCONN: usize = 4096;
 /// The most descriptors one message carries (`SCM_MAX_FD`).
@@ -981,11 +983,15 @@ impl UnixSocket {
         ready
     }
 
-    /// Whether a message from `sender` would fit in the queue now.
+    /// Whether a message from `sender` would fit in the queue now, or for
+    /// a listener, another connection.
     fn has_room_for(&self, sender: &Self) -> bool {
         let state = self.lock();
         if state.closed {
             return true; // Sending reports the error at once.
+        }
+        if let Some(listen) = &state.listen {
+            return listen.pending.len() <= listen.backlog;
         }
         let replies = matches!(&state.peer, Some(Peer::Socket(peer)) if std::ptr::eq(Arc::as_ptr(peer), sender));
         if self.kind == SocketType::Datagram && !replies && state.inbox.len() >= MAX_DATAGRAM_QUEUE
@@ -995,25 +1001,60 @@ impl UnixSocket {
         state.inbox_bytes < state.receive_buffer
     }
 
-    /// Wakes `waiter` when any of `wanted` may have happened. Room to
-    /// write is made by the peer's reader, so a writer also waits there.
+    /// Wakes `waiter` when any of `wanted` may have happened, at once if
+    /// one already has: the caller looked before queueing it, and a peer
+    /// in another process may have changed the socket in between,
+    /// notifying no one.
     pub fn wait(&self, waiter: &Arc<Waiter>, wanted: u32) {
-        let peer = {
-            let mut state = self.lock();
-            state.queue.add(waiter, wanted | events::ERR | events::HUP);
-            state.peer.clone()
-        };
-        if wanted & events::OUT != 0
-            && let Some(Peer::Socket(peer)) = peer
+        let (peer, watched) = self.watch_peer(waiter, wanted);
+        // Room to write is looked at for this sender only: `poll` counts a
+        // socket with no peer as writable, while a send to another address
+        // may still find no room.
+        let mut ready = self.poll() & !WRITABLE;
+        if let Some(Peer::Socket(peer)) = peer
+            && peer.has_room_for(self)
         {
-            peer.wait_for_room(waiter);
+            ready |= WRITABLE;
+        }
+        if ready & watched != 0 {
+            waiter.wake();
         }
     }
 
-    /// Wakes `waiter` when this socket's queue has room again: for a
-    /// sender to it.
-    pub fn wait_for_room(&self, waiter: &Arc<Waiter>) {
-        self.lock().queue.add(waiter, events::OUT | events::WRNORM);
+    /// Wakes `waiter` when any of `wanted` may happen from now on.
+    pub fn watch(&self, waiter: &Arc<Waiter>, wanted: u32) {
+        self.watch_peer(waiter, wanted);
+    }
+
+    /// Queues `waiter`, and returns the peer and what it watches. Room to
+    /// write is made by the peer's reader, so a writer also waits there.
+    fn watch_peer(&self, waiter: &Arc<Waiter>, wanted: u32) -> (Option<Peer>, u32) {
+        let watched = events::watched(wanted);
+        let peer = {
+            let mut state = self.lock();
+            state.queue.add(waiter, watched);
+            state.peer.clone()
+        };
+        if wanted & events::OUT != 0
+            && let Some(Peer::Socket(peer)) = &peer
+        {
+            peer.watch_for_room(waiter);
+        }
+        (peer, watched)
+    }
+
+    /// Wakes `waiter` when this socket's queue has room again for
+    /// `sender`, or for a listener, room for another connection; at once
+    /// if it already has.
+    pub fn wait_for_room(&self, waiter: &Arc<Waiter>, sender: &Self) {
+        self.watch_for_room(waiter);
+        if self.has_room_for(sender) {
+            waiter.wake();
+        }
+    }
+
+    fn watch_for_room(&self, waiter: &Arc<Waiter>) {
+        self.lock().queue.add(waiter, WRITABLE);
     }
 
     /// Closes it: its peer sees end of file and `EPIPE`, connections
@@ -1488,5 +1529,80 @@ mod tests {
         assert_eq!(socket.buffers(), (MIN_SEND_BUFFER, MIN_RECEIVE_BUFFER));
         socket.set_buffer(true, usize::MAX);
         assert_eq!(socket.buffers().0, 2 * DEFAULT_BUFFER);
+    }
+
+    #[test]
+    fn a_waiter_queued_after_a_change_is_woken_at_once() {
+        // Data sent between the receiver's try and its wait.
+        let (a, b) = pair(SocketType::Stream);
+        send(&a, b"x").unwrap();
+        let reader = Arc::new(Waiter::new());
+        b.watch(&reader, events::IN);
+        assert_eq!(reader.ended(), None, "watching sees changes only");
+        b.wait(&reader, events::IN);
+        assert_eq!(reader.ended(), Some(WaitEnd::Woken));
+
+        // Room made between the sender's try and its wait.
+        let big = vec![1u8; DEFAULT_BUFFER];
+        send(&a, &big).unwrap();
+        let writer = Arc::new(Waiter::new());
+        a.wait(&writer, events::OUT);
+        assert_eq!(writer.ended(), None, "full");
+        recv(&b, DEFAULT_BUFFER).unwrap();
+        let writer = Arc::new(Waiter::new());
+        a.wait(&writer, events::OUT);
+        assert_eq!(writer.ended(), Some(WaitEnd::Woken), "room came first");
+
+        // A reader does not wait for room at its peer.
+        send(&a, b"y").unwrap();
+        let reader = Arc::new(Waiter::new());
+        a.watch(&reader, events::IN);
+        recv(&b, 1).unwrap();
+        assert_eq!(reader.ended(), None, "room made for a's sends");
+        send(&b, b"z").unwrap();
+        assert_eq!(reader.ended(), Some(WaitEnd::Woken), "data for a");
+
+        // A peer closed first.
+        drop(a);
+        let reader = Arc::new(Waiter::new());
+        b.wait(&reader, events::IN);
+        assert_eq!(reader.ended(), Some(WaitEnd::Woken), "end of file");
+
+        // An unconnected datagram socket waits for room at its target, not
+        // at once for the room `poll` reports with no peer.
+        let lone = UnixSocket::new(SocketType::Datagram, CREDS);
+        let writer = Arc::new(Waiter::new());
+        lone.wait(&writer, events::OUT);
+        assert_eq!(writer.ended(), None);
+    }
+
+    #[test]
+    fn a_connection_queued_after_an_accept_is_woken_at_once() {
+        let mut names = Namespace::default();
+        let listener = SocketHandle::new(UnixSocket::new(SocketType::Stream, CREDS));
+        let address = abstract_address(b"room");
+        listener
+            .socket()
+            .bind(&mut names, Some(address.clone()))
+            .unwrap();
+        listener.listen(0).unwrap();
+        let Lookup::Found(peer) = names.lookup(&address.name) else {
+            panic!("bound");
+        };
+        let first = UnixSocket::new(SocketType::Stream, CREDS);
+        first.connect(peer.clone(), address.clone()).unwrap();
+        let second = UnixSocket::new(SocketType::Stream, CREDS);
+        assert_eq!(
+            second.connect(peer.clone(), address.clone()),
+            Err(Errno::EAGAIN)
+        );
+        let connecting = Arc::new(Waiter::new());
+        listener.wait_for_room(&connecting, &second);
+        assert_eq!(connecting.ended(), None, "backlog full");
+        let _server = listener.accept().unwrap();
+        assert_eq!(connecting.ended(), Some(WaitEnd::Woken));
+        let connecting = Arc::new(Waiter::new());
+        listener.wait_for_room(&connecting, &second);
+        assert_eq!(connecting.ended(), Some(WaitEnd::Woken), "accepted first");
     }
 }

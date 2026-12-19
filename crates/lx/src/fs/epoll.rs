@@ -43,7 +43,7 @@ impl Edge {
     /// Starts watching `file` for changes to `events`.
     fn new(file: &Description, events: u32) -> Self {
         let changed = Arc::new(Waiter::new());
-        file.wait(&changed, events);
+        file.watch(&changed, events);
         Self {
             changed,
             due: file.next_instant(),
@@ -114,7 +114,7 @@ impl Item {
     /// The events whose changes concern it: those asked for, and errors
     /// and hang-ups, which are always reported.
     fn watched(&self) -> u32 {
-        self.events | events::ERR | events::HUP
+        events::watched(self.events)
     }
 
     /// The events to report, if armed: those watched that are ready, and,
@@ -272,17 +272,26 @@ impl Epoll {
     }
 
     /// Wakes `waiter` when an entry may have become ready or the list
-    /// changes. Returns when the soonest timer among the entries expires,
-    /// which nothing wakes it for.
+    /// changes, or at once if an entry is ready to report already: the
+    /// caller looked before queueing it, and another process may have
+    /// changed a file in between. Returns when the soonest timer among the
+    /// entries expires, which nothing wakes it for.
     pub fn wait(&self, waiter: &Arc<Waiter>) -> Option<Instant> {
         let mut state = self.lock();
         state.queue.add(waiter, u32::MAX);
         let mut soonest = None;
+        let mut ready = false;
         for item in state.items.iter().filter(|item| item.armed) {
             if let Some(file) = item.file.upgrade() {
-                file.wait(waiter, item.events | events::ERR | events::HUP);
+                // Only what a wait would report wakes it: a ready
+                // edge-triggered entry that is not news does not.
+                file.watch(waiter, item.watched());
+                ready |= item.ready(&file) != 0;
                 soonest = earliest(soonest, file.next_instant());
             }
+        }
+        if ready {
+            waiter.wake();
         }
         soonest
     }
@@ -300,6 +309,7 @@ pub fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 mod tests {
     use super::*;
     use crate::fs::{EventFd, pipe};
+    use crate::wait::WaitEnd;
 
     fn eventfd() -> Arc<Description> {
         Arc::new(Description::eventfd(EventFd::new(0, false), 0))
@@ -507,5 +517,30 @@ mod tests {
         epoll.wait(&waiter);
         epoll.add(4, &eventfd(), events::IN, 2).unwrap();
         assert!(waiter.ended().is_some(), "the list changed");
+    }
+
+    #[test]
+    fn a_wait_after_a_change_wakes_at_once_for_what_it_would_report() {
+        let (read, write) = pipe_files();
+        let level = Epoll::new();
+        level.add(3, &read, events::IN, 1).unwrap();
+        let edge = Epoll::new();
+        edge.add(3, &read, events::IN | EPOLLET, 2).unwrap();
+        assert!(edge.collect(8).is_empty());
+        // Data arrives between a wait's look and its sleep.
+        write.write(b"x", false).unwrap();
+        let waiter = Arc::new(Waiter::new());
+        level.wait(&waiter);
+        assert_eq!(waiter.ended(), Some(WaitEnd::Woken), "level: ready");
+        let waiter = Arc::new(Waiter::new());
+        edge.wait(&waiter);
+        assert_eq!(waiter.ended(), Some(WaitEnd::Woken), "edge: news");
+        assert_eq!(edge.collect(8), [(events::IN, 2)]);
+        // Still ready, but no longer news: an edge-triggered wait sleeps.
+        let waiter = Arc::new(Waiter::new());
+        edge.wait(&waiter);
+        assert_eq!(waiter.ended(), None);
+        write.write(b"y", false).unwrap();
+        assert_eq!(waiter.ended(), Some(WaitEnd::Woken), "new data");
     }
 }

@@ -1256,6 +1256,25 @@ mod tests {
     }
 
     #[test]
+    fn a_first_process_can_start_as_a_shells_job() {
+        let kernel = Kernel::new();
+        let (mut job, _) = process_of(&kernel, IDS, Path::new("/"));
+        // As if started from a shell, pid 50, which isn't in the kernel.
+        job.set_session(IDS.pid, 50);
+        assert_eq!((job.pgid(), job.sid()), (IDS.pid, 50), "before adding");
+        let job = kernel.add(job).unwrap();
+        assert_eq!(
+            (kernel.pgid(IDS.pid), kernel.sid(IDS.pid)),
+            (Some(IDS.pid), Some(50))
+        );
+        // Not a session leader, so it may take its own group again, as
+        // Zygote does; but leading a group, it can't start a session.
+        assert_eq!(kernel.setpgid(IDS.pid, IDS.pid, IDS.pid), Ok(()));
+        assert_eq!(kernel.setsid(IDS.pid), Err(Errno::EPERM));
+        assert_eq!(lock(&job).sid(), 50);
+    }
+
+    #[test]
     fn setpgid_rules_and_errors() {
         let kernel = Kernel::new();
         let (init, _) = process_of(&kernel, IDS, Path::new("/"));

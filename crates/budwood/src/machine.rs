@@ -76,6 +76,8 @@ pub struct Launch<'a> {
     pub env: &'a [Vec<u8>],
     /// Process and user IDs.
     pub ids: Identity,
+    /// The process group and session the program starts in.
+    pub session: (u32, u32),
     /// How host file owners appear in the guest.
     pub owners: IdMap,
     /// Read-only files to provide at these guest paths.
@@ -236,6 +238,8 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     clean_dev_socket(launch.root, &root);
     let mut process =
         Process::new(&kernel, mm, launch.ids, root, launch.cwd).map_err(RunError::Root)?;
+    let (pgid, sid) = launch.session;
+    process.set_session(pgid, sid);
     let exec = ExecArgs {
         args: launch.args,
         env: launch.env,

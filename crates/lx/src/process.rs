@@ -204,6 +204,13 @@ impl Process {
         self.kernel.sid(self.ids.pid).unwrap_or(self.initial_sid)
     }
 
+    /// Puts a process not yet added to its kernel in process group `pgid`
+    /// of session `sid`, which may be outside the kernel: the first one
+    /// stands where its host process does, as a shell's job.
+    pub fn set_session(&mut self, pgid: u32, sid: u32) {
+        (self.initial_pgid, self.initial_sid) = (pgid, sid);
+    }
+
     /// The signal delivered to the parent when this process exits.
     pub(crate) fn exit_signal(&self) -> Option<Signal> {
         self.exit_signal

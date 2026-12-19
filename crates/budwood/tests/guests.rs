@@ -499,6 +499,17 @@ fn binder_death_of_a_service_is_told_to_its_client() {
 }
 
 #[test]
+fn the_program_starts_in_budwoods_group_and_session() {
+    // budwood inherits the test's group and session, and passes them on.
+    // SAFETY: getpgrp has no preconditions.
+    let pgid = unsafe { libc::getpgrp() };
+    // SAFETY: getsid(0) asks about the calling process.
+    let sid = unsafe { libc::getsid(0) };
+    let r = run(&[], &guest("processes", Link::Static), &["session"]).success();
+    assert_eq!(r.stdout, format!("pgid {pgid} sid {sid}\nsession ok\n"));
+}
+
+#[test]
 fn pipes_and_unix_sockets_cross_processes() {
     let exe = guest("processes", Link::Static);
     let r = run(&[], &exe, &["pipe-ipc"]).success();

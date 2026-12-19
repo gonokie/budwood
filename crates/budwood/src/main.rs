@@ -120,6 +120,7 @@ fn run(
         args: &args,
         env: &env,
         ids,
+        session: host_session(),
         owners,
         provided,
         // Android's logging reaches the terminal.
@@ -148,6 +149,20 @@ fn run(
 }
 
 /// The runtime's own IDs, which the guest reports as its own.
+/// budwood's own process group and session, which the program takes: not
+/// a session leader, but a shell's job as it would be on Linux.
+fn host_session() -> (u32, u32) {
+    // SAFETY: getpgrp has no preconditions.
+    let pgid = unsafe { libc::getpgrp() };
+    // SAFETY: getsid(0) asks about the calling process and cannot fail.
+    let sid = unsafe { libc::getsid(0) };
+    let pid = std::process::id();
+    (
+        u32::try_from(pgid).unwrap_or(pid),
+        u32::try_from(sid).unwrap_or(pid),
+    )
+}
+
 fn host_identity() -> Identity {
     // SAFETY: getppid has no preconditions.
     let ppid = unsafe { libc::getppid() };

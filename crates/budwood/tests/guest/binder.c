@@ -49,6 +49,15 @@
 #define BR_RELEASE 0x80107209U
 #define BR_DECREFS 0x8010720aU
 #define BINDER_GET_NODE_INFO_FOR_REF 0xc018620cUL
+#define BC_REQUEST_DEATH_NOTIFICATION 0x400c630eU
+#define BC_CLEAR_DEATH_NOTIFICATION 0x400c630fU
+#define BC_DEAD_BINDER_DONE 0x40086310U
+#define BR_DEAD_REPLY 0x7205U
+#define BR_DEAD_BINDER 0x8008720fU
+#define BR_CLEAR_DEATH_NOTIFICATION_DONE 0x80087210U
+#define BC_INCREFS 0x40046304U
+#define BC_DECREFS 0x40046307U
+#define SIGKILL 9
 #define BINDER_TYPE_HANDLE 0x73682a85U
 #define BINDER_TYPE_FD 0x66642a85U
 #define FLAT_BINDER_FLAG_ACCEPTS_FDS 0x100U
@@ -368,9 +377,9 @@ struct object {
 #define OBJECT_PTR 0xc0deUL
 #define OBJECT_COOKIE 0xc00cUL
 
-static void add_objects(struct commands *c, u32 command, u32 handle, u32 code, const void *data,
-                        u64 size, const u64 *offsets, u64 count) {
-    struct transaction tr = {handle, 0, code, 0, 0, 0, size, 8 * count, (u64)data, (u64)offsets};
+static void add_objects(struct commands *c, u32 command, u32 handle, u32 code, u32 flags,
+                        const void *data, u64 size, const u64 *offsets, u64 count) {
+    struct transaction tr = {handle, 0, code, flags, 0, 0, size, 8 * count, (u64)data, (u64)offsets};
     add(c, command, &tr, sizeof tr);
 }
 
@@ -389,7 +398,7 @@ static void objects_client(void) {
     };
     static const u64 offsets[2] = {0, sizeof(struct object)};
     struct commands c = {.size = 0};
-    add_objects(&c, BC_TRANSACTION, 0, 1, sent, sizeof sent, offsets, 2);
+    add_objects(&c, BC_TRANSACTION, 0, 1, 0, sent, sizeof sent, offsets, 2);
     static const char back[] = "back";
     int complete = 0, called_back = 0, increfs = 0, acquire = 0;
     for (int replied = 0; !replied;) {
@@ -501,7 +510,7 @@ static int test_objects(void) {
 
     /* Call back through the handle: the call goes to the client's thread
      * waiting for this reply. */
-    add_objects(&c, BC_TRANSACTION, handle, 2, "hey", 3, 0, 0);
+    add_objects(&c, BC_TRANSACTION, handle, 2, 0, "hey", 3, 0, 0);
     for (int replied = 0; !replied;) {
         u8 in[256];
         u64 n = talk(fd, &c, in, sizeof in), at = 0;
@@ -525,6 +534,99 @@ static int test_objects(void) {
     return 0;
 }
 
+/* The service of `death`: gives the manager its object, then serves
+ * nothing until it is killed. */
+static void doomed_service(void) {
+    i64 fd = open_binder(0);
+    CHECK(fd >= 0);
+    CHECK(map_buffer(fd, PROT_READ) > 0);
+    struct object me = {BINDER_TYPE_BINDER, 0, OBJECT_PTR, OBJECT_COOKIE};
+    static const u64 offsets[1] = {0};
+    struct commands c = {.size = 0};
+    add_objects(&c, BC_TRANSACTION, 0, 1, TF_ONE_WAY, &me, sizeof me, offsets, 1);
+    add(&c, BC_ENTER_LOOPER, 0, 0);
+    for (;;) {
+        u8 in[256];
+        talk(fd, &c, in, sizeof in);
+    }
+}
+
+/* Adds a command on a `struct binder_handle_cookie`. */
+static void add_handle_cookie(struct commands *c, u32 command, u32 handle, u64 cookie) {
+    u8 arg[12];
+    memcpy(arg, &handle, 4);
+    memcpy(arg + 4, &cookie, 8);
+    add(c, command, arg, sizeof arg);
+}
+
+/* Reads until return `wanted`, with only `BR_NOOP` and
+ * `BR_TRANSACTION_COMPLETE` before it: the cookie that comes with it. */
+static u64 read_until(i64 fd, struct commands *c, u32 wanted) {
+    for (;;) {
+        u8 in[256];
+        u64 got = talk(fd, c, in, sizeof in), at = 0;
+        while (at < got) {
+            u32 command;
+            memcpy(&command, in + at, 4);
+            at += 4;
+            if (command == wanted) {
+                u64 cookie = 0;
+                if (command == BR_DEAD_BINDER || command == BR_CLEAR_DEATH_NOTIFICATION_DONE)
+                    memcpy(&cookie, in + at, 8);
+                return cookie;
+            }
+            CHECK(command == BR_NOOP || command == BR_TRANSACTION_COMPLETE);
+        }
+    }
+}
+
+static int test_death(void) {
+    i64 fd = open_binder(0);
+    CHECK(fd >= 0);
+    CHECK(map_buffer(fd, PROT_READ) > 0);
+    CHECK(ioctl(fd, BINDER_SET_CONTEXT_MGR, 0) == 0);
+    i64 pid = do_fork();
+    if (pid == 0) doomed_service();
+
+    struct commands c = {.size = 0};
+    add(&c, BC_ENTER_LOOPER, 0, 0);
+    struct transaction tr;
+    for (int got_call = 0; !got_call;) {
+        u8 in[256];
+        u64 got = talk(fd, &c, in, sizeof in), at = 0;
+        while (at < got) {
+            u32 command = next_return(in, &at, &tr);
+            if (command == BR_TRANSACTION) got_call = 1;
+            else CHECK(command == BR_NOOP);
+        }
+    }
+    struct object service;
+    CHECK(tr.flags == TF_ONE_WAY && tr.data_size == sizeof service);
+    memcpy(&service, (void *)tr.buffer, sizeof service);
+    CHECK(service.type == BINDER_TYPE_HANDLE);
+    u32 handle = (u32)service.binder;
+    /* Hold it as libbinder does while watching it. */
+    add(&c, BC_INCREFS, &handle, 4);
+    add_handle_cookie(&c, BC_REQUEST_DEATH_NOTIFICATION, handle, 0xdead);
+    add(&c, BC_FREE_BUFFER, &tr.buffer, 8);
+    talk(fd, &c, 0, 0);
+
+    CHECK(syscall2(NR_kill, pid, SIGKILL) == 0);
+    CHECK(read_until(fd, &c, BR_DEAD_BINDER) == 0xdead);
+    CHECK(wait_child(pid) == SIGKILL);
+    u64 cookie = 0xdead;
+    add(&c, BC_DEAD_BINDER_DONE, &cookie, 8);
+    /* Calls to it fail. */
+    add_objects(&c, BC_TRANSACTION, handle, 2, 0, 0, 0, 0, 0);
+    read_until(fd, &c, BR_DEAD_REPLY);
+    add_handle_cookie(&c, BC_CLEAR_DEATH_NOTIFICATION, handle, 0xdead);
+    CHECK(read_until(fd, &c, BR_CLEAR_DEATH_NOTIFICATION_DONE) == 0xdead);
+    add(&c, BC_DECREFS, &handle, 4);
+    talk(fd, &c, 0, 0);
+    put("death ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc == 2);
@@ -532,6 +634,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(argv[1], "interrupted")) return test_interrupted_read();
     if (str_eq(argv[1], "calls")) return test_calls();
     if (str_eq(argv[1], "objects")) return test_objects();
+    if (str_eq(argv[1], "death")) return test_death();
     CHECK(!"unknown scenario");
     return 1;
 }

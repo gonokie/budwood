@@ -58,6 +58,12 @@ const BC_DECREFS: u32 = 0x4004_6307;
 const BC_INCREFS_DONE: u32 = 0x4010_6308;
 /// `BC_ACQUIRE_DONE`: the answer to `BR_ACQUIRE`.
 const BC_ACQUIRE_DONE: u32 = 0x4010_6309;
+/// `BC_REQUEST_DEATH_NOTIFICATION`: a handle, then a cookie (packed).
+const BC_REQUEST_DEATH_NOTIFICATION: u32 = 0x400c_630e;
+/// `BC_CLEAR_DEATH_NOTIFICATION`: the same.
+const BC_CLEAR_DEATH_NOTIFICATION: u32 = 0x400c_630f;
+/// `BC_DEAD_BINDER_DONE`: the answer to `BR_DEAD_BINDER`, by cookie.
+const BC_DEAD_BINDER_DONE: u32 = 0x4008_6310;
 /// `BC_REGISTER_LOOPER`: a thread the driver asked for joins the pool.
 const BC_REGISTER_LOOPER: u32 = 0x630b;
 /// `BC_ENTER_LOOPER`: a thread the process made itself joins the pool.
@@ -283,6 +289,22 @@ impl Process {
             BC_DECREFS => self.binder_ref(binder, args, RefChange::DecWeak),
             BC_INCREFS_DONE => self.binder_node_done(binder, args, false),
             BC_ACQUIRE_DONE => self.binder_node_done(binder, args, true),
+            BC_REQUEST_DEATH_NOTIFICATION => {
+                let (desc, cookie) = self.handle_cookie(args)?;
+                binder.request_death(tid, desc, cookie);
+                Ok(16)
+            }
+            BC_CLEAR_DEATH_NOTIFICATION => {
+                let (desc, cookie) = self.handle_cookie(args)?;
+                binder.clear_death(tid, desc, cookie);
+                Ok(16)
+            }
+            BC_DEAD_BINDER_DONE => {
+                let mut cookie = [0; 8];
+                self.mm.read_user(args, &mut cookie)?;
+                binder.dead_binder_done(tid, u64::from_le_bytes(cookie));
+                Ok(12)
+            }
             BC_FREE_BUFFER => {
                 let mut addr = [0; 8];
                 self.mm.read_user(args, &mut addr)?;
@@ -316,6 +338,14 @@ impl Process {
         self.mm.read_user(args, &mut desc)?;
         binder.update_ref(u32::from_le_bytes(desc), change);
         Ok(8)
+    }
+
+    /// The `struct binder_handle_cookie` at `args`.
+    fn handle_cookie(&mut self, args: u64) -> Result<(u32, u64), Errno> {
+        let mut bytes = [0; 12];
+        self.mm.read_user(args, &mut bytes)?;
+        let desc = u32::from_le_bytes(bytes[0..4].try_into().expect("four bytes"));
+        Ok((desc, u64_at(&bytes, 4)))
     }
 
     /// `BC_INCREFS_DONE`, or `BC_ACQUIRE_DONE` if `strong`, for the node at
@@ -582,6 +612,20 @@ mod tests {
     }
 
     #[test]
+    fn a_handle_and_cookie_are_packed() {
+        let (mut p, scratch) = process();
+        let mut bytes = 0x1234_5678u32.to_le_bytes().to_vec();
+        bytes.extend(0x1122_3344_5566_7788u64.to_le_bytes());
+        bytes.push(0xff);
+        p.mm.write_user(scratch, &bytes).unwrap();
+        assert_eq!(
+            p.handle_cookie(scratch),
+            Ok((0x1234_5678, 0x1122_3344_5566_7788))
+        );
+        assert_eq!(p.handle_cookie(8), Err(Errno::EFAULT));
+    }
+
+    #[test]
     fn version_settings_and_extended_errors() {
         let (mut p, scratch) = process();
         let fd = open(&mut p, scratch, b"/dev/binder", O_RDWR);
@@ -731,6 +775,17 @@ mod tests {
             0,
             0,
             0,
+            BC_REQUEST_DEATH_NOTIFICATION,
+            0,
+            0,
+            0,
+            BC_CLEAR_DEATH_NOTIFICATION,
+            0,
+            0,
+            0,
+            BC_DEAD_BINDER_DONE,
+            0,
+            0,
         ];
         let bwr = write_read(&mut p, scratch, &commands, 0);
         assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
@@ -738,12 +793,12 @@ mod tests {
             bwr_at(&mut p, bwr).write_consumed,
             4 * commands.len() as u64
         );
-        // `BC_REQUEST_DEATH_NOTIFICATION`, for #138.
-        let bwr = write_read(&mut p, scratch, &[0x400c_630e], 0);
+        // `BC_TRANSACTION_SG`, for #146.
+        let bwr = write_read(&mut p, scratch, &[0x4048_6311], 0);
         assert_eq!(
             p.syscall(nr::IOCTL, [fd, BINDER_WRITE_READ, bwr, 0, 0, 0]),
             Err(SyscallError::Unsupported(
-                "Binder command 0x400c630e".into()
+                "Binder command 0x40486311".into()
             ))
         );
     }

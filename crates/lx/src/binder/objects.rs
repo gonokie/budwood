@@ -173,6 +173,8 @@ pub(super) struct Ref {
     pub(super) node: u64,
     strong: u32,
     weak: u32,
+    /// Its death notification.
+    pub(super) death: Option<u64>,
 }
 
 /// A reference an object in a buffer holds until the buffer is freed.
@@ -259,6 +261,7 @@ impl State {
                         node,
                         strong: 0,
                         weak: 0,
+                        death: None,
                     },
                 );
                 target.descs.insert(node, desc);
@@ -310,8 +313,9 @@ impl State {
         let gone = reference.strong == 0 && reference.weak == 0;
         if gone {
             let target = self.proc(proc);
-            target.refs.remove(&desc);
+            let death = target.refs.remove(&desc).and_then(|r| r.death);
             target.descs.remove(&node);
+            self.forget_death(death);
         }
         if let Some(node_state) = self.nodes.get_mut(&node) {
             if strong && left == 0 {
@@ -594,7 +598,9 @@ impl State {
         let nodes: Vec<u64> = std::mem::take(&mut proc.nodes).into_values().collect();
         let refs: Vec<(u32, Ref)> = std::mem::take(&mut proc.refs).into_iter().collect();
         proc.descs.clear();
+        self.release_deaths(me);
         for id in nodes {
+            self.node_died(id);
             let node = self.nodes.get_mut(&id).expect("its node");
             node.owner = None;
             let waiting = std::mem::take(&mut node.async_todo);

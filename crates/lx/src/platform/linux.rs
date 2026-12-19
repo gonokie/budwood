@@ -15,6 +15,16 @@ pub(crate) const MNT_NOSUID: u64 = libc::ST_NOSUID;
 pub(crate) const MNT_NODEV: u64 = libc::ST_NODEV;
 pub(crate) const MNT_NOEXEC: u64 = libc::ST_NOEXEC;
 
+/// Drops the host pages at `ptr..ptr + len`; they read back as zero.
+pub(crate) fn discard_host_pages(ptr: *mut u8, len: usize) {
+    // SAFETY: the caller passes a page-aligned range inside a live private
+    // anonymous mapping whose contents it no longer needs.
+    unsafe { libc::madvise(ptr.cast(), len, libc::MADV_DONTNEED) };
+}
+
+/// Nothing to do on Linux: discarded pages come back on first touch.
+pub(crate) fn reuse_host_pages(_ptr: *mut u8, _len: usize) {}
+
 /// Changes `path`'s mode (guest links were already resolved).
 pub(crate) fn chmod_nofollow(path: &CStr, mode: u32) -> libc::c_int {
     // Linux rejects `AT_SYMLINK_NOFOLLOW` in `fchmodat`.

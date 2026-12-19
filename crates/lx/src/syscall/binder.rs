@@ -8,9 +8,12 @@ use super::fs::{AT_FDCWD, dirfd_arg};
 use super::socket::lexical_path;
 use super::thread::{Block, Resume};
 use super::{SysError, SyscallResult};
-use crate::binder::{Binder, PROTOCOL_VERSION};
+use crate::binder::{
+    BR_NOOP, BR_SPAWN_LOOPER, BUFFER_MAX, Binder, Looper, PROTOCOL_VERSION, Sender, TransactionData,
+};
 use crate::errno::Errno;
 use crate::fs::{Description, OpenFlags};
+use crate::layout::to_usize;
 use crate::mm::Placement;
 use crate::process::Process;
 use crate::vma::{ForkChange, Prot};
@@ -33,6 +36,12 @@ const BINDER_ENABLE_ONEWAY_SPAM_DETECTION: u64 = 0x4004_6210;
 /// `_IOWR('b', 17, struct binder_extended_error)`.
 const BINDER_GET_EXTENDED_ERROR: u64 = 0xc00c_6211;
 
+/// `BC_TRANSACTION`: a call.
+const BC_TRANSACTION: u32 = 0x4040_6300;
+/// `BC_REPLY`: the reply to the call the thread serves.
+const BC_REPLY: u32 = 0x4040_6301;
+/// `BC_FREE_BUFFER`: a received buffer is done with.
+const BC_FREE_BUFFER: u32 = 0x4008_6303;
 /// `BC_REGISTER_LOOPER`: a thread the driver asked for joins the pool.
 const BC_REGISTER_LOOPER: u32 = 0x630b;
 /// `BC_ENTER_LOOPER`: a thread the process made itself joins the pool.
@@ -40,13 +49,8 @@ const BC_ENTER_LOOPER: u32 = 0x630c;
 /// `BC_EXIT_LOOPER`: the thread leaves the pool.
 const BC_EXIT_LOOPER: u32 = 0x630d;
 
-/// `BR_OK`.
-const BR_OK: u32 = 0x7201;
-
 /// `O_CREAT | O_EXCL`: a new file, which a device is not.
 const CREATE_NEW: u32 = OpenFlags::CREAT | OpenFlags::EXCL;
-/// `BR_NOOP`, which starts every read.
-const BR_NOOP: u32 = 0x720c;
 
 /// `struct binder_write_read`: what to send, and room for what comes back.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -130,9 +134,8 @@ impl Process {
         request: u64,
         arg: u64,
     ) -> Result<SyscallResult, SysError> {
-        let Some(crate::fs::Object::Binder(binder)) = file.object_ref() else {
-            unreachable!("a Binder device");
-        };
+        let binder = binder_of(&file);
+        let tid = self.current_tid();
         match request {
             BINDER_WRITE_READ => {
                 let mut bytes = [0; WriteRead::SIZE];
@@ -140,26 +143,34 @@ impl Process {
                 return self.binder_write_read(file, arg, WriteRead::from_bytes(&bytes));
             }
             BINDER_VERSION => self.mm.write_user(arg, &PROTOCOL_VERSION.to_le_bytes())?,
-            // How many threads the driver may ask for, and whether it warns
-            // of a flood of one-way calls: they matter once there are calls
-            // to hand out (#136), and are only read for now.
-            BINDER_SET_MAX_THREADS | BINDER_ENABLE_ONEWAY_SPAM_DETECTION => {
-                self.mm.read_user(arg, &mut [0; 4])?;
+            BINDER_SET_MAX_THREADS => {
+                let mut max = [0; 4];
+                self.mm.read_user(arg, &mut max)?;
+                binder.set_max_threads(u32::from_le_bytes(max));
             }
-            BINDER_SET_CONTEXT_MGR => binder.become_manager(self.ids().uid)?,
+            // Whether the driver warns of a flood of one-way calls, which
+            // it does not.
+            BINDER_ENABLE_ONEWAY_SPAM_DETECTION => self.mm.read_user(arg, &mut [0; 4])?,
+            BINDER_SET_CONTEXT_MGR => binder.become_manager(self.ids().uid, 0, 0)?,
             BINDER_SET_CONTEXT_MGR_EXT => {
-                // The manager's own object: its address and flags matter
-                // once others call it (#136).
-                self.mm.read_user(arg, &mut [0; 24])?;
-                binder.become_manager(self.ids().uid)?;
+                // The manager's own `flat_binder_object`: its type and
+                // flags, then its address and cookie.
+                let mut object = [0; 24];
+                self.mm.read_user(arg, &mut object)?;
+                let (ptr, cookie) = (u64_at(&object, 8), u64_at(&object, 16));
+                binder.become_manager(self.ids().uid, ptr, cookie)?;
             }
-            // The thread's state goes; nothing is kept per thread yet.
-            BINDER_THREAD_EXIT => {}
+            BINDER_THREAD_EXIT => {
+                binder.thread_exit(tid);
+                return Ok(SyscallResult::Return(0));
+            }
             BINDER_GET_EXTENDED_ERROR => {
-                // No error to explain: ID 0, the last command `BR_OK`.
-                let mut error = [0; 12];
-                error[4..8].copy_from_slice(&BR_OK.to_le_bytes());
-                self.mm.write_user(arg, &error)?;
+                let error = binder.take_extended_error(tid);
+                let mut bytes = [0; 12];
+                bytes[0..4].copy_from_slice(&error.id.to_le_bytes());
+                bytes[4..8].copy_from_slice(&error.command.to_le_bytes());
+                bytes[8..12].copy_from_slice(&error.param.to_le_bytes());
+                self.mm.write_user(arg, &bytes)?;
             }
             other => {
                 return Err(SysError::Unsupported(format!(
@@ -167,6 +178,7 @@ impl Process {
                 )));
             }
         }
+        binder.seen(tid);
         Ok(SyscallResult::Return(0))
     }
 
@@ -180,56 +192,137 @@ impl Process {
         mut bwr: WriteRead,
     ) -> Result<SyscallResult, SysError> {
         while bwr.write_consumed < bwr.write_size {
-            let mut command = [0; 4];
             let at = bwr.write_buffer.wrapping_add(bwr.write_consumed);
-            if let Err(errno) = self.mm.read_user(at, &mut command) {
-                self.put_write_read(arg, bwr)?;
-                return Err(errno.into());
-            }
-            match u32::from_le_bytes(command) {
-                // Threads join and leave the pool; the pool matters once
-                // there are calls to hand out (#136).
-                BC_REGISTER_LOOPER | BC_ENTER_LOOPER | BC_EXIT_LOOPER => {}
-                other => {
-                    return Err(SysError::Unsupported(format!("Binder command {other:#x}")));
+            match self.binder_command(&file, at) {
+                Ok(len) => bwr.write_consumed += len,
+                Err(SysError::Errno(errno)) => {
+                    // As on Linux, a write that fails reads nothing.
+                    bwr.read_consumed = 0;
+                    self.put_write_read(arg, bwr)?;
+                    return Err(errno.into());
                 }
+                Err(other) => return Err(other),
             }
-            bwr.write_consumed += 4;
         }
         if bwr.read_size == 0 {
+            binder_of(&file).seen(self.current_tid());
             self.put_write_read(arg, bwr)?;
             return Ok(SyscallResult::Return(0));
         }
         self.binder_read(file, arg, bwr)
     }
 
+    /// Carries out the Binder command at `at`: its length, with what it
+    /// takes.
+    fn binder_command(&mut self, file: &Description, at: u64) -> Result<u64, SysError> {
+        let binder = binder_of(file);
+        let tid = self.current_tid();
+        let mut command = [0; 4];
+        self.mm.read_user(at, &mut command)?;
+        let command = u32::from_le_bytes(command);
+        let args = at.wrapping_add(4);
+        match command {
+            BC_TRANSACTION | BC_REPLY => {
+                let mut tr = [0; TransactionData::SIZE];
+                self.mm.read_user(args, &mut tr)?;
+                let tr = TransactionData::from_bytes(&tr);
+                if tr.offsets_size != 0 {
+                    return Err(SysError::Unsupported(
+                        "Binder objects in a transaction (#137)".into(),
+                    ));
+                }
+                let data = self.transaction_data(&tr);
+                let ids = self.ids();
+                let sender = Sender {
+                    tid,
+                    pid: ids.pid,
+                    euid: ids.uid,
+                };
+                binder.transact(sender, &tr, command == BC_REPLY, data);
+                Ok(4 + TransactionData::SIZE as u64)
+            }
+            BC_FREE_BUFFER => {
+                let mut addr = [0; 8];
+                self.mm.read_user(args, &mut addr)?;
+                binder.free_buffer(tid, u64::from_le_bytes(addr));
+                Ok(12)
+            }
+            BC_REGISTER_LOOPER => {
+                binder.looper(tid, Looper::Register);
+                Ok(4)
+            }
+            BC_ENTER_LOOPER => {
+                binder.looper(tid, Looper::Enter);
+                Ok(4)
+            }
+            BC_EXIT_LOOPER => {
+                binder.looper(tid, Looper::Exit);
+                Ok(4)
+            }
+            other => Err(SysError::Unsupported(format!("Binder command {other:#x}"))),
+        }
+    }
+
+    /// The data a transaction sends, read from the guest; `ENOSPC` if no
+    /// receive buffer could hold it.
+    fn transaction_data(&mut self, tr: &TransactionData) -> Result<Vec<u8>, Errno> {
+        if tr.data_size > BUFFER_MAX {
+            return Err(Errno::ENOSPC);
+        }
+        let mut data = vec![0; to_usize(tr.data_size)];
+        self.mm.read_user(tr.buffer, &mut data)?;
+        Ok(data)
+    }
+
     /// Reads what was sent to the thread into the read buffer of `bwr`,
-    /// waiting for it unless the device is non-blocking. Nothing is sent
-    /// to a Binder process until transactions (#136), so a read waits
-    /// until a signal comes (`EINTR`, as on Linux), or fails with `EAGAIN`.
+    /// waiting for it unless the device is non-blocking. A wait ends with
+    /// something to read, or with `EINTR` when a signal comes, as on Linux.
     fn binder_read(
         &mut self,
         file: Arc<Description>,
         arg: u64,
-        bwr: WriteRead,
+        mut bwr: WriteRead,
     ) -> Result<SyscallResult, SysError> {
-        // Like Linux, it starts the buffer with `BR_NOOP` without counting
-        // it as read until something follows.
-        if bwr.read_consumed == 0
-            && let Err(errno) = self.mm.write_user(bwr.read_buffer, &BR_NOOP.to_le_bytes())
-        {
+        let binder = binder_of(&file);
+        let first = bwr.read_consumed == 0;
+        // Like Linux, it starts the buffer with `BR_NOOP` before it waits,
+        // counting it as read only with something after it.
+        if first && let Err(errno) = self.mm.write_user(bwr.read_buffer, &BR_NOOP.to_le_bytes()) {
             self.put_write_read(arg, bwr)?;
             return Err(errno.into());
         }
-        if file.is_nonblocking() {
+        let nonblocking = file.is_nonblocking();
+        let signalled = self.has_deliverable_signal();
+        let waiter = (!nonblocking && !signalled).then(|| Arc::new(Waiter::new()));
+        let room = bwr.read_size.saturating_sub(bwr.read_consumed);
+        let tid = self.current_tid();
+        if let Some(read) = binder.read(tid, room, first, waiter.as_ref()) {
+            let at = bwr.read_buffer.wrapping_add(bwr.read_consumed);
+            let written = self.mm.write_user(at, &read.bytes).and_then(|()| {
+                if read.spawn_looper {
+                    let spawn = BR_SPAWN_LOOPER.to_le_bytes();
+                    self.mm.write_user(bwr.read_buffer, &spawn)
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(errno) = written {
+                self.put_write_read(arg, bwr)?;
+                return Err(errno.into());
+            }
+            bwr.read_consumed += read.bytes.len() as u64;
             self.put_write_read(arg, bwr)?;
-            return Err(Errno::EAGAIN.into());
+            return Ok(SyscallResult::Return(0));
         }
-        if self.has_deliverable_signal() {
+        let Some(waiter) = waiter else {
             self.put_write_read(arg, bwr)?;
-            return Err(Errno::EINTR.into());
-        }
-        let waiter = Arc::new(Waiter::new());
+            let errno = if nonblocking {
+                Errno::EAGAIN
+            } else {
+                Errno::EINTR
+            };
+            return Err(errno.into());
+        };
         self.block_on(&waiter);
         let resume: Resume = Box::new(move |p, end| match end {
             WaitEnd::Woken => p.binder_read(file, arg, bwr),
@@ -259,19 +352,32 @@ impl Process {
             return Err(Errno::EPERM.into());
         }
         binder.check_map(self.ids().pid)?;
-        let buffer = crate::fs::OpenFile::shared_anonymous(len)?;
+        let buffer = Arc::new(crate::fs::OpenFile::shared_anonymous(len)?);
         let addr = self
             .mm
-            .map_shared(placement, len, prot, Arc::new(buffer), 0, false)?;
+            .map_shared(placement, len, prot, Arc::clone(&buffer) as _, 0, false)?;
         self.mm.advise_fork(addr, len, ForkChange::DontFork)?;
-        binder.set_mapped();
+        binder.set_mapped(buffer, addr, len);
         Ok(addr)
     }
+}
+
+/// The Binder device open as `file`.
+fn binder_of(file: &Description) -> &Binder {
+    let Some(crate::fs::Object::Binder(binder)) = file.object_ref() else {
+        unreachable!("a Binder device");
+    };
+    binder
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight bytes"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::binder::BR_OK;
     use crate::layout::PAGE_SIZE;
     use crate::syscall::SyscallError;
     use crate::syscall::table::nr;
@@ -509,12 +615,12 @@ mod tests {
             ioctl(&mut p, fd, BINDER_WRITE_READ, bwr),
             Err(Errno::EFAULT)
         );
-        // `BC_TRANSACTION`, for #136.
-        let bwr = write_read(&mut p, scratch, &[0x4040_6300], 0);
+        // `BC_INCREFS`, for #137.
+        let bwr = write_read(&mut p, scratch, &[0x4004_6304], 0);
         assert_eq!(
             p.syscall(nr::IOCTL, [fd, BINDER_WRITE_READ, bwr, 0, 0, 0]),
             Err(SyscallError::Unsupported(
-                "Binder command 0x40406300".into()
+                "Binder command 0x40046304".into()
             ))
         );
     }
@@ -523,6 +629,12 @@ mod tests {
     fn a_blocking_read_waits_until_a_signal() {
         let (mut p, scratch) = process();
         let fd = open(&mut p, scratch, b"/dev/binder", O_RDWR);
+        // A new thread's first read returns at once, as on Linux.
+        let bwr = write_read(&mut p, scratch, &[BC_ENTER_LOOPER], 256);
+        assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
+        let done = bwr_at(&mut p, bwr);
+        assert_eq!((done.write_consumed, done.read_consumed), (4, 4));
+        assert_eq!(u32_at(&mut p, scratch + READ), BR_NOOP);
         let bwr = write_read(&mut p, scratch, &[BC_ENTER_LOOPER], 256);
         let Ok(SyscallResult::Block(block)) =
             p.syscall(nr::IOCTL, [fd, BINDER_WRITE_READ, bwr, 0, 0, 0])
@@ -538,5 +650,225 @@ mod tests {
         );
         let done = bwr_at(&mut p, bwr);
         assert_eq!((done.write_consumed, done.read_consumed), (4, 0));
+    }
+
+    /// The words of `bytes`, to send as commands.
+    fn words(bytes: &[u8]) -> Vec<u32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect()
+    }
+
+    fn transaction(command: u32, tr: &TransactionData) -> Vec<u32> {
+        let mut words = words(&tr.to_bytes());
+        words.insert(0, command);
+        words
+    }
+
+    /// A Binder process of the device outside `p`, with its buffer mapped,
+    /// and a looper thread 99 that has used it.
+    fn outside(p: &Process, pid: u32) -> (Binder, Arc<crate::fs::OpenFile>) {
+        let context = p.kernel().binder_device(b"/dev/binder").unwrap();
+        let binder = Binder::open(&context, pid);
+        let file = Arc::new(crate::fs::OpenFile::shared_anonymous(1 << 16).unwrap());
+        binder.set_mapped(Arc::clone(&file), OUTSIDE, 1 << 16);
+        binder.looper(99, Looper::Enter);
+        binder.seen(99);
+        (binder, file)
+    }
+
+    const OUTSIDE: u64 = 0x9900_0000;
+    const OUTSIDE_THREAD: Sender = Sender {
+        tid: 99,
+        pid: 99,
+        euid: 0,
+    };
+
+    fn map_buffer(p: &mut Process, fd: u64) -> u64 {
+        match p.syscall(nr::MMAP, [0, 16 * PAGE_SIZE, PROT_READ, MAP_PRIVATE, fd, 0]) {
+            Ok(SyscallResult::Return(addr)) => addr,
+            other => panic!("mmap: {other:?}"),
+        }
+    }
+
+    /// The returns read into the read buffer, with a transaction's data.
+    fn returns(p: &mut Process, scratch: u64, bwr: u64) -> (Vec<u32>, Option<TransactionData>) {
+        let len = bwr_at(p, bwr).read_consumed;
+        let mut bytes = vec![0; to_usize(len)];
+        p.mm.read_user(scratch + READ, &mut bytes).unwrap();
+        let mut commands = Vec::new();
+        let mut at = 0;
+        let mut tr = None;
+        while at < bytes.len() {
+            let command = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            commands.push(command);
+            at += 4;
+            if command == crate::binder::BR_REPLY || command == crate::binder::BR_TRANSACTION {
+                tr = Some(TransactionData::from_bytes(
+                    bytes[at..at + TransactionData::SIZE].try_into().unwrap(),
+                ));
+                at += TransactionData::SIZE;
+            }
+        }
+        (commands, tr)
+    }
+
+    #[test]
+    fn calls_and_replies_through_ioctl() {
+        use crate::binder::{BR_FAILED_REPLY, BR_REPLY, BR_TRANSACTION, BR_TRANSACTION_COMPLETE};
+        let (mut p, scratch) = process();
+        let fd = open(&mut p, scratch, b"/dev/binder", O_RDWR);
+        let buffer = map_buffer(&mut p, fd);
+        let (manager, file) = outside(&p, 99);
+        manager.become_manager(0, 0, 0).unwrap();
+        let data = scratch + 4 * PAGE_SIZE;
+        p.mm.write_user(data, b"hello").unwrap();
+        let call = TransactionData {
+            code: 5,
+            data_size: 5,
+            buffer: data,
+            ..TransactionData::default()
+        };
+        let ids = p.ids();
+        for round in 0..2 {
+            let bwr = write_read(&mut p, scratch, &transaction(BC_TRANSACTION, &call), 0);
+            assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
+            assert_eq!(bwr_at(&mut p, bwr).write_consumed, 68);
+            let read = manager.read(99, 1024, true, None).unwrap();
+            assert_eq!(read.bytes[4..8], BR_TRANSACTION.to_le_bytes());
+            let got = TransactionData::from_bytes(read.bytes[8..72].try_into().unwrap());
+            assert_eq!((got.code, got.data_size), (5, 5));
+            assert_eq!((got.sender_pid, got.sender_euid), (ids.pid, ids.uid));
+            let mut sent = [0; 5];
+            file.pread(&mut sent, got.buffer - OUTSIDE).unwrap();
+            assert_eq!(&sent, b"hello");
+            manager.free_buffer(99, got.buffer);
+
+            // The reply is in the process's own buffer.
+            let reply = TransactionData::default();
+            manager.transact(OUTSIDE_THREAD, &reply, true, Ok(b"ok".to_vec()));
+            let complete = manager.read(99, 1024, true, None).unwrap().bytes;
+            assert_eq!(complete[4..], BR_TRANSACTION_COMPLETE.to_le_bytes());
+            let bwr = write_read(&mut p, scratch, &[], 256);
+            assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
+            let (commands, reply) = returns(&mut p, scratch, bwr);
+            assert_eq!(commands, [BR_NOOP, BR_TRANSACTION_COMPLETE, BR_REPLY]);
+            let reply = reply.unwrap();
+            assert_eq!(
+                reply.buffer, buffer,
+                "round {round}: freed, then used again"
+            );
+            let mut got = [0; 2];
+            p.mm.read_user(reply.buffer, &mut got).unwrap();
+            assert_eq!(&got, b"ok");
+            let mut free = vec![BC_FREE_BUFFER];
+            free.extend(words(&buffer.to_le_bytes()));
+            let bwr = write_read(&mut p, scratch, &free, 0);
+            assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
+            assert_eq!(bwr_at(&mut p, bwr).write_consumed, 12);
+        }
+
+        // What cannot be sent fails, and says why.
+        let error = |p: &mut Process| {
+            let mut error = [0; 12];
+            assert_eq!(
+                ioctl(p, fd, BINDER_GET_EXTENDED_ERROR, scratch + BWR),
+                Ok(0)
+            );
+            p.mm.read_user(scratch + BWR, &mut error).unwrap();
+            (
+                u32_at_bytes(&error, 4),
+                i32::from_le_bytes(error[8..12].try_into().unwrap()),
+            )
+        };
+        let bwr = write_read(&mut p, scratch, &transaction(BC_REPLY, &call), 0);
+        assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
+        assert_eq!(
+            error(&mut p),
+            (BR_FAILED_REPLY, -Errno::EPROTO.get()),
+            "no call to answer"
+        );
+        let mut big = call;
+        big.data_size = BUFFER_MAX;
+        big.buffer = 0x10;
+        let bwr = write_read(&mut p, scratch, &transaction(BC_TRANSACTION, &big), 0);
+        assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
+        assert_eq!(error(&mut p), (BR_FAILED_REPLY, -Errno::EFAULT.get()));
+        big.data_size = BUFFER_MAX + 1;
+        let bwr = write_read(&mut p, scratch, &transaction(BC_TRANSACTION, &big), 0);
+        assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
+        assert_eq!(error(&mut p), (BR_FAILED_REPLY, -Errno::ENOSPC.get()));
+        let bwr = write_read(&mut p, scratch, &[], 256);
+        assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
+        let failed = vec![BR_FAILED_REPLY; 3];
+        assert_eq!(returns(&mut p, scratch, bwr).0[1..], failed);
+
+        let mut objects = call;
+        objects.offsets_size = 8;
+        let bwr = write_read(&mut p, scratch, &transaction(BC_TRANSACTION, &objects), 0);
+        assert_eq!(
+            p.syscall(nr::IOCTL, [fd, BINDER_WRITE_READ, bwr, 0, 0, 0]),
+            Err(SyscallError::Unsupported(
+                "Binder objects in a transaction (#137)".into()
+            ))
+        );
+    }
+
+    fn u32_at_bytes(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn a_manager_through_ioctl_serves_its_node_and_is_asked_for_threads() {
+        use crate::binder::{BR_TRANSACTION, TF_ONE_WAY};
+        let (mut p, scratch) = process();
+        let fd = open(&mut p, scratch, b"/dev/binder", O_RDWR);
+        map_buffer(&mut p, fd);
+        let object: Vec<u8> = [0x7362_2a85u64, 0x1234, 0x5678]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        p.mm.write_user(scratch + BWR, &object).unwrap();
+        let ext = BINDER_SET_CONTEXT_MGR_EXT;
+        assert_eq!(ioctl(&mut p, fd, ext, scratch + BWR), Ok(0));
+        p.mm.write_user(scratch + BWR, &2u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            ioctl(&mut p, fd, BINDER_SET_MAX_THREADS, scratch + BWR),
+            Ok(0)
+        );
+        let (client, _file) = outside(&p, 77);
+        let one_way = TransactionData {
+            code: 9,
+            flags: TF_ONE_WAY,
+            ..TransactionData::default()
+        };
+        client.transact(OUTSIDE_THREAD, &one_way, false, Ok(Vec::new()));
+
+        // A looper reads the call, and with no other thread waiting, is
+        // asked for one.
+        let bwr = write_read(&mut p, scratch, &[BC_ENTER_LOOPER], 256);
+        assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
+        let (commands, tr) = returns(&mut p, scratch, bwr);
+        assert_eq!(commands, [BR_SPAWN_LOOPER, BR_TRANSACTION]);
+        let tr = tr.unwrap();
+        assert_eq!((tr.target, tr.cookie, tr.code), (0x1234, 0x5678, 9));
+
+        // The thread it asked for registers, and may be asked for another,
+        // up to the two.
+        let Ok(SyscallResult::Spawn(thread)) = p.syscall(nr::CLONE, [0x5_0f00, 0, 0, 0, 0, 0])
+        else {
+            panic!("a thread");
+        };
+        p.switch_to(thread.tid);
+        let bwr = write_read(&mut p, scratch, &[BC_REGISTER_LOOPER], 256);
+        assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
+        assert_eq!(returns(&mut p, scratch, bwr).0, [BR_SPAWN_LOOPER]);
+        let bwr = write_read(&mut p, scratch, &[BC_EXIT_LOOPER], 0);
+        assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
+        // A thread's state goes on request.
+        assert_eq!(ioctl(&mut p, fd, BINDER_THREAD_EXIT, 0), Ok(0));
     }
 }

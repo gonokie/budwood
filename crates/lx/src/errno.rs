@@ -32,6 +32,7 @@ impl Errno {
     pub const EMFILE: Self = Self(24);
     pub const ENOTTY: Self = Self(25);
     pub const EFBIG: Self = Self(27);
+    pub const ENOSPC: Self = Self(28);
     pub const ESPIPE: Self = Self(29);
     pub const EPIPE: Self = Self(32);
     pub const EDOM: Self = Self(33);
@@ -41,6 +42,7 @@ impl Errno {
     pub const ENOSYS: Self = Self(38);
     pub const ENOTEMPTY: Self = Self(39);
     pub const ELOOP: Self = Self(40);
+    pub const EPROTO: Self = Self(71);
     pub const EOVERFLOW: Self = Self(75);
     pub const ENOTSOCK: Self = Self(88);
     pub const EDESTADDRREQ: Self = Self(89);

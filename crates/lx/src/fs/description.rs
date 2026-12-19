@@ -336,7 +336,8 @@ impl Description {
             Some(Object::Timer(timer)) => timer.wait(waiter, events),
             Some(Object::Socket(socket)) => socket.wait(waiter, events),
             Some(Object::Userfaultfd(uffd)) => uffd.wait(waiter, events),
-            Some(Object::Epoll(_) | Object::Binder(_)) | None => {}
+            Some(Object::Binder(binder)) => binder.wait(waiter, events),
+            Some(Object::Epoll(_)) | None => {}
         }
     }
 
@@ -352,7 +353,8 @@ impl Description {
                 socket.watch(waiter, events);
             }
             Some(Object::Userfaultfd(uffd)) => uffd.watch(waiter, events),
-            Some(Object::Epoll(_) | Object::Binder(_)) | None => {}
+            Some(Object::Binder(binder)) => binder.watch(waiter, events),
+            Some(Object::Epoll(_)) | None => {}
         }
     }
 

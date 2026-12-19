@@ -76,6 +76,12 @@ then beta.
 - `--socket NAME[:TYPE]` binds a socket at `/dev/socket/NAME` and passes
   it to the program in `ANDROID_SOCKET_NAME`, as Android's init does for a
   service ([#170](https://github.com/gonokie/budwood/issues/170)).
+- `unshare`, for a mount namespace of one's own as root, and for the
+  sharing flags a lone thread shares with no one
+  ([#171](https://github.com/gonokie/budwood/issues/171)).
+- `mount` and `umount2`: tmpfs and bind mounts, in a mount table each
+  namespace keeps, with propagation types and remounts accepted
+  ([#173](https://github.com/gonokie/budwood/issues/173)).
 
 ### Changed
 

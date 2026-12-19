@@ -93,7 +93,7 @@ impl Process {
         if flags & MS_NOUSER != 0 {
             return Err(Errno::EINVAL.into());
         }
-        if !self.credentials().privileged() {
+        if !self.credentials().capable(crate::creds::cap::SYS_ADMIN) {
             return Err(Errno::EPERM.into());
         }
         let root = self.root();
@@ -155,7 +155,7 @@ impl Process {
         };
         let target = self.read_path(target)?;
         let target = self.existing(&target, follow)?;
-        if !self.credentials().privileged() {
+        if !self.credentials().capable(crate::creds::cap::SYS_ADMIN) {
             return Err(Errno::EPERM.into());
         }
         if flags & MNT_EXPIRE != 0 {

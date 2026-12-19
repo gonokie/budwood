@@ -481,6 +481,27 @@ fn sockets_are_made_as_androids_init_makes_them() {
 }
 
 #[test]
+fn an_app_keeps_the_capabilities_it_asks_for() {
+    let root = std::env::temp_dir().join(format!("budwood-capabilities-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::copy(guest("processes", Link::Static), root.join("processes")).unwrap();
+    let r = run(
+        &["--root", root.to_str().unwrap()],
+        std::path::Path::new("/processes"),
+        &["capabilities"],
+    )
+    .success();
+    assert_eq!(
+        r.stdout,
+        "kept effective 0 permitted 4294967295 inheritable 0\n\
+         after exec uid 2000 effective 128 permitted 128 inheritable 128\n\
+         capabilities ok\n"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn stale_dev_socket_files_are_cleared_between_runs() {
     let root = std::env::temp_dir().join(format!("budwood-dev-socket-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

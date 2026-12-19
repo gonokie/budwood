@@ -76,6 +76,11 @@ then beta.
 - `--socket NAME[:TYPE]` binds a socket at `/dev/socket/NAME` and passes
   it to the program in `ANDROID_SOCKET_NAME`, as Android's init does for a
   service ([#170](https://github.com/gonokie/budwood/issues/170)).
+- Capabilities: the permitted, effective, inheritable, bounding and
+  ambient sets, following the user IDs and `execve` as on Linux, with
+  `capget`, `capset` and `prctl`'s capability options; privilege checks
+  name their capability
+  ([#176](https://github.com/gonokie/budwood/issues/176)).
 - `unshare`, for a mount namespace of one's own as root, and for the
   sharing flags a lone thread shares with no one
   ([#171](https://github.com/gonokie/budwood/issues/171)).

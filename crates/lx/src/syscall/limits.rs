@@ -131,7 +131,9 @@ impl Process {
             }
             let current = self.limits.0[index];
             // Raising a hard limit takes CAP_SYS_RESOURCE, which only root has.
-            if limit.hard > current.hard && !self.credentials().privileged() {
+            if limit.hard > current.hard
+                && !self.credentials().capable(crate::creds::cap::SYS_RESOURCE)
+            {
                 return Err(Errno::EPERM.into());
             }
             // The runtime cannot hold more descriptors than this.

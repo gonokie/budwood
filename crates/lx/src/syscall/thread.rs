@@ -405,7 +405,9 @@ impl Process {
                 "unshare(CLONE_FILES) with other threads: descriptors are the process's".into(),
             ));
         }
-        if flags & PRIVILEGED_NAMESPACES != 0 && !self.credentials().privileged() {
+        if flags & PRIVILEGED_NAMESPACES != 0
+            && !self.credentials().capable(crate::creds::cap::SYS_ADMIN)
+        {
             return Err(Errno::EPERM.into());
         }
         if flags & UNMADE_NAMESPACES != 0 {

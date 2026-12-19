@@ -20,6 +20,9 @@
 #define NR_tgkill 131
 #define NR_rt_sigaction 134
 #define NR_rt_sigprocmask 135
+#define NR_capget 90
+#define NR_capset 91
+#define NR_prctl 167
 #define NR_setregid 143
 #define NR_setreuid 145
 #define NR_setuid 146
@@ -884,6 +887,68 @@ static int test_credentials(const char *self) {
     return 0;
 }
 
+#define CAP_V3 0x20080522
+#define PR_SET_KEEPCAPS 8
+#define PR_CAP_AMBIENT 47
+#define PR_CAP_AMBIENT_RAISE 2
+#define CAP_SETUID 7
+
+struct cap_header {
+    u32 version;
+    i32 pid;
+};
+struct cap_data {
+    u32 effective, permitted, inheritable;
+};
+
+static void put_caps(void) {
+    struct cap_header h = {CAP_V3, 0};
+    struct cap_data d[2] = {{0, 0, 0}, {0, 0, 0}};
+    CHECK(syscall2(NR_capget, &h, d) == 0);
+    put(" effective ");
+    put_dec(d[0].effective);
+    put(" permitted ");
+    put_dec(d[0].permitted);
+    put(" inheritable ");
+    put_dec(d[0].inheritable);
+    put("\n");
+}
+
+/* Run as root: becomes uid 1000 keeping CAP_SETUID, as Zygote's child for
+ * system_server keeps what it needs, then execs keeping it as ambient. */
+static int test_capabilities(const char *self) {
+    i64 child = do_fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(syscall2(NR_prctl, PR_SET_KEEPCAPS, 1) == 0);
+        CHECK(syscall3(NR_setresuid, 1000, 1000, 1000) == 0);
+        put("kept");
+        put_caps();
+        struct cap_header h = {CAP_V3, 0};
+        struct cap_data d[2] = {{1 << CAP_SETUID, 1 << CAP_SETUID, 1 << CAP_SETUID}, {0, 0, 0}};
+        CHECK(syscall2(NR_capset, &h, d) == 0);
+        CHECK(syscall6(NR_prctl, PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_SETUID, 0, 0, 0) == 0);
+        /* CAP_SETUID decides, not the uid. */
+        CHECK(syscall1(NR_setuid, 2000) == 0);
+        const char *argv[3] = {self, "exec-caps", 0};
+        const char *envp[1] = {0};
+        syscall3(NR_execve, self, argv, envp);
+        exit_group(98);
+    }
+    i32 status = 0;
+    CHECK(syscall4(NR_wait4, child, &status, 0, 0) == child);
+    CHECK(status == 0);
+    put("capabilities ok\n");
+    return 0;
+}
+
+static int test_exec_caps(void) {
+    put("after exec uid ");
+    put_dec(syscall0(NR_getuid));
+    put_caps();
+    return 0;
+}
+
 /* After an exec, the saved IDs are the effective ones. */
 static int test_exec_ids(void) {
     put("uids");
@@ -921,5 +986,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(argv[1], "shared-futex")) return test_shared_futex();
     if (str_eq(argv[1], "credentials")) return test_credentials(argv[0]);
     if (str_eq(argv[1], "exec-ids")) return test_exec_ids();
+    if (str_eq(argv[1], "capabilities")) return test_capabilities(argv[0]);
+    if (str_eq(argv[1], "exec-caps")) return test_exec_caps();
     return 2;
 }

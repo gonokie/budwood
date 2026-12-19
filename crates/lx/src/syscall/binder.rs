@@ -122,6 +122,12 @@ impl WriteRead {
 impl Process {
     /// Opens `path` if it names a Binder device, as `openat` with `flags`,
     /// and returns the descriptor; `None` if it names none.
+    /// Whether `path`, from `dirfd`, names a Binder device.
+    pub(super) fn is_binder_device(&self, dirfd: u64, path: &[u8]) -> bool {
+        (path.starts_with(b"/") || dirfd_arg(dirfd) == AT_FDCWD)
+            && crate::binder::DEVICES.contains(&lexical_path(self.cwd(), path).as_slice())
+    }
+
     pub(super) fn open_binder(
         &mut self,
         dirfd: u64,

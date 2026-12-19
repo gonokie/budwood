@@ -75,6 +75,30 @@ fn chmod_host(path: &std::path::Path, mode: u32) -> Result<(), Errno> {
     host_ok(crate::platform::chmod_nofollow(&path, mode))
 }
 
+/// `statfs` of selinuxfs: its type, and a writable mount with nothing in
+/// it to count, as libselinux checks it before using it.
+fn selinuxfs_statfs() -> [u8; STATFS_SIZE] {
+    const PAGE: u64 = 4096;
+    let words = [
+        crate::selinux::SELINUX_MAGIC,
+        PAGE,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        NAME_MAX,
+        PAGE,
+        0,
+    ];
+    let mut out = [0u8; STATFS_SIZE];
+    for (slot, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+        *slot = word.to_le_bytes();
+    }
+    out
+}
+
 /// Converts a host `statfs` into the guest's layout.
 fn linux_statfs(host: &libc::statfs) -> [u8; STATFS_SIZE] {
     let (host_flags, bsize) = crate::platform::statfs_flags_and_bsize(host);
@@ -409,6 +433,10 @@ impl Process {
 
     pub(super) fn sys_statfs(&mut self, path: u64, buf: u64) -> SysResult {
         let path = self.read_path(path)?;
+        if crate::selinux::in_selinuxfs(&path) {
+            self.mm.write_user(buf, &selinuxfs_statfs())?;
+            return Ok(0);
+        }
         let resolved = self.resolve_at(CWD, &path, Follow::Yes)?;
         let host = CString::new(resolved.host.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
         // SAFETY: an all-zero statfs is a valid value to overwrite.
@@ -477,6 +505,16 @@ impl Process {
             return Err(Errno::EINVAL.into());
         }
         let path = self.read_path(path)?;
+        // Binder devices are character devices anyone may read and write,
+        // as Android's `ueventd` makes them.
+        if self.is_binder_device(dirfd, &path) {
+            const X_OK: u64 = 1;
+            return if mode & X_OK == 0 {
+                Ok(0)
+            } else {
+                Err(Errno::EACCES.into())
+            };
+        }
         // Generated files are read-only, as `openat` opens them.
         if path.starts_with(b"/") && self.is_generated(&path) {
             const W_OK: u64 = 2;
@@ -1316,6 +1354,99 @@ mod tests {
         assert_eq!(kernel.wake_live_file(b"/dev/props", 4096), 0);
         assert_eq!(kernel.wake_live_file(b"/dev/props", 4100), 1);
         assert_eq!(block.waiter().ended(), Some(WaitEnd::Woken));
+    }
+
+    #[test]
+    fn selinux_shows_as_present_and_permissive() {
+        let mut g = Guest::new();
+        let buf = g.scratch + 4096;
+        // selinuxfs is its own, writable file system.
+        for path in ["/sys/fs/selinux", "/sys/fs/selinux/status"] {
+            let at = g.string(0, path);
+            assert_eq!(g.call(nr::STATFS, [at, buf, 0, 0, 0, 0]), ret(0), "{path}");
+            let word = |g: &mut Guest, i: u64| {
+                u64::from_le_bytes(g.read_bytes(buf + i * 8, 8).try_into().unwrap())
+            };
+            assert_eq!(word(&mut g, 0), crate::selinux::SELINUX_MAGIC);
+            assert_eq!(
+                (word(&mut g, 1), word(&mut g, 9)),
+                (4096, 4096),
+                "block sizes"
+            );
+            assert_eq!(word(&mut g, 8), NAME_MAX);
+            assert_eq!(word(&mut g, 10), 0, "not read-only");
+            assert_eq!(word(&mut g, 2), 0, "nothing to count");
+        }
+        let fd = g.open("/sys/fs/selinux/enforce", 0);
+        assert_eq!(g.call(nr::READ, [fd, buf, 8, 0, 0, 0]), ret(1));
+        assert_eq!(g.read_bytes(buf, 1), b"0");
+        // Every thread's context is the one.
+        let pid = g.p.ids().pid;
+        for path in [
+            "/proc/self/attr/current".to_owned(),
+            format!("/proc/{pid}/attr/current"),
+            format!("/proc/self/task/{pid}/attr/current"),
+            "/proc/thread-self/attr/current".to_owned(),
+        ] {
+            let fd = g.open(&path, 0);
+            let len = crate::selinux::CONTEXT.len();
+            assert_eq!(
+                g.call(nr::READ, [fd, buf, 64, 0, 0, 0]),
+                ret(len as u64),
+                "{path}"
+            );
+            assert_eq!(g.read_bytes(buf, len), crate::selinux::CONTEXT, "{path}");
+        }
+        for path in [
+            "/proc/self/attr/prev",
+            "/proc/self/task//attr/current",
+            "/proc/self/task/x/attr/current",
+            "/proc/self/task/1attr/current",
+        ] {
+            let at = g.string(0, path);
+            // Not generated, and the root has no /proc.
+            assert_eq!(
+                g.call(nr::OPENAT, [CWD, at, 0, 0, 0, 0]),
+                err(Errno::ENOENT),
+                "{path} is not the context"
+            );
+        }
+    }
+
+    #[test]
+    fn binder_devices_are_readable_and_writable() {
+        let mut g = Guest::new();
+        let binder = g.string(0, "/dev/binder");
+        for (mode, result) in [
+            (0, ret(0)),
+            (4, ret(0)),
+            (2, ret(0)),
+            (6, ret(0)),
+            (1, err(Errno::EACCES)),
+        ] {
+            assert_eq!(
+                g.call(nr::FACCESSAT, [CWD, binder, mode, 0, 0, 0]),
+                result,
+                "mode {mode}"
+            );
+        }
+        // Relative to the working directory, but not to another directory,
+        // which the root has no /dev in.
+        std::fs::create_dir_all(g._dir.path().join("dev")).unwrap();
+        let dev = g.string(1, "/dev");
+        assert_eq!(g.call(nr::CHDIR, [dev, 0, 0, 0, 0, 0]), ret(0));
+        let etc = g.open("/etc", 0);
+        let relative = g.string(2, "binder");
+        assert_eq!(g.call(nr::FACCESSAT, [CWD, relative, 6, 0, 0, 0]), ret(0));
+        assert_eq!(
+            g.call(nr::FACCESSAT, [etc, relative, 6, 0, 0, 0]),
+            err(Errno::ENOENT)
+        );
+        let other = g.string(0, "/dev/hwbinder");
+        assert_eq!(
+            g.call(nr::FACCESSAT, [CWD, other, 0, 0, 0, 0]),
+            err(Errno::ENOENT)
+        );
     }
 
     #[test]

@@ -56,6 +56,11 @@ then beta.
 - `getrusage`, which Android's shell calls around every wait: the calling
   thread's CPU time for the process and the thread, and none for children
   ([#155](https://github.com/gonokie/budwood/issues/155)).
+- Android's servicemanager runs, and the `service` tool lists and finds
+  services through it. Programs see SELinux as present and permissive
+  (selinuxfs at `/sys/fs/selinux`, and every process's context in
+  `/proc/<pid>/attr/current`), and `/dev/binder` passes `access` checks
+  ([#139](https://github.com/gonokie/budwood/issues/139)).
 
 ### Changed
 

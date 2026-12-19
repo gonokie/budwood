@@ -15,6 +15,7 @@
 #define NR_waitid 95
 #define NR_futex 98
 #define NR_nanosleep 101
+#define NR_ppoll 73
 #define NR_kill 129
 #define NR_tgkill 131
 #define NR_rt_sigaction 134
@@ -421,6 +422,36 @@ static int test_exit_closes(void) {
     return 0;
 }
 
+static volatile int usr1_seen;
+
+static void on_usr1(int sig, struct siginfo_k *info, void *uctx) {
+    (void)sig, (void)info, (void)uctx;
+    usr1_seen = 1;
+}
+
+/* A child's signal ends its parent's sleep, though the parent's only
+ * thread is the one that ran last. */
+static int test_signal_sleeper(void) {
+    struct sigaction_k act = {.handler = (u64)on_usr1, .flags = SA_SIGINFO, .restorer = 0, .mask = 0};
+    CHECK(syscall4(NR_rt_sigaction, 10 /* SIGUSR1 */, &act, 0, 8) == 0);
+    i64 parent = syscall0(NR_getpid);
+    i64 pid = do_fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        u64 delay[2] = {0, 50 * 1000 * 1000};
+        syscall2(NR_nanosleep, delay, 0);
+        CHECK(syscall2(NR_kill, parent, 10) == 0);
+        exit_group(0);
+    }
+    /* Nothing to wait for and no time limit: only a signal ends it. */
+    CHECK(syscall4(NR_ppoll, 0, 0, 0, 0) == -4 /* EINTR */);
+    CHECK(usr1_seen);
+    int status = -1;
+    CHECK(syscall4(NR_wait4, pid, &status, 0, 0) == pid && status == 0);
+    put("signal-sleeper ok\n");
+    return 0;
+}
+
 /* Unix stream socketpair crossing parent and forked child. */
 static int test_socket_ipc(void) {
     int sock = -1;
@@ -749,6 +780,7 @@ int main(int argc, char **argv, char **envp) {
     }
     if (str_eq(argv[1], "sigchld")) return test_sigchld();
     if (str_eq(argv[1], "exit-closes")) return test_exit_closes();
+    if (str_eq(argv[1], "signal-sleeper")) return test_signal_sleeper();
     if (str_eq(argv[1], "socket-ipc")) return test_socket_ipc();
     if (str_eq(argv[1], "memfd-seals")) return test_memfd_seals();
     if (str_eq(argv[1], "job-control")) return test_job_control();

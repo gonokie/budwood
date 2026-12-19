@@ -485,6 +485,12 @@ fn a_reaped_child_has_closed_its_descriptors() {
 }
 
 #[test]
+fn a_signal_from_another_process_ends_a_sleep() {
+    let r = run(&[], &guest("processes", Link::Static), &["signal-sleeper"]).success();
+    assert_eq!(r.stdout, "signal-sleeper ok\n");
+}
+
+#[test]
 fn sigchld_handler_and_sa_nocldwait_work_across_processes() {
     let r = run(&[], &guest("processes", Link::Static), &["sigchld"]).success();
     assert_eq!(r.stdout, "sigchld ok\n");

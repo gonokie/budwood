@@ -10,9 +10,18 @@
 #define NR_rt_sigaction 134
 #define NR_rt_sigprocmask 135
 #define NR_tgkill 131
+#define NR_kill 129
+#define NR_rt_sigsuspend 133
+#define NR_nanosleep 101
+#define NR_clone 220
+#define NR_wait4 260
 
 #define SIGUSR1 10
 #define SIGSEGV 11
+#define SIGUSR2 12
+#define SIGCHLD 17
+#define SIGWINCH 28
+#define EINTR 4
 #define SA_SIGINFO 4
 #define SA_ONSTACK 0x08000000
 #define SI_TKILL (-6)
@@ -192,6 +201,62 @@ static int bad_return(void) {
     return 1;
 }
 
+/* rt_sigsuspend waits with its mask until a handler runs, which sees that
+ * mask (and its own signal); the mask from before comes back after. */
+
+static volatile int suspended_handled;
+static volatile u64 suspended_mask;
+
+static void on_usr1_suspended(int sig, void *info, void *uc) {
+    (void)info;
+    (void)uc;
+    CHECK(sig == SIGUSR1);
+    suspended_mask = blocked_now();
+    suspended_handled++;
+}
+
+static void pause_ms(i64 ms) {
+    i64 ts[2] = {0, ms * 1000000};
+    CHECK(syscall2(NR_nanosleep, (i64)ts, 0) == 0);
+}
+
+static int sigsuspend(void) {
+    install(SIGUSR1, on_usr1_suspended, 0);
+    const u64 usr1 = 1UL << (SIGUSR1 - 1), usr2 = 1UL << (SIGUSR2 - 1);
+    u64 block = usr1;
+    CHECK(syscall4(NR_rt_sigprocmask, 0 /* SIG_BLOCK */, (i64)&block, 0, 8) == 0);
+    CHECK(syscall2(NR_rt_sigsuspend, (i64)&block, 4) == -22 /* EINVAL */);
+
+    /* Pending already: the handler runs at once. */
+    raise_self(SIGUSR1);
+    u64 during = usr2;
+    CHECK(syscall2(NR_rt_sigsuspend, (i64)&during, 8) == -EINTR);
+    CHECK(suspended_handled == 1);
+    CHECK(suspended_mask == (usr2 | usr1));
+    CHECK(blocked_now() == usr1);
+
+    /* Sent while it sleeps, after a signal that is ignored, which does not
+     * end the wait. */
+    i64 parent = syscall0(NR_getpid);
+    i64 child = syscall6(NR_clone, SIGCHLD, 0, 0, 0, 0, 0);
+    if (child == 0) {
+        pause_ms(50);
+        CHECK(syscall2(NR_kill, parent, SIGWINCH) == 0);
+        pause_ms(50);
+        CHECK(syscall2(NR_kill, parent, SIGUSR1) == 0);
+        exit_group(0);
+    }
+    u64 none = 0;
+    CHECK(syscall2(NR_rt_sigsuspend, (i64)&none, 8) == -EINTR);
+    CHECK(suspended_handled == 2);
+    CHECK(suspended_mask == usr1);
+    CHECK(blocked_now() == usr1);
+    int status = -1;
+    CHECK(syscall4(NR_wait4, child, (i64)&status, 0, 0) == child && status == 0);
+    put("suspended\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc == 2);
@@ -200,6 +265,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "null-checks")) return null_checks();
     if (str_eq(what, "stack-overflow")) return stack_overflow();
     if (str_eq(what, "bad-return")) return bad_return();
+    if (str_eq(what, "sigsuspend")) return sigsuspend();
     put_fd(2, "unknown scenario\n");
     return 2;
 }

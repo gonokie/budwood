@@ -223,13 +223,8 @@ impl Process {
         timeout: u64,
         setsize: u64,
     ) -> Result<SyscallResult, SysError> {
-        if setsize != SIGSET_SIZE {
-            return Err(Errno::EINVAL.into());
-        }
-        let mut bytes = [0u8; 8];
-        self.mm.read_user(set, &mut bytes)?;
         // SIGKILL and SIGSTOP cannot be waited for.
-        let set = u64::from_le_bytes(bytes) & !UNBLOCKABLE;
+        let set = self.read_signal_set(set, setsize)?;
         let timeout = if timeout == 0 {
             None
         } else {
@@ -253,6 +248,49 @@ impl Process {
         let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
         Ok(SyscallResult::Block(Block::for_signals(
             waiter, deadline, set, info,
+        )))
+    }
+
+    /// The signal set of `setsize` bytes at `set`, without the signals
+    /// that cannot be blocked or waited for.
+    fn read_signal_set(&mut self, set: u64, setsize: u64) -> Result<u64, Errno> {
+        if setsize != SIGSET_SIZE {
+            return Err(Errno::EINVAL);
+        }
+        let mut bytes = [0u8; 8];
+        self.mm.read_user(set, &mut bytes)?;
+        Ok(u64::from_le_bytes(bytes) & !UNBLOCKABLE)
+    }
+
+    /// `rt_sigsuspend(mask, sigsetsize)`: waits with `mask` blocked until
+    /// a signal is acted on. It fails with `EINTR` once a handler runs, as
+    /// on Linux, and the handler's frame keeps the mask from before, which
+    /// `rt_sigreturn` restores. A signal acted on without a handler (one
+    /// ignored) restores the mask and starts the call again.
+    pub(super) fn sys_rt_sigsuspend(
+        &mut self,
+        set: u64,
+        setsize: u64,
+    ) -> Result<SyscallResult, SysError> {
+        // SIGKILL and SIGSTOP cannot be blocked.
+        let mask = self.read_signal_set(set, setsize)?;
+        let signals = &mut self.thread_mut().signals;
+        signals.saved_mask.get_or_insert(signals.mask);
+        signals.mask = mask;
+        self.suspend()
+    }
+
+    /// Sleeps in `rt_sigsuspend` until a signal can be acted on.
+    fn suspend(&mut self) -> Result<SyscallResult, SysError> {
+        if self.has_deliverable_signal() {
+            return Err(Errno::ERESTARTNOHAND.into());
+        }
+        let waiter = Arc::new(Waiter::new());
+        self.block_on(&waiter);
+        Ok(SyscallResult::Block(Block::for_retry(
+            waiter,
+            None,
+            Box::new(|p, _| p.suspend()),
         )))
     }
 

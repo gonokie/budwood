@@ -129,6 +129,9 @@ impl Address {
     }
 }
 
+/// What a socket with data to read is.
+const READABLE: u32 = events::IN | events::RDNORM;
+
 /// A datagram endpoint the runtime implements, reached by connecting to or
 /// sending to its name.
 pub trait DatagramService: Send + Sync + fmt::Debug {
@@ -810,7 +813,7 @@ impl UnixSocket {
                         creds: Ucred::default(),
                         from: None,
                     });
-                    state.queue.notify(events::IN | events::RDNORM);
+                    state.queue.notify(READABLE);
                 }
                 Ok(data.len())
             }

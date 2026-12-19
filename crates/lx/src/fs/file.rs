@@ -1035,6 +1035,22 @@ mod tests {
         assert_eq!(host_stat(file.host_path(), true).unwrap().st_nlink, 0);
     }
 
+    #[test]
+    fn a_runtime_file_keeps_its_host_path() {
+        let dir = TempDir::new();
+        let host = dir.path().join("area");
+        std::fs::write(&host, b"live").unwrap();
+        let file = OpenFile::from_host_path(b"/dev/__properties__", &host).unwrap();
+        // So a shared mapping can reopen the file itself read-write.
+        assert_eq!(file.host_path(), host);
+        assert_eq!(file.host_access(), libc::O_RDONLY);
+        assert!(file.reopen_read_write().is_some());
+        assert_eq!(
+            OpenFile::from_host_path(b"/x", &dir.path().join("gone")).err(),
+            Some(Errno::ENOENT)
+        );
+    }
+
     /// The first `len` bytes of a host mapping.
     fn mapped(mapping: &HostMapping, len: usize) -> Vec<u8> {
         // SAFETY: the mapping is live and longer than `len`.

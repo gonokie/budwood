@@ -418,6 +418,11 @@ impl Process {
         &self.root
     }
 
+    /// The file system root, to change what it shares.
+    pub(crate) fn root_mut(&mut self) -> &mut Root {
+        &mut self.root
+    }
+
     /// The canonical guest path of the working directory.
     pub fn cwd(&self) -> &[u8] {
         &self.cwd

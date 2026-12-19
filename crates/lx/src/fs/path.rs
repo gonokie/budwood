@@ -13,6 +13,8 @@
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use super::ids::IdMap;
 use crate::errno::Errno;
@@ -44,11 +46,70 @@ pub enum Follow {
     No,
 }
 
-/// The guest's view of the host file system: a root directory.
+/// The guest's view of the host file system: a root directory, and what is
+/// mounted on it.
+///
+/// Processes share their mounts, as a Linux mount namespace's members do:
+/// a clone of a `Root` sees the same table until [`Root::unshare_mounts`].
 #[derive(Debug, Clone)]
 pub struct Root {
     host: PathBuf,
     ids: IdMap,
+    mounts: Arc<RwLock<Vec<Mount>>>,
+}
+
+/// A host directory or file mounted at a canonical guest path.
+#[derive(Debug, Clone)]
+struct Mount {
+    /// The guest path's components.
+    at: Vec<Vec<u8>>,
+    /// What the guest path is on the host.
+    host: PathBuf,
+    /// The directory of a tmpfs, kept while any table holds the mount.
+    _tmpfs: Option<Arc<Tmpfs>>,
+}
+
+/// A tmpfs's contents: an empty host directory, removed with its last mount.
+#[derive(Debug)]
+pub struct Tmpfs(PathBuf);
+
+impl Tmpfs {
+    /// A new, empty file system with permissions `mode`.
+    pub fn new(mode: u32) -> Result<Arc<Self>, Errno> {
+        use std::os::unix::fs::PermissionsExt as _;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = format!(
+            "budwood-tmpfs-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir(&dir).map_err(|e| Errno::from_io(&e))?;
+        let tmpfs = Arc::new(Self(dir));
+        let permissions = std::fs::Permissions::from_mode(mode & 0o7777);
+        std::fs::set_permissions(&tmpfs.0, permissions).map_err(|e| Errno::from_io(&e))?;
+        Ok(tmpfs)
+    }
+
+    /// Its host directory.
+    pub fn host(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Tmpfs {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The components of a canonical guest path.
+fn components(guest: &[u8]) -> Vec<Vec<u8>> {
+    guest
+        .split(|&b| b == b'/')
+        .filter(|c| !c.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect()
 }
 
 impl Root {
@@ -57,6 +118,7 @@ impl Root {
         Self {
             host: host.into(),
             ids: IdMap::Identity,
+            mounts: Arc::default(),
         }
     }
 
@@ -76,7 +138,9 @@ impl Root {
         &self.host
     }
 
-    /// The host location of a canonical guest path made of `components`.
+    /// The host location of a canonical guest path made of `components`:
+    /// under the deepest mount that covers it, the latest of those at one
+    /// path, else under the root.
     fn host_path(&self, components: &[Vec<u8>]) -> PathBuf {
         let mut guest = Vec::new();
         for c in components {
@@ -86,11 +150,102 @@ impl Root {
         if let Some(device) = PASSTHROUGH_DEVICES.iter().find(|d| d.as_bytes() == guest) {
             return PathBuf::from(device);
         }
-        let mut host = self.host.clone();
-        for c in components {
+        let mounts = self.mounts.read().unwrap_or_else(PoisonError::into_inner);
+        // Of equally deep mounts, `max_by_key` takes the last: the latest.
+        let mount = mounts
+            .iter()
+            .filter(|m| components.starts_with(&m.at))
+            .max_by_key(|m| m.at.len());
+        let (mut host, rest) = match mount {
+            Some(m) => (m.host.clone(), &components[m.at.len()..]),
+            None => (self.host.clone(), components),
+        };
+        for c in rest {
             host.push(OsStr::from_bytes(c));
         }
         host
+    }
+
+    /// Mounts `host` at the canonical guest path `at`, over anything there.
+    /// A tmpfs's directory stays while the mount does.
+    pub fn mount(&self, at: &[u8], host: PathBuf, tmpfs: Option<Arc<Tmpfs>>) {
+        let mount = Mount {
+            at: components(at),
+            host,
+            _tmpfs: tmpfs,
+        };
+        self.mounts
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(mount);
+    }
+
+    /// Mounts at `at` what is at `source`, and, if `recursive`, what is
+    /// mounted under `source` at the same places under `at`.
+    pub fn bind(&self, source: &Resolved, at: &[u8], recursive: bool) {
+        let (from, to) = (components(&source.guest), components(at));
+        let below: Vec<Mount> = if recursive {
+            let mounts = self.mounts.read().unwrap_or_else(PoisonError::into_inner);
+            mounts
+                .iter()
+                .filter_map(|m| {
+                    let rest = m.at.strip_prefix(from.as_slice())?;
+                    (!rest.is_empty()).then(|| Mount {
+                        at: [to.as_slice(), rest].concat(),
+                        ..m.clone()
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.mount(at, source.host.clone(), None);
+        self.mounts
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(below);
+    }
+
+    /// Whether something is mounted at the canonical guest path `at`, or it
+    /// is `/`.
+    pub fn is_mount_point(&self, at: &[u8]) -> bool {
+        let at = components(at);
+        at.is_empty()
+            || self
+                .mounts
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .any(|m| m.at == at)
+    }
+
+    /// Takes away the latest mount at the canonical guest path `at`, and
+    /// what was mounted under it: `EINVAL` if nothing is mounted there.
+    pub fn unmount(&self, at: &[u8]) -> Result<(), Errno> {
+        let at = components(at);
+        let mut mounts = self.mounts.write().unwrap_or_else(PoisonError::into_inner);
+        let top = mounts
+            .iter()
+            .rposition(|m| m.at == at)
+            .ok_or(Errno::EINVAL)?;
+        let mut index = 0;
+        mounts.retain(|m| {
+            let keep = index < top || !m.at.starts_with(&at);
+            index += 1;
+            keep
+        });
+        Ok(())
+    }
+
+    /// Gives this root a mount table of its own, a copy of the shared one,
+    /// as `unshare(CLONE_NEWNS)` does.
+    pub fn unshare_mounts(&mut self) {
+        let copy = self
+            .mounts
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        self.mounts = Arc::new(RwLock::new(copy));
     }
 
     /// Resolves `path`, relative to the canonical guest directory `cwd` if
@@ -219,6 +374,134 @@ mod tests {
     fn guest(root: &Root, cwd: &str, path: &str, follow: Follow) -> Result<String, Errno> {
         root.resolve(cwd.as_bytes(), path.as_bytes(), follow)
             .map(|r| String::from_utf8(r.guest).unwrap())
+    }
+
+    fn host(root: &Root, path: &str) -> PathBuf {
+        root.resolve(b"/", path.as_bytes(), Follow::Yes)
+            .unwrap()
+            .host
+    }
+
+    #[test]
+    fn mounts_cover_their_paths_and_links_and_dotdot_cross_them() {
+        let (dir, root) = tree();
+        let tmpfs = Tmpfs::new(0o751).unwrap();
+        std::fs::create_dir(tmpfs.host().join("sub")).unwrap();
+        root.mount(
+            b"/bin",
+            tmpfs.host().to_path_buf(),
+            Some(Arc::clone(&tmpfs)),
+        );
+        assert_eq!(host(&root, "/bin"), tmpfs.host());
+        assert_eq!(host(&root, "/bin/sub"), tmpfs.host().join("sub"));
+        assert_eq!(
+            root.resolve(b"/", b"/bin/tool/x", Follow::Yes),
+            Err(Errno::ENOENT),
+            "the old contents are hidden"
+        );
+        assert_eq!(host(&root, "/bin/sub/../../file"), dir.path().join("file"));
+        assert_eq!(
+            guest(&root, "/bin/sub", "../../lib", Follow::Yes).unwrap(),
+            "/apex/rt/lib"
+        );
+        assert_eq!(
+            host(&root, "/binary"),
+            dir.path().join("binary"),
+            "not a prefix"
+        );
+        // A link into the mount, and a mount inside the mount.
+        symlink("/bin/sub", dir.path().join("into")).unwrap();
+        assert_eq!(host(&root, "/into"), tmpfs.host().join("sub"));
+        root.mount(b"/bin/sub", dir.path().join("apex"), None);
+        assert_eq!(host(&root, "/into/rt"), dir.path().join("apex/rt"));
+        assert!(root.is_mount_point(b"/bin/sub") && root.is_mount_point(b"/"));
+        assert!(!root.is_mount_point(b"/bin/su") && !root.is_mount_point(b"/apex"));
+        // Taking away /bin takes what is mounted under it too.
+        let host_dir = tmpfs.host().to_path_buf();
+        drop(tmpfs);
+        assert!(host_dir.exists(), "kept while mounted");
+        assert_eq!(root.unmount(b"/bin/su"), Err(Errno::EINVAL));
+        root.unmount(b"/bin").unwrap();
+        assert_eq!(host(&root, "/bin/tool"), dir.path().join("bin/tool"));
+        assert!(!root.is_mount_point(b"/bin/sub"));
+        assert!(!host_dir.exists(), "gone with its last mount");
+        assert_eq!(root.unmount(b"/bin"), Err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn mounts_stack_and_unmount_from_the_top() {
+        let (dir, root) = tree();
+        let p = dir.path();
+        root.mount(b"/bin", p.join("apex"), None);
+        root.mount(b"/bin/rt", p.join("dev"), None);
+        root.mount(b"/bin", p.join("apex/rt"), None);
+        assert_eq!(host(&root, "/bin/lib"), p.join("apex/rt/lib"));
+        assert_eq!(host(&root, "/bin/rt"), p.join("dev"), "deeper wins");
+        root.unmount(b"/bin").unwrap();
+        assert_eq!(
+            host(&root, "/bin/rt/lib"),
+            p.join("dev/lib"),
+            "the lower one's mount stays"
+        );
+        root.unmount(b"/bin").unwrap();
+        assert_eq!(host(&root, "/bin/rt"), p.join("bin/rt"), "and goes with it");
+    }
+
+    #[test]
+    fn bind_mounts_carry_what_is_under_them_if_recursive() {
+        let (dir, root) = tree();
+        let p = dir.path();
+        root.mount(b"/apex/rt", p.join("dev"), None);
+        root.mount(b"/bin/deeper/still", p.join("dev"), None);
+        let apex = root.resolve(b"/", b"/apex", Follow::Yes).unwrap();
+        root.bind(&apex, b"/bin", false);
+        assert_eq!(
+            host(&root, "/bin/rt"),
+            p.join("apex/rt"),
+            "not the submount"
+        );
+        root.unmount(b"/bin").unwrap();
+        root.bind(&apex, b"/bin", true);
+        assert_eq!(host(&root, "/bin/rt"), p.join("dev"));
+        assert!(root.is_mount_point(b"/bin/rt"));
+        assert!(
+            !root.is_mount_point(b"/bin/bin/deeper/still"),
+            "only what is under the source"
+        );
+        // A file onto a file.
+        let file = root.resolve(b"/", b"/file", Follow::Yes).unwrap();
+        root.bind(&file, b"/bin/tool", false);
+        assert_eq!(host(&root, "/bin/tool"), p.join("file"));
+    }
+
+    #[test]
+    fn clones_share_mounts_until_one_unshares() {
+        let (dir, root) = tree();
+        let p = dir.path();
+        let mut other = root.clone();
+        root.mount(b"/bin", p.join("apex"), None);
+        assert_eq!(host(&other, "/bin/rt"), p.join("apex/rt"), "shared");
+        other.unshare_mounts();
+        root.mount(b"/dev", p.join("apex"), None);
+        other.unmount(b"/bin").unwrap();
+        assert_eq!(host(&root, "/bin/rt"), p.join("apex/rt"));
+        assert_eq!(host(&other, "/bin"), p.join("bin"));
+        assert_eq!(host(&other, "/dev"), p.join("dev"));
+    }
+
+    #[test]
+    fn a_tmpfs_starts_empty_with_its_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmpfs = Tmpfs::new(0o40751).unwrap();
+        let metadata = std::fs::metadata(tmpfs.host()).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o7777, 0o751);
+        assert_eq!(std::fs::read_dir(tmpfs.host()).unwrap().count(), 0);
+        let other = Tmpfs::new(0o755).unwrap();
+        assert_ne!(other.host(), tmpfs.host());
+        let dir = other.host().to_path_buf();
+        std::fs::write(dir.join("f"), b"x").unwrap();
+        drop(other);
+        assert!(!dir.exists());
     }
 
     #[test]

@@ -16,7 +16,7 @@ use crate::process::Process;
 /// `dirfd` meaning the working directory.
 pub(super) const AT_FDCWD: i32 = -100;
 /// `AT_FDCWD` as a raw argument.
-const CWD: u64 = (AT_FDCWD as i64).cast_unsigned();
+pub(super) const CWD: u64 = (AT_FDCWD as i64).cast_unsigned();
 pub(super) const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_EACCESS: u64 = 0x200;
 const AT_NO_AUTOMOUNT: u64 = 0x800;

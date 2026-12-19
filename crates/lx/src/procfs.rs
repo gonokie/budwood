@@ -4,7 +4,7 @@
 
 use crate::errno::Errno;
 use crate::fs::OpenFile;
-use crate::process::Process;
+use crate::process::{Process, Tid};
 use crate::vma::{Backing, Vma, VmaKind};
 
 /// Where the name column starts in `/proc/self/maps` (Linux pads the
@@ -59,15 +59,15 @@ fn maps_line(vma: &Vma) -> Option<String> {
 /// threads' SELinux context: `attr/current` or `task/<tid>/attr/current`.
 /// Every thread has the one context, so the thread is not checked.
 fn is_attr_current(rest: &[u8]) -> bool {
-    let rest = rest
-        .strip_prefix(b"task/")
-        .and_then(|task| {
-            let digits = task.iter().take_while(|b| b.is_ascii_digit()).count();
-            (digits > 0).then(|| &task[digits..])
-        })
-        .and_then(|after| after.strip_prefix(b"/"))
-        .unwrap_or(rest);
-    rest == b"attr/current"
+    task_file(rest).map_or(rest, |(_, file)| file) == b"attr/current"
+}
+
+/// A `task/<tid>/<file>` path below `/proc/<pid>/`, as the tid and file.
+fn task_file(rest: &[u8]) -> Option<(Tid, &[u8])> {
+    let task = rest.strip_prefix(b"task/")?;
+    let digits = task.iter().take_while(|b| b.is_ascii_digit()).count();
+    let tid = std::str::from_utf8(&task[..digits]).ok()?.parse().ok()?;
+    Some((tid, task[digits..].strip_prefix(b"/")?))
 }
 
 impl Process {
@@ -100,10 +100,15 @@ impl Process {
         {
             return match rest {
                 b"maps" => Some(self.maps()),
-                b"stat" => Some(self.stat_line().into_bytes()),
+                b"stat" => Some(self.stat_line(None).into_bytes()),
                 b"cmdline" => Some(self.cmdline().to_vec()),
                 _ if is_attr_current(rest) => Some(crate::selinux::CONTEXT.to_vec()),
-                _ => None,
+                _ => match task_file(rest) {
+                    Some((tid, b"stat")) if self.has_thread(tid) => {
+                        Some(self.stat_line(Some(tid)).into_bytes())
+                    }
+                    _ => None,
+                },
             };
         }
         if let Some(contents) = crate::selinux::selinuxfs_file(path) {
@@ -139,12 +144,18 @@ impl Process {
         Some(String::from_utf8_lossy(&text).into_owned())
     }
 
-    /// `/proc/self/stat`: 52 fields after the name. What the runtime does
-    /// not track (CPU times, fault counts, the code and data bounds) is 0,
-    /// as Linux shows fields a reader may not see.
-    fn stat_line(&self) -> String {
+    /// `/proc/self/stat`, or with `task`, `/proc/self/task/<task>/stat`:
+    /// 52 fields after the name. What the runtime does not track (CPU
+    /// times, fault counts, the code and data bounds) is 0, as Linux shows
+    /// fields a reader may not see. A thread's line has its own ID, name,
+    /// nice value, mask and pending signals, without the process's.
+    fn stat_line(&self, task: Option<Tid>) -> String {
         let ids = self.ids();
-        let name = self.leader_name();
+        let (id, named, signalled) = match task {
+            Some(tid) => (tid, self.thread_by_tid(tid), self.thread_by_tid(tid)),
+            None => (ids.pid, self.leader(), self.thread()),
+        };
+        let name = named.name;
         let comm_len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
         let comm = String::from_utf8_lossy(&name[..comm_len]);
         let vsize: u64 = self
@@ -153,9 +164,14 @@ impl Process {
             .filter(|v| v.kind != VmaKind::Reserved)
             .map(|v| v.end - v.start)
             .sum();
-        let nice = self.leader().nice;
+        let nice = named.nice;
         let signals = &self.signals;
-        let pending = self.thread().signals.pending.set() | signals.pending.set();
+        let shared = if task.is_some() {
+            0
+        } else {
+            signals.pending.set()
+        };
+        let pending = signalled.signals.pending.set() | shared;
         let fields: [String; 50] = [
             "R".into(),           // 3 state
             ids.ppid.to_string(), // 4 ppid
@@ -186,7 +202,7 @@ impl Process {
             "0".into(),
             "0".into(),                                // 29-30 kstkesp, kstkeip
             pending.to_string(),                       // 31 pending signals
-            self.thread().signals.mask.to_string(),    // 32 blocked
+            signalled.signals.mask.to_string(),        // 32 blocked
             signals.with_handler(Some(1)).to_string(), // 33 sigignore
             signals.with_handler(None).to_string(),    // 34 sigcatch
             "0".into(),
@@ -208,7 +224,7 @@ impl Process {
             "0".into(),
             "0".into(), // 51-52 env_end, exit_code
         ];
-        format!("{} ({comm}) {}\n", ids.pid, fields.join(" "))
+        format!("{id} ({comm}) {}\n", fields.join(" "))
     }
 
     fn maps(&self) -> Vec<u8> {
@@ -377,5 +393,75 @@ mod tests {
             "the main thread's"
         );
         assert_eq!(p.generated_file(b"/etc/hosts"), None);
+    }
+
+    /// Fields 3 to 52 of a stat line, after the name.
+    fn stat_fields(line: &[u8]) -> Vec<String> {
+        let line = String::from_utf8(line.to_vec()).unwrap();
+        let after_comm = &line[line.rfind(')').unwrap() + 2..];
+        after_comm.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn each_thread_has_its_own_stat_line() {
+        let (mut p, _) = crate::syscall::testing::process();
+        let other = p.add_thread(0);
+        let thread = p.thread_by_tid_mut(other);
+        thread.name = *b"worker\0\0\0\0\0\0\0\0\0\0";
+        thread.nice = -4;
+        thread.signals.mask = 0x40;
+        // SIGCHLD, blocked by both threads, waits for the process.
+        p.thread_by_tid_mut(4242).signals.mask = 1 << 16;
+        p.thread_by_tid_mut(other).signals.mask |= 1 << 16;
+        let _ = p.receive_signal(crate::syscall::SigInfo::child(
+            crate::signal::Signal::SIGCHLD,
+            1,
+            0,
+            1,
+            0,
+        ));
+        let path = format!("/proc/self/task/{other}/stat");
+        let line = p.generated_file(path.as_bytes()).unwrap();
+        assert!(line.starts_with(format!("{other} (worker) ").as_bytes()));
+        let fields = stat_fields(&line);
+        assert_eq!(fields.len(), 50);
+        assert_eq!(
+            (fields[18 - 3].as_str(), fields[19 - 3].as_str()),
+            ("16", "-4")
+        );
+        assert_eq!(fields[20 - 3], "2", "the process's thread count");
+        assert_eq!(fields[31 - 3], "0", "not the process's pending signals");
+        assert_eq!(fields[32 - 3], (0x40 | 1 << 16).to_string(), "its own mask");
+        assert_eq!(
+            p.generated_file(format!("/proc/4242/task/{other}/stat").as_bytes()),
+            Some(line)
+        );
+        // The main thread's, and the process's, which counts its signals.
+        let main = p.generated_file(b"/proc/self/task/4242/stat").unwrap();
+        assert!(
+            main.starts_with(b"4242 () "),
+            "{}",
+            String::from_utf8_lossy(&main)
+        );
+        let whole = stat_fields(&p.generated_file(b"/proc/self/stat").unwrap());
+        assert_eq!(whole[31 - 3], (1 << 16).to_string());
+        // A signal pending for the main thread and for the process is one.
+        let sent = p.syscall(crate::syscall::table::nr::TGKILL, [4242, 4242, 17, 0, 0, 0]);
+        assert_eq!(sent, crate::syscall::testing::ret(0));
+        let whole = stat_fields(&p.generated_file(b"/proc/self/stat").unwrap());
+        assert_eq!(whole[31 - 3], (1 << 16).to_string());
+        // No other thread, and no other file of one.
+        for missing in [
+            format!("/proc/self/task/{}/stat", other + 1),
+            format!("/proc/self/task/{other}/statm"),
+            format!("/proc/self/task/{other}"),
+            "/proc/self/task/x/stat".into(),
+            "/proc/self/task//stat".into(),
+        ] {
+            assert_eq!(p.generated_file(missing.as_bytes()), None, "{missing}");
+        }
+        // Each thread still has the one SELinux context.
+        let attr = format!("/proc/self/task/{other}/attr/current");
+        assert!(p.generated_file(attr.as_bytes()).is_some());
     }
 }

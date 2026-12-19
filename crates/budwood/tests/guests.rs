@@ -476,6 +476,15 @@ fn fork_execve_runs_another_guest_binary_and_closes_cloexec() {
 }
 
 #[test]
+fn a_reaped_child_has_closed_its_descriptors() {
+    let exe = guest("processes", Link::Static);
+    for attempt in 0..20 {
+        let r = run(&[], &exe, &["exit-closes"]).success();
+        assert_eq!(r.stdout, "exit-closes ok\n", "attempt {attempt}");
+    }
+}
+
+#[test]
 fn sigchld_handler_and_sa_nocldwait_work_across_processes() {
     let r = run(&[], &guest("processes", Link::Static), &["sigchld"]).success();
     assert_eq!(r.stdout, "sigchld ok\n");

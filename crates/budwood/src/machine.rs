@@ -487,7 +487,14 @@ impl Shared<'_> {
             return Ok(None);
         };
         self.scheduler.stop_process(self.vm, pid, caller)?;
-        lock(&process).interrupt_all();
+        {
+            let mut process = lock(&process);
+            process.interrupt_all();
+            // Before the exit is recorded, as Linux closes an exiting
+            // process's files before telling its parent: other references
+            // to the process may outlive this one.
+            process.close_files();
+        }
         // Dropping `process` releases only this child's own window references
         // without shutting down the VM's shared `WindowSpace`.
         drop(process);

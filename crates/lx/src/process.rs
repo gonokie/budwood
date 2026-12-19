@@ -370,6 +370,15 @@ impl Process {
         self.sigreturn_trampoline
     }
 
+    /// Closes every descriptor, as an exiting process does before its
+    /// parent hears of it: nothing it held open keeps an object alive once
+    /// it can be reaped.
+    pub fn close_files(&mut self) {
+        self.fds.close_all();
+        // Some of them may have been sockets' last outside a queue.
+        self.kernel().names().collect();
+    }
+
     /// Interrupts every blocked thread, as when the process exits.
     pub fn interrupt_all(&mut self) {
         for waiter in self.blocked.values() {

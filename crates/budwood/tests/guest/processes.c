@@ -404,7 +404,6 @@ static void close_and_reap(int fd, i64 child) {
     CHECK(st == 0);
 }
 
-/* Unix stream socketpair crossing parent and forked child. */
 /* A child's descriptors are closed by the time its parent reaps it: a pipe
  * it held the write end of is at end of file. */
 static int test_exit_closes(void) {
@@ -422,6 +421,7 @@ static int test_exit_closes(void) {
     return 0;
 }
 
+/* Unix stream socketpair crossing parent and forked child. */
 static int test_socket_ipc(void) {
     int sock = -1;
     i64 child = fork_with_socketpair(&sock);

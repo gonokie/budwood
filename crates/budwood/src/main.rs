@@ -26,9 +26,10 @@ fn main() -> ExitCode {
         Ok(Command::Run {
             config,
             root,
+            sockets,
             program,
             args,
-        }) => run(&config, root.as_deref(), &program, &args),
+        }) => run(&config, root.as_deref(), sockets, &program, &args),
         Ok(Command::Help) => {
             println!("{}", cli::USAGE);
             ExitCode::SUCCESS
@@ -47,6 +48,7 @@ fn main() -> ExitCode {
 fn run(
     config: &machine::Config,
     root: Option<&Path>,
+    sockets: Vec<machine::InitSocket>,
     program: &OsString,
     args: &[OsString],
 ) -> ExitCode {
@@ -54,6 +56,9 @@ fn run(
         eprintln!("budwood: {message}");
         ExitCode::from(EXIT_RUNTIME_ERROR)
     };
+    if !sockets.is_empty() && root.is_none() {
+        return fail("--socket needs --root: it binds under the guest's /dev/socket".into());
+    }
     // With the host's own root, start in the host's working directory, so
     // relative program paths work as in a shell.
     let (root, cwd) = match root {
@@ -69,6 +74,12 @@ fn run(
         Ok(real) if real.is_dir() => real,
         _ => return fail(format!("root {} is not a directory", root.display())),
     };
+    // Init makes the directory its sockets go in.
+    if !sockets.is_empty()
+        && let Err(e) = std::fs::create_dir_all(root.join("dev/socket"))
+    {
+        return fail(format!("cannot make /dev/socket under the root: {e}"));
+    }
     let args: Vec<Vec<u8>> = args.iter().map(|a| a.as_bytes().to_vec()).collect();
     let env: Vec<Vec<u8>> = std::env::vars_os()
         .map(|(key, value)| [key.as_bytes(), b"=", value.as_bytes()].concat())
@@ -128,6 +139,7 @@ fn run(
             logd::SOCKET_PATH.to_vec(),
             Arc::new(logd::Logd::new(std::io::stderr())),
         )],
+        sockets,
         properties: property_service,
         random,
     };

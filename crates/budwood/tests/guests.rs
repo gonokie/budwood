@@ -448,6 +448,39 @@ fn root_changes_its_ids_as_on_linux() {
 }
 
 #[test]
+fn sockets_are_made_as_androids_init_makes_them() {
+    let root = std::env::temp_dir().join(format!("budwood-init-sockets-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::copy(guest("threads", Link::Static), root.join("threads")).unwrap();
+    let root_str = root.to_str().unwrap();
+    let r = run(
+        &[
+            "--root",
+            root_str,
+            "--socket",
+            "zygote",
+            "--socket",
+            "usap_pool_primary:seqpacket",
+        ],
+        std::path::Path::new("/threads"),
+        &["init-sockets"],
+    )
+    .success();
+    assert_eq!(r.stdout, "init sockets ok\n");
+    assert!(root.join("dev/socket").is_dir(), "made as init makes it");
+    // Without a root there is no /dev/socket of the guest's own.
+    let r = run(
+        &["--socket", "zygote"],
+        &guest("threads", Link::Static),
+        &["init-sockets"],
+    );
+    assert_eq!(r.code, 125);
+    assert!(r.stderr.contains("--socket needs --root"), "{}", r.stderr);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn stale_dev_socket_files_are_cleared_between_runs() {
     let root = std::env::temp_dir().join(format!("budwood-dev-socket-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

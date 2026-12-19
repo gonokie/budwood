@@ -26,7 +26,7 @@ use hvf::{MemFlags, Reg, Stage2, SysReg, Vcpu, VcpuExit, Vm};
 use lx::arch::{esr, sysreg};
 use lx::errno::Errno;
 use lx::exception::{self, SignalAddress, Trap};
-use lx::fs::{DatagramService, Follow, IdMap, Root};
+use lx::fs::{DatagramService, Follow, IdMap, Root, SocketType};
 use lx::kernel::{ExitNotice, ExitStatus, Kernel, PidInUse};
 use lx::layout::{HOST_PAGE_SIZE, KERNEL_BASE, KERNEL_SIZE, RAM_IPA_BASE};
 use lx::loader::LoadError;
@@ -57,6 +57,37 @@ pub struct Config {
     pub permissive: bool,
 }
 
+/// A socket made for the program as Android's init makes a service's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitSocket {
+    /// Its name: it is bound at `/dev/socket/<name>`.
+    pub name: String,
+    /// Its type.
+    pub kind: SocketType,
+}
+
+impl InitSocket {
+    /// The permissions init's services ask of their sockets.
+    const MODE: u32 = 0o660;
+
+    /// Where it is bound in the guest.
+    pub fn path(&self) -> Vec<u8> {
+        format!("/dev/socket/{}", self.name).into_bytes()
+    }
+
+    /// The environment variable naming its descriptor: as init's
+    /// `PublishSocket` and Bionic's `android_get_control_socket` spell it,
+    /// with what isn't a letter or digit as `_`.
+    pub fn variable(&self) -> String {
+        let name: String = self
+            .name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        format!("ANDROID_SOCKET_{name}")
+    }
+}
+
 /// `AT_HWCAP` bits for FP and Advanced SIMD, which every Apple Silicon CPU
 /// has. Finer feature reporting comes later.
 const HWCAP_FP_ASIMD: u64 = 0b11;
@@ -84,6 +115,8 @@ pub struct Launch<'a> {
     pub provided: Vec<(Vec<u8>, Arc<[u8]>)>,
     /// Services taking the datagrams sent to these socket paths.
     pub services: Vec<(Vec<u8>, Arc<dyn DatagramService>)>,
+    /// Sockets to make for the program, as init would.
+    pub sockets: Vec<InitSocket>,
     /// Android's property service, with its area, if the system has one.
     pub properties: Option<PropertyService>,
     /// The bytes `AT_RANDOM` points to.
@@ -240,9 +273,18 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
         Process::new(&kernel, mm, launch.ids, root, launch.cwd).map_err(RunError::Root)?;
     let (pgid, sid) = launch.session;
     process.set_session(pgid, sid);
+    let mut env = launch.env.to_vec();
+    for socket in &launch.sockets {
+        let fd = process
+            .bind_init_socket(&socket.path(), socket.kind, InitSocket::MODE)
+            .map_err(|errno| {
+                RunError::Internal(format!("cannot make socket {}: {errno:?}", socket.name))
+            })?;
+        env.push(format!("{}={fd}", socket.variable()).into_bytes());
+    }
     let exec = ExecArgs {
         args: launch.args,
-        env: launch.env,
+        env: &env,
         hwcap: HWCAP_FP_ASIMD,
         random: launch.random,
     };

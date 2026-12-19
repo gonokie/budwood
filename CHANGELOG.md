@@ -65,6 +65,9 @@ then beta.
   under `--root`, giving a file to root keeps it the host user's, and
   Android's other IDs are `EINVAL`
   ([#160](https://github.com/gonokie/budwood/issues/160)).
+- The properties Android's init derives at boot: the product's names,
+  `ro.build.fingerprint` and the ABI lists, from the partitions' own
+  ([#162](https://github.com/gonokie/budwood/issues/162)).
 
 ### Changed
 

@@ -53,6 +53,9 @@ then beta.
   serves it, and see them change in the property area every process maps,
   woken when they wait for one
   ([#151](https://github.com/gonokie/budwood/issues/151)).
+- `getrusage`, which Android's shell calls around every wait: the calling
+  thread's CPU time for the process and the thread, and none for children
+  ([#155](https://github.com/gonokie/budwood/issues/155)).
 
 ### Changed
 

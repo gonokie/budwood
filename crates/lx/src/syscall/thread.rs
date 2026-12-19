@@ -37,6 +37,20 @@ const CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
 const CLONE_DETACHED: u64 = 0x40_0000;
 const CLONE_CHILD_SETTID: u64 = 0x100_0000;
 const CLONE_NEWUSER: u64 = 0x1000_0000;
+/// The namespaces besides the mount and user ones: time, cgroup, UTS,
+/// IPC, PID and network.
+const OTHER_NAMESPACES: u64 =
+    0x80 | 0x0200_0000 | 0x0400_0000 | 0x0800_0000 | 0x2000_0000 | 0x4000_0000;
+/// What only a process's lone thread may unshare.
+const LONE_THREAD_ONLY: u64 = CLONE_THREAD | CLONE_SIGHAND | CLONE_VM;
+/// The namespaces that take privilege to make.
+const PRIVILEGED_NAMESPACES: u64 = CLONE_NEWNS | OTHER_NAMESPACES;
+/// The namespaces budwood does not make.
+const UNMADE_NAMESPACES: u64 = CLONE_NEWUSER | OTHER_NAMESPACES;
+/// What `unshare` takes. The sharing flags ask to stop sharing: with
+/// another thread, unless the process has only one.
+const UNSHARE_FLAGS: u64 =
+    THREAD_FLAGS | CLONE_SYSVSEM | CLONE_NEWNS | CLONE_NEWUSER | OTHER_NAMESPACES;
 /// The low byte: the signal a child process sends its parent on exit,
 /// which threads ignore.
 const CSIGNAL: u64 = 0xff;
@@ -363,6 +377,46 @@ impl Process {
         SyscallResult::ThreadExit
     }
 
+    /// `unshare(flags)`, in Linux's order: unknown flags, then what only a
+    /// single thread may stop sharing, then privilege.
+    ///
+    /// budwood has one view of the files, and no `mount`, so a mount
+    /// namespace of one's own looks as the old one did, as on Linux until
+    /// something is mounted. Threads share one working directory, root and
+    /// umask, which a thread that stops sharing them (`CLONE_FS`, which
+    /// `CLONE_NEWNS` implies) still shares rather than taking a copy.
+    pub(super) fn sys_unshare(&mut self, flags: u64) -> Result<u64, SysError> {
+        if flags & !UNSHARE_FLAGS != 0 {
+            return Err(Errno::EINVAL.into());
+        }
+        let threaded = self.thread_count() > 1;
+        // A user namespace takes the process out of its thread group. (It
+        // also unshares CLONE_FS, which changes nothing here.)
+        let flags = if flags & CLONE_NEWUSER != 0 {
+            flags | CLONE_THREAD
+        } else {
+            flags
+        };
+        if threaded && flags & LONE_THREAD_ONLY != 0 {
+            return Err(Errno::EINVAL.into());
+        }
+        if threaded && flags & CLONE_FILES != 0 {
+            return Err(SysError::Unsupported(
+                "unshare(CLONE_FILES) with other threads: descriptors are the process's".into(),
+            ));
+        }
+        if flags & PRIVILEGED_NAMESPACES != 0 && !self.credentials().privileged() {
+            return Err(Errno::EPERM.into());
+        }
+        if flags & UNMADE_NAMESPACES != 0 {
+            return Err(SysError::Unsupported(format!(
+                "unshare namespaces {:#x}",
+                flags & UNMADE_NAMESPACES
+            )));
+        }
+        Ok(0)
+    }
+
     pub(super) fn sys_set_tid_address(&mut self, addr: u64) -> u64 {
         self.thread_mut().clear_child_tid = addr;
         self.current_tid().into()
@@ -593,6 +647,65 @@ mod tests {
         let mut bytes = [0u8; 4];
         p.mm.read_user(addr, &mut bytes).unwrap();
         u32::from_le_bytes(bytes)
+    }
+
+    #[test]
+    fn unshare_takes_a_mount_namespace_as_root() {
+        let (mut p, _) = process();
+        let unshare = |p: &mut Process, flags: u64| p.syscall(nr::UNSHARE, [flags, 0, 0, 0, 0, 0]);
+        // What a lone thread shares with no one is no change.
+        for flags in [0, CLONE_FS, CLONE_FILES, CLONE_SYSVSEM, THREAD_FLAGS] {
+            assert_eq!(unshare(&mut p, flags), ret(0), "{flags:#x}");
+        }
+        assert_eq!(unshare(&mut p, CLONE_NEWNS), err(Errno::EPERM));
+        // Time, cgroup, UTS, IPC, PID and network.
+        let others = [
+            0x80,
+            0x0200_0000,
+            0x0400_0000,
+            0x0800_0000,
+            0x2000_0000,
+            0x4000_0000,
+        ];
+        for flags in others {
+            assert_eq!(unshare(&mut p, flags), err(Errno::EPERM), "{flags:#x}");
+        }
+        assert!(
+            matches!(
+                unshare(&mut p, CLONE_NEWUSER),
+                Err(SyscallError::Unsupported(_))
+            ),
+            "a user namespace takes no privilege"
+        );
+        assert_eq!(unshare(&mut p, CLONE_SETTLS), err(Errno::EINVAL));
+        assert_eq!(unshare(&mut p, CLONE_NEWNS | 1), err(Errno::EINVAL));
+        p.set_ids_for_test(0);
+        assert_eq!(unshare(&mut p, CLONE_NEWNS), ret(0));
+        assert_eq!(unshare(&mut p, CLONE_NEWNS | CLONE_FILES), ret(0));
+        for flags in others.into_iter().chain([CLONE_NEWUSER]) {
+            assert!(
+                matches!(unshare(&mut p, flags), Err(SyscallError::Unsupported(_))),
+                "{flags:#x}"
+            );
+        }
+        // With another thread, as Zygote has: the mount namespace still,
+        // but not the address space or signal handlers.
+        spawn(&mut p, PTHREAD_FLAGS, [0x7000, 0, 0, 0]);
+        assert_eq!(unshare(&mut p, CLONE_NEWNS), ret(0));
+        assert_eq!(unshare(&mut p, CLONE_FS | CLONE_SYSVSEM), ret(0));
+        for flags in [
+            CLONE_VM,
+            CLONE_SIGHAND,
+            CLONE_THREAD,
+            CLONE_NEWUSER,
+            CLONE_NEWUSER | CLONE_THREAD,
+        ] {
+            assert_eq!(unshare(&mut p, flags), err(Errno::EINVAL), "{flags:#x}");
+        }
+        assert!(matches!(
+            unshare(&mut p, CLONE_FILES),
+            Err(SyscallError::Unsupported(_))
+        ));
     }
 
     #[test]

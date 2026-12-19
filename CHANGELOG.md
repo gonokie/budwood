@@ -48,6 +48,11 @@ then beta.
   `FUTEX_PRIVATE_FLAG`, is keyed by its file and offset, as on Linux, so
   processes mapping the same memory wake each other
   ([#152](https://github.com/gonokie/budwood/issues/152)).
+- Android's property service: programs set properties with `setprop` or
+  `__system_property_set` through `/dev/socket/property_service`, as init
+  serves it, and see them change in the property area every process maps,
+  woken when they wait for one
+  ([#151](https://github.com/gonokie/budwood/issues/151)).
 
 ### Changed
 

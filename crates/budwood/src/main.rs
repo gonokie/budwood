@@ -12,6 +12,7 @@ use budwood::android::{self, AreaFull, PropertyArea};
 use budwood::cli::{self, Command};
 use budwood::logd;
 use budwood::machine::{self, Launch, Outcome};
+use budwood::properties::PropertyService;
 use lx::fs::IdMap;
 use lx::process::Identity;
 
@@ -83,6 +84,7 @@ fn run(
     let mut ids = host_identity();
     let mut owners = IdMap::Identity;
     let mut provided = Vec::new();
+    let mut property_service = None;
     if root != Path::new("/") {
         // A separate root is a system image: run as its root user, with
         // the extracted files (owned by the host user) as root's, the way a
@@ -94,14 +96,15 @@ fn run(
             let area = PropertyArea::from_properties(
                 properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             );
-            match area {
-                Ok(area) => provided.push((
-                    android::PROPERTY_AREA_PATH.to_vec(),
-                    Arc::from(area.to_bytes()),
-                )),
+            let area = match area {
+                Ok(area) => area,
                 Err(AreaFull) => {
                     return fail("the system properties do not fit in one area".into());
                 }
+            };
+            match PropertyService::new(area, &std::env::temp_dir()) {
+                Ok(service) => property_service = Some(service),
+                Err(e) => return fail(format!("cannot make the property area: {e}")),
             }
             let apexes = android::installed_apexes(&root);
             provided.push((
@@ -124,6 +127,7 @@ fn run(
             logd::SOCKET_PATH.to_vec(),
             Arc::new(logd::Logd::new(std::io::stderr())),
         )],
+        properties: property_service,
         random,
     };
     match machine::run(config, &launch) {

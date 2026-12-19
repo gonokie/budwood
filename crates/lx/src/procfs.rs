@@ -2,6 +2,8 @@
 //! themselves and the machine, generated from the process's state, and
 //! files the runtime provides.
 
+use crate::errno::Errno;
+use crate::fs::OpenFile;
 use crate::process::Process;
 use crate::vma::{Backing, Vma, VmaKind};
 
@@ -54,6 +56,22 @@ fn maps_line(vma: &Vma) -> Option<String> {
 }
 
 impl Process {
+    /// The generated or runtime-provided file at canonical guest path
+    /// `path`, opened read-only, or `None` if it is not one.
+    pub(crate) fn open_generated(&self, path: &[u8]) -> Option<Result<OpenFile, Errno>> {
+        if let Some(host) = self.kernel().live_file(path) {
+            return Some(OpenFile::from_host_path(path, &host));
+        }
+        let contents = self.generated_file(path)?;
+        Some(OpenFile::from_contents(path, &contents))
+    }
+
+    /// Whether canonical guest path `path` is a generated or
+    /// runtime-provided file.
+    pub(crate) fn is_generated(&self, path: &[u8]) -> bool {
+        self.kernel().live_file(path).is_some() || self.generated_file(path).is_some()
+    }
+
     /// The contents of a generated file at canonical guest path `path`, or
     /// `None` if it is not one.
     pub(crate) fn generated_file(&self, path: &[u8]) -> Option<Vec<u8>> {

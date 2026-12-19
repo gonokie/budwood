@@ -234,7 +234,7 @@ impl Process {
                 Follow::Yes
             };
         if path.starts_with(b"/")
-            && let Some(contents) = self.generated_file(&path)
+            && let Some(file) = self.open_generated(&path)
         {
             if flags.access() != OpenFlags::RDONLY || flags.has(OpenFlags::CREAT) {
                 return Err(Errno::EACCES.into());
@@ -242,7 +242,7 @@ impl Process {
             if flags.has(OpenFlags::DIRECTORY) {
                 return Err(Errno::ENOTDIR.into());
             }
-            let file = OpenFile::from_contents(&path, &contents)?;
+            let file = file?;
             let fd = self
                 .fds
                 .insert(Arc::new(file.into()), flags.has(OpenFlags::CLOEXEC))?;
@@ -453,9 +453,9 @@ impl Process {
                 self.fds.get(fd_arg(dirfd)?)?.stat(self.root().ids())?
             }
         } else if path.starts_with(b"/")
-            && let Some(contents) = self.generated_file(&path)
+            && let Some(file) = self.open_generated(&path)
         {
-            OpenFile::from_contents(&path, &contents)?.stat(self.root().ids())?
+            file?.stat(self.root().ids())?
         } else {
             let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
             let resolved =
@@ -478,7 +478,7 @@ impl Process {
         }
         let path = self.read_path(path)?;
         // Generated files are read-only, as `openat` opens them.
-        if path.starts_with(b"/") && self.generated_file(&path).is_some() {
+        if path.starts_with(b"/") && self.is_generated(&path) {
             const W_OK: u64 = 2;
             const X_OK: u64 = 1;
             return if mode & (W_OK | X_OK) == 0 {
@@ -702,6 +702,7 @@ mod tests {
     use crate::syscall::table::nr;
     use crate::syscall::testing::{err, process_in, ret};
     use crate::syscall::{SyscallError, SyscallResult};
+    use crate::wait::WaitEnd;
 
     const CWD: u64 = (-100i64).cast_unsigned();
 
@@ -1254,6 +1255,67 @@ mod tests {
                 "mode {mode}"
             );
         }
+    }
+
+    #[test]
+    fn live_files_are_the_runtimes_file_and_wake_its_futexes() {
+        let mut g = Guest::new();
+        let dir = TempDir::new();
+        let host = dir.path().join("area");
+        let mut contents = vec![0u8; 8192];
+        contents[..4].copy_from_slice(b"PROP");
+        std::fs::write(&host, &contents).unwrap();
+        let kernel = Arc::clone(g.p.kernel());
+        assert_eq!(
+            kernel.provide_live_file(b"/dev/props", dir.path().join("gone")),
+            Err(Errno::ENOENT)
+        );
+        kernel
+            .provide_live_file(b"/dev/props", host.clone())
+            .unwrap();
+        assert_eq!(kernel.wake_live_file(b"/dev/other", 4), 0);
+        let props = g.string(0, "/dev/props");
+        // Read-only, and a file of its own size.
+        assert_eq!(g.call(nr::FACCESSAT, [CWD, props, 4, 0, 0, 0]), ret(0));
+        assert_eq!(
+            g.call(nr::FACCESSAT, [CWD, props, 2, 0, 0, 0]),
+            err(Errno::EACCES)
+        );
+        assert_eq!(
+            g.call(nr::OPENAT, [CWD, props, 2, 0, 0, 0]),
+            err(Errno::EACCES)
+        );
+        let buf = g.scratch + 4096;
+        assert_eq!(g.call(nr::NEWFSTATAT, [CWD, props, buf, 0, 0, 0]), ret(0));
+        let size = u64::from_le_bytes(g.read_bytes(buf + 48, 8).try_into().unwrap());
+        assert_eq!(size, 8192);
+        // Each open has its own offset.
+        let first = g.open("/dev/props", 0);
+        let second = g.open("/dev/props", 0);
+        assert_eq!(g.call(nr::READ, [first, buf, 100, 0, 0, 0]), ret(100));
+        let mapped = match g.call(nr::MMAP, [0, 8192, 1, 1, second, 0]) {
+            Ok(SyscallResult::Return(addr)) => addr,
+            other => panic!("mmap failed: {other:?}"),
+        };
+        assert_eq!(g.call(nr::READ, [second, buf, 4, 0, 0, 0]), ret(4));
+        assert_eq!(g.read_bytes(buf, 4), b"PROP");
+        assert_eq!(g.read_bytes(mapped, 4), b"PROP");
+        // The runtime changes the file under the mapping, and wakes a
+        // waiter on it.
+        let block = match g.call(nr::FUTEX, [mapped + 4100, 0, 0, 0, 0, 0]) {
+            Ok(SyscallResult::Block(block)) => block,
+            other => panic!("expected a wait, got {other:?}"),
+        };
+        std::os::unix::fs::FileExt::write_at(
+            &std::fs::File::options().write(true).open(&host).unwrap(),
+            &7u32.to_le_bytes(),
+            4100,
+        )
+        .unwrap();
+        assert_eq!(g.read_bytes(mapped + 4100, 4), 7u32.to_le_bytes());
+        assert_eq!(kernel.wake_live_file(b"/dev/props", 4096), 0);
+        assert_eq!(kernel.wake_live_file(b"/dev/props", 4100), 1);
+        assert_eq!(block.waiter().ended(), Some(WaitEnd::Woken));
     }
 
     #[test]

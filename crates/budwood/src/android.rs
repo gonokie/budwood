@@ -34,7 +34,12 @@ const PROPERTY_FILES: &[&str] = &[
 /// collector can run, as devices enable it with `PRODUCT_ENABLE_UFFD_GC`;
 /// without it, ART falls back to a collector its boot image was not
 /// compiled for, and runs without the image.
-const DEVICE_PROPERTIES: &[(&str, &str)] = &[("ro.dalvik.vm.enable_uffd_gc", "true")];
+///
+/// Its init's property service takes Bionic's second protocol.
+const DEVICE_PROPERTIES: &[(&str, &str)] = &[
+    ("ro.dalvik.vm.enable_uffd_gc", "true"),
+    ("ro.property_service.version", "2"),
+];
 
 /// Where apexd lists the active APEXes.
 pub const APEX_INFO_LIST_PATH: &[u8] = b"/apex/apex-info-list.xml";
@@ -197,6 +202,36 @@ fn xml_escape(text: &str) -> String {
 #[derive(Debug)]
 pub struct PropertyArea {
     data: Vec<u8>,
+    /// The area's serial, which changes with every property.
+    serial: u32,
+    /// The words below `published` that the change being made has set (the
+    /// links that make its new nodes reachable), with their old values.
+    links: Vec<(usize, u32)>,
+    published: usize,
+}
+
+/// How a change to an area that programs are reading is published, so
+/// that they never see it half made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// New nodes and records were appended at `tail`, then the words at
+    /// `links`, already there, set to reach them: the tail must be written
+    /// first.
+    Added {
+        /// The appended data.
+        tail: std::ops::Range<usize>,
+        /// The words that now link to it.
+        links: Vec<usize>,
+    },
+    /// The record at `record` has a new value: while it is written, the
+    /// record's serial must be `dirty`, with the old value in the dirty
+    /// backup area for readers.
+    Updated {
+        /// The record.
+        record: usize,
+        /// The serial readers see meanwhile.
+        dirty: u32,
+    },
 }
 
 /// The area is full.
@@ -204,12 +239,21 @@ pub struct PropertyArea {
 pub struct AreaFull;
 
 /// Size of the whole area, as init creates it (`PA_SIZE`).
-const AREA_SIZE: usize = 128 * 1024;
-const HEADER_SIZE: usize = 128;
+pub const AREA_SIZE: usize = 128 * 1024;
+/// Where the data starts, after the header.
+pub const HEADER_SIZE: usize = 128;
+/// Where the area's serial sits in the header.
+pub const AREA_SERIAL: usize = 4;
+/// Where a record's serial sits in it.
+pub const RECORD_SERIAL: usize = info::SERIAL;
+/// Where a record's inline value sits in it.
+pub const RECORD_VALUE: usize = info::VALUE;
+/// Where readers find a value being changed: after the root node.
+pub const DIRTY_BACKUP: usize = node::NAME;
 const AREA_MAGIC: u32 = 0x504f_5250; // "PROP"
 const AREA_VERSION: u32 = 0xfc6e_d0ab;
 /// Longest value, with its NUL, stored inline (`PROP_VALUE_MAX`).
-const VALUE_MAX: usize = 92;
+pub const VALUE_MAX: usize = 92;
 /// Set in a record's serial when its value is stored out of line.
 const LONG_FLAG: u32 = 1 << 16;
 /// What a long property's inline value says, for old readers.
@@ -217,6 +261,9 @@ const LONG_LEGACY_ERROR: &[u8] = b"Must use __system_property_read_callback() to
 /// Where a long property's value offset sits in its record: after the
 /// serial and the 56-byte error buffer.
 const LONG_OFFSET_FIELD: usize = 4 + 56;
+
+/// The dirty bit of a record's serial, set while its value changes.
+const DIRTY: u32 = 1;
 
 /// `prop_bt` (a trie node): name length, then the offsets of its property,
 /// left and right siblings and first child, then the name.
@@ -243,11 +290,98 @@ impl Default for PropertyArea {
 }
 
 impl PropertyArea {
-    /// An empty area: just the trie's root node.
+    /// An empty area: the trie's root node, and the dirty backup area
+    /// after it, as Bionic's `prop_area` starts.
     pub fn new() -> Self {
         Self {
-            data: vec![0; node::NAME],
+            data: vec![0; DIRTY_BACKUP + VALUE_MAX.next_multiple_of(4)],
+            serial: 0,
+            links: Vec::new(),
+            published: 0,
         }
+    }
+
+    /// The data after the header, as far as it is used.
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// The area's serial.
+    pub fn serial(&self) -> u32 {
+        self.serial
+    }
+
+    /// The record of property `name`, if it has one.
+    pub fn find(&self, name: &str) -> Option<usize> {
+        let mut node = 0;
+        for segment in name.split('.') {
+            let mut sibling = self.u32_at(node + node::CHILDREN) as usize;
+            loop {
+                if sibling == 0 {
+                    return None;
+                }
+                sibling = match compare_segments(segment.as_bytes(), self.node_name(sibling)) {
+                    std::cmp::Ordering::Equal => break,
+                    std::cmp::Ordering::Less => self.u32_at(sibling + node::LEFT) as usize,
+                    std::cmp::Ordering::Greater => self.u32_at(sibling + node::RIGHT) as usize,
+                };
+            }
+            node = sibling;
+        }
+        match self.u32_at(node + node::PROP) {
+            0 => None,
+            record => Some(record as usize),
+        }
+    }
+
+    /// Sets property `name` to `value`, as init's property service does:
+    /// adds it, or changes its value in place, which must then be short
+    /// (below [`VALUE_MAX`] with its NUL) and was short. Returns how to
+    /// publish the change.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a value to change in place is long, or was.
+    pub fn set(&mut self, name: &str, value: &str) -> Result<Change, AreaFull> {
+        self.serial = self.serial.wrapping_add(1);
+        let Some(record) = self.find(name) else {
+            let start = self.data.len();
+            (self.published, self.links) = (start, Vec::new());
+            let added = self.add(name, value);
+            self.published = 0;
+            let links = std::mem::take(&mut self.links);
+            if let Err(full) = added {
+                for &(link, old) in links.iter().rev() {
+                    self.set_u32(link, old);
+                }
+                self.data.truncate(start);
+                self.serial = self.serial.wrapping_sub(1);
+                return Err(full);
+            }
+            return Ok(Change::Added {
+                tail: start..self.data.len(),
+                links: links.into_iter().map(|(link, _)| link).collect(),
+            });
+        };
+        let serial = self.u32_at(record + info::SERIAL);
+        assert!(
+            serial & LONG_FLAG == 0 && value.len() < VALUE_MAX,
+            "a long value is set once"
+        );
+        let old = (serial >> 24) as usize;
+        let value_at = record + info::VALUE;
+        // The old value, with its NUL, for readers meanwhile.
+        self.data
+            .copy_within(value_at..=value_at + old, DIRTY_BACKUP);
+        let dirty = serial | DIRTY;
+        self.data[value_at..value_at + VALUE_MAX].fill(0);
+        self.data[value_at..value_at + value.len()].copy_from_slice(value.as_bytes());
+        let len = u32::try_from(value.len()).expect("short");
+        self.set_u32(
+            record + info::SERIAL,
+            len << 24 | (dirty.wrapping_add(1) & 0x00ff_ffff),
+        );
+        Ok(Change::Updated { record, dirty })
     }
 
     /// Builds an area holding `properties`.
@@ -266,7 +400,7 @@ impl PropertyArea {
         let mut out = vec![0; AREA_SIZE];
         let used = u32::try_from(self.data.len()).expect("bounded by AREA_SIZE");
         out[0..4].copy_from_slice(&used.to_le_bytes());
-        // Bytes 4..8 are the area serial, 0 until a property changes.
+        out[AREA_SERIAL..AREA_SERIAL + 4].copy_from_slice(&self.serial.to_le_bytes());
         out[8..12].copy_from_slice(&AREA_MAGIC.to_le_bytes());
         out[12..16].copy_from_slice(&AREA_VERSION.to_le_bytes());
         out[HEADER_SIZE..HEADER_SIZE + self.data.len()].copy_from_slice(&self.data);
@@ -278,6 +412,9 @@ impl PropertyArea {
     }
 
     fn set_u32(&mut self, offset: usize, value: u32) {
+        if offset < self.published {
+            self.links.push((offset, self.u32_at(offset)));
+        }
         self.data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
 
@@ -387,13 +524,14 @@ fn compare_segments(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
 
+/// Reading areas as Bionic does, for tests.
 #[cfg(test)]
-mod tests {
+pub(crate) mod testing {
     use super::*;
 
     /// Looks a property up in a serialized area exactly as Bionic's
     /// `prop_area::find` and `__system_property_read_callback` do.
-    fn lookup(area: &[u8], name: &str) -> Option<String> {
+    pub(crate) fn lookup(area: &[u8], name: &str) -> Option<String> {
         let u32_at = |offset: usize| {
             u32::from_le_bytes(area[offset..offset + 4].try_into().unwrap()) as usize
         };
@@ -431,12 +569,22 @@ mod tests {
             let long = record + u32_at(record + LONG_OFFSET_FIELD);
             let end = area[long..].iter().position(|&b| b == 0).unwrap();
             &area[long..long + end]
+        } else if serial & DIRTY != 0 {
+            // Being changed: the old value is in the backup.
+            let len = (serial >> 24) as usize;
+            &area[data + DIRTY_BACKUP..data + DIRTY_BACKUP + len]
         } else {
             let len = (serial >> 24) as usize;
             &area[record + info::VALUE..record + info::VALUE + len]
         };
         Some(String::from_utf8(value.to_vec()).unwrap())
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::lookup;
+    use super::*;
 
     #[test]
     fn properties_are_found_as_bionic_finds_them() {
@@ -489,6 +637,105 @@ mod tests {
         let used = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
         assert_eq!(used, area.data.len());
         assert!(bytes[HEADER_SIZE + used..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn a_new_area_holds_a_dirty_backup_after_its_root() {
+        let area = PropertyArea::new();
+        assert_eq!(area.data().len(), node::NAME + VALUE_MAX);
+        assert_eq!(DIRTY_BACKUP, node::NAME);
+        assert_eq!(area.serial(), 0);
+        assert_eq!(area.find("ro.anything"), None);
+    }
+
+    #[test]
+    fn setting_adds_and_tells_what_links_the_new_nodes() {
+        let mut area = PropertyArea::from_properties([("ro.a", "1")]).unwrap();
+        let before = area.data().len();
+        // A sibling of `a` under `ro`: one word, `a`'s right link, joins it.
+        let change = area.set("ro.bb", "2").unwrap();
+        let Change::Added { tail, links } = change else {
+            panic!("an addition, got {change:?}");
+        };
+        assert_eq!(tail, before..area.data().len());
+        assert_eq!(links.len(), 1);
+        assert!(links.iter().all(|&link| link < before));
+        let bytes = area.to_bytes();
+        assert_eq!(lookup(&bytes, "ro.bb").as_deref(), Some("2"));
+        assert_eq!(area.serial(), 1);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1);
+        // A property at an inner node that had none: its record link.
+        let change = area.set("ro", "top").unwrap();
+        let Change::Added { links, .. } = change else {
+            panic!("an addition");
+        };
+        assert_eq!(links.len(), 1);
+        assert_eq!(lookup(&area.to_bytes(), "ro").as_deref(), Some("top"));
+        // Into an empty area: the root's first child.
+        let mut empty = PropertyArea::new();
+        let Change::Added { links, .. } = empty.set("x", "y").unwrap() else {
+            panic!("an addition");
+        };
+        assert_eq!(links, [node::CHILDREN]);
+    }
+
+    #[test]
+    fn setting_again_changes_the_value_in_place() {
+        let mut area = PropertyArea::from_properties([("sys.x", "old")]).unwrap();
+        let record = area.find("sys.x").unwrap();
+        let before = area.data().len();
+        let change = area.set("sys.x", "newer").unwrap();
+        assert_eq!(area.data().len(), before, "nothing added");
+        let Change::Updated {
+            record: changed,
+            dirty,
+        } = change
+        else {
+            panic!("an update, got {change:?}");
+        };
+        assert_eq!(changed, record);
+        assert_eq!(dirty, 3 << 24 | DIRTY, "the old length, dirty");
+        let serial = area.u32_at(record + info::SERIAL);
+        assert_eq!(serial, 5 << 24 | 2);
+        let mut bytes = area.to_bytes();
+        assert_eq!(lookup(&bytes, "sys.x").as_deref(), Some("newer"));
+        // Readers that see the dirty serial get the old value.
+        let at = HEADER_SIZE + record + info::SERIAL;
+        bytes[at..at + 4].copy_from_slice(&dirty.to_le_bytes());
+        assert_eq!(lookup(&bytes, "sys.x").as_deref(), Some("old"));
+        // A shorter value leaves nothing of the longer one.
+        area.set("sys.x", "n").unwrap();
+        let value = &area.data()[record + info::VALUE..record + info::VALUE + VALUE_MAX];
+        assert_eq!(value[0], b'n');
+        assert!(value[1..].iter().all(|&b| b == 0));
+        assert_eq!(area.u32_at(record + info::SERIAL), 1 << 24 | 4);
+        assert_eq!(area.serial(), 2);
+    }
+
+    #[test]
+    fn a_failed_addition_leaves_the_area_as_it_was() {
+        let mut area = PropertyArea::new();
+        let value = "v".repeat(50);
+        let room = |area: &PropertyArea| AREA_SIZE - HEADER_SIZE - area.data().len();
+        let mut added = 0;
+        while room(&area) > 1000 {
+            area.set(&format!("p.n{added}"), &value).unwrap();
+            added += 1;
+        }
+        // Fill all but 40 bytes with a long value: a 24-byte node "f", a
+        // 100-byte record, and the value.
+        let filler = "f".repeat(room(&area) - 40 - 24 - 100 - 1);
+        area.set("f", &filler).unwrap();
+        assert_eq!(room(&area), 40);
+        let (data, serial) = (area.data().to_vec(), area.serial());
+        assert_eq!(serial, added + 1);
+        // Its first node fits, and is linked in, before the rest does not.
+        assert_eq!(area.set("q.long.name", &value), Err(AreaFull));
+        assert_eq!((area.data(), area.serial()), (&data[..], serial));
+        assert_eq!(area.find("q.long.name"), None);
+        assert_eq!(area.find("q"), None);
+        // Changing a value still works.
+        assert!(matches!(area.set("p.n0", "w"), Ok(Change::Updated { .. })));
     }
 
     #[test]

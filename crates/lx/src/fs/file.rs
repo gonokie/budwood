@@ -455,6 +455,17 @@ impl OpenFile {
         }
     }
 
+    /// The runtime's host file at `host`, opened read-only as the guest
+    /// file `path`. It keeps its host path, so a shared mapping of it maps
+    /// the file itself, which the runtime may change.
+    pub fn from_host_path(path: &[u8], host: &Path) -> Result<Self, Errno> {
+        let file = std::fs::File::open(host).map_err(|e| Errno::from_io(&e))?;
+        Ok(Self {
+            host_path: host.to_path_buf(),
+            ..Self::unnamed(file.into(), path, OpenFlags::RDONLY, None)
+        })
+    }
+
     /// Wraps a duplicate of the runtime's own descriptor `fd` (a standard
     /// stream), or `None` if it is not open.
     pub fn from_host_stdio(fd: RawFd, path: &[u8]) -> Option<Self> {

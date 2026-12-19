@@ -1,6 +1,7 @@
 /*
- * /dev/binder the way libbinder and servicemanager start with it: the
- * version, the receive buffer, the context manager, and the looper.
+ * /dev/binder the way libbinder and servicemanager use it: the version,
+ * the receive buffer, the context manager, the looper, and calls between
+ * processes.
  */
 #include "rt.h"
 
@@ -12,6 +13,7 @@
 #define NR_kill 129
 #define NR_rt_sigaction 134
 #define NR_clone 220
+#define NR_geteuid 175
 #define NR_wait4 260
 
 #define AT_FDCWD (-100)
@@ -32,8 +34,16 @@
 #define BINDER_SET_CONTEXT_MGR 0x40046207UL
 #define BINDER_VERSION 0xc0046209UL
 #define BINDER_SET_CONTEXT_MGR_EXT 0x4018620dUL
+#define BC_TRANSACTION 0x40406300U
+#define BC_REPLY 0x40406301U
+#define BC_FREE_BUFFER 0x40086303U
 #define BC_ENTER_LOOPER 0x630cU
+#define BR_TRANSACTION 0x80407202U
+#define BR_REPLY 0x80407203U
+#define BR_TRANSACTION_COMPLETE 0x7206U
 #define BR_NOOP 0x720cU
+#define TF_ONE_WAY 1
+#define BINDER_TYPE_BINDER 0x73622a85U
 
 /* libbinder's ProcessState maps 1 MiB less two pages. */
 #define BINDER_VM_SIZE ((1UL << 20) - 2 * PAGE)
@@ -41,6 +51,14 @@
 struct binder_write_read {
     u64 write_size, write_consumed, write_buffer;
     u64 read_size, read_consumed, read_buffer;
+};
+
+struct transaction {
+    u64 target, cookie;
+    u32 code, flags;
+    i32 sender_pid;
+    u32 sender_euid;
+    u64 data_size, offsets_size, buffer, offsets;
 };
 
 struct kernel_sigaction {
@@ -111,6 +129,8 @@ static int test_device(void) {
 
     /* Nothing to read yet: a non-blocking device says so. */
     i64 nonblocking = open_binder(O_NONBLOCK);
+    /* A thread's first read returns at once; this one has used it. */
+    CHECK(ioctl(nonblocking, BINDER_VERSION, &version) == 0);
     struct binder_write_read bwr;
     u32 read[16];
     CHECK(enter_and_read(nonblocking, &bwr, read) == -EAGAIN);
@@ -141,6 +161,8 @@ static int test_interrupted_read(void) {
     CHECK(syscall4(NR_rt_sigaction, SIGUSR1, &act, 0, 8) == 0);
     i64 fd = open_binder(0);
     CHECK(fd >= 0);
+    i32 version;
+    CHECK(ioctl(fd, BINDER_VERSION, &version) == 0);
     i64 parent = syscall0(NR_getpid);
     i64 pid = do_fork();
     if (pid == 0) {
@@ -159,11 +181,174 @@ static int test_interrupted_read(void) {
     return 0;
 }
 
+static int mem_eq(const void *a, const void *b, u64 n) {
+    const u8 *x = a, *y = b;
+    for (u64 i = 0; i < n; i++)
+        if (x[i] != y[i]) return 0;
+    return 1;
+}
+
+/* Commands to write, one after another. */
+struct commands {
+    u8 bytes[256];
+    u64 size;
+};
+
+static void add(struct commands *c, u32 command, const void *arg, u64 size) {
+    memcpy(c->bytes + c->size, &command, 4);
+    memcpy(c->bytes + c->size + 4, arg, size);
+    c->size += 4 + size;
+}
+
+static void add_transaction(struct commands *c, u32 command, u32 code, u32 flags, const void *data,
+                            u64 size) {
+    struct transaction tr = {0, 0, code, flags, 0, 0, size, 0, (u64)data, 0};
+    add(c, command, &tr, sizeof tr);
+}
+
+/* Writes `c` (if any) and reads into `in`: what was read, in bytes. */
+static u64 talk(i64 fd, struct commands *c, u8 *in, u64 room) {
+    struct binder_write_read bwr = {c ? c->size : 0, 0, (u64)(c ? c->bytes : 0), room, 0, (u64)in};
+    CHECK(ioctl(fd, BINDER_WRITE_READ, &bwr) == 0);
+    CHECK(bwr.write_consumed == bwr.write_size);
+    if (c) c->size = 0;
+    return bwr.read_consumed;
+}
+
+/* The next return in `in` at `*at`, and the transaction that comes with
+ * it, if one does. */
+static u32 next_return(const u8 *in, u64 *at, struct transaction *tr) {
+    u32 command;
+    memcpy(&command, in + *at, 4);
+    *at += 4;
+    if (command == BR_TRANSACTION || command == BR_REPLY) {
+        memcpy(tr, in + *at, sizeof *tr);
+        *at += sizeof *tr;
+    }
+    return command;
+}
+
+/* Calls the context manager with `code` and `data`, and returns the reply
+ * (or nothing, for a one-way call) once the call is complete. */
+static struct transaction call(i64 fd, u32 code, u32 flags, const void *data, u64 size) {
+    struct commands c = {.size = 0};
+    add_transaction(&c, BC_TRANSACTION, code, flags, data, size);
+    int complete = 0;
+    for (;;) {
+        u8 in[256];
+        u64 got = talk(fd, &c, in, sizeof in), at = 0;
+        while (at < got) {
+            struct transaction tr;
+            u32 command = next_return(in, &at, &tr);
+            if (command == BR_TRANSACTION_COMPLETE) {
+                complete = 1;
+                if (flags & TF_ONE_WAY) return tr;
+            } else if (command == BR_REPLY) {
+                CHECK(complete && tr.sender_pid == 0 && tr.target == 0);
+                return tr;
+            } else {
+                CHECK(command == BR_NOOP);
+            }
+        }
+    }
+}
+
+static void free_buffer(i64 fd, u64 buffer) {
+    struct commands c = {.size = 0};
+    add(&c, BC_FREE_BUFFER, &buffer, 8);
+    talk(fd, &c, 0, 0);
+}
+
+/* The client: a call, three one-way calls, and a call asking the manager
+ * how many one-way calls it had, each into the other's buffer. */
+static void client(void) {
+    i64 fd = open_binder(0);
+    CHECK(fd >= 0);
+    i64 buffer = map_buffer(fd, PROT_READ);
+    CHECK(buffer > 0);
+    struct transaction reply = call(fd, 1, 0, "ping", 4);
+    CHECK(reply.data_size == 4 && mem_eq((void *)reply.buffer, "pong", 4));
+    CHECK(reply.buffer >= (u64)buffer && reply.buffer < (u64)buffer + BINDER_VM_SIZE);
+    free_buffer(fd, reply.buffer);
+    for (u32 i = 0; i < 3; i++) call(fd, 2, TF_ONE_WAY, &i, 4);
+    /* One-way calls wait their turn at the node, so a call after them may
+     * be served first: ask until all three were. */
+    for (u32 seen = 0; seen < 3;) {
+        reply = call(fd, 3, 0, 0, 0);
+        CHECK(reply.data_size == 4);
+        seen = *(u32 *)reply.buffer;
+        CHECK(seen <= 3);
+        free_buffer(fd, reply.buffer);
+    }
+    exit_group(0);
+}
+
+static int test_calls(void) {
+    i64 fd = open_binder(0);
+    CHECK(fd >= 0);
+    i64 buffer = map_buffer(fd, PROT_READ);
+    CHECK(buffer > 0);
+    struct {
+        u32 type, flags;
+        u64 binder, cookie;
+    } manager = {BINDER_TYPE_BINDER, 0, 0x1234, 0x5678};
+    CHECK(ioctl(fd, BINDER_SET_CONTEXT_MGR_EXT, &manager) == 0);
+    i64 pid = do_fork();
+    if (pid == 0) client();
+    u32 euid = (u32)syscall0(NR_geteuid);
+
+    /* Serve as servicemanager does: wait for the device to be readable,
+     * then read what came. */
+    struct commands c = {.size = 0};
+    add(&c, BC_ENTER_LOOPER, 0, 0);
+    u32 one_way = 0;
+    static const char pong[] = "pong";
+    for (int done = 0; !done;) {
+        struct {
+            i32 fd;
+            short events, revents;
+        } entry = {(i32)fd, 1 /* POLLIN */, 0};
+        CHECK(syscall4(NR_ppoll, &entry, 1, 0, 0) == 1 && entry.revents == 1);
+        u8 in[256];
+        u64 got = talk(fd, &c, in, sizeof in), at = 0;
+        while (at < got) {
+            struct transaction tr;
+            u32 command = next_return(in, &at, &tr);
+            if (command != BR_TRANSACTION) {
+                CHECK(command == BR_NOOP || command == BR_TRANSACTION_COMPLETE);
+                continue;
+            }
+            CHECK(tr.target == 0x1234 && tr.cookie == 0x5678 && tr.sender_euid == euid);
+            CHECK(tr.offsets_size == 0 && tr.buffer >= (u64)buffer);
+            CHECK(tr.sender_pid == ((tr.flags & TF_ONE_WAY) ? 0 : pid));
+            add(&c, BC_FREE_BUFFER, &tr.buffer, 8);
+            if (tr.code == 1) {
+                CHECK(tr.data_size == 4 && mem_eq((void *)tr.buffer, "ping", 4));
+                add_transaction(&c, BC_REPLY, 0, 0, pong, 4);
+            } else if (tr.code == 2) {
+                /* One at a time, in order, each freed before the next. */
+                CHECK(tr.flags == TF_ONE_WAY && *(u32 *)tr.buffer == one_way);
+                one_way++;
+            } else {
+                CHECK(tr.code == 3 && tr.data_size == 0);
+                add_transaction(&c, BC_REPLY, 0, 0, &one_way, 4);
+                done = one_way == 3;
+            }
+        }
+        /* Replies and freed buffers go at once. */
+        if (c.size) talk(fd, &c, 0, 0);
+    }
+    CHECK(wait_child(pid) == 0);
+    put("calls ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc == 2);
     if (str_eq(argv[1], "device")) return test_device();
     if (str_eq(argv[1], "interrupted")) return test_interrupted_read();
+    if (str_eq(argv[1], "calls")) return test_calls();
     CHECK(!"unknown scenario");
     return 1;
 }

@@ -463,6 +463,15 @@ fn binder_device_buffer_context_manager_and_looper() {
 }
 
 #[test]
+fn binder_calls_and_one_way_calls_between_processes() {
+    let exe = guest("binder", Link::Static);
+    for attempt in 0..10 {
+        let r = run(&[], &exe, &["calls"]).success();
+        assert_eq!(r.stdout, "calls ok\n", "attempt {attempt}");
+    }
+}
+
+#[test]
 fn pipes_and_unix_sockets_cross_processes() {
     let exe = guest("processes", Link::Static);
     let r = run(&[], &exe, &["pipe-ipc"]).success();

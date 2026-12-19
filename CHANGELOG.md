@@ -21,6 +21,12 @@ then beta.
 - The start of Binder: `/dev/binder` opens, reports its version, maps its
   receive buffer, takes a context manager, and lets threads enter its
   looper ([#135](https://github.com/gonokie/budwood/issues/135)).
+- Binder transactions between processes: calls through the context
+  manager with their replies, one-way calls queued per node, nested calls
+  back to the waiting thread, receive buffers freed with `BC_FREE_BUFFER`,
+  `BR_DEAD_REPLY` and `BR_FAILED_REPLY` with extended errors,
+  `BR_SPAWN_LOOPER`, and `poll` on the device
+  ([#136](https://github.com/gonokie/budwood/issues/136)).
 
 ### Changed
 

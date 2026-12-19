@@ -23,6 +23,7 @@
 #define NR_setpgid 154
 #define NR_getpgid 155
 #define NR_setsid 157
+#define NR_getsid 156
 #define NR_socketpair 199
 #define NR_sendmsg 211
 #define NR_recvmsg 212
@@ -794,6 +795,25 @@ static int test_shared_futex(void) {
     return 0;
 }
 
+/* Started as a shell's job: in budwood's own group and session, which the
+ * test checks, so it can take a group of its own but not a session. */
+static int test_session(void) {
+    i64 pid = syscall0(NR_getpid);
+    i64 sid = syscall1(NR_getsid, 0);
+    put("pgid ");
+    put_dec(syscall1(NR_getpgid, 0));
+    put(" sid ");
+    put_dec(sid);
+    put("\n");
+    CHECK(sid != pid);
+    CHECK(syscall2(NR_setpgid, 0, 0) == 0);
+    CHECK(syscall1(NR_getpgid, 0) == pid);
+    CHECK(syscall0(NR_setsid) == -EPERM);
+    CHECK(syscall1(NR_getsid, 0) == sid);
+    put("session ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc >= 2);
@@ -813,6 +833,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(argv[1], "socket-ipc")) return test_socket_ipc();
     if (str_eq(argv[1], "memfd-seals")) return test_memfd_seals();
     if (str_eq(argv[1], "job-control")) return test_job_control();
+    if (str_eq(argv[1], "session")) return test_session();
     if (str_eq(argv[1], "shared-futex")) return test_shared_futex();
     return 2;
 }

@@ -91,6 +91,10 @@ then beta.
   out, one block in order, so programs that rename themselves in place
   (as Android's Zygote does) size it right
   ([#163](https://github.com/gonokie/budwood/issues/163)).
+- The program starts in budwood's own process group and session, as a
+  shell's job does on Linux, not as a session leader, so it can take a
+  group of its own, as Android's Zygote does
+  ([#166](https://github.com/gonokie/budwood/issues/166)).
 - A blocking read, write, `poll`, `epoll_wait`, `connect` or `accept` that
   another process made ready just before it went to sleep no longer
   sleeps forever ([#131](https://github.com/gonokie/budwood/issues/131)).

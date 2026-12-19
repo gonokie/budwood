@@ -69,6 +69,17 @@ impl ExternalSignal {
     }
 }
 
+/// Where a signal comes from, which decides how its thread notices it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Origin {
+    /// A thread of the process itself, which is running the call that
+    /// sends it and notices the signal when the call returns.
+    Inside,
+    /// Another process or the kernel: no thread of the process is in a
+    /// call, so even the current one may be asleep or running guest code.
+    Outside,
+}
+
 /// Who a signal is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Target {
@@ -365,14 +376,19 @@ impl Process {
 
     /// Applies a generated signal `info` to `target` in this process,
     /// handling job-control discard rules (`SIGCONT` vs stop signals).
-    fn deliver_to_target(&mut self, target: Target, info: SigInfo) -> SignalOutcome {
+    fn deliver_to_target(
+        &mut self,
+        target: Target,
+        info: SigInfo,
+        origin: Origin,
+    ) -> SignalOutcome {
         let signal = info.signal();
         if signal == Signal::SIGCONT {
             self.discard_pending(Signal::STOP_MASK);
             if !self.queue_if_blocked(target, info.clone())
                 && self.signals.action(signal).handler > SIG_IGN
             {
-                self.queue_for_handler(target, info);
+                self.queue_for_handler(target, info, origin);
             }
             return SignalOutcome::Continued;
         }
@@ -392,7 +408,7 @@ impl Process {
                 DefaultAction::Stop => SignalOutcome::Stopped(signal),
             },
             _ => {
-                self.queue_for_handler(target, info);
+                self.queue_for_handler(target, info, origin);
                 SignalOutcome::Delivered
             }
         }
@@ -401,7 +417,7 @@ impl Process {
     /// Delivers a signal sent from another process or the kernel (such as
     /// cross-process `kill` or `SIGCHLD` on child exit).
     pub(crate) fn receive_signal(&mut self, info: SigInfo) -> SignalOutcome {
-        self.deliver_to_target(Target::Process, info)
+        self.deliver_to_target(Target::Process, info, Origin::Outside)
     }
 
     /// `kill(pid, sig)` supporting self, another process, a process group
@@ -422,7 +438,7 @@ impl Process {
         }
         let info = self.siginfo(sig, Sender::Kill);
         let self_outcome = if include_self {
-            self.receive_signal(info.clone())
+            self.deliver_to_target(Target::Process, info.clone(), Origin::Inside)
         } else {
             SignalOutcome::Delivered
         };
@@ -480,7 +496,7 @@ impl Process {
         }
         let signal = Signal::from_number(signal).ok_or(Errno::EINVAL)?;
         let info = self.siginfo(signal, sender);
-        match self.deliver_to_target(target, info) {
+        match self.deliver_to_target(target, info, Origin::Inside) {
             SignalOutcome::Delivered | SignalOutcome::Continued => Ok(SyscallResult::Return(0)),
             SignalOutcome::Killed(sig) => Ok(SyscallResult::Killed(sig)),
             SignalOutcome::Stopped(sig) => Ok(SyscallResult::Stopped(sig)),
@@ -490,7 +506,7 @@ impl Process {
     /// Queues a signal with a handler for a thread that does not block it,
     /// and makes that thread notice. A signal for the process goes to the
     /// sender if it can take it, else to the first thread that can.
-    fn queue_for_handler(&mut self, target: Target, info: SigInfo) {
+    fn queue_for_handler(&mut self, target: Target, info: SigInfo, origin: Origin) {
         let bit = info.signal().mask_bit();
         let tid = match target {
             Target::Thread(tid) => {
@@ -509,7 +525,7 @@ impl Process {
                 }
             }
         };
-        self.notify(tid);
+        self.notify(tid, origin);
     }
 
     pub(super) fn sys_rt_tgsigqueueinfo(

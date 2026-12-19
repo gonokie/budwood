@@ -20,8 +20,8 @@
 
 use super::pending::SigInfo;
 use super::signal::{
-    SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER, SIG_DFL, SIG_IGN, SigAction,
-    UNBLOCKABLE,
+    Origin, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER, SIG_DFL, SIG_IGN,
+    SigAction, UNBLOCKABLE,
 };
 use super::table::nr;
 use crate::errno::Errno;
@@ -90,10 +90,19 @@ impl Process {
         std::mem::take(&mut self.kicks)
     }
 
-    /// Makes thread `tid` notice a signal it was sent: a sleeping call ends
-    /// early; a running thread is kicked.
-    pub(super) fn notify(&mut self, tid: Tid) {
-        if tid != self.current_tid() && !self.interrupt(tid) && !self.kicks.contains(&tid) {
+    /// Makes thread `tid` notice a signal it was sent from `origin`: a
+    /// sleeping call ends early; a running thread is kicked. From inside
+    /// the process, the current thread is the sender, which notices when
+    /// its call returns; from outside, it is only the thread that ran
+    /// last, and is asleep or running like any other.
+    pub(super) fn notify(&mut self, tid: Tid, origin: Origin) {
+        // The thread running a call never sleeps in it, so a sleeping one
+        // is woken whoever it is.
+        if self.interrupt(tid) {
+            return;
+        }
+        let sender = origin == Origin::Inside && tid == self.current_tid();
+        if !sender && !self.kicks.contains(&tid) {
             self.kicks.push(tid);
         }
     }
@@ -640,5 +649,34 @@ mod tests {
         );
         assert_eq!(p.syscall(nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]), ret(0));
         assert_eq!(p.take_kicks(), [running]);
+    }
+
+    #[test]
+    fn a_signal_from_another_process_wakes_or_kicks_even_the_current_thread() {
+        use crate::syscall::pending::SigInfo;
+        use crate::wait::WaitEnd;
+        let (mut p, scratch) = process();
+        install(&mut p, scratch, SIGUSR1, 0, 0);
+        let from_outside = || SigInfo::child(Signal::from_number(SIGUSR1).unwrap(), 7, 0, 0, 0);
+
+        // The thread that ran last sleeps in a call: the signal ends it.
+        let futex = scratch + 0x100;
+        let Ok(SyscallResult::Block(block)) = p.syscall(nr::FUTEX, [futex, 0x80, 0, 0, 0, 0])
+        else {
+            panic!("expected to sleep");
+        };
+        p.receive_signal(from_outside());
+        assert_eq!(block.waiter().ended(), Some(WaitEnd::Interrupted));
+        assert!(p.take_kicks().is_empty(), "woken, not kicked");
+        p.finish_block(&block, WaitEnd::Interrupted);
+
+        // Running guest code instead: it is kicked.
+        p.receive_signal(from_outside());
+        assert_eq!(p.take_kicks(), [IDS.pid]);
+
+        // Sent by the thread itself, it notices when its call returns.
+        let pid = u64::from(IDS.pid);
+        assert_eq!(p.syscall(nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]), ret(0));
+        assert!(p.take_kicks().is_empty());
     }
 }

@@ -73,6 +73,9 @@ then beta.
   `setreuid`, `setregid`, `setresuid`, `setresgid`, `getresuid`,
   `getresgid`, `setfsuid`, `setfsgid`, `getgroups` and `setgroups`
   ([#167](https://github.com/gonokie/budwood/issues/167)).
+- `--socket NAME[:TYPE]` binds a socket at `/dev/socket/NAME` and passes
+  it to the program in `ANDROID_SOCKET_NAME`, as Android's init does for a
+  service ([#170](https://github.com/gonokie/budwood/issues/170)).
 
 ### Changed
 

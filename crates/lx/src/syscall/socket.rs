@@ -7,6 +7,7 @@
 //! [`Resume`] that tries again, keeping what it has done; `SO_RCVTIMEO` and
 //! `SO_SNDTIMEO` bound the sleep.
 
+use std::os::unix::fs::FileTypeExt as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -303,30 +304,59 @@ impl Process {
     /// `bind(fd, addr, addrlen)`.
     pub(super) fn sys_bind(&mut self, fd: u64, addr: u64, len: u64) -> SysResult {
         let (_, socket) = self.socket_of(fd)?;
-        let mut made = None;
         let address = match self.read_sockaddr(addr, len)? {
             SockAddr::Unnamed => None,
             SockAddr::Unspec => return Err(Errno::EINVAL.into()),
             SockAddr::Abstract(name) => Some(abstract_address(&name)),
             SockAddr::Path(path) => {
-                let resolved = self.root().resolve(self.cwd(), &path, Follow::No)?;
-                let node = create_socket_file(&resolved.host, 0o777 & !self.umask)?;
-                made = Some(resolved.host);
-                let mut sun_path = path;
-                sun_path.push(0);
-                Some(Address {
-                    name: Name::Node(node),
-                    sun_path,
-                })
+                self.bind_path(&socket, path, 0o777 & !self.umask)?;
+                return Ok(0);
             }
         };
-        if let Err(errno) = socket.bind(&mut self.kernel().names(), address) {
-            if let Some(file) = made {
-                let _ = std::fs::remove_file(file);
-            }
-            return Err(errno.into());
-        }
+        socket.bind(&mut self.kernel().names(), address)?;
         Ok(0)
+    }
+
+    /// Binds `socket` at `path`, making its socket file with permissions
+    /// `mode`, and takes the file away again if the bind fails.
+    fn bind_path(&self, socket: &Arc<UnixSocket>, path: Vec<u8>, mode: u32) -> Result<(), Errno> {
+        let resolved = self.root().resolve(self.cwd(), &path, Follow::No)?;
+        let node = create_socket_file(&resolved.host, mode)?;
+        let mut sun_path = path;
+        sun_path.push(0);
+        let address = Address {
+            name: Name::Node(node),
+            sun_path,
+        };
+        socket
+            .bind(&mut self.kernel().names(), Some(address))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&resolved.host);
+            })
+    }
+
+    /// Makes a `kind` socket bound at the guest path `path` with
+    /// permissions `mode`, open as a descriptor without close-on-exec, as
+    /// Android's init makes a service's sockets before starting it, and
+    /// returns the descriptor. A socket file at the path goes first, as
+    /// init unlinks it.
+    pub fn bind_init_socket(
+        &mut self,
+        path: &[u8],
+        kind: SocketType,
+        mode: u32,
+    ) -> Result<u64, Errno> {
+        let resolved = self.root().resolve(b"/", path, Follow::No)?;
+        if resolved
+            .host
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_socket())
+        {
+            std::fs::remove_file(&resolved.host).map_err(|e| Errno::from_io(&e))?;
+        }
+        let socket = UnixSocket::new(kind, self.ucred());
+        self.bind_path(&socket, path.to_vec(), mode)?;
+        self.install_socket(socket, 0)
     }
 
     /// `listen(fd, backlog)`.
@@ -1329,6 +1359,53 @@ mod tests {
         let mut raw = [0u8; 4];
         p.mm.read_user(at, &mut raw).unwrap();
         u32::from_le_bytes(raw)
+    }
+
+    #[test]
+    fn init_sockets_are_bound_and_left_open_across_exec() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new();
+        std::fs::create_dir_all(dir.path().join("dev/socket")).unwrap();
+        let (mut p, scratch) = process_in(dir.path());
+        // A stale socket file from an earlier run goes first.
+        let stale = socket(&mut p, 1);
+        let len = sockaddr(&mut p, scratch, b"/dev/socket/zygote\0");
+        assert_eq!(p.syscall(nr::BIND, [stale, scratch, len, 0, 0, 0]), ret(0));
+        assert_eq!(p.syscall(nr::CLOSE, [stale, 0, 0, 0, 0, 0]), ret(0));
+        let zygote = p
+            .bind_init_socket(b"/dev/socket/zygote", SocketType::Stream, 0o660)
+            .unwrap();
+        assert_eq!(p.fds.cloexec(to_usize(zygote)), Ok(false));
+        let file = dir.path().join("dev/socket/zygote");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o660);
+        // The program listens on it, and is reached at its path.
+        assert_eq!(p.syscall(nr::LISTEN, [zygote, 8, 0, 0, 0, 0]), ret(0));
+        let client = socket(&mut p, 1);
+        assert_eq!(
+            p.syscall(nr::CONNECT, [client, scratch, len, 0, 0, 0]),
+            ret(0)
+        );
+        let pool = p
+            .bind_init_socket(
+                b"/dev/socket/usap_pool_primary",
+                SocketType::SeqPacket,
+                0o660,
+            )
+            .unwrap();
+        assert_ne!(pool, zygote);
+        // A path that can't be made is the program's to know of.
+        assert_eq!(
+            p.bind_init_socket(b"/missing/sock", SocketType::Stream, 0o660),
+            Err(Errno::ENOENT)
+        );
+        // A file that isn't a socket is not taken away.
+        std::fs::write(dir.path().join("dev/socket/file"), b"x").unwrap();
+        assert_eq!(
+            p.bind_init_socket(b"/dev/socket/file", SocketType::Stream, 0o660),
+            Err(Errno::EADDRINUSE)
+        );
+        assert!(dir.path().join("dev/socket/file").exists());
     }
 
     #[test]

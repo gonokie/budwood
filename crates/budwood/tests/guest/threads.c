@@ -1237,8 +1237,59 @@ static int bind_dev_socket(void) {
     return 0;
 }
 
+#define NR_getsockopt 209
+#define SO_TYPE 3
+#define F_GETFD 1
+
+/* The descriptor in environment variable `key`, as Android's
+ * android_get_control_socket reads it. */
+static i64 control_socket(char **envp, const char *key) {
+    for (char **e = envp; *e; e++) {
+        if (!starts_with(*e, key)) continue;
+        const char *value = *e + str_len(key);
+        if (*value != '=') continue;
+        i64 fd = 0;
+        for (value++; *value; value++) {
+            CHECK(*value >= '0' && *value <= '9');
+            fd = fd * 10 + (*value - '0');
+        }
+        return fd;
+    }
+    return -1;
+}
+
+static i64 socket_type(i64 fd) {
+    int type = 0;
+    u32 len = sizeof type;
+    CHECK(syscall6(NR_getsockopt, fd, SOL_SOCKET, SO_TYPE, (i64)&type, (i64)&len, 0) == 0);
+    return type;
+}
+
+/* Run with --socket zygote --socket usap_pool_primary:seqpacket: both are
+ * open without close-on-exec, and Zygote's is reached at its path. */
+static int init_sockets(char **envp) {
+    i64 zygote = control_socket(envp, "ANDROID_SOCKET_zygote");
+    i64 pool = control_socket(envp, "ANDROID_SOCKET_usap_pool_primary");
+    CHECK(zygote > 2 && pool > 2 && zygote != pool);
+    CHECK(syscall2(NR_fcntl, zygote, F_GETFD) == 0);
+    CHECK(syscall2(NR_fcntl, pool, F_GETFD) == 0);
+    CHECK(socket_type(zygote) == SOCK_STREAM);
+    CHECK(socket_type(pool) == SOCK_SEQPACKET);
+    CHECK(syscall2(NR_listen, zygote, 8) == 0);
+    i64 client = syscall3(NR_socket, AF_UNIX, SOCK_STREAM, 0);
+    CHECK(client >= 0);
+    struct sockaddr_un addr = {AF_UNIX, "/dev/socket/zygote"};
+    CHECK(syscall3(NR_connect, client, &addr, 2 + str_len(addr.path) + 1) == 0);
+    i64 accepted = syscall4(NR_accept4, zygote, 0, 0, 0);
+    CHECK(accepted > 0);
+    CHECK(syscall3(NR_write, client, "hi", 2) == 2);
+    char buf[2];
+    CHECK(syscall3(NR_read, accepted, buf, 2) == 2 && buf[0] == 'h');
+    put("init sockets ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
-    (void)envp;
     CHECK(argc == 2);
     const char *what = argv[1];
     if (str_eq(what, "counting")) return counting();
@@ -1263,6 +1314,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "many-threads")) return many_threads();
     if (str_eq(what, "membarrier")) return membarrier_test();
     if (str_eq(what, "bind-dev-socket")) return bind_dev_socket();
+    if (str_eq(what, "init-sockets")) return init_sockets(envp);
     put_fd(2, "unknown scenario\n");
     return 2;
 }

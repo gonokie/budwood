@@ -414,6 +414,9 @@ impl Process {
                 flags & UNMADE_NAMESPACES
             )));
         }
+        if flags & CLONE_NEWNS != 0 {
+            self.root_mut().unshare_mounts();
+        }
         Ok(0)
     }
 

@@ -338,13 +338,18 @@ verifiable program or workload you can run.
 
 ### Apple Silicon performance and ergonomics track
 
-Alongside the Android milestones, several open issues target Apple Silicon
-performance and developer ergonomics directly:
+Alongside the Android milestones, a separate track targets Apple Silicon
+performance and developer ergonomics directly.
+
+Done:
+
+- ✅ **Per-vCPU EL1 register save slot**: the fast system call and fault paths pass guest registers through a per-vCPU slot in guest memory instead of Hypervisor.framework register calls ([#105](https://github.com/gonokie/budwood/issues/105)).
+- ✅ **Guest RAM reclamation**: whole free 16 KiB host pages go back to macOS in 1 MiB batches, so the footprint drops when a guest process exits or unmaps memory instead of staying at its peak. VM-mapped guest RAM is counted once in the footprint, not twice ([#106](https://github.com/gonokie/budwood/issues/106)).
+
+Open:
 
 - **Native 16 KiB guest page tables** (`TCR_EL1.TG0 = 16 KiB`) to match Apple Silicon hardware and cut page-table walks ([#103](https://github.com/gonokie/budwood/issues/103)).
 - **Arm64 vDSO** for zero-exit `clock_gettime`, `gettimeofday`, and `clock_getres` ([#104](https://github.com/gonokie/budwood/issues/104)).
-- **Per-vCPU EL1 register save slot** to eliminate per-syscall Hypervisor.framework register FFI calls ([#105](https://github.com/gonokie/budwood/issues/105)).
-- **Guest RAM reclamation** so macOS reclaims freed guest pages and avoids double-counting VM memory ([#106](https://github.com/gonokie/budwood/issues/106)).
 - **Direct EROFS and ext4 image mounting** alongside `--root`, removing the need to unpack Android system images ([#108](https://github.com/gonokie/budwood/issues/108)).
 
 ## Contributing

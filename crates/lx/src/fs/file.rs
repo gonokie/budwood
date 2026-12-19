@@ -525,6 +525,19 @@ impl OpenFile {
         Ok(())
     }
 
+    /// Changes the file's owner to host IDs `uid` and `gid` (`u32::MAX`
+    /// for either leaves it), as `fchown(2)`.
+    pub fn chown(&self, uid: u32, gid: u32) -> Result<(), Errno> {
+        if self.is_path_only() {
+            return Err(Errno::EBADF);
+        }
+        // SAFETY: fchown has no memory-safety preconditions.
+        if unsafe { libc::fchown(self.host_fd(), uid, gid) } != 0 {
+            return Err(Errno::last_host());
+        }
+        Ok(())
+    }
+
     /// The host descriptor.
     pub fn host_fd(&self) -> RawFd {
         self.host.as_raw_fd()

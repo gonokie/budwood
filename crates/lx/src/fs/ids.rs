@@ -57,6 +57,30 @@ impl IdMap {
         }
     }
 
+    /// The host user ID that guest user ID `guest` is, if it is mapped.
+    pub fn host_uid(self, guest: u32) -> Option<u32> {
+        match self {
+            Self::Identity => Some(guest),
+            Self::Single {
+                host_uid,
+                guest_uid,
+                ..
+            } => (guest == guest_uid).then_some(host_uid),
+        }
+    }
+
+    /// The host group ID that guest group ID `guest` is, if it is mapped.
+    pub fn host_gid(self, guest: u32) -> Option<u32> {
+        match self {
+            Self::Identity => Some(guest),
+            Self::Single {
+                host_gid,
+                guest_gid,
+                ..
+            } => (guest == guest_gid).then_some(host_gid),
+        }
+    }
+
     /// The guest's view of host group ID `host`.
     pub fn gid(self, host: u32) -> u32 {
         match self {
@@ -79,6 +103,27 @@ impl IdMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_ids_map_back_to_the_host() {
+        let single = IdMap::Single {
+            host_uid: 501,
+            host_gid: 20,
+            guest_uid: 0,
+            guest_gid: 1,
+        };
+        assert_eq!(
+            (single.host_uid(0), single.host_gid(1)),
+            (Some(501), Some(20))
+        );
+        assert_eq!((single.host_uid(1), single.host_gid(0)), (None, None));
+        assert_eq!((single.host_uid(501), single.host_gid(20)), (None, None));
+        let identity = IdMap::Identity;
+        assert_eq!(
+            (identity.host_uid(7), identity.host_gid(8)),
+            (Some(7), Some(8))
+        );
+    }
 
     #[test]
     fn identity_passes_ids_through() {

@@ -61,6 +61,10 @@ then beta.
   (selinuxfs at `/sys/fs/selinux`, and every process's context in
   `/proc/<pid>/attr/current`), and `/dev/binder` passes `access` checks
   ([#139](https://github.com/gonokie/budwood/issues/139)).
+- `fchownat` and `fchown`, as in a Linux user namespace with one mapping:
+  under `--root`, giving a file to root keeps it the host user's, and
+  Android's other IDs are `EINVAL`
+  ([#160](https://github.com/gonokie/budwood/issues/160)).
 
 ### Changed
 

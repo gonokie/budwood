@@ -131,7 +131,7 @@ impl Process {
             }
             let current = self.limits.0[index];
             // Raising a hard limit takes CAP_SYS_RESOURCE, which only root has.
-            if limit.hard > current.hard && self.ids().uid != 0 {
+            if limit.hard > current.hard && !self.credentials().privileged() {
                 return Err(Errno::EPERM.into());
             }
             // The runtime cannot hold more descriptors than this.
@@ -300,6 +300,17 @@ mod tests {
             p.syscall(nr::SETRLIMIT, [3, new, 0, 0, 0, 0]),
             err(Errno::EPERM)
         );
+        // Keeping the hard limit needs nothing.
+        p.mm.write_user(
+            new,
+            &Limit {
+                soft: 2 << 20,
+                hard: 16 << 20,
+            }
+            .encode(),
+        )
+        .unwrap();
+        assert_eq!(p.syscall(nr::SETRLIMIT, [3, new, 0, 0, 0, 0]), ret(0));
         p.mm.write_user(new, &Limit { soft: 2, hard: 1 }.encode())
             .unwrap();
         assert_eq!(
@@ -332,6 +343,31 @@ mod tests {
         assert_eq!(p.syscall(nr::SETRLIMIT, [4, scratch, 0, 0, 0, 0]), ret(0));
         assert_eq!(
             p.syscall(nr::SETRLIMIT, [7, scratch, 0, 0, 0, 0]),
+            err(Errno::EPERM)
+        );
+        // Root only as the real user isn't privileged.
+        p.mm.write_user(
+            scratch,
+            &Limit {
+                soft: 1,
+                hard: 1 << 20,
+            }
+            .encode(),
+        )
+        .unwrap();
+        assert_eq!(p.syscall(nr::SETRLIMIT, [3, scratch, 0, 0, 0, 0]), ret(0));
+        assert_eq!(p.syscall(nr::SETREUID, [0, 9999, 0, 0, 0, 0]), ret(0));
+        p.mm.write_user(
+            scratch,
+            &Limit {
+                soft: 1,
+                hard: 2 << 20,
+            }
+            .encode(),
+        )
+        .unwrap();
+        assert_eq!(
+            p.syscall(nr::SETRLIMIT, [3, scratch, 0, 0, 0, 0]),
             err(Errno::EPERM)
         );
     }

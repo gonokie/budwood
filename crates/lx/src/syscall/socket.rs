@@ -147,13 +147,14 @@ impl Incoming {
 }
 
 impl Process {
-    /// The credentials this process's sockets carry.
+    /// The credentials this process's sockets carry: the effective IDs,
+    /// as `SO_PEERCRED` shows them.
     fn ucred(&self) -> Ucred {
-        let ids = self.ids();
+        let creds = self.credentials();
         Ucred {
-            pid: ids.pid,
-            uid: ids.uid,
-            gid: ids.gid,
+            pid: self.ids().pid,
+            uid: creds.uid.effective,
+            gid: creds.gid.effective,
         }
     }
 

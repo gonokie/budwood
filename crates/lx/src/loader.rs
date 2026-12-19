@@ -17,10 +17,14 @@ use crate::vma::{Prot, VmaKind};
 /// Process identity and CPU features reported in the auxiliary vector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuxInfo {
-    /// Real and effective user ID.
+    /// Real user ID.
     pub uid: u32,
-    /// Real and effective group ID.
+    /// Effective user ID.
+    pub euid: u32,
+    /// Real group ID.
     pub gid: u32,
+    /// Effective group ID.
+    pub egid: u32,
     /// `AT_HWCAP`.
     pub hwcap: u64,
 }
@@ -350,9 +354,9 @@ pub fn load(
         (auxv::AT_FLAGS, 0),
         (auxv::AT_ENTRY, program.entry),
         (auxv::AT_UID, exec.aux.uid.into()),
-        (auxv::AT_EUID, exec.aux.uid.into()),
+        (auxv::AT_EUID, exec.aux.euid.into()),
         (auxv::AT_GID, exec.aux.gid.into()),
-        (auxv::AT_EGID, exec.aux.gid.into()),
+        (auxv::AT_EGID, exec.aux.egid.into()),
         (auxv::AT_HWCAP, exec.aux.hwcap),
         (auxv::AT_HWCAP2, 0),
         (auxv::AT_CLKTCK, 100),
@@ -389,7 +393,9 @@ mod tests {
 
     const AUX: AuxInfo = AuxInfo {
         uid: 501,
+        euid: 502,
         gid: 20,
+        egid: 21,
         hwcap: 0b11,
     };
 

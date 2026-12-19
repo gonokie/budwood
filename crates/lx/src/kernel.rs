@@ -750,6 +750,13 @@ impl Kernel {
         Ok(())
     }
 
+    /// Records `pid`'s new real user ID, which its parent's `SIGCHLD` shows.
+    pub(crate) fn set_uid(&self, pid: u32, uid: u32) {
+        if let Some(node) = lock(&self.tree).nodes.get_mut(&pid) {
+            node.uid = uid;
+        }
+    }
+
     /// Implements `setsid()` on behalf of `caller`, returning the new session ID.
     pub(crate) fn setsid(&self, caller: u32) -> Result<u32, Errno> {
         let mut tree = lock(&self.tree);
@@ -1272,6 +1279,25 @@ mod tests {
         assert_eq!(kernel.setpgid(IDS.pid, IDS.pid, IDS.pid), Ok(()));
         assert_eq!(kernel.setsid(IDS.pid), Err(Errno::EPERM));
         assert_eq!(lock(&job).sid(), 50);
+    }
+
+    #[test]
+    fn a_childs_exit_shows_its_real_uid_as_it_last_was() {
+        let kernel = Kernel::new();
+        let (init, _) = process_of(&kernel, IDS, Path::new("/"));
+        let _init = kernel.add(init).unwrap();
+        let ids = Identity {
+            pid: IDS.pid + 1,
+            ppid: IDS.pid,
+            ..IDS
+        };
+        let (child, _) = process_of(&kernel, ids, Path::new("/"));
+        let child = kernel.add(child).unwrap();
+        kernel.set_uid(ids.pid, 10057);
+        let notice = kernel.record_exit(ids.pid, ExitStatus::Exited(0)).unwrap();
+        let expected = SigInfo::child(Signal::SIGCHLD, ids.pid, 10057, 1, 0);
+        assert_eq!(notice.info.bytes(), expected.bytes());
+        drop(child);
     }
 
     #[test]

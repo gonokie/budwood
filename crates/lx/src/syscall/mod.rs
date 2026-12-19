@@ -7,6 +7,7 @@
 //! The runtime decides whether to stop (strict mode) or return `ENOSYS`.
 
 mod binder;
+mod creds;
 mod deliver;
 mod fs;
 mod futex;
@@ -136,6 +137,9 @@ impl Process {
         args: [u64; 6],
     ) -> Result<SyscallResult, SyscallError> {
         let [a0, a1, a2, a3, a4, a5] = args;
+        if let Some(result) = self.credentials_call(number, [a0, a1, a2]) {
+            return outcome(result.map(SyscallResult::Return));
+        }
         let ids = self.ids();
         let result = match number {
             nr::READ => return outcome(self.sys_read(a0, a1, a2)),
@@ -270,8 +274,6 @@ impl Process {
             nr::GETTID => Ok(self.current_tid().into()),
             nr::SET_TID_ADDRESS => Ok(self.sys_set_tid_address(a0)),
             nr::GETPPID => Ok(ids.ppid.into()),
-            nr::GETUID | nr::GETEUID => Ok(ids.uid.into()),
-            nr::GETGID | nr::GETEGID => Ok(ids.gid.into()),
             nr::UNAME => self.sys_uname(a0),
             nr::CLOCK_GETTIME => self.sys_clock_gettime(a0, a1),
             nr::NANOSLEEP => return outcome(self.sys_nanosleep(a0, a1)),

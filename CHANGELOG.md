@@ -18,6 +18,9 @@ then beta.
   processes.
 - `membarrier` registration, enforced, with peer vCPUs synchronized.
 - `faccessat` with `AT_EMPTY_PATH` and `AT_SYMLINK_NOFOLLOW`.
+- The start of Binder: `/dev/binder` opens, reports its version, maps its
+  receive buffer, takes a context manager, and lets threads enter its
+  looper ([#135](https://github.com/gonokie/budwood/issues/135)).
 
 ### Changed
 

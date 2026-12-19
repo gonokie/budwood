@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::{SysError, SysResult};
 use crate::errno::Errno;
-use crate::fs::{OpenFile, fd_arg};
+use crate::fs::{Object, OpenFile, fd_arg};
 use crate::layout::{PAGE_SIZE, align_up};
 use crate::mm::{Placement, Remap};
 use crate::process::Process;
@@ -121,9 +121,12 @@ impl Process {
             return Ok(self.mm.map_shared(placement, len, prot, file, 0, true)?);
         }
 
-        let description = self.fds.get(fd_arg(fd)?)?;
+        let description = Arc::clone(self.fds.get(fd_arg(fd)?)?);
         if !description.is_readable() {
             return Err(Errno::EACCES.into());
+        }
+        if let Some(Object::Binder(binder)) = description.object_ref() {
+            return self.map_binder(binder, placement, len, prot);
         }
         // Pipes and eventfds cannot be mapped.
         let file = Arc::clone(description.host_or(Errno::ENODEV)?);

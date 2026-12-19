@@ -4,7 +4,7 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt as _;
 use std::sync::Arc;
 
-use super::{SysError, SysResult};
+use super::{SysError, SysResult, SyscallResult};
 use crate::errno::Errno;
 use crate::fs::{
     Description, Follow, Name, Node, Object, OpenFile, OpenFlags, PATH_MAX, Resolved, STAT_SIZE,
@@ -14,7 +14,7 @@ use crate::layout::{PAGE_SIZE, align_down, to_usize};
 use crate::process::Process;
 
 /// `dirfd` meaning the working directory.
-const AT_FDCWD: i32 = -100;
+pub(super) const AT_FDCWD: i32 = -100;
 /// `AT_FDCWD` as a raw argument.
 const CWD: u64 = (AT_FDCWD as i64).cast_unsigned();
 pub(super) const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
@@ -108,7 +108,7 @@ const FIONCLEX: u64 = 0x5450;
 const FIOCLEX: u64 = 0x5451;
 
 /// A `dirfd` argument: a C `int`.
-fn dirfd_arg(arg: u64) -> i32 {
+pub(super) fn dirfd_arg(arg: u64) -> i32 {
     ((arg & 0xffff_ffff) as u32).cast_signed()
 }
 
@@ -247,6 +247,9 @@ impl Process {
                 .fds
                 .insert(Arc::new(file.into()), flags.has(OpenFlags::CLOEXEC))?;
             return Ok(fd as u64);
+        }
+        if let Some(fd) = self.open_binder(dirfd, &path, flags)? {
+            return Ok(fd);
         }
         let resolved = self.resolve_at(dirfd, &path, follow)?;
         // The host applies its own umask too; it is normally no stricter.
@@ -629,16 +632,27 @@ impl Process {
         }
     }
 
-    pub(super) fn sys_ioctl(&mut self, fd: u64, request: u64, arg: u64) -> SysResult {
+    pub(super) fn sys_ioctl(
+        &mut self,
+        fd: u64,
+        request: u64,
+        arg: u64,
+    ) -> Result<SyscallResult, SysError> {
         let fd = fd_arg(fd)?;
         let file = Arc::clone(self.fds.get(fd)?);
         let request = request & 0xffff_ffff;
-        if let Some(Object::Userfaultfd(uffd)) = file.object_ref()
-            && !matches!(request, FIOCLEX | FIONCLEX)
-        {
-            return self.userfaultfd_ioctl(uffd, request, arg);
+        if !matches!(request, FIOCLEX | FIONCLEX) {
+            match file.object_ref() {
+                Some(Object::Userfaultfd(uffd)) => {
+                    return self
+                        .userfaultfd_ioctl(uffd, request, arg)
+                        .map(SyscallResult::Return);
+                }
+                Some(Object::Binder(_)) => return self.binder_ioctl(file, request, arg),
+                _ => {}
+            }
         }
-        match request {
+        let result = match request {
             // Terminals are not emulated yet: report "not a terminal", which
             // every program must handle.
             TCGETS | TIOCGWINSZ => Err(Errno::ENOTTY.into()),
@@ -647,7 +661,8 @@ impl Process {
                 Ok(0)
             }
             other => Err(SysError::Unsupported(format!("ioctl request {other:#x}"))),
-        }
+        };
+        result.map(SyscallResult::Return)
     }
 
     pub(super) fn sys_getcwd(&mut self, buf: u64, size: u64) -> SysResult {

@@ -452,6 +452,17 @@ fn fork_cow_wait4_waitid_and_cross_process_kill() {
 }
 
 #[test]
+fn binder_device_buffer_context_manager_and_looper() {
+    for link in [Link::Static, Link::Pie] {
+        let exe = guest("binder", link);
+        let r = run(&[], &exe, &["device"]).success();
+        assert_eq!(r.stdout, "device ok\n", "{link:?}");
+    }
+    let r = run(&[], &guest("binder", Link::Static), &["interrupted"]).success();
+    assert_eq!(r.stdout, "interrupted ok\n");
+}
+
+#[test]
 fn pipes_and_unix_sockets_cross_processes() {
     let exe = guest("processes", Link::Static);
     let r = run(&[], &exe, &["pipe-ipc"]).success();

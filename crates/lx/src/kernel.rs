@@ -1,6 +1,6 @@
 //! What Linux shares between processes: the process table, the names Unix
-//! sockets are bound to, and the services and files the runtime provides
-//! to every process.
+//! sockets are bound to, the Binder devices, and the services and files the
+//! runtime provides to every process.
 //!
 //! The kernel knows nothing of how its processes run. A process is
 //! registered here and found by its ID, whichever VM or host process its
@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
+use crate::binder;
 use crate::errno::Errno;
 use crate::fs::{DatagramService, Name, Namespace};
 use crate::process::Process;
@@ -277,6 +278,8 @@ pub struct Kernel {
     names: Mutex<Namespace>,
     /// Read-only files the runtime provides, by canonical guest path.
     provided: RwLock<BTreeMap<Vec<u8>, Arc<[u8]>>>,
+    /// The Binder devices opened so far, by guest path.
+    binder: Mutex<BTreeMap<&'static [u8], Arc<binder::Context>>>,
 }
 
 /// [`Kernel::add`] was given a process whose ID a live process has.
@@ -779,6 +782,17 @@ impl Kernel {
     /// The names Unix sockets are bound to.
     pub(crate) fn names(&self) -> MutexGuard<'_, Namespace> {
         lock(&self.names)
+    }
+
+    /// The Binder device at the canonical guest path `path`, if there is
+    /// one there.
+    pub(crate) fn binder_device(&self, path: &[u8]) -> Option<Arc<binder::Context>> {
+        let path = *binder::DEVICES.iter().find(|device| **device == path)?;
+        let mut devices = lock(&self.binder);
+        let context = devices
+            .entry(path)
+            .or_insert_with(|| binder::Context::new(path));
+        Some(Arc::clone(context))
     }
 }
 

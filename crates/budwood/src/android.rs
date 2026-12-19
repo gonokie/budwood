@@ -61,7 +61,82 @@ pub fn load_properties(root: &Path) -> BTreeMap<String, String> {
             parse_properties(&text, &mut properties);
         }
     }
+    derive_properties(&mut properties);
     properties
+}
+
+/// Sets the properties init derives at boot from the partitions' own, in
+/// its order, where the image leaves them unset: the product's names, the
+/// build fingerprint, and the ABI lists.
+fn derive_properties(properties: &mut BTreeMap<String, String>) {
+    let get = |properties: &BTreeMap<String, String>, name: &str| {
+        properties
+            .get(name)
+            .filter(|value| !value.is_empty())
+            .cloned()
+    };
+    // init's `property_initialize_ro_product_props`.
+    let order = get(properties, "ro.product.property_source_order")
+        .unwrap_or_else(|| "product,odm,vendor,system_ext,system".to_owned());
+    for prop in ["brand", "device", "manufacturer", "model", "name"] {
+        let name = format!("ro.product.{prop}");
+        if get(properties, &name).is_some() {
+            continue;
+        }
+        let found = order
+            .split(',')
+            .find_map(|source| get(properties, &format!("ro.product.{source}.{prop}")));
+        if let Some(value) = found {
+            properties.insert(name, value);
+        }
+    }
+    // `property_derive_build_fingerprint`.
+    if get(properties, "ro.build.fingerprint").is_none() {
+        let part = |name: &str| get(properties, name).unwrap_or_else(|| "unknown".to_owned());
+        let fingerprint = format!(
+            "{}/{}/{}:{}/{}/{}:{}/{}",
+            part("ro.product.brand"),
+            part("ro.product.name"),
+            part("ro.product.device"),
+            part("ro.build.version.release_or_codename"),
+            part("ro.build.id"),
+            part("ro.build.version.incremental"),
+            part("ro.build.type"),
+            part("ro.build.tags"),
+        );
+        properties.insert("ro.build.fingerprint".to_owned(), fingerprint);
+    }
+    // `property_initialize_ro_cpu_abilist`: the first source that sets
+    // either list, as an unset list and an empty one look alike.
+    if get(properties, "ro.product.cpu.abilist").is_none() {
+        let lists = ["product", "odm", "vendor", "system"]
+            .iter()
+            .map(|source| {
+                let list = |bits| {
+                    get(
+                        properties,
+                        &format!("ro.{source}.product.cpu.abilist{bits}"),
+                    )
+                };
+                (list(64), list(32))
+            })
+            .find(|lists| *lists != (None, None))
+            .unwrap_or_default();
+        let (abilist64, abilist32) = (lists.0.unwrap_or_default(), lists.1.unwrap_or_default());
+        let abilist = [abilist64.as_str(), abilist32.as_str()]
+            .into_iter()
+            .filter(|list| !list.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        // Read-only properties are set once: one the image set stays.
+        for (name, value) in [
+            ("ro.product.cpu.abilist", abilist),
+            ("ro.product.cpu.abilist32", abilist32),
+            ("ro.product.cpu.abilist64", abilist64),
+        ] {
+            properties.entry(name.to_owned()).or_insert(value);
+        }
+    }
 }
 
 /// Adds the assignments in a `build.prop` file to `properties`.
@@ -585,6 +660,100 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::lookup;
     use super::*;
+
+    fn derived(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        let mut properties = pairs
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        derive_properties(&mut properties);
+        properties
+    }
+
+    #[test]
+    fn product_names_come_from_the_first_partition_that_has_them() {
+        let p = derived(&[
+            ("ro.product.system.model", "mainline"),
+            ("ro.product.system_ext.model", "SDK"),
+            ("ro.product.vendor.brand", "vendor-brand"),
+            ("ro.product.odm.brand", ""),
+            ("ro.product.system.name", "sys"),
+            ("ro.product.manufacturer", "set"),
+            ("ro.product.system.manufacturer", "ignored"),
+        ]);
+        assert_eq!(p["ro.product.model"], "SDK", "system_ext before system");
+        assert_eq!(
+            p["ro.product.brand"], "vendor-brand",
+            "an empty one skipped"
+        );
+        assert_eq!(p["ro.product.name"], "sys");
+        assert_eq!(p["ro.product.manufacturer"], "set", "set by the image");
+        assert!(!p.contains_key("ro.product.device"), "no source");
+        // The image may order the sources itself.
+        let p = derived(&[
+            ("ro.product.property_source_order", "system,system_ext"),
+            ("ro.product.system.model", "mainline"),
+            ("ro.product.system_ext.model", "SDK"),
+        ]);
+        assert_eq!(p["ro.product.model"], "mainline");
+    }
+
+    #[test]
+    fn the_fingerprint_is_built_from_its_parts() {
+        let p = derived(&[
+            ("ro.product.system.brand", "Android"),
+            ("ro.product.system.name", "sdk"),
+            ("ro.product.system.device", "emu64a"),
+            ("ro.build.version.release_or_codename", "16"),
+            ("ro.build.id", "BP22"),
+            ("ro.build.version.incremental", "123"),
+            ("ro.build.type", "userdebug"),
+            ("ro.build.tags", "dev-keys"),
+        ]);
+        assert_eq!(
+            p["ro.build.fingerprint"],
+            "Android/sdk/emu64a:16/BP22/123:userdebug/dev-keys"
+        );
+        let p = derived(&[("ro.build.id", "X")]);
+        assert_eq!(
+            p["ro.build.fingerprint"],
+            "unknown/unknown/unknown:unknown/X/unknown:unknown/unknown"
+        );
+        let p = derived(&[("ro.build.fingerprint", "kept"), ("ro.build.id", "X")]);
+        assert_eq!(p["ro.build.fingerprint"], "kept");
+    }
+
+    #[test]
+    fn abi_lists_come_from_one_partition() {
+        let p = derived(&[
+            ("ro.system.product.cpu.abilist64", "arm64-v8a"),
+            ("ro.system.product.cpu.abilist32", ""),
+        ]);
+        assert_eq!(p["ro.product.cpu.abilist"], "arm64-v8a");
+        assert_eq!(p["ro.product.cpu.abilist64"], "arm64-v8a");
+        assert_eq!(p["ro.product.cpu.abilist32"], "");
+        // Both lists from the first partition with either, vendor's here.
+        let p = derived(&[
+            ("ro.system.product.cpu.abilist64", "system64"),
+            ("ro.vendor.product.cpu.abilist32", "armeabi-v7a,armeabi"),
+            ("ro.vendor.product.cpu.abilist64", "arm64-v8a"),
+            ("ro.odm.product.cpu.abilist64", ""),
+        ]);
+        assert_eq!(p["ro.product.cpu.abilist"], "arm64-v8a,armeabi-v7a,armeabi");
+        assert_eq!(p["ro.product.cpu.abilist64"], "arm64-v8a");
+        assert_eq!(p["ro.product.cpu.abilist32"], "armeabi-v7a,armeabi");
+        let p = derived(&[("ro.product.cpu.abilist32", "x")]);
+        assert_eq!(p["ro.product.cpu.abilist"], "", "no source");
+        assert_eq!(p["ro.product.cpu.abilist32"], "x", "set once, by the image");
+        assert_eq!(p["ro.product.cpu.abilist64"], "");
+        // A list the image sets keeps the others as they are.
+        let p = derived(&[
+            ("ro.product.cpu.abilist", "set"),
+            ("ro.system.product.cpu.abilist64", "arm64-v8a"),
+        ]);
+        assert_eq!(p["ro.product.cpu.abilist"], "set");
+        assert!(!p.contains_key("ro.product.cpu.abilist64"));
+    }
 
     #[test]
     fn properties_are_found_as_bionic_finds_them() {

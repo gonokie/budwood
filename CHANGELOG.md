@@ -37,6 +37,11 @@ then beta.
   ([#137](https://github.com/gonokie/budwood/issues/137)). Buffer objects
   and descriptor arrays are still to come
   ([#146](https://github.com/gonokie/budwood/issues/146)).
+- Binder death notifications: a process asks with
+  `BC_REQUEST_DEATH_NOTIFICATION` to hear `BR_DEAD_BINDER` when a node's
+  process goes, answers with `BC_DEAD_BINDER_DONE`, and clears it with
+  `BC_CLEAR_DEATH_NOTIFICATION`; calls to a dead node fail with
+  `BR_DEAD_REPLY` ([#138](https://github.com/gonokie/budwood/issues/138)).
 
 ### Changed
 

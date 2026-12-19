@@ -48,6 +48,7 @@
 //! are dropped only once it is released, as one may be a Binder device.
 
 mod buffer;
+pub mod death;
 pub mod objects;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -282,6 +283,8 @@ struct State {
     /// Files no transaction will deliver, dropped once the lock is
     /// released.
     graveyard: Vec<Arc<Description>>,
+    /// Death notifications, by ID.
+    deaths: BTreeMap<u64, death::Death>,
 }
 
 /// A Binder process's state.
@@ -390,6 +393,8 @@ enum Work {
     Return(u32),
     /// News of a node's references for its process.
     Node(u64),
+    /// News of a death notification.
+    Death(u64),
 }
 
 #[derive(Debug)]
@@ -877,6 +882,7 @@ impl State {
                 self.read_node(node, out);
                 return Some(false);
             }
+            Work::Death(death) => return Some(self.read_death(death, out)),
             Work::Transaction(id) => id,
         };
         // One that failed meanwhile is gone.
@@ -1246,6 +1252,24 @@ impl Binder {
         buffer.write(offset, &fd.to_le_bytes())
     }
 
+    /// `BC_REQUEST_DEATH_NOTIFICATION` from thread `tid`: to hear, with
+    /// `cookie`, when the process of the node behind handle `desc` goes.
+    pub fn request_death(&self, tid: Tid, desc: u32, cookie: u64) {
+        self.lock().request_death(self.id, tid, desc, cookie);
+    }
+
+    /// `BC_CLEAR_DEATH_NOTIFICATION` from thread `tid`, for handle `desc`
+    /// and `cookie`.
+    pub fn clear_death(&self, tid: Tid, desc: u32, cookie: u64) {
+        self.lock().clear_death(self.id, tid, desc, cookie);
+    }
+
+    /// `BC_DEAD_BINDER_DONE` from thread `tid`: the death told with
+    /// `cookie` is answered.
+    pub fn dead_binder_done(&self, tid: Tid, cookie: u64) {
+        self.lock().dead_binder_done(self.id, tid, cookie);
+    }
+
     /// `BINDER_THREAD_EXIT`: thread `tid`'s state goes, and the calls it
     /// serves fail.
     pub fn thread_exit(&self, tid: Tid) {
@@ -1292,6 +1316,7 @@ impl Drop for Binder {
 
 #[cfg(test)]
 mod tests {
+    use super::death::{BR_CLEAR_DEATH_NOTIFICATION_DONE, BR_DEAD_BINDER};
     use super::objects::{
         BINDER_TYPE_BINDER, BINDER_TYPE_FD, BINDER_TYPE_HANDLE, BINDER_TYPE_WEAK_BINDER,
         BINDER_TYPE_WEAK_HANDLE, BR_ACQUIRE, BR_DECREFS, BR_INCREFS, BR_RELEASE,
@@ -1420,7 +1445,7 @@ mod tests {
         usize::try_from(size).unwrap()
     }
 
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     enum Ret {
         Plain(u32),
         Transaction(u32, TransactionData),
@@ -1428,6 +1453,8 @@ mod tests {
         Secure(TransactionData, u64),
         /// News of a node: the return, its address and cookie.
         Node(u32, u64, u64),
+        /// News of a death notification: the return and its cookie.
+        Death(u32, u64),
     }
 
     fn decode(mut bytes: &[u8]) -> Vec<Ret> {
@@ -1443,6 +1470,10 @@ mod tests {
                 let (context, rest) = rest.split_first_chunk().unwrap();
                 let tr = TransactionData::from_bytes(tr);
                 returns.push(Ret::Secure(tr, u64::from_le_bytes(*context)));
+                bytes = rest;
+            } else if command == BR_DEAD_BINDER || command == BR_CLEAR_DEATH_NOTIFICATION_DONE {
+                let (cookie, rest) = rest.split_first_chunk().unwrap();
+                returns.push(Ret::Death(command, u64::from_le_bytes(*cookie)));
                 bytes = rest;
             } else if [BR_INCREFS, BR_ACQUIRE, BR_RELEASE, BR_DECREFS].contains(&command) {
                 let (ptr, rest) = rest.split_first_chunk().unwrap();
@@ -2555,5 +2586,121 @@ mod tests {
         client.binder.node_done(0x9, 0, false);
         assert_eq!(client.read(20), Some(vec![Ret::Node(BR_DECREFS, 0x9, 0)]));
         assert!(client.binder.lock().proc(client.binder.id).nodes.is_empty());
+    }
+
+    /// The manager with weak handles 1 and 2 to nodes 0xa and 0xb of the
+    /// client.
+    fn manager_with_handles() -> (Arc<Context>, Side, Side) {
+        let (context, manager, client) = manager_and_client();
+        manager.binder.seen(10);
+        let a = [kind(BINDER_TYPE_BINDER, 0), 0xa, 0];
+        let b = [kind(BINDER_TYPE_BINDER, 0), 0xb, 0];
+        client.send_objects(20, &call(1, TF_ONE_WAY), false, &[a, b], &no_files);
+        let tr = received(manager.read(10), &[]);
+        manager.binder.update_ref(1, RefChange::IncWeak);
+        manager.binder.update_ref(2, RefChange::IncWeak);
+        manager.binder.free_buffer(10, tr.buffer);
+        (context, manager, client)
+    }
+
+    #[test]
+    fn a_death_is_told_once_answered_and_then_cleared() {
+        let (context, manager, client) = manager_with_handles();
+        manager.binder.request_death(10, 9, 0xd9);
+        manager.binder.request_death(10, 1, 0xd1);
+        manager.binder.request_death(10, 1, 0xd0);
+        manager.binder.request_death(10, 2, 0xd2);
+        assert!(manager.binder.read(10, 1024, true, None).is_none(), "alive");
+        drop(client);
+        // Each death ends the read it is told in.
+        let first = manager.read(10).unwrap();
+        assert_eq!(
+            first,
+            [Ret::Death(BR_DEAD_BINDER, 0xd1)],
+            "the first cookie"
+        );
+        assert_eq!(
+            manager.read(10),
+            Some(vec![Ret::Death(BR_DEAD_BINDER, 0xd2)])
+        );
+        assert!(manager.binder.read(10, 1024, true, None).is_none());
+        let mut to_dead = call(2, 0);
+        to_dead.target = 1;
+        manager.send(10, &to_dead, false, b"");
+        assert_eq!(manager.read(10), Some(vec![Ret::Plain(BR_DEAD_REPLY)]));
+
+        // Cleared before it is answered, it is done once answered.
+        manager.binder.clear_death(10, 1, 0xd0);
+        manager.binder.clear_death(10, 1, 0xd1);
+        manager.binder.dead_binder_done(10, 0xd9);
+        assert!(manager.binder.read(10, 1024, true, None).is_none());
+        manager.binder.dead_binder_done(10, 0xd1);
+        let done = vec![Ret::Death(BR_CLEAR_DEATH_NOTIFICATION_DONE, 0xd1)];
+        assert_eq!(manager.read(10), Some(done));
+        // Answered, then cleared: done at once.
+        manager.binder.dead_binder_done(10, 0xd2);
+        manager.binder.dead_binder_done(10, 0xd2);
+        assert!(manager.binder.read(10, 1024, true, None).is_none());
+        manager.binder.clear_death(10, 2, 0xd2);
+        let done = vec![Ret::Death(BR_CLEAR_DEATH_NOTIFICATION_DONE, 0xd2)];
+        assert_eq!(manager.read(10), Some(done));
+        assert!(context.lock().deaths.is_empty());
+        // The dead nodes go with the last references to them.
+        manager.binder.update_ref(1, RefChange::DecWeak);
+        manager.binder.update_ref(2, RefChange::DecWeak);
+        assert_eq!(context.lock().nodes.len(), 1, "the manager's own");
+    }
+
+    #[test]
+    fn clearing_and_asking_after_a_death_are_answered_at_once() {
+        let (context, manager, client) = manager_with_handles();
+        manager.looper(11);
+        // A looper's clearing is told to it alone.
+        manager.binder.request_death(10, 1, 0xd1);
+        manager.binder.clear_death(10, 1, 0xd1);
+        assert!(manager.binder.read(11, 1024, true, None).is_none());
+        let done = vec![Ret::Death(BR_CLEAR_DEATH_NOTIFICATION_DONE, 0xd1)];
+        assert_eq!(manager.read(10), Some(done.clone()));
+        // Another thread's, to any looper.
+        manager.binder.request_death(12, 1, 0xd1);
+        manager.binder.clear_death(12, 1, 0xd1);
+        assert_eq!(manager.read(11), Some(done));
+        manager.binder.clear_death(12, 1, 0xd1);
+        assert!(manager.binder.read(11, 1024, true, None).is_none(), "once");
+        drop(client);
+        assert!(
+            manager.binder.read(11, 1024, true, None).is_none(),
+            "none asked"
+        );
+        // Asked after it died, it is told at once.
+        manager.binder.request_death(10, 2, 0xd2);
+        assert!(manager.binder.read(11, 1024, true, None).is_none());
+        assert_eq!(
+            manager.read(10),
+            Some(vec![Ret::Death(BR_DEAD_BINDER, 0xd2)])
+        );
+        manager.binder.request_death(12, 1, 0xd1);
+        assert_eq!(
+            manager.read(11),
+            Some(vec![Ret::Death(BR_DEAD_BINDER, 0xd1)])
+        );
+        // A process that goes takes its notifications with it.
+        drop(manager);
+        assert!(context.lock().deaths.is_empty());
+        assert!(context.lock().nodes.is_empty());
+    }
+
+    #[test]
+    fn a_notification_goes_with_its_reference() {
+        let (context, manager, client) = manager_with_handles();
+        manager.binder.request_death(10, 1, 0xd1);
+        manager.binder.request_death(10, 2, 0xd2);
+        // Told, unread, then the reference goes: so does the news.
+        manager.binder.update_ref(1, RefChange::DecWeak);
+        assert_eq!(context.lock().deaths.len(), 1);
+        drop(client);
+        manager.binder.update_ref(2, RefChange::DecWeak);
+        assert!(manager.binder.read(10, 1024, true, None).is_none());
+        assert!(context.lock().deaths.is_empty());
     }
 }

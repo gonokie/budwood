@@ -550,6 +550,12 @@ fn memfd_seals_and_writable_mappings_cross_processes() {
 }
 
 #[test]
+fn a_futex_in_a_shared_mapping_wakes_across_processes() {
+    let r = run(&[], &guest("processes", Link::Static), &["shared-futex"]).success();
+    assert_eq!(r.stdout, "shared-futex ok\n");
+}
+
+#[test]
 fn job_control_stops_and_continues_thread_groups() {
     let r = run(&[], &guest("processes", Link::Static), &["job-control"]).success();
     assert_eq!(r.stdout, "job-control ok\n");

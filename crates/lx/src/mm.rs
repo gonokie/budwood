@@ -295,6 +295,11 @@ impl AddressSpace {
         self.vmas.iter()
     }
 
+    /// The mapped range containing `addr`, if any.
+    pub fn vma_at(&self, addr: u64) -> Option<&Vma> {
+        self.vmas.find(addr)
+    }
+
     fn request_tlb_flush(&mut self) {
         if self.pending_flush == PendingFlush::None {
             self.pending_flush = PendingFlush::Tlb;

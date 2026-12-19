@@ -6,7 +6,7 @@
 //! handler runs at a time, as under a big kernel lock. Before each one it
 //! names the calling thread with [`Process::switch_to`].
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::errno::Errno;
@@ -15,7 +15,7 @@ use crate::kernel::Kernel;
 use crate::loader::{self, AuxInfo, Exec, LoadError, Loaded};
 use crate::mm::AddressSpace;
 use crate::signal::Signal;
-use crate::syscall::{Limits, RestartBlock, SignalState, ThreadSignals};
+use crate::syscall::{FutexQueue, Limits, RestartBlock, SignalState, ThreadSignals};
 use crate::wait::Waiter;
 
 /// Who a process is. The runtime reports its own host IDs, so tools such as
@@ -97,7 +97,7 @@ pub struct Process {
     /// Replaced address space from `execve` awaiting safe drop by the runtime.
     retired_mm: Option<AddressSpace>,
     /// Futex waiters by address, in arrival order, with their wake bitsets.
-    pub(crate) futexes: HashMap<u64, VecDeque<(Arc<Waiter>, u32)>>,
+    pub(crate) futexes: BTreeMap<u64, FutexQueue>,
     /// Every thread blocked in a call, so the runtime can interrupt them.
     blocked: BTreeMap<Tid, Arc<Waiter>>,
     /// Running threads sent a signal to act on (see `take_kicks`).
@@ -170,7 +170,7 @@ impl Process {
             hwcap: 0,
             forked_child: None,
             retired_mm: None,
-            futexes: HashMap::new(),
+            futexes: BTreeMap::new(),
             blocked: BTreeMap::new(),
             kicks: Vec::new(),
             sigreturn_trampoline: 0,
@@ -480,7 +480,7 @@ impl Process {
             hwcap: self.hwcap,
             forked_child: None,
             retired_mm: None,
-            futexes: HashMap::new(),
+            futexes: BTreeMap::new(),
             blocked: BTreeMap::new(),
             kicks: Vec::new(),
             sigreturn_trampoline: self.sigreturn_trampoline,

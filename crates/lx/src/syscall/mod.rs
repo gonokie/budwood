@@ -46,6 +46,7 @@ pub(crate) use signal::ThreadSignals;
 pub use signal::{ExternalSignal, SigAction, SignalOutcome, SignalState};
 pub(crate) use thread::RestartBlock;
 pub use thread::{Block, NewThread};
+pub(crate) use thread::{FutexQueue, wake_futex_queue};
 
 /// What a system call did.
 #[derive(Debug, Clone, PartialEq, Eq)]

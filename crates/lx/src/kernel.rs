@@ -20,7 +20,7 @@ use crate::errno::Errno;
 use crate::fs::{DatagramService, Name, Namespace};
 use crate::process::Process;
 use crate::signal::Signal;
-use crate::syscall::{SigInfo, SignalOutcome};
+use crate::syscall::{FutexQueue, SigInfo, SignalOutcome};
 use crate::wait::Waiter;
 
 /// `si_code` for a child that exited normally (`CLD_EXITED`).
@@ -280,6 +280,20 @@ pub struct Kernel {
     provided: RwLock<BTreeMap<Vec<u8>, Arc<[u8]>>>,
     /// The Binder devices opened so far, by guest path.
     binder: Mutex<BTreeMap<&'static [u8], Arc<binder::Context>>>,
+    /// The waiters on futexes in shared mappings, by file and offset, with
+    /// their bitsets. Taken after a process's lock.
+    shared_futexes: Mutex<BTreeMap<SharedFutex, FutexQueue>>,
+}
+
+/// A futex in a shared mapping, which every process mapping the file
+/// shares, as Linux keys one: the file's device and inode, and the offset
+/// of the word in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SharedFutex {
+    /// The file's device and inode.
+    pub file: (u64, u64),
+    /// The word's offset in the file.
+    pub offset: u64,
 }
 
 /// [`Kernel::add`] was given a process whose ID a live process has.
@@ -770,6 +784,19 @@ impl Kernel {
     /// A file provided with [`Kernel::provide_file`].
     pub(crate) fn provided_file(&self, path: &[u8]) -> Option<Arc<[u8]>> {
         read(&self.provided).get(path).cloned()
+    }
+
+    /// The waiters on shared futexes, locked.
+    pub(crate) fn shared_futexes(&self) -> MutexGuard<'_, BTreeMap<SharedFutex, FutexQueue>> {
+        lock(&self.shared_futexes)
+    }
+
+    /// Wakes every waiter on the shared futex `futex`, as a `FUTEX_WAKE`
+    /// from any process would: how the runtime tells programs that a word
+    /// of a file they map changed. Returns how many it woke.
+    pub fn wake_shared_futex(&self, futex: SharedFutex) -> u64 {
+        let mut futexes = self.shared_futexes();
+        crate::syscall::wake_futex_queue(&mut *futexes, &futex, i32::MAX, u32::MAX)
     }
 
     /// Makes `service` take the datagrams sent to the socket path `path`

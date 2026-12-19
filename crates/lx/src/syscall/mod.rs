@@ -273,6 +273,7 @@ impl Process {
             nr::GETPID => Ok(ids.pid.into()),
             nr::GETTID => Ok(self.current_tid().into()),
             nr::SET_TID_ADDRESS => Ok(self.sys_set_tid_address(a0)),
+            nr::UNSHARE => self.sys_unshare(a0),
             nr::GETPPID => Ok(ids.ppid.into()),
             nr::UNAME => self.sys_uname(a0),
             nr::CLOCK_GETTIME => self.sys_clock_gettime(a0, a1),

@@ -166,6 +166,12 @@ pub mod events {
     pub const WRNORM: u32 = 0x100;
     /// The peer stopped writing (a socket's `shutdown`).
     pub const RDHUP: u32 = 0x2000;
+
+    /// What a wait for `wanted` watches: errors and hang-ups too, which
+    /// are always reported, as on Linux.
+    pub const fn watched(wanted: u32) -> u32 {
+        wanted | ERR | HUP
+    }
 }
 
 /// The threads waiting for something to happen to one object (a pipe, an

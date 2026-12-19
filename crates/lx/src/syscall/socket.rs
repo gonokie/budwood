@@ -371,11 +371,12 @@ impl Process {
                     unreachable!("only listeners are full");
                 };
                 let listener = Arc::clone(listener);
+                let sender = Arc::clone(&socket);
                 Ok(self.sleep_then(
                     until,
                     0,
                     Errno::EAGAIN,
-                    |waiter| listener.wait_for_room(waiter),
+                    |waiter| listener.wait_for_room(waiter, &sender),
                     move |p| p.try_connect(file, socket, peer, address, until),
                 ))
             }
@@ -623,8 +624,8 @@ impl Process {
             Errno::EAGAIN,
             |waiter| {
                 file.wait(waiter, events::OUT);
-                if let Some(target) = &target {
-                    target.wait_for_room(waiter);
+                if let (Some(target), Some(sender)) = (&target, file.as_socket()) {
+                    target.wait_for_room(waiter, sender);
                 }
             },
             move |p| p.try_send(send, done, until),

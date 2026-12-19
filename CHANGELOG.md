@@ -37,6 +37,9 @@ then beta.
 
 ### Fixed
 
+- A blocking read, write, `poll`, `epoll_wait`, `connect` or `accept` that
+  another process made ready just before it went to sleep no longer
+  sleeps forever ([#131](https://github.com/gonokie/budwood/issues/131)).
 - `--root` given as a symlink to a directory
   ([#58](https://github.com/gonokie/budwood/issues/58)).
 - `write` and `writev` from unreadable guest pages fail with an error

@@ -215,8 +215,20 @@ impl Userfaultfd {
         }
     }
 
-    /// Wakes `waiter` when any of `wanted` may have happened.
+    /// Wakes `waiter` when any of `wanted` may have happened, at once if a
+    /// fault is already waiting to be read: the caller looked before
+    /// queueing it, and a fault may have come in between.
     pub fn wait(&self, waiter: &Arc<Waiter>, wanted: u32) {
+        let mut state = self.lock();
+        state.readers.add(waiter, wanted);
+        state.prune();
+        if wanted & events::IN != 0 && state.faults.iter().any(|fault| !fault.read) {
+            waiter.wake();
+        }
+    }
+
+    /// Wakes `waiter` when any of `wanted` may happen from now on.
+    pub fn watch(&self, waiter: &Arc<Waiter>, wanted: u32) {
         self.lock().readers.add(waiter, wanted);
     }
 }
@@ -366,5 +378,21 @@ mod tests {
         drop(uffd);
         assert!(registered.context().is_none());
         assert_eq!(registered, Registration::default(), "closed is none");
+    }
+
+    #[test]
+    fn a_reader_queued_after_a_fault_is_woken_at_once() {
+        let uffd = ready(0);
+        let reader = Arc::new(Waiter::new());
+        uffd.wait(&reader, events::IN);
+        assert_eq!(reader.ended(), None, "no fault yet");
+        let reader = Arc::new(Waiter::new());
+        uffd.add_fault(&Arc::new(Waiter::new()), 0x1_0000, false, 7);
+        uffd.watch(&reader, events::IN);
+        assert_eq!(reader.ended(), None, "watching sees changes only");
+        uffd.wait(&reader, events::OUT);
+        assert_eq!(reader.ended(), None, "not what it waits for");
+        uffd.wait(&reader, events::IN);
+        assert_eq!(reader.ended(), Some(WaitEnd::Woken), "the fault came first");
     }
 }

@@ -304,7 +304,9 @@ impl Description {
     }
 
     /// Wakes `waiter` when any of `events` may have happened, for the
-    /// runtime's objects other than epoll instances. Nothing reports
+    /// runtime's objects other than epoll instances: at once if one
+    /// already has, since the caller looked before queueing it and another
+    /// process may have changed the object in between. Nothing reports
     /// changes to host files or to what an epoll instance watches: see
     /// [`Description::changes_unseen`].
     pub fn wait(&self, waiter: &Arc<Waiter>, events: u32) {
@@ -314,6 +316,22 @@ impl Description {
             Some(Object::Timer(timer)) => timer.wait(waiter, events),
             Some(Object::Socket(socket)) => socket.wait(waiter, events),
             Some(Object::Userfaultfd(uffd)) => uffd.wait(waiter, events),
+            Some(Object::Epoll(_)) | None => {}
+        }
+    }
+
+    /// Like [`Description::wait`], but wakes `waiter` only for changes from
+    /// now on, not for what is ready already: for an edge-triggered epoll
+    /// entry, which reports changes.
+    pub fn watch(&self, waiter: &Arc<Waiter>, events: u32) {
+        match self.object_ref() {
+            Some(Object::Pipe(end)) => end.watch(waiter, events),
+            Some(Object::EventFd(eventfd)) => eventfd.watch(waiter, events),
+            Some(Object::Timer(timer)) => timer.watch(waiter, events),
+            Some(Object::Socket(socket)) => {
+                socket.watch(waiter, events);
+            }
+            Some(Object::Userfaultfd(uffd)) => uffd.watch(waiter, events),
             Some(Object::Epoll(_)) | None => {}
         }
     }

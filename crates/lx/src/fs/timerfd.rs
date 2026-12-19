@@ -133,9 +133,21 @@ impl TimerFd {
         if self.lock().ticks > 0 { events::IN } else { 0 }
     }
 
-    /// Wakes `waiter` when the timer is changed. Expirations wake no one:
-    /// a waiter also sleeps no later than [`TimerFd::next_instant`].
+    /// Wakes `waiter` when the timer is changed, or at once if it has
+    /// already expired: the caller looked before queueing it. Expirations
+    /// wake no one: a waiter also sleeps no later than
+    /// [`TimerFd::next_instant`].
     pub fn wait(&self, waiter: &Arc<Waiter>, wanted: u32) {
+        let mut state = self.lock();
+        state.queue.add(waiter, wanted);
+        let ready = if state.ticks > 0 { events::IN } else { 0 };
+        if ready & wanted != 0 {
+            waiter.wake();
+        }
+    }
+
+    /// Wakes `waiter` when the timer is changed from now on.
+    pub fn watch(&self, waiter: &Arc<Waiter>, wanted: u32) {
         self.lock().queue.add(waiter, wanted);
     }
 
@@ -153,6 +165,7 @@ impl TimerFd {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wait::WaitEnd;
 
     const MS: Duration = Duration::from_millis(1);
 
@@ -218,5 +231,21 @@ mod tests {
         assert_eq!(read(&timer), Err(Errno::EAGAIN));
         assert!(waiter.ended().is_some());
         assert_eq!(timer.read(&mut [0; 7]), Err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn a_waiter_queued_after_an_expiry_is_woken_at_once() {
+        let timer = TimerFd::new(crate::clock::CLOCK_MONOTONIC);
+        timer.set(MS, Duration::ZERO, false);
+        let waiter = Arc::new(Waiter::new());
+        timer.wait(&waiter, events::IN);
+        assert_eq!(waiter.ended(), None, "not expired yet");
+        std::thread::sleep(2 * MS);
+        timer.wait(&waiter, events::OUT);
+        assert_eq!(waiter.ended(), None, "only reads wait for expiry");
+        timer.watch(&waiter, events::IN);
+        assert_eq!(waiter.ended(), None, "watching sees changes only");
+        timer.wait(&waiter, events::IN);
+        assert_eq!(waiter.ended(), Some(WaitEnd::Woken), "already expired");
     }
 }

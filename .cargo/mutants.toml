@@ -5,6 +5,11 @@ exclude_re = [
     ':\d+:\d+: replace \| with \^$',
     # Likewise a frame's address and a descriptor's other bits.
     'replace \| with \^ in PagePerm::leaf$',
+    # And the readiness events these combine, which have no bits in common
+    # (`^` binds tighter than `|`, so `wanted | ERR ^ HUP` is the same too).
+    'replace \| with \^ in events::watched$',
+    'replace \| with \^ in PipeEnd::readiness$',
+    'fs/eventfd.rs:\d+:\d+: replace \| with \^ in readiness$',
     # Durability without a visible result: whether `sync()` asks the host
     # to flush is seen only after a power cut.
     "replace sys_sync -> u64 with 0",

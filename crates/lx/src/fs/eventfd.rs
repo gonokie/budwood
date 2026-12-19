@@ -83,16 +83,33 @@ impl EventFd {
 
     /// Its readiness, as `poll` reports it.
     pub fn poll(&self) -> u32 {
-        let counter = self.lock().counter;
-        let readable = if counter > 0 { events::IN } else { 0 };
-        let writable = if counter < MAX { events::OUT } else { 0 };
-        readable | writable
+        readiness(self.lock().counter)
     }
 
-    /// Wakes `waiter` when any of `wanted` may have happened.
+    /// Wakes `waiter` when any of `wanted` may have happened, at once if
+    /// one already has: the caller looked before queueing it, and another
+    /// process may have changed the counter in between, notifying no one.
+    /// (A writer of a value too big for the room left is woken while the
+    /// counter is below the maximum, and tries again until it fits.)
     pub fn wait(&self, waiter: &Arc<Waiter>, wanted: u32) {
+        let mut state = self.lock();
+        state.queue.add(waiter, wanted);
+        if readiness(state.counter) & wanted != 0 {
+            waiter.wake();
+        }
+    }
+
+    /// Wakes `waiter` when any of `wanted` may happen from now on.
+    pub fn watch(&self, waiter: &Arc<Waiter>, wanted: u32) {
         self.lock().queue.add(waiter, wanted);
     }
+}
+
+/// The readiness of an eventfd whose counter is `counter`.
+fn readiness(counter: u64) -> u32 {
+    let readable = if counter > 0 { events::IN } else { 0 };
+    let writable = if counter < MAX { events::OUT } else { 0 };
+    readable | writable
 }
 
 #[cfg(test)]
@@ -144,5 +161,28 @@ mod tests {
         assert_eq!(waiter.ended(), None, "adding 0 changes nothing");
         efd.write(&1u64.to_le_bytes()).unwrap();
         assert_eq!(waiter.ended(), Some(WaitEnd::Woken));
+    }
+
+    #[test]
+    fn a_waiter_queued_after_a_change_is_woken_at_once() {
+        let efd = EventFd::new(0, false);
+        let reader = Arc::new(Waiter::new());
+        efd.wait(&reader, events::IN);
+        assert_eq!(reader.ended(), None, "nothing to read");
+        let reader = Arc::new(Waiter::new());
+        efd.write(&1u64.to_le_bytes()).unwrap();
+        efd.watch(&reader, events::IN);
+        assert_eq!(reader.ended(), None, "watching sees changes only");
+        efd.wait(&reader, events::IN);
+        assert_eq!(reader.ended(), Some(WaitEnd::Woken));
+
+        let writer = Arc::new(Waiter::new());
+        efd.write(&(MAX - 1).to_le_bytes()).unwrap();
+        efd.wait(&writer, events::OUT);
+        assert_eq!(writer.ended(), None, "full");
+        read(&efd).unwrap();
+        let writer = Arc::new(Waiter::new());
+        efd.wait(&writer, events::OUT);
+        assert_eq!(writer.ended(), Some(WaitEnd::Woken), "room came first");
     }
 }

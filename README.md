@@ -344,6 +344,7 @@ verifiable program or workload you can run.
   - Start Zygote and `system_server` ([#68](https://github.com/gonokie/budwood/issues/68)), whose system services register with `servicemanager` and call each other: Binder's end-to-end workload.
   - Binder scatter-gather and `/dev/hwbinder`, if a HIDL HAL needs them ([#146](https://github.com/gonokie/budwood/issues/146)); the framework and AIDL HALs use `/dev/binder` alone.
   - Run a first APK through `onCreate` ([#69](https://github.com/gonokie/budwood/issues/69)), adding IP networking ([#1](https://github.com/gonokie/budwood/issues/1)) and any remaining framework syscalls as needed.
+  - Start apps from a saved Zygote ([#158](https://github.com/gonokie/budwood/issues/158)): budwood owns the whole guest, so Zygote's preloaded state can be saved once and started from again, and an APK opens in well under a second rather than after seconds of preloading.
 - **M2d: Screen, input, and native macOS windows** ([Milestone 4](https://github.com/gonokie/budwood/milestone/4))
   - Graphics (gfxstream / Metal-backed rendering) and input forwarding.
   - Seamless per-app native macOS windows with on-demand rendering rather than a virtual phone shell ([#107](https://github.com/gonokie/budwood/issues/107)).

@@ -75,10 +75,9 @@ pub const DEVICES: [&[u8]; 1] = [b"/dev/binder"];
 pub const BUFFER_MAX: u64 = 4 << 20;
 
 /// The security context a node that asks for it (as servicemanager's
-/// does) is given for every caller: the runtime has no SELinux, and Linux
-/// without it would fail such calls. Which context servicemanager needs is
-/// settled with it (#139).
-pub const SECURITY_CONTEXT: &[u8] = b"u:r:su:s0\0";
+/// does) is given for every caller: every process's, as the runtime shows
+/// SELinux (see [`crate::selinux`]).
+pub const SECURITY_CONTEXT: &[u8] = crate::selinux::CONTEXT;
 
 /// `TF_ONE_WAY`: a call with no reply.
 pub const TF_ONE_WAY: u32 = 0x01;

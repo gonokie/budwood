@@ -25,6 +25,7 @@ pub mod mmu;
 mod platform;
 pub mod process;
 pub mod procfs;
+pub mod selinux;
 pub mod shared;
 pub mod sigframe;
 pub mod signal;

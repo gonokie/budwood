@@ -55,6 +55,21 @@ fn maps_line(vma: &Vma) -> Option<String> {
     })
 }
 
+/// Whether `rest`, after `/proc/<pid>/`, is the process's or one of its
+/// threads' SELinux context: `attr/current` or `task/<tid>/attr/current`.
+/// Every thread has the one context, so the thread is not checked.
+fn is_attr_current(rest: &[u8]) -> bool {
+    let rest = rest
+        .strip_prefix(b"task/")
+        .and_then(|task| {
+            let digits = task.iter().take_while(|b| b.is_ascii_digit()).count();
+            (digits > 0).then(|| &task[digits..])
+        })
+        .and_then(|after| after.strip_prefix(b"/"))
+        .unwrap_or(rest);
+    rest == b"attr/current"
+}
+
 impl Process {
     /// The generated or runtime-provided file at canonical guest path
     /// `path`, opened read-only, or `None` if it is not one.
@@ -87,10 +102,15 @@ impl Process {
                 b"maps" => Some(self.maps()),
                 b"stat" => Some(self.stat_line().into_bytes()),
                 b"cmdline" => Some(self.cmdline().to_vec()),
+                _ if is_attr_current(rest) => Some(crate::selinux::CONTEXT.to_vec()),
                 _ => None,
             };
         }
+        if let Some(contents) = crate::selinux::selinuxfs_file(path) {
+            return Some(contents);
+        }
         match path {
+            b"/proc/thread-self/attr/current" => Some(crate::selinux::CONTEXT.to_vec()),
             b"/sys/devices/system/cpu/possible"
             | b"/sys/devices/system/cpu/present"
             | b"/sys/devices/system/cpu/online" => {

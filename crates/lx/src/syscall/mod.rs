@@ -6,6 +6,7 @@
 //! mappings) as [`SyscallError::Unsupported`], rather than failing quietly.
 //! The runtime decides whether to stop (strict mode) or return `ENOSYS`.
 
+mod binder;
 mod deliver;
 mod fs;
 mod futex;
@@ -199,7 +200,7 @@ impl Process {
             nr::DUP => self.sys_dup(a0),
             nr::DUP3 => self.sys_dup3(a0, a1, a2),
             nr::FCNTL => self.sys_fcntl(a0, a1, a2),
-            nr::IOCTL => self.sys_ioctl(a0, a1, a2),
+            nr::IOCTL => return outcome(self.sys_ioctl(a0, a1, a2)),
             nr::GETCWD => self.sys_getcwd(a0, a1),
             nr::CHDIR => self.sys_chdir(a0),
             nr::FCHDIR => self.sys_fchdir(a0),

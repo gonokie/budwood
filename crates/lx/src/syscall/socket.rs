@@ -1178,7 +1178,7 @@ fn abstract_address(name: &[u8]) -> Address {
 
 /// `path` made absolute against the canonical directory `cwd`, with `.`
 /// and `..` taken away without looking at the file system.
-fn lexical_path(cwd: &[u8], path: &[u8]) -> Vec<u8> {
+pub(super) fn lexical_path(cwd: &[u8], path: &[u8]) -> Vec<u8> {
     let mut components: Vec<&[u8]> = Vec::new();
     let start: &[u8] = if path.starts_with(b"/") { b"" } else { cwd };
     for component in start

@@ -42,6 +42,8 @@ then beta.
   process goes, answers with `BC_DEAD_BINDER_DONE`, and clears it with
   `BC_CLEAR_DEATH_NOTIFICATION`; calls to a dead node fail with
   `BR_DEAD_REPLY` ([#138](https://github.com/gonokie/budwood/issues/138)).
+- `rt_sigsuspend`, which shells use to wait for their children
+  ([#149](https://github.com/gonokie/budwood/issues/149)).
 
 ### Changed
 

@@ -216,6 +216,10 @@ impl Default for SignalState {
 pub(crate) struct ThreadSignals {
     /// The blocked-signal mask.
     pub(crate) mask: u64,
+    /// The mask `rt_sigsuspend` replaced while it waits: the one the
+    /// handler that ends the wait saves in its frame, or that comes back
+    /// if no handler runs.
+    pub(crate) saved_mask: Option<u64>,
     pub(crate) altstack: AltStack,
     /// Signals sent to this thread that wait for it to take them.
     pub(crate) pending: Pending,
@@ -228,6 +232,7 @@ impl ThreadSignals {
     pub(crate) fn inherit(&self) -> Self {
         Self {
             mask: self.mask,
+            saved_mask: None,
             altstack: AltStack::default(),
             pending: Pending::default(),
         }
@@ -610,6 +615,23 @@ mod tests {
     use crate::syscall::SyscallError;
     use crate::syscall::table::nr;
     use crate::syscall::testing::{err, process, ret};
+
+    #[test]
+    fn a_new_thread_has_its_creators_mask_alone() {
+        let creator = ThreadSignals {
+            mask: 0b1010,
+            saved_mask: Some(0b1),
+            altstack: AltStack {
+                base: 0x1000,
+                size: 0x2000,
+            },
+            ..ThreadSignals::default()
+        };
+        let new = creator.inherit();
+        assert_eq!(new.mask, 0b1010);
+        assert_eq!(new.saved_mask, None, "not waiting in rt_sigsuspend");
+        assert_eq!(new.altstack, AltStack::default());
+    }
 
     #[test]
     fn sigaction_round_trip() {

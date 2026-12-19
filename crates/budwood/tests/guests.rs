@@ -223,6 +223,15 @@ fn fault_handlers_can_resume_past_the_fault() {
 }
 
 #[test]
+fn sigsuspend_waits_with_its_mask_until_a_handler_runs() {
+    let exe = guest("signals", Link::Static);
+    for attempt in 0..5 {
+        let r = run(&[], &exe, &["sigsuspend"]).success();
+        assert_eq!(r.stdout, "suspended\n", "attempt {attempt}");
+    }
+}
+
+#[test]
 fn a_frame_cannot_return_to_a_privileged_state() {
     let r = run(&[], &guest("signals", Link::Static), &["bad-return"]);
     assert_eq!(r.code, 128 + 11, "{}", r.stderr);

@@ -132,6 +132,7 @@ impl Process {
                         if restart == Some(Errno::ERESTART_RESTARTBLOCK) {
                             regs.x[8] = nr::RESTART_SYSCALL;
                         }
+                        self.restore_saved_mask();
                         return Delivery::Stopped(signal);
                     }
                     DefaultAction::Ignore | DefaultAction::Continue => {}
@@ -147,6 +148,9 @@ impl Process {
                 }
             }
         }
+        // No handler ran: an `rt_sigsuspend`'s mask comes back, and the
+        // call starts again with it.
+        self.restore_saved_mask();
         match restart {
             None => Delivery::Nothing,
             Some(code) => {
@@ -155,6 +159,14 @@ impl Process {
                 }
                 Delivery::Restart
             }
+        }
+    }
+
+    /// Puts back the mask an `rt_sigsuspend` replaced, if one did.
+    fn restore_saved_mask(&mut self) {
+        let signals = &mut self.thread_mut().signals;
+        if let Some(saved) = signals.saved_mask.take() {
+            signals.mask = saved;
         }
     }
 
@@ -198,7 +210,11 @@ impl Process {
         let contents = FrameContents {
             info: info.bytes(),
             stack: altstack.encode_at(regs.sp),
-            mask: self.thread().signals.mask,
+            mask: self
+                .thread()
+                .signals
+                .saved_mask
+                .unwrap_or(self.thread().signals.mask),
             fault_address,
         };
         let mut frame_record = [0u8; 16];
@@ -229,7 +245,12 @@ impl Process {
         if action.flags & SA_NODEFER == 0 {
             blocked |= signal.mask_bit();
         }
-        self.thread_mut().signals.mask |= blocked & !UNBLOCKABLE;
+        let signals = &mut self.thread_mut().signals;
+        // The frame keeps the mask from before an `rt_sigsuspend`, which
+        // rt_sigreturn restores; the handler runs with the one it waited
+        // with, and its own.
+        signals.saved_mask = None;
+        signals.mask |= blocked & !UNBLOCKABLE;
         if action.flags & SA_RESETHAND != 0 {
             self.signals.reset(signal);
         }
@@ -274,7 +295,7 @@ mod tests {
     use super::*;
     use crate::syscall::SyscallResult;
     use crate::syscall::table::nr;
-    use crate::syscall::testing::{IDS, process, ret};
+    use crate::syscall::testing::{IDS, err, process, ret};
 
     const SIGUSR1: u64 = 10;
     const SIGUSR2: u64 = 12;
@@ -468,10 +489,7 @@ mod tests {
             rem: 0,
         });
         assert_eq!(p.sigreturn(&mut regs), Delivery::Nothing);
-        assert_eq!(
-            p.syscall(nr::RESTART_SYSCALL, [0; 6]),
-            crate::syscall::testing::err(Errno::EINTR)
-        );
+        assert_eq!(p.syscall(nr::RESTART_SYSCALL, [0; 6]), err(Errno::EINTR));
     }
 
     #[test]
@@ -526,7 +544,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(flags), 1, "SS_ONSTACK");
         assert_eq!(
             p.syscall_at(regs.sp, nr::SIGALTSTACK, [scratch, 0, 0, 0, 0, 0]),
-            crate::syscall::testing::err(Errno::EPERM)
+            err(Errno::EPERM)
         );
         // A nested signal stays on the alternate stack, below the first.
         assert_eq!(p.syscall(nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]), ret(0));
@@ -678,5 +696,77 @@ mod tests {
         let pid = u64::from(IDS.pid);
         assert_eq!(p.syscall(nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]), ret(0));
         assert!(p.take_kicks().is_empty());
+    }
+
+    #[test]
+    fn sigsuspend_waits_with_its_mask_and_the_frame_keeps_the_old() {
+        let (mut p, scratch) = process();
+        let pid = u64::from(IDS.pid);
+        let (usr1, usr2) = (1 << (SIGUSR1 - 1), 1 << (SIGUSR2 - 1));
+        install(&mut p, scratch, SIGUSR1, SA_SIGINFO, 0);
+        p.thread_mut().signals.mask = usr1;
+        let set = scratch + 0x100;
+        p.mm.write_user(set, &u64::to_le_bytes(usr2)).unwrap();
+        let suspend = |p: &mut Process, size| p.syscall(nr::RT_SIGSUSPEND, [set, size, 0, 0, 0, 0]);
+        assert_eq!(suspend(&mut p, 4), err(Errno::EINVAL));
+        let unmapped = p.syscall(nr::RT_SIGSUSPEND, [8, 8, 0, 0, 0, 0]);
+        assert_eq!(unmapped, err(Errno::EFAULT));
+        assert_eq!((mask(&p), p.thread().signals.saved_mask), (usr1, None));
+
+        // Nothing it can take: it sleeps, with its mask.
+        assert!(matches!(suspend(&mut p, 8), Ok(SyscallResult::Block(_))));
+        assert_eq!(
+            (mask(&p), p.thread().signals.saved_mask),
+            (usr2, Some(usr1))
+        );
+        // Then the signal comes: the call ends for its handler, which runs
+        // with the mask it waited with, and its frame keeps the old one.
+        assert_eq!(p.syscall(nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]), ret(0));
+        let mut regs = regs(scratch + 0x8000);
+        regs.x[0] = Errno::ERESTARTNOHAND.as_syscall_return();
+        assert_eq!(p.deliver_signal(&mut regs, Some(set)), Delivery::Handler);
+        assert_eq!(
+            (mask(&p), p.thread().signals.saved_mask),
+            (usr1 | usr2, None)
+        );
+        assert_eq!(
+            p.syscall(nr::RT_SIGRETURN, [0; 6]),
+            Ok(SyscallResult::SigReturn)
+        );
+        assert_eq!(p.sigreturn(&mut regs), Delivery::Nothing);
+        assert_eq!(mask(&p), usr1, "the mask from before");
+        assert_eq!(regs.x[0], Errno::EINTR.as_syscall_return(), "not restarted");
+    }
+
+    #[test]
+    fn sigsuspend_ends_at_once_for_a_signal_due_and_restarts_without_a_handler() {
+        let (mut p, scratch) = process();
+        let pid = u64::from(IDS.pid);
+        let usr1 = 1 << (SIGUSR1 - 1);
+        p.thread_mut().signals.mask = usr1;
+        // Pending, blocked, and unblocked by the call's mask: due at once.
+        assert_eq!(p.syscall(nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]), ret(0));
+        let set = scratch + 0x100;
+        p.mm.write_user(set, &0u64.to_le_bytes()).unwrap();
+        assert_eq!(
+            p.syscall(nr::RT_SIGSUSPEND, [set, 8, 0, 0, 0, 0]),
+            err(Errno::ERESTARTNOHAND)
+        );
+        // Its default is to terminate; ignored instead, no handler runs:
+        // the old mask comes back and the call starts again.
+        let ignore = SigAction {
+            handler: SIG_IGN,
+            ..SigAction::default()
+        };
+        p.mm.write_user(scratch, &ignore.encode()).unwrap();
+        assert_eq!(
+            p.syscall(nr::RT_SIGACTION, [SIGUSR1, scratch, 0, 8, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(p.syscall(nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]), ret(0));
+        let mut regs = regs(scratch + 0x8000);
+        regs.x[0] = Errno::ERESTARTNOHAND.as_syscall_return();
+        assert_eq!(p.deliver_signal(&mut regs, Some(set)), Delivery::Restart);
+        assert_eq!((mask(&p), p.thread().signals.saved_mask), (usr1, None));
     }
 }

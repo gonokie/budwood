@@ -217,6 +217,7 @@ impl Process {
             nr::RT_SIGACTION => self.sys_rt_sigaction(a0, a1, a2, a3),
             nr::RT_SIGPROCMASK => self.sys_rt_sigprocmask(a0, a1, a2, a3),
             nr::RT_SIGTIMEDWAIT => return outcome(self.sys_rt_sigtimedwait(a0, a1, a2, a3)),
+            nr::RT_SIGSUSPEND => return outcome(self.sys_rt_sigsuspend(a0, a1)),
             nr::SIGALTSTACK => self.sys_sigaltstack(a0, a1, sp),
             nr::RT_SIGRETURN => return Ok(SyscallResult::SigReturn),
             nr::PRCTL => self.sys_prctl(a0, a1, a2, a3, a4),

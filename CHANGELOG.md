@@ -44,6 +44,10 @@ then beta.
   `BR_DEAD_REPLY` ([#138](https://github.com/gonokie/budwood/issues/138)).
 - `rt_sigsuspend`, which shells use to wait for their children
   ([#149](https://github.com/gonokie/budwood/issues/149)).
+- Futexes shared between processes: a futex in a shared mapping, without
+  `FUTEX_PRIVATE_FLAG`, is keyed by its file and offset, as on Linux, so
+  processes mapping the same memory wake each other
+  ([#152](https://github.com/gonokie/budwood/issues/152)).
 
 ### Changed
 

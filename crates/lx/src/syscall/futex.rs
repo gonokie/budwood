@@ -3,14 +3,22 @@
 //! A wait checks the word and queues the thread while the process is
 //! locked, so a wake from another thread, which also runs locked, either
 //! comes before (and the value check fails) or finds the waiter queued.
-//! Futexes are keyed by address: a process's threads share one address
-//! space, and shared futexes between processes do not exist yet.
+//! Most futexes are keyed by address, as a process's threads share one
+//! address space. One in a shared mapping (`MAP_SHARED`) without
+//! `FUTEX_PRIVATE_FLAG` is keyed as Linux keys it, by the file and the
+//! offset in it, and its waiters queue in the kernel, so any process that
+//! maps the file, or the runtime, can wake them. A wait on one checks the
+//! word under the kernel's lock on those queues instead.
 
-use super::thread::FutexWait;
+use std::sync::Arc;
+
+use super::thread::{FutexWait, wake_futex_queue};
 use super::{SysError, SyscallResult};
 use crate::clock::Deadline;
 use crate::errno::Errno;
+use crate::kernel::SharedFutex;
 use crate::process::Process;
+use crate::vma::Backing;
 
 const FUTEX_WAIT: u64 = 0;
 const FUTEX_WAKE: u64 = 1;
@@ -32,6 +40,11 @@ impl Process {
         val3: u64,
     ) -> Result<SyscallResult, SysError> {
         let cmd = op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+        let shared = if op & FUTEX_PRIVATE_FLAG == 0 {
+            self.shared_futex(addr)
+        } else {
+            None
+        };
         let realtime = op & FUTEX_CLOCK_REALTIME != 0;
         if realtime && cmd != FUTEX_WAIT_BITSET {
             return Err(Errno::ENOSYS.into());
@@ -51,7 +64,14 @@ impl Process {
                     low_word(val3)
                 };
                 let count = low_word(val).cast_signed();
-                Ok(SyscallResult::Return(self.futex_wake(addr, count, bitset)))
+                let woken = match shared {
+                    Some(key) => {
+                        let kernel = Arc::clone(self.kernel());
+                        wake_futex_queue(&mut *kernel.shared_futexes(), &key, count, bitset)
+                    }
+                    None => self.futex_wake(addr, count, bitset),
+                };
+                Ok(SyscallResult::Return(woken))
             }
             FUTEX_WAIT | FUTEX_WAIT_BITSET => {
                 if cmd == FUTEX_WAIT_BITSET && val3 & 0xffff_ffff == 0 {
@@ -78,6 +98,7 @@ impl Process {
                 }
                 let wait = FutexWait {
                     addr,
+                    shared,
                     val: low_word(val),
                     bitset: if cmd == FUTEX_WAIT {
                         u32::MAX
@@ -99,6 +120,13 @@ impl Process {
                 if !addr.is_multiple_of(4) || !addr2.is_multiple_of(4) {
                     return Err(Errno::EINVAL.into());
                 }
+                if shared.is_some()
+                    || (op & FUTEX_PRIVATE_FLAG == 0 && self.shared_futex(addr2).is_some())
+                {
+                    return Err(SysError::Unsupported(
+                        "requeueing a futex in a shared mapping".into(),
+                    ));
+                }
                 if cmd == FUTEX_CMP_REQUEUE {
                     let mut word = [0u8; 4];
                     self.mm.read_user(addr, &mut word)?;
@@ -115,6 +143,22 @@ impl Process {
     }
 }
 
+impl Process {
+    /// The shared futex at `addr`, if it is a word of a shared mapping:
+    /// keyed by the file and the offset in it, as every process mapping the
+    /// file sees it.
+    fn shared_futex(&self, addr: u64) -> Option<SharedFutex> {
+        let vma = self.mm.vma_at(addr)?;
+        let Backing::Shared { window, offset, .. } = &vma.backing else {
+            return None;
+        };
+        Some(SharedFutex {
+            file: window.file().identity(),
+            offset: offset + (addr - vma.start),
+        })
+    }
+}
+
 /// The low 32 bits of an argument the kernel reads as a 32-bit value.
 fn low_word(value: u64) -> u32 {
     (value & 0xffff_ffff) as u32
@@ -126,8 +170,12 @@ mod tests {
 
     use super::*;
     use crate::clock;
+    use crate::fs::testing::TempDir;
+    use crate::fs::{OpenFile, OpenFlags, Resolved};
+    use crate::kernel::Kernel;
+    use crate::process::Identity;
     use crate::syscall::table::nr;
-    use crate::syscall::testing::{err, process, ret, run_blocking};
+    use crate::syscall::testing::{IDS, err, process, process_of, ret, run_blocking};
     use crate::syscall::{Block, SyscallError};
     use crate::wait::WaitEnd;
 
@@ -146,6 +194,167 @@ mod tests {
     /// nobody to wake it, then finishes it.
     fn run(p: &mut Process, args: [u64; 6]) -> Result<SyscallResult, SyscallError> {
         run_blocking(p, nr::FUTEX, args)
+    }
+
+    const SHARED: u64 = 0x01; // MAP_SHARED
+    const RW: u64 = 0x3;
+
+    /// Two processes of one kernel, each mapping two pages of one file
+    /// shared, from its second page: the processes and where each mapped it.
+    fn sharing() -> (Arc<Kernel>, [(Process, u64); 2], TempDir) {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("data"), [0u8; 3 * 4096]).unwrap();
+        let kernel = Kernel::new();
+        let share = |pid| {
+            let (mut p, _) = process_of(&kernel, Identity { pid, ..IDS }, dir.path());
+            let resolved = Resolved {
+                guest: b"/data".to_vec(),
+                host: dir.path().join("data"),
+            };
+            let file = OpenFile::open(&resolved, OpenFlags(OpenFlags::RDWR), 0).unwrap();
+            let fd = p.fds.insert(Arc::new(file.into()), false).unwrap();
+            let args = [0, 2 * 4096, RW, SHARED, fd as u64, 4096];
+            let Ok(SyscallResult::Return(addr)) = p.syscall(nr::MMAP, args) else {
+                panic!("mmap failed");
+            };
+            (p, addr)
+        };
+        let pair = [share(1000), share(1001)];
+        (kernel, pair, dir)
+    }
+
+    #[test]
+    fn a_futex_in_a_shared_mapping_is_its_file_and_offset() {
+        let (_kernel, [(a, at_a), (b, at_b)], _dir) = sharing();
+        let key = a.shared_futex(at_a + 4096 + 8).unwrap();
+        assert_eq!(key.offset, 2 * 4096 + 8);
+        assert_eq!(b.shared_futex(at_b + 4096 + 8), Some(key));
+        assert_eq!(
+            b.shared_futex(at_b),
+            Some(SharedFutex {
+                offset: 4096,
+                ..key
+            })
+        );
+        // Private memory, and no memory, have no shared futex.
+        let (p, scratch) = process();
+        assert_eq!(p.shared_futex(scratch), None);
+        assert_eq!(p.shared_futex(0x10), None);
+    }
+
+    #[test]
+    fn a_shared_futex_wakes_from_another_process() {
+        let (kernel, [(mut a, at_a), (mut b, at_b)], _dir) = sharing();
+        let first = blocked(a.syscall(nr::FUTEX, [at_a + 8, FUTEX_WAIT, 0, 0, 0, 0]));
+        // A second waiter wants only bit 1.
+        let bitset = [at_a + 8, FUTEX_WAIT_BITSET, 0, 0, 0, 2];
+        let second = blocked(a.syscall(nr::FUTEX, bitset));
+        // Another word, and the word's private futex, have no waiters.
+        assert_eq!(
+            b.syscall(nr::FUTEX, [at_b + 12, FUTEX_WAKE, 9, 0, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            b.syscall(nr::FUTEX, [at_b + 8, PRIVATE_WAKE, 9, 0, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            a.syscall(nr::FUTEX, [at_a + 8, PRIVATE_WAKE, 9, 0, 0, 0]),
+            ret(0)
+        );
+        // A wake for bit 0 only finds the first.
+        let wake = [at_b + 8, FUTEX_WAKE_BITSET, 9, 0, 0, 1];
+        assert_eq!(b.syscall(nr::FUTEX, wake), ret(1));
+        assert_eq!(first.waiter().ended(), Some(WaitEnd::Woken));
+        assert_eq!(
+            a.finish_block(&first, WaitEnd::Woken),
+            SyscallResult::Return(0)
+        );
+        assert_eq!(second.waiter().ended(), None);
+        // The runtime wakes the rest.
+        let key = a.shared_futex(at_a + 8).unwrap();
+        assert_eq!(kernel.wake_shared_futex(key), 1);
+        assert_eq!(second.waiter().ended(), Some(WaitEnd::Woken));
+        assert!(kernel.shared_futexes().is_empty());
+        assert_eq!(kernel.wake_shared_futex(key), 0);
+    }
+
+    #[test]
+    fn a_private_wait_on_a_shared_mapping_is_the_processs_own() {
+        let (kernel, [(mut a, at_a), (mut b, at_b)], _dir) = sharing();
+        let block = blocked(a.syscall(nr::FUTEX, [at_a, PRIVATE_WAIT, 0, 0, 0, 0]));
+        assert!(kernel.shared_futexes().is_empty());
+        assert_eq!(b.syscall(nr::FUTEX, [at_b, FUTEX_WAKE, 1, 0, 0, 0]), ret(0));
+        assert_eq!(
+            a.syscall(nr::FUTEX, [at_a, PRIVATE_WAKE, 1, 0, 0, 0]),
+            ret(1)
+        );
+        assert_eq!(block.waiter().ended(), Some(WaitEnd::Woken));
+    }
+
+    #[test]
+    fn a_shared_wait_that_ends_unwoken_leaves_the_queue() {
+        let (kernel, [(mut a, at_a), _], _dir) = sharing();
+        let key = a.shared_futex(at_a).unwrap();
+        let wait = [at_a, FUTEX_WAIT, 0, 0, 0, 0];
+        let gone = blocked(a.syscall(nr::FUTEX, wait));
+        let kept = blocked(a.syscall(nr::FUTEX, wait));
+        assert!(gone.waiter().wake());
+        let _ = a.finish_block(&gone, WaitEnd::TimedOut);
+        // The other stays, for a wake to find.
+        assert_eq!(kernel.wake_shared_futex(key), 1);
+        assert_eq!(kept.waiter().ended(), Some(WaitEnd::Woken));
+        let cut = blocked(a.syscall(nr::FUTEX, wait));
+        let _ = a.finish_block(&cut, WaitEnd::Interrupted);
+        assert!(kernel.shared_futexes().is_empty());
+        // A private waiter on the same address is not the shared one.
+        let private = blocked(a.syscall(nr::FUTEX, [at_a, PRIVATE_WAIT, 0, 0, 0, 0]));
+        let shared = blocked(a.syscall(nr::FUTEX, wait));
+        let _ = a.finish_block(&private, WaitEnd::TimedOut);
+        assert_eq!(kernel.shared_futexes()[&key].len(), 1);
+        assert_eq!(kernel.wake_shared_futex(key), 1);
+        assert_eq!(shared.waiter().ended(), Some(WaitEnd::Woken));
+    }
+
+    #[test]
+    fn a_shared_wait_checks_the_word() {
+        let (kernel, [(mut a, at_a), (mut b, at_b)], _dir) = sharing();
+        b.mm.write_user(at_b, &5u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            a.syscall(nr::FUTEX, [at_a, FUTEX_WAIT, 0, 0, 0, 0]),
+            err(Errno::EAGAIN)
+        );
+        assert!(kernel.shared_futexes().is_empty());
+    }
+
+    #[test]
+    fn private_futexes_in_a_shared_mapping_are_requeued() {
+        let (kernel, [(mut a, at_a), _], _dir) = sharing();
+        let block = blocked(a.syscall(nr::FUTEX, [at_a, PRIVATE_WAIT, 0, 0, 0, 0]));
+        let requeue = FUTEX_REQUEUE | FUTEX_PRIVATE_FLAG;
+        assert_eq!(
+            a.syscall(nr::FUTEX, [at_a, requeue, 0, 1, at_a + 4, 0]),
+            ret(1)
+        );
+        assert_eq!(
+            a.syscall(nr::FUTEX, [at_a + 4, PRIVATE_WAKE, 1, 0, 0, 0]),
+            ret(1)
+        );
+        assert_eq!(block.waiter().ended(), Some(WaitEnd::Woken));
+        assert!(kernel.shared_futexes().is_empty());
+    }
+
+    #[test]
+    fn shared_futexes_are_not_requeued() {
+        let (_kernel, [(mut a, at_a), _], _dir) = sharing();
+        // Neither from nor to a shared futex.
+        for (from, to) in [(at_a, at_a + 4), (at_a + 4096 * 4, at_a)] {
+            let requeue = a.syscall(nr::FUTEX, [from, FUTEX_REQUEUE, 1, 1, to, 0]);
+            assert!(
+                matches!(requeue, Err(SyscallError::Unsupported(_))),
+                "{requeue:?}"
+            );
+        }
     }
 
     #[test]

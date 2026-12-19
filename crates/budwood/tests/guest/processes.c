@@ -765,6 +765,35 @@ static int test_job_control(void) {
     return 0;
 }
 
+/* A futex in a shared mapping, without FUTEX_PRIVATE, is one futex in
+ * every process that maps it: a forked child wakes its parent through one. */
+static int test_shared_futex(void) {
+    i64 page = sys_mmap(0, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS);
+    CHECK(page > 0);
+    volatile u32 *word = (volatile u32 *)page;
+    i64 child = do_fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        /* Waking finds the parent once it waits; the word stays 0, so it
+         * waits again. */
+        const struct timespec_k ms = {0, 1000000};
+        while (syscall6(NR_futex, page, FUTEX_WAKE, 1, 0, 0, 0) != 1) syscall2(NR_nanosleep, &ms, 0);
+        *word = 1;
+        syscall6(NR_futex, page, FUTEX_WAKE, 1, 0, 0, 0);
+        exit_group(0);
+    }
+    while (*word == 0) {
+        i64 r = syscall6(NR_futex, page, FUTEX_WAIT, 0, 0, 0, 0);
+        CHECK(r == 0 || r == -11); /* EAGAIN */
+    }
+    i32 status = -1;
+    CHECK(syscall4(NR_wait4, child, &status, 0, 0) == child && status == 0);
+    /* A private wake on the word is the process's own futex. */
+    CHECK(syscall6(NR_futex, page, FUTEX_WAKE | FUTEX_PRIVATE, 1, 0, 0, 0) == 0);
+    put("shared-futex ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc >= 2);
@@ -784,5 +813,6 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(argv[1], "socket-ipc")) return test_socket_ipc();
     if (str_eq(argv[1], "memfd-seals")) return test_memfd_seals();
     if (str_eq(argv[1], "job-control")) return test_job_control();
+    if (str_eq(argv[1], "shared-futex")) return test_shared_futex();
     return 2;
 }

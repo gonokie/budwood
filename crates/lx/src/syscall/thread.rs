@@ -7,7 +7,7 @@
 //! [`SyscallResult::Block`] for the runtime to wait on with the process
 //! unlocked.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -17,6 +17,7 @@ use super::poll::Poll;
 use super::process::NewProcess;
 use super::{SysError, SyscallResult};
 use crate::errno::Errno;
+use crate::kernel::SharedFutex;
 use crate::layout::to_usize;
 use crate::process::{Process, Tid};
 use crate::signal::Signal;
@@ -80,6 +81,9 @@ pub struct Block {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FutexWait {
     pub(crate) addr: u64,
+    /// The futex, if it is in a shared mapping and not private: then its
+    /// waiters queue in the kernel, for any process to wake.
+    pub(crate) shared: Option<SharedFutex>,
     pub(crate) val: u32,
     pub(crate) bitset: u32,
     /// Whether the call has a time limit, which a restart keeps.
@@ -371,6 +375,11 @@ impl Process {
         wait: FutexWait,
         deadline: Option<Instant>,
     ) -> Result<SyscallResult, Errno> {
+        // A shared futex's word is checked under the kernel's lock on its
+        // queue, as Linux checks it under the hash bucket's: a wake from
+        // another process comes before the check or after the enqueue.
+        let kernel = Arc::clone(self.kernel());
+        let mut shared = wait.shared.map(|_| kernel.shared_futexes());
         let mut word = [0u8; 4];
         self.mm.read_user(wait.addr, &mut word)?;
         if u32::from_le_bytes(word) != wait.val {
@@ -381,10 +390,12 @@ impl Process {
             return Ok(self.futex_interrupted(wait, deadline));
         }
         let waiter = Arc::new(Waiter::new());
-        self.futexes
-            .entry(wait.addr)
-            .or_default()
-            .push_back((Arc::clone(&waiter), wait.bitset));
+        let entry = (Arc::clone(&waiter), wait.bitset);
+        match (wait.shared, shared.as_mut()) {
+            (Some(key), Some(futexes)) => futexes.entry(key).or_default().push_back(entry),
+            _ => self.futexes.entry(wait.addr).or_default().push_back(entry),
+        }
+        drop(shared);
         self.block_on(&waiter);
         Ok(SyscallResult::Block(Block {
             waiter,
@@ -416,36 +427,11 @@ impl Process {
         }
     }
 
-    /// Wakes up to `count` waiters on the futex at `addr` whose bitsets
-    /// share a bit with `bitset`, oldest first, and returns how many woke.
-    /// Like Linux, a count below 1 still wakes one.
+    /// Wakes up to `count` waiters on the private futex at `addr` whose
+    /// bitsets share a bit with `bitset`, oldest first, and returns how
+    /// many woke. Like Linux, a count below 1 still wakes one.
     pub(crate) fn futex_wake(&mut self, addr: u64, count: i32, bitset: u32) -> u64 {
-        let Some(queue) = self.futexes.get_mut(&addr) else {
-            return 0;
-        };
-        let mut woken = 0;
-        let mut index = 0;
-        while index < queue.len() {
-            let (waiter, wanted) = &queue[index];
-            if wanted & bitset == 0 {
-                index += 1;
-                continue;
-            }
-            // A waiter that timed out or was interrupted leaves the queue
-            // without counting.
-            let was_waiting = waiter.wake();
-            queue.remove(index);
-            if was_waiting {
-                woken += 1;
-                if woken >= count {
-                    break;
-                }
-            }
-        }
-        if queue.is_empty() {
-            self.futexes.remove(&addr);
-        }
-        u64::try_from(woken).expect("positive")
+        wake_futex_queue(&mut self.futexes, &addr, count, bitset)
     }
 
     /// `FUTEX_REQUEUE`: wakes up to `wake` waiters on the futex at `from`,
@@ -510,7 +496,19 @@ impl Process {
                     Err(SysError::Unsupported(what)) => unreachable!("a resumed call: {what}"),
                 };
             }
-            BlockOn::Futex(_) => {}
+            BlockOn::Futex(wait) => {
+                if end != WaitEnd::Woken
+                    && let Some(key) = wait.shared
+                {
+                    let mut futexes = self.kernel().shared_futexes();
+                    if let Some(queue) = futexes.get_mut(&key) {
+                        queue.retain(|(waiter, _)| !Arc::ptr_eq(waiter, &block.waiter));
+                        if queue.is_empty() {
+                            futexes.remove(&key);
+                        }
+                    }
+                }
+            }
         }
         if end != WaitEnd::Woken {
             // Requeueing may have moved the waiter to another futex.
@@ -530,6 +528,47 @@ impl Process {
             }
         }
     }
+}
+
+/// The waiters on one futex, oldest first, with their bitsets.
+pub(crate) type FutexQueue = VecDeque<(Arc<Waiter>, u32)>;
+
+/// Wakes up to `count` waiters on the futex `key` of `futexes` (a
+/// process's private ones, or the kernel's shared ones) whose bitsets
+/// share a bit with `bitset`, oldest first, and returns how many woke.
+/// Like Linux, a count below 1 still wakes one.
+pub(crate) fn wake_futex_queue<K: Ord>(
+    futexes: &mut BTreeMap<K, FutexQueue>,
+    key: &K,
+    count: i32,
+    bitset: u32,
+) -> u64 {
+    let Some(queue) = futexes.get_mut(key) else {
+        return 0;
+    };
+    let mut woken = 0;
+    let mut index = 0;
+    while index < queue.len() {
+        let (waiter, wanted) = &queue[index];
+        if wanted & bitset == 0 {
+            index += 1;
+            continue;
+        }
+        // A waiter that timed out or was interrupted leaves the queue
+        // without counting.
+        let was_waiting = waiter.wake();
+        queue.remove(index);
+        if was_waiting {
+            woken += 1;
+            if woken >= count {
+                break;
+            }
+        }
+    }
+    if queue.is_empty() {
+        futexes.remove(key);
+    }
+    u64::try_from(woken).expect("positive")
 }
 
 #[cfg(test)]

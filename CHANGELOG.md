@@ -27,6 +27,16 @@ then beta.
   `BR_DEAD_REPLY` and `BR_FAILED_REPLY` with extended errors,
   `BR_SPAWN_LOOPER`, and `poll` on the device
   ([#136](https://github.com/gonokie/budwood/issues/136)).
+- Binder objects in transactions: a process's own objects become handles
+  in the receiver and come back as themselves, handles reach their node
+  from any process, file descriptors are installed in the receiver, nodes
+  are reference counted with `BC_INCREFS`/`BC_ACQUIRE`/`BC_RELEASE`/
+  `BC_DECREFS` and the `BR_INCREFS` family, a node can ask for the
+  caller's security context, and the context manager can ask
+  `BINDER_GET_NODE_INFO_FOR_REF`
+  ([#137](https://github.com/gonokie/budwood/issues/137)). Buffer objects
+  and descriptor arrays are still to come
+  ([#146](https://github.com/gonokie/budwood/issues/146)).
 
 ### Changed
 

@@ -17,12 +17,16 @@
 //!
 //! # Transactions
 //!
-//! A call is a transaction from a caller's thread to a node, answered by a
+//! A call is a transaction from a caller's thread to a node (see
+//! [`objects`] for nodes and the handles that reach them), answered by a
 //! reply from the thread that received it. As on Linux:
 //!
 //! - A call's data is copied into a buffer allocated in the receiver's
 //!   receive buffer, which the receiver frees with `BC_FREE_BUFFER`. A
 //!   reply's goes into the caller's.
+//! - The Binder objects in it are translated for the receiver, and hold
+//!   references until the buffer is freed. File descriptors in it are
+//!   installed in the receiver when it reads the transaction.
 //! - A call goes to the receiving process, for whichever of its looper
 //!   threads is free, unless the calling thread is itself serving a call
 //!   from a thread of that process: then it goes to that thread, which is
@@ -37,19 +41,24 @@
 //!   `BR_FAILED_REPLY` or `BR_DEAD_REPLY` if it could not be, or if the
 //!   receiver went before replying.
 //!
-//! Only handle 0, the context manager, can be called for now: Binder
-//! objects, which give other handles, are not translated yet (#137).
-//!
 //! All of a device's state is under its one lock, as under Linux's
 //! original global Binder lock: a call touches the caller and the callee
 //! at once, and one lock keeps that simple. It is taken after the calling
-//! process's lock, like every kernel lock.
+//! process's lock, like every kernel lock. Files that transactions carried
+//! are dropped only once it is released, as one may be a Binder device.
+
+mod buffer;
+pub mod objects;
 
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use buffer::Buffer;
+use objects::{Node, ObjectError, Ref, RefChange};
+
 use crate::errno::Errno;
-use crate::fs::OpenFile;
+use crate::fs::{Description, OpenFile};
 use crate::process::Tid;
 use crate::wait::{WaitQueue, Waiter, events};
 
@@ -64,13 +73,24 @@ pub const DEVICES: [&[u8]; 1] = [b"/dev/binder"];
 /// it maps, as on Linux.
 pub const BUFFER_MAX: u64 = 4 << 20;
 
+/// The security context a node that asks for it (as servicemanager's
+/// does) is given for every caller: the runtime has no SELinux, and Linux
+/// without it would fail such calls. Which context servicemanager needs is
+/// settled with it (#139).
+pub const SECURITY_CONTEXT: &[u8] = b"u:r:su:s0\0";
+
 /// `TF_ONE_WAY`: a call with no reply.
 pub const TF_ONE_WAY: u32 = 0x01;
+/// `TF_ACCEPT_FDS`: the reply may carry file descriptors.
+pub const TF_ACCEPT_FDS: u32 = 0x10;
 
 /// `BR_OK`: no error.
 pub const BR_OK: u32 = 0x7201;
 /// `BR_TRANSACTION`: a call to serve, with its `binder_transaction_data`.
 pub const BR_TRANSACTION: u32 = 0x8040_7202;
+/// `BR_TRANSACTION_SEC_CTX`: a call to serve, with the caller's security
+/// context after its `binder_transaction_data`.
+pub const BR_TRANSACTION_SEC_CTX: u32 = 0x8048_7202;
 /// `BR_REPLY`: the reply to the thread's call.
 pub const BR_REPLY: u32 = 0x8040_7203;
 /// `BR_DEAD_REPLY`: the receiver is gone.
@@ -84,8 +104,9 @@ pub const BR_SPAWN_LOOPER: u32 = 0x720d;
 /// `BR_FAILED_REPLY`: the transaction could not be sent.
 pub const BR_FAILED_REPLY: u32 = 0x7211;
 
-/// Room a read needs for one more return: the largest, a transaction.
-const RETURN_ROOM: u64 = 4 + TransactionData::SIZE as u64;
+/// Room a read needs for one more return: the largest, a transaction with
+/// a security context.
+const RETURN_ROOM: u64 = 4 + TransactionData::SIZE as u64 + 8;
 
 /// `struct binder_transaction_data`, as sent and as received.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -165,6 +186,30 @@ pub struct Sender {
     pub euid: u32,
 }
 
+/// What a transaction sends: its data, the offsets of the Binder objects
+/// in it, and the sender's files, by descriptor, for the descriptors in it.
+pub struct Payload<'a> {
+    /// The data.
+    pub data: Vec<u8>,
+    /// The objects' offsets in it.
+    pub offsets: Vec<u64>,
+    /// The sender's open file with a descriptor.
+    pub files: &'a dyn Fn(u32) -> Option<Arc<Description>>,
+}
+
+impl std::fmt::Debug for Payload<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Payload")
+            .field("data", &self.data)
+            .field("offsets", &self.offsets)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A transaction carried what the runtime does not support yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unsupported(pub &'static str);
+
 /// `struct binder_extended_error`: why a thread's last transaction failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExtendedError {
@@ -199,13 +244,17 @@ pub enum Looper {
 
 /// What a read returns: the bytes for the read buffer, after what was
 /// read already.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Read {
     /// The returns.
     pub bytes: Vec<u8>,
     /// Whether the first word of the read buffer becomes `BR_SPAWN_LOOPER`,
     /// as Linux asks for another looper thread.
     pub spawn_looper: bool,
+    /// Files the transaction read carried, to install in the reader: each
+    /// with the guest address in the receive buffer of its descriptor,
+    /// which [`Binder::put_fd`] writes.
+    pub files: Vec<(u64, Arc<Description>)>,
 }
 
 /// A Binder device: what its processes share.
@@ -218,26 +267,35 @@ pub struct Context {
 
 #[derive(Debug, Default)]
 struct State {
-    /// The Binder process that is the context manager (handle 0), if any.
+    /// The context manager's node (handle 0), if any.
     manager: Option<u64>,
     /// The effective user ID of the first context manager: only that user
     /// may become one again, as on Linux.
     manager_uid: Option<u32>,
-    /// The last ID given to a Binder process or a transaction.
+    /// The last ID given to a Binder process, node or transaction.
     last_id: u64,
     procs: BTreeMap<u64, Proc>,
+    nodes: BTreeMap<u64, Node>,
     /// The transactions not yet received, and the calls not yet replied
     /// to, by ID.
     transactions: BTreeMap<u64, Transaction>,
+    /// Files no transaction will deliver, dropped once the lock is
+    /// released.
+    graveyard: Vec<Arc<Description>>,
 }
 
 /// A Binder process's state.
 #[derive(Debug, Default)]
 struct Proc {
     buffer: Option<Buffer>,
-    /// Calls for any of its looper threads.
-    todo: VecDeque<u64>,
+    /// Calls for any of its looper threads, and news of its nodes.
+    todo: VecDeque<Work>,
     threads: BTreeMap<Tid, Thread>,
+    /// Its nodes, by address.
+    nodes: BTreeMap<u64, u64>,
+    /// Its references, by handle, and their handles, by node.
+    refs: BTreeMap<u32, Ref>,
+    descs: BTreeMap<u64, u32>,
     /// Waiters for its readiness, as `poll` reports it.
     pollers: WaitQueue,
     /// How many looper threads it may be asked to start.
@@ -246,20 +304,6 @@ struct Proc {
     requested_threads: u32,
     /// How many it started when asked.
     requested_threads_started: u32,
-    /// Its node, if it is the context manager: Binder objects, which give a
-    /// process others, come with #137.
-    node: Node,
-}
-
-#[derive(Debug, Default)]
-struct Node {
-    /// Its address and cookie in its process, given back with every call.
-    ptr: u64,
-    cookie: u64,
-    /// Whether a one-way call to it is being served.
-    has_async: bool,
-    /// The one-way calls waiting for that one to be done.
-    async_todo: VecDeque<u64>,
 }
 
 /// A thread's state.
@@ -344,6 +388,8 @@ enum Work {
     Transaction(u64),
     /// A return with nothing after it.
     Return(u32),
+    /// News of a node's references for its process.
+    Node(u64),
 }
 
 #[derive(Debug)]
@@ -361,113 +407,19 @@ struct Transaction {
     reply: bool,
     /// What the receiver reads.
     data: TransactionData,
+    /// The guest address of the caller's security context, if it carries
+    /// one.
+    security_ctx: Option<u64>,
+    /// Files to install in the receiver, by guest address of their
+    /// descriptors.
+    files: Vec<(u64, Arc<Description>)>,
 }
 
-/// A process's receive buffer.
-#[derive(Debug)]
-struct Buffer {
-    file: Arc<OpenFile>,
-    /// Its guest address.
-    guest: u64,
-    size: u64,
-    /// Its allocations, by offset.
-    used: BTreeMap<u64, Allocation>,
-    /// Room left for one-way calls: half the buffer, as on Linux, so that
-    /// a flood of them leaves room for calls that wait.
-    free_async: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Allocation {
-    size: u64,
-    /// For a one-way call: freeing it lets the node's next one through.
-    oneway: bool,
-    /// Received, so that the process may free it.
-    delivered: bool,
-}
-
-impl Buffer {
-    fn new(file: Arc<OpenFile>, guest: u64, size: u64) -> Self {
-        Self {
-            file,
-            guest,
-            size,
-            used: BTreeMap::new(),
-            free_async: size / 2,
-        }
-    }
-
-    /// Allocates `len` bytes (at least 8, rounded up to 8): the first gap
-    /// that fits, as an offset. `ENOSPC` if there is none, or if a one-way
-    /// call would take more than its share.
-    fn alloc(&mut self, len: u64, oneway: bool) -> Result<u64, Errno> {
-        let size = len
-            .max(8)
-            .checked_next_multiple_of(8)
-            .ok_or(Errno::ENOSPC)?;
-        if oneway && size > self.free_async {
-            return Err(Errno::ENOSPC);
-        }
-        let mut start = 0;
-        for (&offset, allocation) in &self.used {
-            if offset - start >= size {
-                break;
-            }
-            start = offset + allocation.size;
-        }
-        if self.size.checked_sub(start).is_none_or(|room| room < size) {
-            return Err(Errno::ENOSPC);
-        }
-        if oneway {
-            self.free_async -= size;
-        }
-        self.used.insert(
-            start,
-            Allocation {
-                size,
-                oneway,
-                delivered: false,
-            },
-        );
-        Ok(start)
-    }
-
-    /// Frees the delivered allocation at guest address `addr`, if there is
-    /// one, and returns it.
-    fn free(&mut self, addr: u64) -> Option<Allocation> {
-        let offset = addr.checked_sub(self.guest)?;
-        if !self.used.get(&offset)?.delivered {
-            return None;
-        }
-        self.unalloc(offset)
-    }
-
-    fn unalloc(&mut self, offset: u64) -> Option<Allocation> {
-        let allocation = self.used.remove(&offset)?;
-        if allocation.oneway {
-            self.free_async += allocation.size;
-        }
-        Some(allocation)
-    }
-
-    /// Allocates room for `data` and copies it there: its offset.
-    fn put(&mut self, data: &[u8], oneway: bool) -> Result<u64, Errno> {
-        let offset = self.alloc(data.len() as u64, oneway)?;
-        if let Err(errno) = self.write(offset, data) {
-            self.unalloc(offset);
-            return Err(errno);
-        }
-        Ok(offset)
-    }
-
-    fn write(&self, offset: u64, data: &[u8]) -> Result<(), Errno> {
-        // Room was allocated: only a host out of space writes less.
-        if self.file.pwrite(data, offset)? == data.len() {
-            Ok(())
-        } else {
-            Err(Errno::ENOSPC)
-        }
-    }
+/// A transaction copied into its receiver's buffer.
+struct Copied {
+    data: TransactionData,
+    security_ctx: Option<u64>,
+    files: Vec<(u64, Arc<Description>)>,
 }
 
 /// Why a transaction could not be sent: the return for it, and the error.
@@ -521,11 +473,11 @@ impl State {
         self.wake_thread(id, tid);
     }
 
-    /// Gives process `id` call `txn`, and wakes one of its looper threads
-    /// that waits for one.
-    fn give_proc(&mut self, id: u64, txn: u64) {
+    /// Gives process `id` `work` for any of its looper threads, and wakes
+    /// one that waits for it.
+    fn give_proc(&mut self, id: u64, work: Work) {
         let proc = self.proc(id);
-        proc.todo.push_back(txn);
+        proc.todo.push_back(work);
         if let Some(thread) = proc.threads.values_mut().find(|t| t.waits_for_proc())
             && let Some((waiter, _)) = thread.waiter.take()
         {
@@ -534,20 +486,116 @@ impl State {
         proc.pollers.notify(events::IN);
     }
 
+    /// Forgets transaction `id`. If it was not received, its buffer is
+    /// freed with the references its objects held, and its files are
+    /// dropped once the lock is released.
+    fn forget(&mut self, id: u64) -> Option<Transaction> {
+        let mut txn = self.transactions.remove(&id)?;
+        self.graveyard
+            .extend(txn.files.drain(..).map(|(_, file)| file));
+        if let Some(buffer) = self
+            .procs
+            .get_mut(&txn.to_proc)
+            .and_then(|p| p.buffer.as_mut())
+            && let Some(offset) = txn.data.buffer.checked_sub(buffer.guest)
+            && buffer.used.get(&offset).is_some_and(|a| !a.delivered)
+        {
+            let allocation = buffer.unalloc(offset).expect("just found");
+            self.release_holds(txn.to_proc, allocation.holds);
+        }
+        Some(txn)
+    }
+
+    /// Copies a transaction from thread `sender` of process `me` into the
+    /// buffer of process `target`: its data, with its objects translated,
+    /// then their offsets, then the security context if `security`.
+    #[expect(clippy::too_many_arguments, reason = "what a transaction is")]
+    fn copy_in(
+        &mut self,
+        (me, tid): (u64, Tid),
+        target: u64,
+        tr: &TransactionData,
+        payload: Payload<'_>,
+        accept_fds: bool,
+        security: bool,
+        node: Option<u64>,
+    ) -> Result<Copied, Failure> {
+        let oneway = tr.flags & TF_ONE_WAY != 0;
+        let Payload {
+            mut data,
+            offsets,
+            files,
+        } = payload;
+        let found =
+            objects::objects(&data, &offsets).map_err(|_| (BR_FAILED_REPLY, Errno::EINVAL))?;
+        let translated = self.translate((me, tid), target, &mut data, &found, files, accept_fds)?;
+        let data_size = data.len() as u64;
+        let offsets_size = 8 * offsets.len() as u64;
+        let mut bytes = data;
+        bytes.resize(bytes.len().next_multiple_of(8), 0);
+        bytes.extend(offsets.iter().flat_map(|offset| offset.to_le_bytes()));
+        let context_at = bytes.len() as u64;
+        if security {
+            bytes.extend_from_slice(SECURITY_CONTEXT);
+        }
+        let Some(buffer) = self.procs.get_mut(&target).and_then(|p| p.buffer.as_mut()) else {
+            self.release_holds(target, translated.holds);
+            return Err((BR_DEAD_REPLY, Errno::ESRCH));
+        };
+        let offset = match buffer.put(&bytes, oneway) {
+            Ok(offset) => offset,
+            Err(errno) => {
+                self.release_holds(target, translated.holds);
+                return Err((BR_FAILED_REPLY, errno));
+            }
+        };
+        let allocation = buffer.used.get_mut(&offset).expect("just allocated");
+        allocation.holds = translated.holds;
+        allocation.node = node;
+        let at = buffer.guest + offset;
+        Ok(Copied {
+            data: TransactionData {
+                target: 0,
+                cookie: 0,
+                code: tr.code,
+                flags: tr.flags,
+                sender_pid: 0,
+                sender_euid: 0,
+                data_size,
+                offsets_size,
+                buffer: at,
+                offsets: at + data_size.next_multiple_of(8),
+            },
+            security_ctx: security.then_some(at + context_at),
+            files: translated
+                .files
+                .into_iter()
+                .map(|(offset, file)| (at + offset, file))
+                .collect(),
+        })
+    }
+
     /// Process `me`'s thread sends a call.
     fn call(
         &mut self,
         me: u64,
         sender: Sender,
         tr: &TransactionData,
-        data: Result<Vec<u8>, Errno>,
+        payload: Result<Payload<'_>, Errno>,
     ) -> Result<(), Failure> {
         let oneway = tr.flags & TF_ONE_WAY != 0;
-        // Only the context manager has a handle until Binder objects come.
-        if tr.target & u64::from(u32::MAX) != 0 {
-            return Err((BR_FAILED_REPLY, Errno::EINVAL));
-        }
-        let target = self.manager.ok_or((BR_DEAD_REPLY, Errno::EINVAL))?;
+        #[expect(clippy::cast_possible_truncation, reason = "a handle is 32 bits")]
+        let handle = tr.target as u32;
+        let node_id = if handle == 0 {
+            self.manager.ok_or((BR_DEAD_REPLY, Errno::EINVAL))?
+        } else {
+            self.ref_node(me, handle)
+                .ok_or((BR_FAILED_REPLY, Errno::EINVAL))?
+        };
+        let node = &self.nodes[&node_id];
+        let target = node.owner.ok_or((BR_DEAD_REPLY, Errno::EINVAL))?;
+        let (ptr, cookie, accept_fds, security) =
+            (node.ptr, node.cookie, node.accept_fds, node.security_ctx);
         if target == me {
             return Err((BR_FAILED_REPLY, Errno::EINVAL));
         }
@@ -556,14 +604,16 @@ impl State {
         } else {
             self.nested_target(me, sender.tid, target)?
         };
-        let data = data.map_err(|errno| (BR_FAILED_REPLY, errno))?;
-        let proc = self.proc(target);
-        let node = (proc.node.ptr, proc.node.cookie);
-        let buffer = proc.buffer.as_mut().ok_or((BR_DEAD_REPLY, Errno::ESRCH))?;
-        let offset = buffer
-            .put(&data, oneway)
-            .map_err(|errno| (BR_FAILED_REPLY, errno))?;
-        let at = buffer.guest + offset;
+        let payload = payload.map_err(|errno| (BR_FAILED_REPLY, errno))?;
+        let copied = self.copy_in(
+            (me, sender.tid),
+            target,
+            tr,
+            payload,
+            accept_fds,
+            security,
+            Some(node_id),
+        )?;
         let from_parent = self.thread(me, sender.tid).stack;
         let id = self.new_id();
         self.transactions.insert(
@@ -576,17 +626,14 @@ impl State {
                 to_parent: None,
                 reply: false,
                 data: TransactionData {
-                    target: node.0,
-                    cookie: node.1,
-                    code: tr.code,
-                    flags: tr.flags,
+                    target: ptr,
+                    cookie,
                     sender_pid: if oneway { 0 } else { sender.pid },
                     sender_euid: sender.euid,
-                    data_size: data.len() as u64,
-                    offsets_size: 0,
-                    buffer: at,
-                    offsets: at + (data.len() as u64).next_multiple_of(8),
+                    ..copied.data
                 },
+                security_ctx: copied.security_ctx,
+                files: copied.files,
             },
         );
         let thread = self.thread(me, sender.tid);
@@ -594,12 +641,12 @@ impl State {
             thread
                 .todo
                 .push_back(Item::now(Work::Return(BR_TRANSACTION_COMPLETE)));
-            let node = &mut self.proc(target).node;
+            let node = self.nodes.get_mut(&node_id).expect("a live node");
             if node.has_async {
                 node.async_todo.push_back(id);
             } else {
                 node.has_async = true;
-                self.give_proc(target, id);
+                self.give_proc(target, Work::Transaction(id));
             }
             return Ok(());
         }
@@ -610,7 +657,7 @@ impl State {
         });
         match to_thread {
             Some(tid) => self.give_thread(target, tid, Item::now(Work::Transaction(id))),
-            None => self.give_proc(target, id),
+            None => self.give_proc(target, Work::Transaction(id)),
         }
         Ok(())
     }
@@ -650,7 +697,7 @@ impl State {
         me: u64,
         sender: Sender,
         tr: &TransactionData,
-        data: Result<Vec<u8>, Errno>,
+        payload: Result<Payload<'_>, Errno>,
     ) -> Result<(), Failure> {
         let Some(id) = self.stack(me, sender.tid) else {
             return Err((BR_FAILED_REPLY, Errno::EPROTO));
@@ -660,6 +707,7 @@ impl State {
             return Err((BR_FAILED_REPLY, Errno::EPROTO));
         }
         let (to_parent, from, from_parent) = (call.to_parent, call.from, call.from_parent);
+        let accept_fds = call.data.flags & TF_ACCEPT_FDS != 0;
         self.thread(me, sender.tid).stack = to_parent;
         // The replier's transaction is complete whatever becomes of the
         // reply, as on Linux.
@@ -672,25 +720,23 @@ impl State {
             return Ok(());
         };
         if self.thread(caller, caller_tid).stack != Some(id) {
-            self.transactions.remove(&id);
+            self.forget(id);
             return Err((BR_FAILED_REPLY, Errno::EPROTO));
         }
-        let put = match (data, self.proc(caller).buffer.as_mut()) {
-            (_, None) => Err((BR_DEAD_REPLY, Errno::ESRCH)),
-            (Err(errno), _) => Err((BR_FAILED_REPLY, errno)),
-            (Ok(data), Some(buffer)) => buffer
-                .put(&data, false)
-                .map(|offset| (buffer.guest + offset, data.len() as u64))
-                .map_err(|errno| (BR_FAILED_REPLY, errno)),
-        };
-        let (at, len) = match put {
-            Ok(put) => put,
+        let copied = payload
+            .map_err(|errno| (BR_FAILED_REPLY, errno))
+            .and_then(|payload| {
+                let replier = (me, sender.tid);
+                self.copy_in(replier, caller, tr, payload, accept_fds, false, None)
+            });
+        let copied = match copied {
+            Ok(copied) => copied,
             Err((command, errno)) => {
                 self.fail_caller(Some(id), command, errno);
                 return Ok(());
             }
         };
-        self.transactions.remove(&id);
+        self.forget(id);
         self.thread(caller, caller_tid).stack = from_parent;
         let reply = self.new_id();
         self.transactions.insert(
@@ -703,17 +749,11 @@ impl State {
                 to_parent: None,
                 reply: true,
                 data: TransactionData {
-                    target: 0,
-                    cookie: 0,
-                    code: tr.code,
-                    flags: tr.flags,
-                    sender_pid: 0,
                     sender_euid: sender.euid,
-                    data_size: len,
-                    offsets_size: 0,
-                    buffer: at,
-                    offsets: at + len.next_multiple_of(8),
+                    ..copied.data
                 },
+                security_ctx: None,
+                files: copied.files,
             },
         );
         self.give_thread(caller, caller_tid, Item::now(Work::Transaction(reply)));
@@ -724,7 +764,7 @@ impl State {
     /// forgets the call. A caller that has gone is skipped for the call
     /// it was serving in turn, as on Linux.
     fn fail_caller(&mut self, mut id: Option<u64>, command: u32, errno: Errno) {
-        while let Some(txn) = id.and_then(|id| self.transactions.remove(&id)) {
+        while let Some(txn) = id.and_then(|id| self.forget(id)) {
             if let Some((caller, tid)) = txn.from
                 && let Some(thread) = self.live_thread((caller, tid))
             {
@@ -778,36 +818,63 @@ impl State {
 
     /// Process `me` goes.
     fn release(&mut self, me: u64) {
-        if self.manager == Some(me) {
+        if self
+            .manager
+            .is_some_and(|node| self.nodes[&node].owner == Some(me))
+        {
             self.manager = None;
         }
         let tids: Vec<Tid> = self.proc(me).threads.keys().copied().collect();
         for tid in tids {
             self.release_thread(me, tid);
         }
-        let proc = self.procs.remove(&me).expect("an open Binder process");
-        for id in proc.todo.into_iter().chain(proc.node.async_todo) {
-            self.drop_unread(id);
+        let todo = std::mem::take(&mut self.proc(me).todo);
+        for work in todo {
+            if let Work::Transaction(id) = work {
+                self.drop_unread(id);
+            }
         }
+        self.release_objects(me);
         // Its calls elsewhere stay, for their receivers to reply to: its
         // threads are gone, and a reply finds no caller (IDs are not
         // reused).
-        self.transactions.retain(|_, txn| txn.to_proc != me);
+        let to_it: Vec<u64> = self
+            .transactions
+            .iter()
+            .filter(|(_, txn)| txn.to_proc == me)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in to_it {
+            self.forget(id);
+        }
+        self.procs.remove(&me);
     }
 
     /// The next return for thread `tid` of process `me`, if any, written
-    /// to `out`; whether there was one.
-    fn read_one(&mut self, me: u64, tid: Tid, for_proc: bool, out: &mut Vec<u8>) -> Option<bool> {
+    /// to `out`, and the files it carries to `files`; whether it was a
+    /// transaction.
+    fn read_one(
+        &mut self,
+        me: u64,
+        tid: Tid,
+        for_proc: bool,
+        out: &mut Vec<u8>,
+        files: &mut Vec<(u64, Arc<Description>)>,
+    ) -> Option<bool> {
         let proc = self.proc(me);
         let thread = proc.threads.get_mut(&tid).expect("a reading thread");
         let work = match thread.todo.pop_front() {
             Some(item) => item.work,
-            None if for_proc => Work::Transaction(proc.todo.pop_front()?),
+            None if for_proc => proc.todo.pop_front()?,
             None => return None,
         };
         let id = match work {
             Work::Return(command) => {
                 out.extend_from_slice(&command.to_le_bytes());
+                return Some(false);
+            }
+            Work::Node(node) => {
+                self.read_node(node, out);
                 return Some(false);
             }
             Work::Transaction(id) => id,
@@ -816,9 +883,17 @@ impl State {
         let Some(txn) = self.transactions.get_mut(&id) else {
             return Some(false);
         };
-        let command = if txn.reply { BR_REPLY } else { BR_TRANSACTION };
+        let command = match (txn.reply, txn.security_ctx) {
+            (true, _) => BR_REPLY,
+            (false, None) => BR_TRANSACTION,
+            (false, Some(_)) => BR_TRANSACTION_SEC_CTX,
+        };
         out.extend_from_slice(&command.to_le_bytes());
         out.extend_from_slice(&txn.data.to_bytes());
+        if let Some(context) = txn.security_ctx {
+            out.extend_from_slice(&context.to_le_bytes());
+        }
+        files.append(&mut txn.files);
         let (buffer, waits) = (txn.data.buffer, !txn.reply && txn.from.is_some());
         let proc = self.procs.get_mut(&me).expect("an open Binder process");
         if let Some(buffer_state) = proc.buffer.as_mut()
@@ -854,6 +929,7 @@ impl State {
         let own_work = thread.todo.iter().any(|item| !item.deferred);
         let proc_work = for_proc && !self.proc(me).todo.is_empty();
         let mut out = Vec::new();
+        let mut files = Vec::new();
         if first {
             out.extend_from_slice(&BR_NOOP.to_le_bytes());
         }
@@ -861,7 +937,7 @@ impl State {
         let mut ran_dry = false;
         if has_work {
             while room.saturating_sub(out.len() as u64) >= RETURN_ROOM {
-                match self.read_one(me, tid, for_proc, &mut out) {
+                match self.read_one(me, tid, for_proc, &mut out, &mut files) {
                     Some(true) => break,
                     Some(false) => {}
                     None => {
@@ -894,6 +970,7 @@ impl State {
         Some(Read {
             bytes: out,
             spawn_looper,
+            files,
         })
     }
 
@@ -912,6 +989,35 @@ impl State {
     }
 }
 
+/// The device state, locked; files it no longer needs are dropped after
+/// the lock is released.
+struct Locked<'a>(Option<MutexGuard<'a, State>>);
+
+impl Deref for Locked<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        self.0.as_ref().expect("locked until dropped")
+    }
+}
+
+impl DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        self.0.as_mut().expect("locked until dropped")
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        let dead = self
+            .0
+            .as_mut()
+            .map(|state| std::mem::take(&mut state.graveyard));
+        self.0 = None;
+        drop(dead);
+    }
+}
+
 impl Context {
     /// The device at guest path `path`, one of [`DEVICES`].
     pub fn new(path: &'static [u8]) -> Arc<Self> {
@@ -921,9 +1027,11 @@ impl Context {
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
+    fn lock(&self) -> Locked<'_> {
         // Every update leaves the state consistent.
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        Locked(Some(
+            self.state.lock().unwrap_or_else(PoisonError::into_inner),
+        ))
     }
 }
 
@@ -950,7 +1058,7 @@ impl Binder {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
+    fn lock(&self) -> Locked<'_> {
         self.context.lock()
     }
 
@@ -960,9 +1068,16 @@ impl Binder {
     }
 
     /// Makes it the context manager, for a process with effective user ID
-    /// `euid`, its node at `ptr` with `cookie`: `EBUSY` if there is one
-    /// already, `EPERM` if an earlier one belonged to another user.
-    pub fn become_manager(&self, euid: u32, ptr: u64, cookie: u64) -> Result<(), Errno> {
+    /// `euid`, its node at `ptr` with `cookie` and `flat_binder_object`
+    /// `flags`: `EBUSY` if there is one already, `EPERM` if an earlier one
+    /// belonged to another user.
+    pub fn become_manager(
+        &self,
+        euid: u32,
+        ptr: u64,
+        cookie: u64,
+        flags: u32,
+    ) -> Result<(), Errno> {
         let mut state = self.lock();
         if state.manager.is_some() {
             return Err(Errno::EBUSY);
@@ -970,11 +1085,10 @@ impl Binder {
         if state.manager_uid.is_some_and(|uid| uid != euid) {
             return Err(Errno::EPERM);
         }
-        state.manager = Some(self.id);
+        let node = state.new_node(self.id, ptr, cookie, flags);
+        state.hold_forever(node);
+        state.manager = Some(node);
         state.manager_uid = Some(euid);
-        let node = &mut state.proc(self.id).node;
-        node.ptr = ptr;
-        node.cookie = cookie;
         Ok(())
     }
 
@@ -1034,28 +1148,37 @@ impl Binder {
     }
 
     /// `BC_TRANSACTION`, or `BC_REPLY` if `reply`, from `sender`: `tr` with
-    /// its `data`, or the error reading it. Errors go to the sender as
-    /// returns, as on Linux.
+    /// its `payload`, or the error reading it. Errors go to the sender as
+    /// returns, as on Linux; objects the runtime does not translate yet
+    /// change nothing and are reported.
     pub fn transact(
         &self,
         sender: Sender,
         tr: &TransactionData,
         reply: bool,
-        data: Result<Vec<u8>, Errno>,
-    ) {
+        payload: Result<Payload<'_>, Errno>,
+    ) -> Result<(), Unsupported> {
+        if let Ok(payload) = &payload
+            && let Err(ObjectError::Unsupported(what)) =
+                objects::objects(&payload.data, &payload.offsets)
+        {
+            return Err(Unsupported(what));
+        }
         let mut state = self.lock();
         let sent = if reply {
-            state.reply(self.id, sender, tr, data)
+            state.reply(self.id, sender, tr, payload)
         } else {
-            state.call(self.id, sender, tr, data)
+            state.call(self.id, sender, tr, payload)
         };
         if let Err((command, errno)) = sent {
             state.thread(self.id, sender.tid).fail(command, errno);
         }
+        Ok(())
     }
 
     /// `BC_FREE_BUFFER`: thread `tid` frees the buffer it received at guest
-    /// address `addr`. Anything else is ignored, as on Linux.
+    /// address `addr`, and the references its objects held. Anything else
+    /// is ignored, as on Linux.
     pub fn free_buffer(&self, tid: Tid, addr: u64) {
         let mut state = self.lock();
         state.thread(self.id, tid);
@@ -1063,13 +1186,41 @@ impl Binder {
         let Some(allocation) = proc.buffer.as_mut().and_then(|b| b.free(addr)) else {
             return;
         };
-        if allocation.oneway {
-            let next = proc.node.async_todo.pop_front();
-            proc.node.has_async = next.is_some();
+        state.release_holds(self.id, allocation.holds);
+        if allocation.oneway
+            && let Some(node) = allocation.node.and_then(|id| state.nodes.get_mut(&id))
+        {
+            let next = node.async_todo.pop_front();
+            node.has_async = next.is_some();
             if let Some(next) = next {
-                state.give_proc(self.id, next);
+                state.give_proc(self.id, Work::Transaction(next));
             }
         }
+    }
+
+    /// `BC_INCREFS`, `BC_ACQUIRE`, `BC_RELEASE` or `BC_DECREFS` on handle
+    /// `desc`.
+    pub fn update_ref(&self, desc: u32, change: RefChange) {
+        self.lock().update_ref(self.id, desc, change);
+    }
+
+    /// `BC_INCREFS_DONE`, or `BC_ACQUIRE_DONE` if `strong`, for the node at
+    /// `ptr` with `cookie`.
+    pub fn node_done(&self, ptr: u64, cookie: u64, strong: bool) {
+        self.lock().node_done(self.id, ptr, cookie, strong);
+    }
+
+    /// `BINDER_GET_NODE_INFO_FOR_REF`, for the context manager only
+    /// (`EPERM` otherwise): the strong and weak counts of the node behind
+    /// handle `desc` (`EINVAL` if there is none).
+    pub fn node_info(&self, desc: u32) -> Result<(u32, u32), Errno> {
+        let state = self.lock();
+        let manager = state.manager.and_then(|node| state.nodes[&node].owner);
+        if manager != Some(self.id) {
+            return Err(Errno::EPERM);
+        }
+        let node = state.ref_node(self.id, desc).ok_or(Errno::EINVAL)?;
+        Ok(state.node_counts(node))
     }
 
     /// Reads for thread `tid`, with `room` bytes left in its read buffer,
@@ -1084,6 +1235,15 @@ impl Binder {
         waiter: Option<&Arc<Waiter>>,
     ) -> Option<Read> {
         self.lock().read(self.id, tid, room, first, waiter)
+    }
+
+    /// Writes descriptor `fd` at guest address `addr` of the receive
+    /// buffer: a file a transaction carried, installed in the reader.
+    pub fn put_fd(&self, addr: u64, fd: u32) -> Result<(), Errno> {
+        let mut state = self.lock();
+        let buffer = state.proc(self.id).buffer.as_ref().ok_or(Errno::EFAULT)?;
+        let offset = addr.checked_sub(buffer.guest).ok_or(Errno::EFAULT)?;
+        buffer.write(offset, &fd.to_le_bytes())
     }
 
     /// `BINDER_THREAD_EXIT`: thread `tid`'s state goes, and the calls it
@@ -1123,7 +1283,8 @@ impl Binder {
 
 impl Drop for Binder {
     /// The last descriptor closed: the calls it serves or has yet to fail,
-    /// and a context manager stops being one.
+    /// its nodes die, its references go, and a context manager stops being
+    /// one.
     fn drop(&mut self) {
         self.lock().release(self.id);
     }
@@ -1131,6 +1292,11 @@ impl Drop for Binder {
 
 #[cfg(test)]
 mod tests {
+    use super::objects::{
+        BINDER_TYPE_BINDER, BINDER_TYPE_FD, BINDER_TYPE_HANDLE, BINDER_TYPE_WEAK_BINDER,
+        BINDER_TYPE_WEAK_HANDLE, BR_ACQUIRE, BR_DECREFS, BR_INCREFS, BR_RELEASE,
+        FLAT_BINDER_FLAG_ACCEPTS_FDS, FLAT_BINDER_FLAG_TXN_SECURITY_CTX,
+    };
     use super::*;
 
     const SIZE: u64 = 64 << 10;
@@ -1164,7 +1330,58 @@ mod tests {
                 pid: self.binder.pid,
                 euid: EUID,
             };
-            self.binder.transact(sender, tr, reply, Ok(data.to_vec()));
+            let payload = Payload {
+                data: data.to_vec(),
+                offsets: Vec::new(),
+                files: &|_| None,
+            };
+            self.binder
+                .transact(sender, tr, reply, Ok(payload))
+                .unwrap();
+        }
+
+        /// Sends `objects`, each a `flat_binder_object`, as the data of a
+        /// transaction, with `files` for its descriptors.
+        fn send_objects(
+            &self,
+            tid: Tid,
+            tr: &TransactionData,
+            reply: bool,
+            objects: &[[u64; 3]],
+            files: &dyn Fn(u32) -> Option<Arc<Description>>,
+        ) {
+            let mut data = Vec::new();
+            for &[kind_and_flags, binder, cookie] in objects {
+                data.extend_from_slice(&kind_and_flags.to_le_bytes());
+                data.extend_from_slice(&binder.to_le_bytes());
+                data.extend_from_slice(&cookie.to_le_bytes());
+            }
+            let sender = Sender {
+                tid,
+                pid: self.binder.pid,
+                euid: EUID,
+            };
+            let payload = Payload {
+                data,
+                offsets: (0..objects.len() as u64).map(|i| 24 * i).collect(),
+                files,
+            };
+            self.binder
+                .transact(sender, tr, reply, Ok(payload))
+                .unwrap();
+        }
+
+        /// The object at index `index` of a transaction it received: its
+        /// type and flags, binder or handle, and cookie.
+        fn object(&self, tr: &TransactionData, index: u64) -> [u64; 3] {
+            let mut offset = [0; 8];
+            self.file
+                .pread(&mut offset, tr.offsets + 8 * index - self.base)
+                .unwrap();
+            let at = tr.buffer + u64::from_le_bytes(offset) - self.base;
+            let mut object = [0; 24];
+            self.file.pread(&mut object, at).unwrap();
+            [0, 8, 16].map(|i| u64::from_le_bytes(object[i..i + 8].try_into().unwrap()))
         }
 
         /// What thread `tid` reads, after the `BR_NOOP` that starts it.
@@ -1183,6 +1400,22 @@ mod tests {
         }
     }
 
+    /// Points handle 0 at a node of `side`, as if it were the context
+    /// manager: a stand-in for a handle to it.
+    fn point_handle_0_at(context: &Arc<Context>, side: &Side) {
+        let mut state = context.lock();
+        let ptr = 0x7700 + side.binder.id;
+        let node = match state.proc(side.binder.id).nodes.get(&ptr) {
+            Some(&node) => node,
+            None => {
+                let node = state.new_node(side.binder.id, ptr, 0, 0);
+                state.hold_forever(node);
+                node
+            }
+        };
+        state.manager = Some(node);
+    }
+
     fn to_len(size: u64) -> usize {
         usize::try_from(size).unwrap()
     }
@@ -1191,6 +1424,10 @@ mod tests {
     enum Ret {
         Plain(u32),
         Transaction(u32, TransactionData),
+        /// `BR_TRANSACTION_SEC_CTX`, with the context's address.
+        Secure(TransactionData, u64),
+        /// News of a node: the return, its address and cookie.
+        Node(u32, u64, u64),
     }
 
     fn decode(mut bytes: &[u8]) -> Vec<Ret> {
@@ -1200,6 +1437,18 @@ mod tests {
             if command == BR_TRANSACTION || command == BR_REPLY {
                 let (tr, rest) = rest.split_first_chunk().unwrap();
                 returns.push(Ret::Transaction(command, TransactionData::from_bytes(tr)));
+                bytes = rest;
+            } else if command == BR_TRANSACTION_SEC_CTX {
+                let (tr, rest) = rest.split_first_chunk().unwrap();
+                let (context, rest) = rest.split_first_chunk().unwrap();
+                let tr = TransactionData::from_bytes(tr);
+                returns.push(Ret::Secure(tr, u64::from_le_bytes(*context)));
+                bytes = rest;
+            } else if [BR_INCREFS, BR_ACQUIRE, BR_RELEASE, BR_DECREFS].contains(&command) {
+                let (ptr, rest) = rest.split_first_chunk().unwrap();
+                let (cookie, rest) = rest.split_first_chunk().unwrap();
+                let (ptr, cookie) = (u64::from_le_bytes(*ptr), u64::from_le_bytes(*cookie));
+                returns.push(Ret::Node(command, ptr, cookie));
                 bytes = rest;
             } else {
                 returns.push(Ret::Plain(command));
@@ -1231,7 +1480,10 @@ mod tests {
     fn manager_and_client() -> (Arc<Context>, Side, Side) {
         let context = Context::new(DEVICES[0]);
         let manager = Side::new(&context, 10);
-        manager.binder.become_manager(EUID, 0xabc0, 0xdef0).unwrap();
+        manager
+            .binder
+            .become_manager(EUID, 0xabc0, 0xdef0, 0)
+            .unwrap();
         manager.looper(10);
         let client = Side::new(&context, 20);
         client.binder.seen(20);
@@ -1264,20 +1516,24 @@ mod tests {
         let first = Binder::open(&context, 10);
         let second = Binder::open(&context, 11);
         assert_eq!(first.path(), b"/dev/binder");
-        assert_eq!(first.become_manager(1000, 0, 0), Ok(()));
-        assert_eq!(first.become_manager(1000, 0, 0), Err(Errno::EBUSY), "twice");
-        assert_eq!(second.become_manager(1000, 0, 0), Err(Errno::EBUSY));
+        assert_eq!(first.become_manager(1000, 0, 0, 0), Ok(()));
+        assert_eq!(
+            first.become_manager(1000, 0, 0, 0),
+            Err(Errno::EBUSY),
+            "twice"
+        );
+        assert_eq!(second.become_manager(1000, 0, 0, 0), Err(Errno::EBUSY));
         // Another process's closing leaves the manager be.
         drop(Binder::open(&context, 12));
-        assert_eq!(second.become_manager(1000, 0, 0), Err(Errno::EBUSY));
+        assert_eq!(second.become_manager(1000, 0, 0, 0), Err(Errno::EBUSY));
         drop(first);
         assert_eq!(
-            second.become_manager(0, 0, 0),
+            second.become_manager(0, 0, 0, 0),
             Err(Errno::EPERM),
             "another user"
         );
         assert_eq!(
-            second.become_manager(1000, 0, 0),
+            second.become_manager(1000, 0, 0, 0),
             Ok(()),
             "the manager closed"
         );
@@ -1301,10 +1557,10 @@ mod tests {
         let read = binder.read(10, 256, true, None).unwrap();
         assert_eq!(read.bytes, BR_NOOP.to_le_bytes());
         assert!(!read.spawn_looper);
-        assert_eq!(binder.read(10, 256, true, None), None, "then waits");
+        assert!(binder.read(10, 256, true, None).is_none(), "then waits");
         // As after any other ioctl.
         binder.seen(11);
-        assert_eq!(binder.read(11, 256, true, None), None);
+        assert!(binder.read(11, 256, true, None).is_none());
     }
 
     #[test]
@@ -1324,7 +1580,7 @@ mod tests {
         assert_eq!(manager.data(&tr), b"hello");
 
         let caller = Arc::new(Waiter::new());
-        assert_eq!(client.binder.read(20, 1024, true, Some(&caller)), None);
+        assert!(client.binder.read(20, 1024, true, Some(&caller)).is_none());
         manager.send(10, &call(0, 0), true, b"world!");
         assert_eq!(caller.ended(), Some(crate::wait::WaitEnd::Woken));
         assert_eq!(
@@ -1432,13 +1688,13 @@ mod tests {
         fails(BR_DEAD_REPLY, Errno::EINVAL);
 
         let manager = Binder::open(&context, 10);
-        manager.become_manager(EUID, 0, 0).unwrap();
+        manager.become_manager(EUID, 0, 0, 0).unwrap();
         client.send(20, &call(1, 0), false, b"");
         fails(BR_DEAD_REPLY, Errno::ESRCH);
         drop(manager);
 
         let manager = Side::new(&context, 10);
-        manager.binder.become_manager(EUID, 0, 0).unwrap();
+        manager.binder.become_manager(EUID, 0, 0, 0).unwrap();
         let mut other = call(1, 0);
         other.target = 1;
         client.send(20, &other, false, b"");
@@ -1458,7 +1714,8 @@ mod tests {
         };
         client
             .binder
-            .transact(sender, &call(1, 0), false, Err(Errno::EFAULT));
+            .transact(sender, &call(1, 0), false, Err(Errno::EFAULT))
+            .unwrap();
         fails(BR_FAILED_REPLY, Errno::EFAULT);
         client.send(20, &call(1, 0), true, b"");
         fails(BR_FAILED_REPLY, Errno::EPROTO);
@@ -1486,10 +1743,9 @@ mod tests {
         client.send(20, &call(1, 0), false, b"");
         let first = received(manager.read(10), &[]);
         // As if the client had sent the manager a handle to itself (#137).
-        let to_client = |context: &Arc<Context>| context.lock().manager = Some(client.binder.id);
-        to_client(&context);
+        point_handle_0_at(&context, &client);
         let waiter = Arc::new(Waiter::new());
-        assert_eq!(client.binder.read(21, 1024, true, Some(&waiter)), None);
+        assert!(client.binder.read(21, 1024, true, Some(&waiter)).is_none());
         manager.send(10, &call(2, 0), false, b"back");
         assert_eq!(waiter.ended(), None, "not for any thread");
         assert_eq!(client.read(21), None);
@@ -1528,10 +1784,10 @@ mod tests {
         client.looper(21);
         client.send(20, &call(1, 0), false, b"");
         received(manager.read(10), &[]);
-        context.lock().manager = Some(third.binder.id);
+        point_handle_0_at(&context, &third);
         manager.send(10, &call(2, 0), false, b"");
         received(third.read(30), &[]);
-        context.lock().manager = Some(client.binder.id);
+        point_handle_0_at(&context, &client);
         third.send(30, &call(3, 0), false, b"");
         assert_eq!(client.read(21), None);
         let nested = received(client.read(20), &[BR_TRANSACTION_COMPLETE]);
@@ -1554,7 +1810,7 @@ mod tests {
 
         // While a thread serves it.
         let manager = Side::new(&context, 10);
-        manager.binder.become_manager(EUID, 0, 0).unwrap();
+        manager.binder.become_manager(EUID, 0, 0, 0).unwrap();
         manager.looper(10);
         client.send(20, &call(1, 0), false, b"");
         received(manager.read(10), &[]);
@@ -1572,7 +1828,7 @@ mod tests {
         client.looper(20);
         client.send(20, &call(1, 0), false, b"");
         received(manager.read(11), &[]);
-        context.lock().manager = Some(client.binder.id);
+        point_handle_0_at(&context, &client);
         manager.send(11, &call(2, 0), false, b"");
         client.binder.thread_exit(20);
         assert_eq!(
@@ -1640,8 +1896,8 @@ mod tests {
             Arc::new(Waiter::new()),
             Arc::new(Waiter::new()),
         );
-        assert_eq!(manager.binder.read(11, 256, true, Some(&other)), None);
-        assert_eq!(manager.binder.read(10, 256, true, Some(&looper)), None);
+        assert!(manager.binder.read(11, 256, true, Some(&other)).is_none());
+        assert!(manager.binder.read(10, 256, true, Some(&looper)).is_none());
         assert_eq!(manager.binder.poll(), 0);
         manager.binder.wait(&poller, events::IN);
         manager.binder.watch(&watcher, events::IN);
@@ -1677,16 +1933,16 @@ mod tests {
             Arc::new(Waiter::new()),
             Arc::new(Waiter::new()),
         );
-        assert_eq!(manager.binder.read(8, 256, true, Some(&outside)), None);
+        assert!(manager.binder.read(8, 256, true, Some(&outside)).is_none());
         manager.looper(9);
-        assert_eq!(manager.binder.read(9, 256, true, Some(&ended)), None);
+        assert!(manager.binder.read(9, 256, true, Some(&ended)).is_none());
         ended.interrupt();
-        assert_eq!(manager.binder.read(10, 256, true, Some(&looper)), None);
+        assert!(manager.binder.read(10, 256, true, Some(&looper)).is_none());
         client.send(20, &call(1, 0), false, b"");
         assert_eq!(outside.ended(), None);
         assert_eq!(looper.ended(), Some(crate::wait::WaitEnd::Woken));
         assert_eq!(manager.read(8), None, "not a looper");
-        assert_eq!(manager.binder.read(8, 256, false, None), None);
+        assert!(manager.binder.read(8, 256, false, None).is_none());
         assert_eq!(received(manager.read(9), &[]).code, 1);
     }
 
@@ -1696,13 +1952,13 @@ mod tests {
         // thread 20: its own call, not one it serves, is on top.
         let context = Context::new(DEVICES[0]);
         let manager = Side::new(&context, 10);
-        manager.binder.become_manager(EUID, 0, 0).unwrap();
+        manager.binder.become_manager(EUID, 0, 0, 0).unwrap();
         manager.looper(20);
         let client = Side::new(&context, 20);
         client.looper(20);
         client.send(20, &call(1, 0), false, b"");
         received(manager.read(20), &[]);
-        context.lock().manager = Some(client.binder.id);
+        point_handle_0_at(&context, &client);
         manager.send(20, &call(2, 0), false, b"");
         received(client.read(20), &[BR_TRANSACTION_COMPLETE]);
         manager.send(20, &call(0, 0), true, b"");
@@ -1730,7 +1986,7 @@ mod tests {
         );
         // What is left of the client's stack went with its call: it may
         // call again.
-        context.lock().manager = Some(manager.binder.id);
+        point_handle_0_at(&context, &manager);
         manager.looper(21);
         client.send(20, &call(4, 0), false, b"");
         assert_eq!(received(manager.read(21), &[]).code, 4);
@@ -1751,7 +2007,7 @@ mod tests {
         assert_eq!(read.bytes, BR_TRANSACTION_COMPLETE.to_le_bytes());
         // Not first: nothing to read returns nothing.
         client.binder.seen(20);
-        assert_eq!(client.binder.read(20, 1024, false, None), None);
+        assert!(client.binder.read(20, 1024, false, None).is_none());
         received(manager.read(10), &[]);
     }
 
@@ -1788,31 +2044,516 @@ mod tests {
         assert_eq!(spawns(13), Some(false));
     }
 
+    fn kind(kind: u32, flags: u32) -> u64 {
+        u64::from(kind) | u64::from(flags) << 32
+    }
+
+    fn no_files(_: u32) -> Option<Arc<Description>> {
+        None
+    }
+
     #[test]
-    fn buffers_are_first_fit() {
-        let file = Arc::new(OpenFile::shared_anonymous(64).unwrap());
-        let mut buffer = Buffer::new(file, 0x1000, 64);
-        assert_eq!(buffer.alloc(0, false), Ok(0), "at least eight bytes");
-        assert_eq!(buffer.alloc(9, false), Ok(8), "rounded up");
-        assert_eq!(buffer.alloc(40, false), Ok(24));
-        assert_eq!(buffer.alloc(1, false), Err(Errno::ENOSPC));
-        assert!(buffer.free(0x1008).is_none(), "not received");
-        for allocation in buffer.used.values_mut() {
-            allocation.delivered = true;
-        }
-        assert_eq!(buffer.free(0x1008).map(|a| a.size), Some(16));
-        assert_eq!(buffer.free(0x1008).map(|a| a.size), None, "twice");
-        assert_eq!(buffer.free(0x0fff).map(|a| a.size), None);
-        assert_eq!(buffer.alloc(16, true), Ok(8));
-        assert_eq!(buffer.free_async, 16);
-        assert_eq!(buffer.alloc(u64::MAX, false), Err(Errno::ENOSPC));
+    fn a_binder_sent_is_a_handle_and_comes_back_as_itself() {
+        let (_context, manager, client) = manager_and_client();
+        client.looper(20);
+        let me = [kind(BINDER_TYPE_BINDER, 0x7f), 0xc0de, 0xc00c];
+        client.send_objects(20, &call(1, 0), false, &[me], &no_files);
+        let tr = received(manager.read(10), &[]);
+        assert_eq!((tr.data_size, tr.offsets_size), (24, 8));
+        let [handle_kind, handle, cookie] = manager.object(&tr, 0);
+        assert_eq!(handle_kind, kind(BINDER_TYPE_HANDLE, 0x7f), "flags kept");
+        assert_eq!((handle, cookie), (1, 0), "the first handle after 0");
+        assert_eq!(manager.binder.node_info(1), Ok((1, 0)));
+
+        // Back to its own process, it is the object again.
+        let back = [kind(BINDER_TYPE_HANDLE, 0), 1, 0];
+        manager.send_objects(10, &call(0, 0), true, &[back], &no_files);
+        let returns = client.read(20).unwrap();
+        let Some(Ret::Transaction(BR_REPLY, reply)) = returns.last() else {
+            panic!("{returns:?}");
+        };
         assert_eq!(
-            buffer.alloc(17, true),
-            Err(Errno::ENOSPC),
-            "half for one-way calls"
+            returns[..3],
+            [
+                Ret::Node(BR_INCREFS, 0xc0de, 0xc00c),
+                Ret::Node(BR_ACQUIRE, 0xc0de, 0xc00c),
+                Ret::Plain(BR_TRANSACTION_COMPLETE),
+            ]
         );
-        buffer.used.get_mut(&8).unwrap().delivered = true;
-        assert!(buffer.free(0x1008).is_some_and(|a| a.oneway));
-        assert_eq!(buffer.free_async, 32);
+        assert_eq!(
+            client.object(reply, 0),
+            [kind(BINDER_TYPE_BINDER, 0), 0xc0de, 0xc00c]
+        );
+        // The manager's reference, what the client was told, and the
+        // reply's object.
+        assert_eq!(manager.binder.node_info(1), Ok((3, 1)));
+        client.binder.node_done(0xc0de, 0xc00c, true);
+        client.binder.node_done(0xc0de, 0xc00c, false);
+        client.binder.node_done(0xc0de, 0xc00c, false);
+        assert_eq!(manager.binder.node_info(1), Ok((2, 0)), "answered once");
+        client.binder.free_buffer(20, reply.buffer);
+        assert_eq!(manager.binder.node_info(1), Ok((1, 0)));
+
+        // The manager's buffer goes, and with it its reference: the client
+        // hears its object has none.
+        manager.binder.free_buffer(10, tr.buffer);
+        assert_eq!(manager.binder.node_info(1), Err(Errno::EINVAL));
+        assert_eq!(
+            client.read(20),
+            Some(vec![
+                Ret::Node(BR_RELEASE, 0xc0de, 0xc00c),
+                Ret::Node(BR_DECREFS, 0xc0de, 0xc00c),
+            ])
+        );
+        assert!(client.binder.lock().proc(client.binder.id).nodes.is_empty());
+        // Sent again, it is a new node with a new handle.
+        client.send_objects(20, &call(2, TF_ONE_WAY), false, &[me], &no_files);
+        assert_eq!(
+            manager.read(10),
+            Some(vec![Ret::Plain(BR_TRANSACTION_COMPLETE)])
+        );
+        let tr = received(manager.read(10), &[]);
+        assert_eq!(manager.object(&tr, 0)[1], 1, "the handle is free again");
+    }
+
+    #[test]
+    fn handles_reach_the_node_from_any_process() {
+        let (context, manager, client) = manager_and_client();
+        client.looper(20);
+        let third = Side::new(&context, 30);
+        third.binder.seen(30);
+        // The client gives the manager its object, and keeps it alive.
+        let me = [kind(BINDER_TYPE_BINDER, 0), 0xc0de, 0];
+        client.send_objects(20, &call(1, TF_ONE_WAY), false, &[me], &no_files);
+        assert_eq!(
+            client.read(20),
+            Some(vec![
+                Ret::Node(BR_INCREFS, 0xc0de, 0),
+                Ret::Node(BR_ACQUIRE, 0xc0de, 0),
+                Ret::Plain(BR_TRANSACTION_COMPLETE),
+            ])
+        );
+        let given = received(manager.read(10), &[]);
+        manager.binder.update_ref(1, RefChange::IncStrong);
+        manager.binder.free_buffer(10, given.buffer);
+        // The third asks the manager for it, and gets its own handle.
+        third.binder.update_ref(0, RefChange::IncWeak);
+        third.binder.update_ref(0, RefChange::IncStrong);
+        third.send(30, &call(2, 0), false, b"");
+        received(manager.read(10), &[]);
+        let handle = [kind(BINDER_TYPE_HANDLE, 0), 1, 0];
+        manager.send_objects(10, &call(0, 0), true, &[handle], &no_files);
+        let reply = received(third.read(30), &[BR_TRANSACTION_COMPLETE]);
+        assert_eq!(third.object(&reply, 0), [kind(BINDER_TYPE_HANDLE, 0), 1, 0]);
+        let manager_node = context.lock().manager;
+        let third_node = third.binder.lock().ref_node(third.binder.id, 0);
+        assert_eq!(third_node, manager_node);
+        // Its handle calls the client.
+        let mut through = call(3, TF_ONE_WAY);
+        through.target = 1;
+        third.send(30, &through, false, b"hi");
+        let tr = received(client.read(20), &[]);
+        assert_eq!((tr.target, tr.code), (0xc0de, 3));
+        assert_eq!(client.data(&tr), b"hi");
+        client.binder.free_buffer(20, tr.buffer);
+        // A weak handle sent on stays weak, and a handle 0 reference goes
+        // when released.
+        third.binder.update_ref(0, RefChange::DecStrong);
+        third.binder.update_ref(0, RefChange::DecWeak);
+        third.binder.update_ref(0, RefChange::DecWeak);
+        assert_eq!(third.binder.lock().ref_node(third.binder.id, 0), None);
+        let weak = [kind(BINDER_TYPE_WEAK_HANDLE, 0), 1, 0];
+        let mut back = call(4, TF_ONE_WAY);
+        back.target = 1;
+        manager.send_objects(10, &back, false, &[weak], &no_files);
+        let tr = received(client.read(20), &[]);
+        assert_eq!(
+            client.object(&tr, 0),
+            [kind(BINDER_TYPE_WEAK_BINDER, 0), 0xc0de, 0]
+        );
+        // The weak object back with its owner holds it weakly, besides
+        // what the client was told and has not answered.
+        assert_eq!(manager.binder.node_info(1), Ok((3, 2)));
+    }
+
+    #[test]
+    fn objects_that_cannot_be_sent_hold_nothing() {
+        let (_context, manager, client) = manager_and_client();
+        let fails = |side: &Side, tid: Tid, errno: Errno| {
+            let returns = side.read(tid).unwrap();
+            assert_eq!(returns.last(), Some(&Ret::Plain(BR_FAILED_REPLY)));
+            assert_eq!(side.binder.take_extended_error(tid).param, -errno.get());
+        };
+        let me = [kind(BINDER_TYPE_BINDER, 0), 0xc0de, 1];
+        let bad = [kind(BINDER_TYPE_HANDLE, 0), 9, 0];
+        client.send_objects(20, &call(1, 0), false, &[me, bad], &no_files);
+        fails(&client, 20, Errno::EINVAL);
+        let mut state = client.binder.lock();
+        assert!(
+            state.proc(client.binder.id).nodes.is_empty(),
+            "the node went"
+        );
+        assert!(state.proc(manager.binder.id).refs.is_empty());
+        drop(state);
+        // A node's cookie is its own.
+        client.send_objects(20, &call(1, TF_ONE_WAY), false, &[me], &no_files);
+        let mut other = me;
+        other[2] = 2;
+        client.send_objects(20, &call(1, TF_ONE_WAY), false, &[other], &no_files);
+        fails(&client, 20, Errno::EINVAL);
+        // Descriptors only to a node that accepts them, and only open ones.
+        let fd = [kind(BINDER_TYPE_FD, 0), 3, 0];
+        client.send_objects(20, &call(1, 0), false, &[fd], &no_files);
+        fails(&client, 20, Errno::EPERM);
+        // A reply carries them only if the call said it may.
+        let one_way = received(manager.read(10), &[]);
+        manager.binder.free_buffer(10, one_way.buffer);
+        client.send(20, &call(1, 0), false, b"");
+        let tr = received(manager.read(10), &[]);
+        manager.binder.free_buffer(10, tr.buffer);
+        // Opened first: opening a device takes the lock that sending holds.
+        let file = Arc::new(Description::binder(
+            Binder::open(&manager.binder.context, 1),
+            0,
+        ));
+        let files = |_| Some(Arc::clone(&file));
+        manager.send_objects(10, &call(0, 0), true, &[fd], &files);
+        assert_eq!(
+            manager.read(10),
+            Some(vec![Ret::Plain(BR_TRANSACTION_COMPLETE)])
+        );
+        let returns = client.read(20).unwrap();
+        assert_eq!(returns.last(), Some(&Ret::Plain(BR_FAILED_REPLY)));
+        assert_eq!(
+            client.binder.take_extended_error(20).param,
+            -Errno::EPERM.get()
+        );
+        // Bad objects.
+        let unknown = [kind(0x1234, 0), 0, 0];
+        client.send_objects(20, &call(1, 0), false, &[unknown], &no_files);
+        fails(&client, 20, Errno::EINVAL);
+    }
+
+    #[test]
+    fn files_go_to_the_reader_and_are_dropped_unread() {
+        let context = Context::new(DEVICES[0]);
+        let manager = Side::new(&context, 10);
+        let flags = FLAT_BINDER_FLAG_ACCEPTS_FDS;
+        manager
+            .binder
+            .become_manager(EUID, 0x1, 0x2, flags)
+            .unwrap();
+        manager.looper(10);
+        let client = Side::new(&context, 20);
+        client.binder.seen(20);
+        // The file sent is a Binder device: dropping it takes the lock.
+        let file = Arc::new(Description::binder(Binder::open(&context, 20), 0));
+        let files = |fd: u32| (fd == 7).then(|| Arc::clone(&file));
+        let fd = [kind(BINDER_TYPE_FD, 0), 7, 0];
+        client.send_objects(20, &call(1, TF_ONE_WAY), false, &[fd], &files);
+        client.send_objects(20, &call(2, TF_ONE_WAY), false, &[fd, fd], &files);
+        let bad = [kind(BINDER_TYPE_FD, 0), 8, 0];
+        client.send_objects(20, &call(3, TF_ONE_WAY), false, &[bad], &files);
+        assert_eq!(
+            client.binder.take_extended_error(20).param,
+            -Errno::EBADF.get()
+        );
+        let read = manager.binder.read(10, 1024, true, None).unwrap();
+        let tr = match &decode(&read.bytes)[..] {
+            [Ret::Plain(BR_NOOP), Ret::Transaction(BR_TRANSACTION, tr)] => *tr,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(read.files.len(), 1);
+        assert_eq!(read.files[0].0, tr.buffer + 8);
+        assert!(Arc::ptr_eq(&read.files[0].1, &file));
+        manager.binder.put_fd(tr.buffer + 8, 42).unwrap();
+        assert_eq!(manager.object(&tr, 0), [kind(BINDER_TYPE_FD, 0), 42, 0]);
+        assert_eq!(manager.binder.put_fd(1, 42), Err(Errno::EFAULT));
+        assert_eq!(
+            Arc::strong_count(&file),
+            4,
+            "with the reader, and the second call's two"
+        );
+        drop(read);
+        // The manager goes before the second call is read: its files go too.
+        drop(manager);
+        assert_eq!(Arc::strong_count(&file), 1);
+    }
+
+    #[test]
+    fn a_node_that_asks_has_the_callers_security_context() {
+        let context = Context::new(DEVICES[0]);
+        let manager = Side::new(&context, 10);
+        let flags = FLAT_BINDER_FLAG_TXN_SECURITY_CTX;
+        manager
+            .binder
+            .become_manager(EUID, 0x1, 0x2, flags)
+            .unwrap();
+        manager.looper(10);
+        let client = Side::new(&context, 20);
+        client.binder.seen(20);
+        client.send(20, &call(1, 0), false, b"abc");
+        // It needs room for the transaction and the context's address.
+        let short = manager.binder.read(10, 4 + 4 + 64 + 8 - 1, true, None);
+        assert_eq!(decode(&short.unwrap().bytes), [Ret::Plain(BR_NOOP)]);
+        let read = manager.read(10).unwrap();
+        let [Ret::Secure(tr, at)] = &read[..] else {
+            panic!("{read:?}");
+        };
+        assert_eq!((tr.target, tr.cookie, tr.data_size), (0x1, 0x2, 3));
+        assert_eq!(*at, tr.offsets, "after the data, with no offsets");
+        let mut context_string = vec![0; SECURITY_CONTEXT.len()];
+        manager
+            .file
+            .pread(&mut context_string, at - manager.base)
+            .unwrap();
+        assert_eq!(context_string, SECURITY_CONTEXT);
+        // Not in the reply.
+        manager.send(10, &call(0, 0), true, b"");
+        let returns = client.read(20).unwrap();
+        assert!(matches!(returns[1], Ret::Transaction(BR_REPLY, _)));
+    }
+
+    #[test]
+    fn node_info_is_for_the_context_manager() {
+        let (_context, manager, client) = manager_and_client();
+        client.binder.update_ref(0, RefChange::IncStrong);
+        assert_eq!(client.binder.node_info(0), Err(Errno::EPERM));
+        assert_eq!(manager.binder.node_info(0), Err(Errno::EINVAL));
+        // A reference it does not have changes nothing.
+        client.binder.update_ref(5, RefChange::IncStrong);
+        let refs: Vec<u32> = (client.binder.lock().proc(client.binder.id).refs.keys())
+            .copied()
+            .collect();
+        assert_eq!(refs, [0], "no reference to the manager as handle 5");
+        client.binder.update_ref(5, RefChange::DecStrong);
+        client.binder.update_ref(0, RefChange::DecWeak);
+        manager.binder.update_ref(0, RefChange::IncStrong);
+        assert!(
+            manager
+                .binder
+                .lock()
+                .proc(manager.binder.id)
+                .refs
+                .is_empty(),
+            "not its own"
+        );
+        // A node done twice, or not its own, is ignored.
+        manager.binder.node_done(0xabc0, 0xdef0, true);
+        manager.binder.node_done(0x1, 0xdef0, true);
+        manager.binder.node_done(0xabc0, 0x1, true);
+    }
+
+    #[test]
+    fn a_node_whose_process_went_is_dead() {
+        let (context, manager, client) = manager_and_client();
+        let me = [kind(BINDER_TYPE_WEAK_BINDER, 0), 0xc0de, 0];
+        client.send_objects(20, &call(1, TF_ONE_WAY), false, &[me], &no_files);
+        let tr = received(manager.read(10), &[]);
+        assert_eq!(
+            manager.object(&tr, 0),
+            [kind(BINDER_TYPE_WEAK_HANDLE, 0), 1, 0]
+        );
+        let node = manager
+            .binder
+            .lock()
+            .ref_node(manager.binder.id, 1)
+            .unwrap();
+        drop(client);
+        let mut through = call(2, 0);
+        through.target = 1;
+        manager.send(10, &through, false, b"");
+        assert_eq!(manager.read(10), Some(vec![Ret::Plain(BR_DEAD_REPLY)]));
+        assert!(
+            context.lock().nodes.contains_key(&node),
+            "while referred to"
+        );
+        manager.binder.free_buffer(10, tr.buffer);
+        assert!(!context.lock().nodes.contains_key(&node));
+    }
+
+    #[test]
+    fn a_payload_shows_its_data_and_offsets() {
+        let payload = Payload {
+            data: vec![1],
+            offsets: vec![8],
+            files: &no_files,
+        };
+        assert_eq!(
+            format!("{payload:?}"),
+            "Payload { data: [1], offsets: [8], .. }"
+        );
+    }
+
+    #[test]
+    fn references_change_one_count_at_a_time() {
+        let (context, manager, client) = manager_and_client();
+        client.looper(20);
+        let a = [kind(BINDER_TYPE_WEAK_BINDER, 0), 0xa, 1];
+        let flags = FLAT_BINDER_FLAG_ACCEPTS_FDS;
+        let b = [kind(BINDER_TYPE_BINDER, flags), 0xb, 2];
+        client.send_objects(20, &call(1, TF_ONE_WAY), false, &[a, b], &no_files);
+        assert_eq!(
+            client.read(20),
+            Some(vec![
+                Ret::Node(BR_INCREFS, 0xa, 1),
+                Ret::Node(BR_INCREFS, 0xb, 2),
+                Ret::Node(BR_ACQUIRE, 0xb, 2),
+                Ret::Plain(BR_TRANSACTION_COMPLETE),
+            ])
+        );
+        let given = received(manager.read(10), &[]);
+        assert_eq!(
+            manager.object(&given, 0),
+            [kind(BINDER_TYPE_WEAK_HANDLE, 0), 1, 0]
+        );
+        assert_eq!(
+            manager.object(&given, 1),
+            [kind(BINDER_TYPE_HANDLE, flags), 2, 0]
+        );
+        assert_eq!(manager.binder.node_info(1), Ok((0, 1)));
+        assert_eq!(manager.binder.node_info(2), Ok((2, 1)));
+        // Each answer takes its own count, whichever comes first.
+        client.binder.node_done(0xb, 2, false);
+        assert_eq!(manager.binder.node_info(2), Ok((2, 0)));
+        client.binder.node_done(0xb, 2, true);
+        assert_eq!(manager.binder.node_info(2), Ok((1, 0)));
+        client.binder.node_done(0xa, 1, false);
+        assert_eq!(manager.binder.node_info(1), Ok((0, 0)));
+
+        // The node takes descriptors, as its flags said.
+        let file = Arc::new(Description::binder(Binder::open(&context, 1), 0));
+        let files = |_| Some(Arc::clone(&file));
+        let mut to_b = call(2, TF_ONE_WAY);
+        to_b.target = 2;
+        let fd = [kind(BINDER_TYPE_FD, 0), 3, 0];
+        manager.send_objects(10, &to_b, false, &[fd], &files);
+        let read = client.binder.read(20, 1024, true, None).unwrap();
+        assert_eq!(read.files.len(), 1);
+
+        // A strong count on the weak one is news of that alone.
+        manager.binder.update_ref(1, RefChange::IncStrong);
+        assert_eq!(client.read(20), Some(vec![Ret::Node(BR_ACQUIRE, 0xa, 1)]));
+        client.binder.node_done(0xa, 1, true);
+        manager.binder.update_ref(1, RefChange::IncWeak);
+        // The buffer freed, its references go: the strong one to b was
+        // the last, and a keeps the manager's own.
+        manager.binder.free_buffer(10, given.buffer);
+        assert_eq!(
+            client.read(20),
+            Some(vec![
+                Ret::Node(BR_RELEASE, 0xb, 2),
+                Ret::Node(BR_DECREFS, 0xb, 2),
+            ])
+        );
+        manager.binder.update_ref(1, RefChange::DecStrong);
+        assert_eq!(client.read(20), Some(vec![Ret::Node(BR_RELEASE, 0xa, 1)]));
+        manager.binder.update_ref(1, RefChange::DecWeak);
+        assert_eq!(client.read(20), Some(vec![Ret::Node(BR_DECREFS, 0xa, 1)]));
+        assert!(client.binder.lock().proc(client.binder.id).nodes.is_empty());
+    }
+
+    #[test]
+    fn handles_are_the_smallest_free_and_go_with_their_process() {
+        let (_context, manager, client) = manager_and_client();
+        manager.binder.seen(10);
+        let objects = |ptr: u64, strong: bool| {
+            let kind_of = if strong {
+                BINDER_TYPE_BINDER
+            } else {
+                BINDER_TYPE_WEAK_BINDER
+            };
+            [kind(kind_of, 0), ptr, 0]
+        };
+        // The handles the manager gets, and the buffer it got them in.
+        let send = |sent: &[[u64; 3]]| {
+            client.send_objects(20, &call(1, TF_ONE_WAY), false, sent, &no_files);
+            let tr = received(manager.read(10), &[]);
+            let handles: Vec<u64> = (0..sent.len() as u64)
+                .map(|i| manager.object(&tr, i)[1])
+                .collect();
+            (handles, tr.buffer)
+        };
+        let (c, d, e, f) = (0xc, 0xd, 0xe, 0xf);
+        // Handle 1 goes with its buffer, and is the next given; 2 and 3
+        // stay, held by the manager.
+        let (handles, buffer) = send(&[objects(c, true), objects(d, true), objects(f, false)]);
+        assert_eq!(handles, [1, 2, 3]);
+        manager.binder.update_ref(2, RefChange::IncStrong);
+        manager.binder.update_ref(3, RefChange::IncWeak);
+        manager.binder.free_buffer(10, buffer);
+        let (handles, buffer) = send(&[objects(e, true)]);
+        assert_eq!(handles, [1]);
+        manager.binder.update_ref(1, RefChange::IncStrong);
+        manager.binder.free_buffer(10, buffer);
+        let (handles, buffer) = send(&[objects(c, true)]);
+        assert_eq!(handles, [4]);
+        manager.binder.update_ref(4, RefChange::IncStrong);
+        manager.binder.free_buffer(10, buffer);
+        // The client answers what it was told of its nodes.
+        client.looper(20);
+        for ret in client.read(20).unwrap() {
+            match ret {
+                Ret::Node(BR_INCREFS, ptr, cookie) => client.binder.node_done(ptr, cookie, false),
+                Ret::Node(BR_ACQUIRE, ptr, cookie) => client.binder.node_done(ptr, cookie, true),
+                other => assert_eq!(other, Ret::Plain(BR_TRANSACTION_COMPLETE)),
+            }
+        }
+        // The manager goes, and its references with it.
+        drop(manager);
+        let mut told = client.read(20).unwrap();
+        told.sort_by_key(|ret| format!("{ret:?}"));
+        let mut expected = vec![];
+        for ptr in [c, d, e] {
+            expected.push(Ret::Node(BR_RELEASE, ptr, 0));
+            expected.push(Ret::Node(BR_DECREFS, ptr, 0));
+        }
+        expected.push(Ret::Node(BR_DECREFS, f, 0));
+        expected.sort_by_key(|ret| format!("{ret:?}"));
+        assert_eq!(told, expected);
+        assert!(client.binder.lock().proc(client.binder.id).nodes.is_empty());
+    }
+
+    #[test]
+    fn the_managers_own_node_holds_itself() {
+        let (_context, manager, client) = manager_and_client();
+        manager.binder.seen(10);
+        // Only handle 0 reaches it without a reference.
+        client.binder.update_ref(5, RefChange::IncStrong);
+        assert!(client.binder.lock().proc(client.binder.id).refs.is_empty());
+        for change in [
+            RefChange::IncWeak,
+            RefChange::IncStrong,
+            RefChange::DecStrong,
+            RefChange::DecWeak,
+        ] {
+            client.binder.update_ref(0, change);
+        }
+        assert!(client.binder.lock().proc(client.binder.id).refs.is_empty());
+        assert!(
+            manager.binder.read(10, 1024, true, None).is_none(),
+            "no news"
+        );
+    }
+
+    #[test]
+    fn a_node_lives_while_its_process_has_yet_to_answer() {
+        let (_context, manager, client) = manager_and_client();
+        client.looper(20);
+        let g = [kind(BINDER_TYPE_WEAK_BINDER, 0), 0x9, 0];
+        client.send_objects(20, &call(1, TF_ONE_WAY), false, &[g], &no_files);
+        let told = vec![
+            Ret::Node(BR_INCREFS, 0x9, 0),
+            Ret::Plain(BR_TRANSACTION_COMPLETE),
+        ];
+        assert_eq!(client.read(20), Some(told));
+        // Its weak reference goes before the client answers: the node
+        // stays until it does.
+        let tr = received(manager.read(10), &[]);
+        manager.binder.free_buffer(10, tr.buffer);
+        assert!(client.binder.read(20, 1024, true, None).is_none());
+        client.binder.node_done(0x9, 0, false);
+        assert_eq!(client.read(20), Some(vec![Ret::Node(BR_DECREFS, 0x9, 0)]));
+        assert!(client.binder.lock().proc(client.binder.id).nodes.is_empty());
     }
 }

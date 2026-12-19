@@ -8,6 +8,8 @@
 #define NR_ioctl 29
 #define NR_openat 56
 #define NR_close 57
+#define NR_pipe2 59
+#define NR_read 63
 #define NR_ppoll 73
 #define NR_nanosleep 101
 #define NR_kill 129
@@ -38,6 +40,19 @@
 #define BC_REPLY 0x40406301U
 #define BC_FREE_BUFFER 0x40086303U
 #define BC_ENTER_LOOPER 0x630cU
+#define BC_ACQUIRE 0x40046305U
+#define BC_RELEASE 0x40046306U
+#define BC_INCREFS_DONE 0x40106308U
+#define BC_ACQUIRE_DONE 0x40106309U
+#define BR_INCREFS 0x80107207U
+#define BR_ACQUIRE 0x80107208U
+#define BR_RELEASE 0x80107209U
+#define BR_DECREFS 0x8010720aU
+#define BINDER_GET_NODE_INFO_FOR_REF 0xc018620cUL
+#define BINDER_TYPE_HANDLE 0x73682a85U
+#define BINDER_TYPE_FD 0x66642a85U
+#define FLAT_BINDER_FLAG_ACCEPTS_FDS 0x100U
+#define EINVAL 22
 #define BR_TRANSACTION 0x80407202U
 #define BR_REPLY 0x80407203U
 #define BR_TRANSACTION_COMPLETE 0x7206U
@@ -343,12 +358,180 @@ static int test_calls(void) {
     return 0;
 }
 
+/* `struct flat_binder_object`: a node, a handle (in `binder`'s low half)
+ * or a file descriptor. */
+struct object {
+    u32 type, flags;
+    u64 binder, cookie;
+};
+
+#define OBJECT_PTR 0xc0deUL
+#define OBJECT_COOKIE 0xc00cUL
+
+static void add_objects(struct commands *c, u32 command, u32 handle, u32 code, const void *data,
+                        u64 size, const u64 *offsets, u64 count) {
+    struct transaction tr = {handle, 0, code, 0, 0, 0, size, 8 * count, (u64)data, (u64)offsets};
+    add(c, command, &tr, sizeof tr);
+}
+
+/* The client of `objects`: gives the manager its own object and a pipe to
+ * write to, and serves the manager's call back to that object while it
+ * waits for the reply, answering the news of its node. */
+static void objects_client(void) {
+    i64 fd = open_binder(0);
+    CHECK(fd >= 0);
+    CHECK(map_buffer(fd, PROT_READ) > 0);
+    i32 pipe[2];
+    CHECK(syscall2(NR_pipe2, pipe, 0) == 0);
+    struct object sent[2] = {
+        {BINDER_TYPE_BINDER, 0, OBJECT_PTR, OBJECT_COOKIE},
+        {BINDER_TYPE_FD, 0, (u64)pipe[1], 0},
+    };
+    static const u64 offsets[2] = {0, sizeof(struct object)};
+    struct commands c = {.size = 0};
+    add_objects(&c, BC_TRANSACTION, 0, 1, sent, sizeof sent, offsets, 2);
+    static const char back[] = "back";
+    int complete = 0, called_back = 0, increfs = 0, acquire = 0;
+    for (int replied = 0; !replied;) {
+        u8 in[256];
+        u64 got = talk(fd, &c, in, sizeof in), at = 0;
+        while (at < got) {
+            u32 command;
+            memcpy(&command, in + at, 4);
+            if (command == BR_INCREFS || command == BR_ACQUIRE || command == BR_RELEASE ||
+                command == BR_DECREFS) {
+                u64 node[2];
+                memcpy(node, in + at + 4, 16);
+                at += 20;
+                CHECK(node[0] == OBJECT_PTR && node[1] == OBJECT_COOKIE);
+                if (command == BR_INCREFS) increfs++, add(&c, BC_INCREFS_DONE, node, 16);
+                if (command == BR_ACQUIRE) acquire++, add(&c, BC_ACQUIRE_DONE, node, 16);
+                continue;
+            }
+            struct transaction tr;
+            command = next_return(in, &at, &tr);
+            if (command == BR_TRANSACTION) {
+                /* The manager's call back, through its handle, to this
+                 * thread, which waits for its own call's reply. */
+                CHECK(complete && !called_back && tr.code == 2);
+                CHECK(tr.target == OBJECT_PTR && tr.cookie == OBJECT_COOKIE);
+                CHECK(tr.sender_pid == (i32)syscall0(NR_getppid));
+                CHECK(tr.data_size == 3 && mem_eq((void *)tr.buffer, "hey", 3));
+                called_back = 1;
+                add(&c, BC_FREE_BUFFER, &tr.buffer, 8);
+                add_transaction(&c, BC_REPLY, 0, 0, back, 4);
+            } else if (command == BR_REPLY) {
+                CHECK(complete && called_back && tr.data_size == 0);
+                add(&c, BC_FREE_BUFFER, &tr.buffer, 8);
+                replied = 1;
+            } else if (command == BR_TRANSACTION_COMPLETE) {
+                complete = 1;
+            } else {
+                CHECK(command == BR_NOOP);
+            }
+        }
+    }
+    talk(fd, &c, 0, 0);
+    CHECK(syscall1(NR_close, pipe[1]) == 0);
+    CHECK(increfs == 1 && acquire == 1);
+    /* The manager wrote to the pipe through the descriptor it was given. */
+    char hi[3];
+    CHECK(syscall3(NR_read, pipe[0], hi, 3) == 2 && mem_eq(hi, "hi", 2));
+    exit_group(0);
+}
+
+/* The node's counts behind `handle`, as the context manager asks for them:
+ * strong, then weak. */
+static i64 node_info(i64 fd, u32 handle, u32 *strong, u32 *weak) {
+    struct {
+        u32 handle, strong, weak, reserved[3];
+    } info = {handle, 0, 0, {0, 0, 0}};
+    i64 result = ioctl(fd, BINDER_GET_NODE_INFO_FOR_REF, &info);
+    *strong = info.strong;
+    *weak = info.weak;
+    return result;
+}
+
+static int test_objects(void) {
+    i64 fd = open_binder(0);
+    CHECK(fd >= 0);
+    CHECK(map_buffer(fd, PROT_READ) > 0);
+    struct object manager = {BINDER_TYPE_BINDER, FLAT_BINDER_FLAG_ACCEPTS_FDS, 0x1234, 0x5678};
+    CHECK(ioctl(fd, BINDER_SET_CONTEXT_MGR_EXT, &manager) == 0);
+    i64 pid = do_fork();
+    if (pid == 0) objects_client();
+
+    struct commands c = {.size = 0};
+    add(&c, BC_ENTER_LOOPER, 0, 0);
+    struct transaction call_tr;
+    for (int got_call = 0; !got_call;) {
+        u8 in[256];
+        u64 got = talk(fd, &c, in, sizeof in), at = 0;
+        while (at < got) {
+            u32 command = next_return(in, &at, &call_tr);
+            if (command == BR_TRANSACTION) got_call = 1;
+            else CHECK(command == BR_NOOP);
+        }
+    }
+    CHECK(call_tr.code == 1 && call_tr.data_size == 2 * sizeof(struct object));
+    CHECK(call_tr.offsets_size == 16);
+    const u64 *offsets = (const u64 *)call_tr.offsets;
+    CHECK(offsets[0] == 0 && offsets[1] == sizeof(struct object));
+    /* The client's object is a handle here, and its pipe a descriptor of
+     * this process. */
+    struct object got[2];
+    memcpy(got, (void *)call_tr.buffer, sizeof got);
+    CHECK(got[0].type == BINDER_TYPE_HANDLE && got[0].cookie == 0);
+    u32 handle = (u32)got[0].binder;
+    CHECK(handle == 1);
+    CHECK(got[1].type == BINDER_TYPE_FD);
+    i32 pipe_fd = (i32)got[1].binder;
+    CHECK(pipe_fd > 2 && pipe_fd != fd);
+    CHECK(syscall3(NR_write, pipe_fd, "hi", 2) == 2);
+    CHECK(syscall1(NR_close, pipe_fd) == 0);
+
+    /* Its own strong count keeps the node once the buffer is freed. */
+    u32 strong, weak;
+    CHECK(node_info(fd, handle, &strong, &weak) == 0 && strong >= 1);
+    CHECK(node_info(fd, 7, &strong, &weak) == -EINVAL);
+    add(&c, BC_ACQUIRE, &handle, 4);
+    add(&c, BC_FREE_BUFFER, &call_tr.buffer, 8);
+    talk(fd, &c, 0, 0);
+    CHECK(node_info(fd, handle, &strong, &weak) == 0 && strong >= 1);
+
+    /* Call back through the handle: the call goes to the client's thread
+     * waiting for this reply. */
+    add_objects(&c, BC_TRANSACTION, handle, 2, "hey", 3, 0, 0);
+    for (int replied = 0; !replied;) {
+        u8 in[256];
+        u64 n = talk(fd, &c, in, sizeof in), at = 0;
+        while (at < n) {
+            struct transaction tr;
+            u32 command = next_return(in, &at, &tr);
+            if (command == BR_REPLY) {
+                CHECK(tr.data_size == 4 && mem_eq((void *)tr.buffer, "back", 4));
+                add(&c, BC_FREE_BUFFER, &tr.buffer, 8);
+                replied = 1;
+            } else {
+                CHECK(command == BR_NOOP || command == BR_TRANSACTION_COMPLETE);
+            }
+        }
+    }
+    add(&c, BC_RELEASE, &handle, 4);
+    add_transaction(&c, BC_REPLY, 0, 0, 0, 0);
+    talk(fd, &c, 0, 0);
+    CHECK(wait_child(pid) == 0);
+    put("objects ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc == 2);
     if (str_eq(argv[1], "device")) return test_device();
     if (str_eq(argv[1], "interrupted")) return test_interrupted_read();
     if (str_eq(argv[1], "calls")) return test_calls();
+    if (str_eq(argv[1], "objects")) return test_objects();
     CHECK(!"unknown scenario");
     return 1;
 }

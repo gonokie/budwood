@@ -8,8 +8,10 @@ use super::fs::{AT_FDCWD, dirfd_arg};
 use super::socket::lexical_path;
 use super::thread::{Block, Resume};
 use super::{SysError, SyscallResult};
+use crate::binder::objects::RefChange;
 use crate::binder::{
-    BR_NOOP, BR_SPAWN_LOOPER, BUFFER_MAX, Binder, Looper, PROTOCOL_VERSION, Sender, TransactionData,
+    BR_NOOP, BR_SPAWN_LOOPER, BUFFER_MAX, Binder, Looper, PROTOCOL_VERSION, Payload, Sender,
+    TransactionData,
 };
 use crate::errno::Errno;
 use crate::fs::{Description, OpenFlags};
@@ -33,6 +35,8 @@ const BINDER_VERSION: u64 = 0xc004_6209;
 const BINDER_SET_CONTEXT_MGR_EXT: u64 = 0x4018_620d;
 /// `_IOW('b', 16, __u32)`.
 const BINDER_ENABLE_ONEWAY_SPAM_DETECTION: u64 = 0x4004_6210;
+/// `_IOWR('b', 12, struct binder_node_info_for_ref)`.
+const BINDER_GET_NODE_INFO_FOR_REF: u64 = 0xc018_620c;
 /// `_IOWR('b', 17, struct binder_extended_error)`.
 const BINDER_GET_EXTENDED_ERROR: u64 = 0xc00c_6211;
 
@@ -42,6 +46,18 @@ const BC_TRANSACTION: u32 = 0x4040_6300;
 const BC_REPLY: u32 = 0x4040_6301;
 /// `BC_FREE_BUFFER`: a received buffer is done with.
 const BC_FREE_BUFFER: u32 = 0x4008_6303;
+/// `BC_INCREFS`: a weak count on a reference, by handle.
+const BC_INCREFS: u32 = 0x4004_6304;
+/// `BC_ACQUIRE`: a strong count.
+const BC_ACQUIRE: u32 = 0x4004_6305;
+/// `BC_RELEASE`: one strong count less.
+const BC_RELEASE: u32 = 0x4004_6306;
+/// `BC_DECREFS`: one weak count less.
+const BC_DECREFS: u32 = 0x4004_6307;
+/// `BC_INCREFS_DONE`: the answer to `BR_INCREFS`, by node.
+const BC_INCREFS_DONE: u32 = 0x4010_6308;
+/// `BC_ACQUIRE_DONE`: the answer to `BR_ACQUIRE`.
+const BC_ACQUIRE_DONE: u32 = 0x4010_6309;
 /// `BC_REGISTER_LOOPER`: a thread the driver asked for joins the pool.
 const BC_REGISTER_LOOPER: u32 = 0x630b;
 /// `BC_ENTER_LOOPER`: a thread the process made itself joins the pool.
@@ -151,14 +167,28 @@ impl Process {
             // Whether the driver warns of a flood of one-way calls, which
             // it does not.
             BINDER_ENABLE_ONEWAY_SPAM_DETECTION => self.mm.read_user(arg, &mut [0; 4])?,
-            BINDER_SET_CONTEXT_MGR => binder.become_manager(self.ids().uid, 0, 0)?,
+            BINDER_SET_CONTEXT_MGR => binder.become_manager(self.ids().uid, 0, 0, 0)?,
             BINDER_SET_CONTEXT_MGR_EXT => {
                 // The manager's own `flat_binder_object`: its type and
                 // flags, then its address and cookie.
                 let mut object = [0; 24];
                 self.mm.read_user(arg, &mut object)?;
+                let flags = u32::from_le_bytes(object[4..8].try_into().expect("four bytes"));
                 let (ptr, cookie) = (u64_at(&object, 8), u64_at(&object, 16));
-                binder.become_manager(self.ids().uid, ptr, cookie)?;
+                binder.become_manager(self.ids().uid, ptr, cookie, flags)?;
+            }
+            BINDER_GET_NODE_INFO_FOR_REF => {
+                // A handle, then counts and room that must be zero.
+                let mut info = [0; 24];
+                self.mm.read_user(arg, &mut info)?;
+                if info[4..].iter().any(|&b| b != 0) {
+                    return Err(Errno::EINVAL.into());
+                }
+                let handle = u32::from_le_bytes(info[0..4].try_into().expect("four bytes"));
+                let (strong, weak) = binder.node_info(handle)?;
+                info[4..8].copy_from_slice(&strong.to_le_bytes());
+                info[8..12].copy_from_slice(&weak.to_le_bytes());
+                self.mm.write_user(arg, &info)?;
             }
             BINDER_THREAD_EXIT => {
                 binder.thread_exit(tid);
@@ -226,21 +256,33 @@ impl Process {
                 let mut tr = [0; TransactionData::SIZE];
                 self.mm.read_user(args, &mut tr)?;
                 let tr = TransactionData::from_bytes(&tr);
-                if tr.offsets_size != 0 {
-                    return Err(SysError::Unsupported(
-                        "Binder objects in a transaction (#137)".into(),
-                    ));
-                }
-                let data = self.transaction_data(&tr);
+                let payload = self.transaction_payload(&tr);
                 let ids = self.ids();
                 let sender = Sender {
                     tid,
                     pid: ids.pid,
                     euid: ids.uid,
                 };
-                binder.transact(sender, &tr, command == BC_REPLY, data);
+                let fds = &self.fds;
+                let files = |fd: u32| fds.get(to_usize(u64::from(fd))).ok().cloned();
+                let payload = payload.map(|(data, offsets)| Payload {
+                    data,
+                    offsets,
+                    files: &files,
+                });
+                binder
+                    .transact(sender, &tr, command == BC_REPLY, payload)
+                    .map_err(|unsupported| {
+                        SysError::Unsupported(format!("{} (#146)", unsupported.0))
+                    })?;
                 Ok(4 + TransactionData::SIZE as u64)
             }
+            BC_INCREFS => self.binder_ref(binder, args, RefChange::IncWeak),
+            BC_ACQUIRE => self.binder_ref(binder, args, RefChange::IncStrong),
+            BC_RELEASE => self.binder_ref(binder, args, RefChange::DecStrong),
+            BC_DECREFS => self.binder_ref(binder, args, RefChange::DecWeak),
+            BC_INCREFS_DONE => self.binder_node_done(binder, args, false),
+            BC_ACQUIRE_DONE => self.binder_node_done(binder, args, true),
             BC_FREE_BUFFER => {
                 let mut addr = [0; 8];
                 self.mm.read_user(args, &mut addr)?;
@@ -263,15 +305,54 @@ impl Process {
         }
     }
 
-    /// The data a transaction sends, read from the guest; `ENOSPC` if no
-    /// receive buffer could hold it.
-    fn transaction_data(&mut self, tr: &TransactionData) -> Result<Vec<u8>, Errno> {
-        if tr.data_size > BUFFER_MAX {
+    /// A reference command on the handle at `args`: the bytes it took.
+    fn binder_ref(
+        &mut self,
+        binder: &Binder,
+        args: u64,
+        change: RefChange,
+    ) -> Result<u64, SysError> {
+        let mut desc = [0; 4];
+        self.mm.read_user(args, &mut desc)?;
+        binder.update_ref(u32::from_le_bytes(desc), change);
+        Ok(8)
+    }
+
+    /// `BC_INCREFS_DONE`, or `BC_ACQUIRE_DONE` if `strong`, for the node at
+    /// `args`: the bytes it took.
+    fn binder_node_done(
+        &mut self,
+        binder: &Binder,
+        args: u64,
+        strong: bool,
+    ) -> Result<u64, SysError> {
+        let mut node = [0; 16];
+        self.mm.read_user(args, &mut node)?;
+        binder.node_done(u64_at(&node, 0), u64_at(&node, 8), strong);
+        Ok(20)
+    }
+
+    /// The data a transaction sends and the offsets of the Binder objects
+    /// in it, read from the guest: `ENOSPC` if no receive buffer could hold
+    /// them, `EINVAL` for offsets that are not whole.
+    fn transaction_payload(&mut self, tr: &TransactionData) -> Result<(Vec<u8>, Vec<u64>), Errno> {
+        if tr.data_size > BUFFER_MAX || tr.offsets_size > BUFFER_MAX {
             return Err(Errno::ENOSPC);
+        }
+        if !tr.offsets_size.is_multiple_of(8) {
+            return Err(Errno::EINVAL);
         }
         let mut data = vec![0; to_usize(tr.data_size)];
         self.mm.read_user(tr.buffer, &mut data)?;
-        Ok(data)
+        let mut offsets = vec![0; to_usize(tr.offsets_size)];
+        self.mm.read_user(tr.offsets, &mut offsets)?;
+        let offsets = offsets
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|offset| u64::from_le_bytes(*offset))
+            .collect();
+        Ok((data, offsets))
     }
 
     /// Reads what was sent to the thread into the read buffer of `bwr`,
@@ -297,6 +378,12 @@ impl Process {
         let room = bwr.read_size.saturating_sub(bwr.read_consumed);
         let tid = self.current_tid();
         if let Some(read) = binder.read(tid, room, first, waiter.as_ref()) {
+            // The files it carried are the reader's now, closed on exec as
+            // on Linux, their descriptors written where the data has them.
+            for (addr, file) in read.files {
+                let fd = self.fds.insert(file, true)?;
+                binder.put_fd(addr, u32::try_from(fd).map_err(|_| Errno::EMFILE)?)?;
+            }
             let at = bwr.read_buffer.wrapping_add(bwr.read_consumed);
             let written = self.mm.write_user(at, &read.bytes).and_then(|()| {
                 if read.spawn_looper {
@@ -515,12 +602,20 @@ mod tests {
             [0, BR_OK, 0]
         );
         assert_eq!(
-            p.syscall(nr::IOCTL, [fd, 0xc018_620c, scratch, 0, 0, 0]),
+            p.syscall(nr::IOCTL, [fd, 0x400c_620e, scratch, 0, 0, 0]),
             Err(SyscallError::Unsupported(
-                "Binder ioctl request 0xc018620c".into()
+                "Binder ioctl request 0x400c620e".into()
             )),
-            "BINDER_GET_NODE_INFO_FOR_REF, not there yet"
+            "BINDER_FREEZE, not there yet"
         );
+        // Node info: its counts must be zero, and it is the manager's.
+        let mut info = [0; 24];
+        info[4] = 1;
+        p.mm.write_user(scratch, &info).unwrap();
+        let node_info = BINDER_GET_NODE_INFO_FOR_REF;
+        assert_eq!(ioctl(&mut p, fd, node_info, scratch), Err(Errno::EINVAL));
+        p.mm.write_user(scratch, &[0; 24]).unwrap();
+        assert_eq!(ioctl(&mut p, fd, node_info, scratch), Err(Errno::EPERM));
         // Descriptor flags still work as for any file.
         assert_eq!(ioctl(&mut p, fd, 0x5451, 0), Ok(0), "FIOCLEX");
     }
@@ -615,12 +710,40 @@ mod tests {
             ioctl(&mut p, fd, BINDER_WRITE_READ, bwr),
             Err(Errno::EFAULT)
         );
-        // `BC_INCREFS`, for #137.
-        let bwr = write_read(&mut p, scratch, &[0x4004_6304], 0);
+        // The reference commands, on handles and nodes it has not, are
+        // taken and ignored.
+        let commands = [
+            BC_INCREFS,
+            0,
+            BC_ACQUIRE,
+            0,
+            BC_RELEASE,
+            0,
+            BC_DECREFS,
+            0,
+            BC_INCREFS_DONE,
+            0,
+            0,
+            0,
+            0,
+            BC_ACQUIRE_DONE,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let bwr = write_read(&mut p, scratch, &commands, 0);
+        assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
+        assert_eq!(
+            bwr_at(&mut p, bwr).write_consumed,
+            4 * commands.len() as u64
+        );
+        // `BC_REQUEST_DEATH_NOTIFICATION`, for #138.
+        let bwr = write_read(&mut p, scratch, &[0x400c_630e], 0);
         assert_eq!(
             p.syscall(nr::IOCTL, [fd, BINDER_WRITE_READ, bwr, 0, 0, 0]),
             Err(SyscallError::Unsupported(
-                "Binder command 0x40046304".into()
+                "Binder command 0x400c630e".into()
             ))
         );
     }
@@ -650,6 +773,19 @@ mod tests {
         );
         let done = bwr_at(&mut p, bwr);
         assert_eq!((done.write_consumed, done.read_consumed), (4, 0));
+    }
+
+    fn no_files(_: u32) -> Option<Arc<Description>> {
+        None
+    }
+
+    /// Data with no objects, to send.
+    fn plain(data: &[u8]) -> Payload<'static> {
+        Payload {
+            data: data.to_vec(),
+            offsets: Vec::new(),
+            files: &no_files,
+        }
     }
 
     /// The words of `bytes`, to send as commands.
@@ -723,7 +859,7 @@ mod tests {
         let fd = open(&mut p, scratch, b"/dev/binder", O_RDWR);
         let buffer = map_buffer(&mut p, fd);
         let (manager, file) = outside(&p, 99);
-        manager.become_manager(0, 0, 0).unwrap();
+        manager.become_manager(0, 0, 0, 0).unwrap();
         let data = scratch + 4 * PAGE_SIZE;
         p.mm.write_user(data, b"hello").unwrap();
         let call = TransactionData {
@@ -749,7 +885,9 @@ mod tests {
 
             // The reply is in the process's own buffer.
             let reply = TransactionData::default();
-            manager.transact(OUTSIDE_THREAD, &reply, true, Ok(b"ok".to_vec()));
+            manager
+                .transact(OUTSIDE_THREAD, &reply, true, Ok(plain(b"ok")))
+                .unwrap();
             let complete = manager.read(99, 1024, true, None).unwrap().bytes;
             assert_eq!(complete[4..], BR_TRANSACTION_COMPLETE.to_le_bytes());
             let bwr = write_read(&mut p, scratch, &[], 256);
@@ -801,18 +939,40 @@ mod tests {
         let bwr = write_read(&mut p, scratch, &transaction(BC_TRANSACTION, &big), 0);
         assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
         assert_eq!(error(&mut p), (BR_FAILED_REPLY, -Errno::ENOSPC.get()));
+        // Offsets as much as a buffer holds are read, and no more.
+        big.data_size = 0;
+        big.offsets_size = BUFFER_MAX;
+        big.offsets = 0x10;
+        let bwr = write_read(&mut p, scratch, &transaction(BC_TRANSACTION, &big), 0);
+        assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
+        assert_eq!(error(&mut p), (BR_FAILED_REPLY, -Errno::EFAULT.get()));
+        big.offsets_size = BUFFER_MAX + 8;
+        let bwr = write_read(&mut p, scratch, &transaction(BC_TRANSACTION, &big), 0);
+        assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
+        assert_eq!(error(&mut p), (BR_FAILED_REPLY, -Errno::ENOSPC.get()));
         let bwr = write_read(&mut p, scratch, &[], 256);
         assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
-        let failed = vec![BR_FAILED_REPLY; 3];
+        let failed = vec![BR_FAILED_REPLY; 5];
         assert_eq!(returns(&mut p, scratch, bwr).0[1..], failed);
 
+        // Offsets that are not whole, then a buffer object, for #146.
         let mut objects = call;
+        objects.offsets_size = 4;
+        let bwr = write_read(&mut p, scratch, &transaction(BC_TRANSACTION, &objects), 0);
+        assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
+        assert_eq!(error(&mut p), (BR_FAILED_REPLY, -Errno::EINVAL.get()));
+        let offsets = scratch + 5 * PAGE_SIZE;
+        p.mm.write_user(data, &[0x85, 0x2a, 0x74, 0x70, 0, 0, 0, 0])
+            .unwrap();
+        p.mm.write_user(offsets, &0u64.to_le_bytes()).unwrap();
+        objects.data_size = 40;
         objects.offsets_size = 8;
+        objects.offsets = offsets;
         let bwr = write_read(&mut p, scratch, &transaction(BC_TRANSACTION, &objects), 0);
         assert_eq!(
             p.syscall(nr::IOCTL, [fd, BINDER_WRITE_READ, bwr, 0, 0, 0]),
             Err(SyscallError::Unsupported(
-                "Binder objects in a transaction (#137)".into()
+                "Binder buffer objects (scatter-gather) (#146)".into()
             ))
         );
     }
@@ -845,7 +1005,9 @@ mod tests {
             flags: TF_ONE_WAY,
             ..TransactionData::default()
         };
-        client.transact(OUTSIDE_THREAD, &one_way, false, Ok(Vec::new()));
+        client
+            .transact(OUTSIDE_THREAD, &one_way, false, Ok(plain(b"")))
+            .unwrap();
 
         // A looper reads the call, and with no other thread waiting, is
         // asked for one.

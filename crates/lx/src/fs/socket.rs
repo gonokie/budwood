@@ -129,6 +129,9 @@ impl Address {
     }
 }
 
+/// What a socket with data to read is.
+const READABLE: u32 = events::IN | events::RDNORM;
+
 /// A datagram endpoint the runtime implements, reached by connecting to or
 /// sending to its name.
 pub trait DatagramService: Send + Sync + fmt::Debug {
@@ -136,19 +139,36 @@ pub trait DatagramService: Send + Sync + fmt::Debug {
     fn receive(&self, data: &[u8], sender: Ucred);
 }
 
+/// A stream endpoint the runtime implements, reached by connecting a
+/// stream socket to its name. It answers what a client writes at once,
+/// within the write.
+pub trait StreamService: Send + Sync + fmt::Debug {
+    /// A new connection from a socket whose owner is `client`.
+    fn connect(&self, client: Ucred) -> Box<dyn StreamConnection>;
+}
+
+/// One client's connection to a [`StreamService`].
+pub trait StreamConnection: Send + fmt::Debug {
+    /// Takes bytes the client wrote, and returns the bytes it reads back.
+    fn receive(&mut self, data: &[u8]) -> Vec<u8>;
+}
+
 /// What a name leads to.
 #[derive(Debug, Clone)]
 pub enum Peer {
     /// A socket.
     Socket(Arc<UnixSocket>),
-    /// One of the runtime's services.
+    /// One of the runtime's datagram services.
     Service(Arc<dyn DatagramService>),
+    /// One of the runtime's stream services.
+    Stream(Arc<dyn StreamService>),
 }
 
 #[derive(Debug, Clone)]
 enum Endpoint {
     Socket(Weak<UnixSocket>),
     Service(Arc<dyn DatagramService>),
+    Stream(Arc<dyn StreamService>),
 }
 
 /// The result of looking up a name.
@@ -176,6 +196,11 @@ impl Namespace {
         self.names.insert(name, Endpoint::Service(service));
     }
 
+    /// Makes the stream service `service` reachable at `name`.
+    pub fn serve_stream(&mut self, name: Name, service: Arc<dyn StreamService>) {
+        self.names.insert(name, Endpoint::Stream(service));
+    }
+
     /// Removes `name` from the namespace (for example, when its socket file is
     /// unlinked, so a later file reusing the inode can bind).
     pub fn unbind(&mut self, name: &Name) {
@@ -187,6 +212,7 @@ impl Namespace {
         match self.names.get(name) {
             None => Lookup::Missing,
             Some(Endpoint::Service(service)) => Lookup::Found(Peer::Service(Arc::clone(service))),
+            Some(Endpoint::Stream(service)) => Lookup::Found(Peer::Stream(Arc::clone(service))),
             Some(Endpoint::Socket(socket)) => match socket.upgrade() {
                 Some(socket) if !socket.lock().closed => Lookup::Found(Peer::Socket(socket)),
                 _ => Lookup::Closed,
@@ -375,6 +401,8 @@ struct State {
     /// peer closes, reading end of file and writing `EPIPE`).
     connected: bool,
     listen: Option<Listen>,
+    /// The connection to a stream service, if that is the peer.
+    service: Option<Box<dyn StreamConnection>>,
     inbox: VecDeque<Message>,
     inbox_bytes: usize,
     /// Linux's `RCV_SHUTDOWN` and `SEND_SHUTDOWN`.
@@ -398,6 +426,7 @@ impl Default for State {
             peer_creds: None,
             connected: false,
             listen: None,
+            service: None,
             inbox: VecDeque::new(),
             inbox_bytes: 0,
             shut_read: false,
@@ -631,14 +660,13 @@ impl UnixSocket {
     /// datagram socket only sets where its sends go.
     pub fn connect(self: &Arc<Self>, target: Peer, address: Address) -> Result<(), Errno> {
         if !self.kind.connection_oriented() {
-            if let Peer::Socket(socket) = &target
-                && socket.kind != self.kind
-            {
-                return Err(Errno::EPROTOTYPE);
-            }
             let creds = match &target {
+                Peer::Socket(socket) if socket.kind != self.kind => {
+                    return Err(Errno::EPROTOTYPE);
+                }
                 Peer::Socket(socket) => socket.creds,
                 Peer::Service(_) => Ucred::default(),
+                Peer::Stream(_) => return Err(Errno::EPROTOTYPE),
             };
             let mut state = self.lock();
             state.peer = Some(target);
@@ -655,9 +683,21 @@ impl UnixSocket {
                 return Err(Errno::EINVAL);
             }
         }
-        let Peer::Socket(listener) = target else {
-            // The runtime's services take datagrams only.
-            return Err(Errno::EPROTOTYPE);
+        let listener = match target {
+            Peer::Socket(listener) => listener,
+            Peer::Stream(service) if self.kind == SocketType::Stream => {
+                let connection = service.connect(self.creds);
+                let mut state = self.lock();
+                state.service = Some(connection);
+                state.peer = Some(Peer::Stream(service));
+                state.peer_address = Some(address);
+                // The runtime's services run as init.
+                state.peer_creds = Some(Ucred::default());
+                state.connected = true;
+                return Ok(());
+            }
+            // The others take datagrams, or streams alone.
+            Peer::Service(_) | Peer::Stream(_) => return Err(Errno::EPROTOTYPE),
         };
         if listener.kind != self.kind {
             return Err(Errno::EPROTOTYPE);
@@ -755,6 +795,26 @@ impl UnixSocket {
         match peer {
             Peer::Service(service) => {
                 service.receive(data, self.creds);
+                Ok(data.len())
+            }
+            Peer::Stream(_) => {
+                // Sent to a stream service by address, or answered at once.
+                let mut state = self.lock();
+                let Some(connection) = state.service.as_mut() else {
+                    return Err(Errno::EPROTOTYPE);
+                };
+                let reply = connection.receive(data);
+                if !reply.is_empty() {
+                    state.inbox_bytes += reply.len();
+                    state.inbox.push_back(Message {
+                        data: reply,
+                        read: 0,
+                        rights: Vec::new(),
+                        creds: Ucred::default(),
+                        from: None,
+                    });
+                    state.queue.notify(READABLE);
+                }
                 Ok(data.len())
             }
             Peer::Socket(peer) => peer.deliver(self, data, rights, from),
@@ -1505,6 +1565,68 @@ mod tests {
         socket.socket().connect(peer, address).unwrap();
         assert_eq!(send(&socket, b"log"), Ok(3));
         assert_eq!(*service.0.lock().unwrap(), [(b"log".to_vec(), CREDS)]);
+    }
+
+    #[test]
+    fn stream_services_answer_their_clients_in_place() {
+        #[derive(Debug)]
+        struct Upper;
+        #[derive(Debug)]
+        struct Shout(Ucred);
+        impl StreamService for Upper {
+            fn connect(&self, client: Ucred) -> Box<dyn StreamConnection> {
+                Box::new(Shout(client))
+            }
+        }
+        impl StreamConnection for Shout {
+            fn receive(&mut self, data: &[u8]) -> Vec<u8> {
+                assert_eq!(self.0, CREDS, "the client's own");
+                data.to_ascii_uppercase()
+            }
+        }
+        let mut names = Namespace::default();
+        let name = Name::Path(b"/dev/socket/property_service".to_vec());
+        names.serve_stream(name.clone(), Arc::new(Upper));
+        let Lookup::Found(peer) = names.lookup(&name) else {
+            panic!("served");
+        };
+        let address = Address {
+            name,
+            sun_path: b"/dev/socket/property_service\0".to_vec(),
+        };
+        let client = SocketHandle::new(UnixSocket::new(SocketType::Stream, CREDS));
+        client.socket().connect(peer, address.clone()).unwrap();
+        assert_eq!(client.peer_creds(), Some(Ucred::default()), "as init");
+        assert_eq!(client.peer_address().unwrap(), Some(address));
+        // Pollers of either reading event hear of the answer.
+        let (any, normal) = (Arc::new(Waiter::new()), Arc::new(Waiter::new()));
+        client.watch(&any, events::IN);
+        client.watch(&normal, events::RDNORM);
+        assert_eq!(client.poll() & events::IN, 0);
+        assert_eq!(send(&client, b"hey"), Ok(3));
+        assert_eq!(any.ended(), Some(WaitEnd::Woken));
+        assert_eq!(normal.ended(), Some(WaitEnd::Woken));
+        assert_ne!(client.poll() & events::IN, 0);
+        assert_eq!(recv(&client, 10), Ok(b"HEY".to_vec()));
+    }
+
+    #[test]
+    fn datagram_sockets_connect_to_their_own_kind() {
+        let address = Address {
+            name: Name::Path(b"/tmp/peer".to_vec()),
+            sun_path: b"/tmp/peer\0".to_vec(),
+        };
+        let other = UnixSocket::new(SocketType::Datagram, CREDS);
+        let socket = UnixSocket::new(SocketType::Datagram, CREDS);
+        socket
+            .connect(Peer::Socket(Arc::clone(&other)), address.clone())
+            .unwrap();
+        assert_eq!(socket.peer_creds(), Some(CREDS));
+        let stream = UnixSocket::new(SocketType::Stream, CREDS);
+        assert_eq!(
+            socket.connect(Peer::Socket(stream), address),
+            Err(Errno::EPROTOTYPE)
+        );
     }
 
     #[test]

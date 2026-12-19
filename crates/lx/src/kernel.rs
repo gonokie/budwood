@@ -13,12 +13,14 @@
 //! way round: the kernel's locks are taken last and held briefly.
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
 use crate::binder;
 use crate::errno::Errno;
-use crate::fs::{DatagramService, Name, Namespace};
+use crate::fs::{DatagramService, Name, Namespace, OpenFile, StreamService};
 use crate::process::Process;
+use crate::shared::SharedFile;
 use crate::signal::Signal;
 use crate::syscall::{FutexQueue, SigInfo, SignalOutcome};
 use crate::wait::Waiter;
@@ -278,11 +280,22 @@ pub struct Kernel {
     names: Mutex<Namespace>,
     /// Read-only files the runtime provides, by canonical guest path.
     provided: RwLock<BTreeMap<Vec<u8>, Arc<[u8]>>>,
+    /// Files the runtime provides and changes, by canonical guest path: the
+    /// host file each open opens, and its identity for shared futexes.
+    live: RwLock<BTreeMap<Vec<u8>, LiveFile>>,
     /// The Binder devices opened so far, by guest path.
     binder: Mutex<BTreeMap<&'static [u8], Arc<binder::Context>>>,
     /// The waiters on futexes in shared mappings, by file and offset, with
     /// their bitsets. Taken after a process's lock.
     shared_futexes: Mutex<BTreeMap<SharedFutex, FutexQueue>>,
+}
+
+/// A file the runtime provides and changes: the host file each open opens,
+/// and its identity for shared futexes.
+#[derive(Debug, Clone)]
+struct LiveFile {
+    host: PathBuf,
+    identity: (u64, u64),
 }
 
 /// A futex in a shared mapping, which every process mapping the file
@@ -781,6 +794,35 @@ impl Kernel {
         write(&self.provided).insert(path.to_vec(), contents);
     }
 
+    /// Makes the host file at `host` the file at the canonical guest path
+    /// `path`, as [`Kernel::provide_file`] does, but live: every open opens
+    /// that file read-only, so programs mapping it shared see the runtime
+    /// change it, and the runtime can wake their futexes in it with
+    /// [`Kernel::wake_live_file`] (as Android's property area works).
+    ///
+    /// # Errors
+    ///
+    /// The host file cannot be opened.
+    pub fn provide_live_file(&self, path: &[u8], host: PathBuf) -> Result<(), Errno> {
+        let identity = OpenFile::from_host_path(path, &host)?.identity();
+        write(&self.live).insert(path.to_vec(), LiveFile { host, identity });
+        Ok(())
+    }
+
+    /// The host file of a file provided with [`Kernel::provide_live_file`].
+    pub(crate) fn live_file(&self, path: &[u8]) -> Option<PathBuf> {
+        read(&self.live).get(path).map(|live| live.host.clone())
+    }
+
+    /// Wakes every waiter on a shared futex at `offset` in the live file at
+    /// `path`, and returns how many woke (0 if there is no such file).
+    pub fn wake_live_file(&self, path: &[u8], offset: u64) -> u64 {
+        let Some(file) = read(&self.live).get(path).map(|live| live.identity) else {
+            return 0;
+        };
+        self.wake_shared_futex(SharedFutex { file, offset })
+    }
+
     /// A file provided with [`Kernel::provide_file`].
     pub(crate) fn provided_file(&self, path: &[u8]) -> Option<Arc<[u8]>> {
         read(&self.provided).get(path).cloned()
@@ -804,6 +846,14 @@ impl Kernel {
     /// `/dev/socket/logdw`.
     pub fn serve_datagrams(&self, path: &[u8], service: Arc<dyn DatagramService>) {
         self.names().serve(Name::Path(path.to_vec()), service);
+    }
+
+    /// Makes `service` take the stream connections made to the socket path
+    /// `path` (canonical in the guest), as Android's init takes requests to
+    /// set properties at `/dev/socket/property_service`.
+    pub fn serve_streams(&self, path: &[u8], service: Arc<dyn StreamService>) {
+        self.names()
+            .serve_stream(Name::Path(path.to_vec()), service);
     }
 
     /// The names Unix sockets are bound to.

@@ -8,5 +8,6 @@ pub mod android;
 pub mod cli;
 pub mod logd;
 pub mod machine;
+pub mod properties;
 mod scheduler;
 pub mod shim;

@@ -1248,8 +1248,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::fs::DatagramService;
     use crate::fs::testing::TempDir;
+    use crate::fs::{DatagramService, StreamConnection, StreamService};
     use crate::syscall::table::nr;
     use crate::syscall::testing::{IDS, err, process, process_in, ret, run_blocking};
 
@@ -2093,6 +2093,104 @@ mod tests {
             p.syscall(nr::CONNECT, [stream, scratch, len, 0, 0, 0]),
             err(Errno::EPROTOTYPE)
         );
+    }
+
+    #[test]
+    fn stream_services_answer_what_clients_write() {
+        /// Echoes what each connection is sent, after its client's PID and
+        /// how many writes it has had.
+        #[derive(Debug, Default)]
+        struct Echo;
+        #[derive(Debug)]
+        struct Connection(u32, u8);
+        impl StreamService for Echo {
+            fn connect(&self, client: Ucred) -> Box<dyn StreamConnection> {
+                Box::new(Connection(client.pid, 0))
+            }
+        }
+        impl StreamConnection for Connection {
+            fn receive(&mut self, data: &[u8]) -> Vec<u8> {
+                self.1 += 1;
+                if data == b"quiet" {
+                    return Vec::new();
+                }
+                [&self.0.to_le_bytes()[..], &[self.1], data].concat()
+            }
+        }
+        let (mut p, scratch) = process();
+        p.kernel()
+            .serve_streams(b"/dev/socket/property_service", Arc::new(Echo));
+        let len = sockaddr(&mut p, scratch, b"/dev/socket/property_service\0");
+        let fd = socket(&mut p, STREAM | SOCK_NONBLOCK);
+        assert_eq!(p.syscall(nr::CONNECT, [fd, scratch, len, 0, 0, 0]), ret(0));
+        assert_eq!(
+            p.syscall(nr::CONNECT, [fd, scratch, len, 0, 0, 0]),
+            err(Errno::EISCONN)
+        );
+        // Nothing to read until it writes; a write with no answer leaves
+        // nothing either.
+        let buf = scratch + 512;
+        assert_eq!(
+            p.syscall(nr::READ, [fd, buf, 64, 0, 0, 0]),
+            err(Errno::EAGAIN)
+        );
+        p.mm.write_user(scratch + 128, b"quiet").unwrap();
+        assert_eq!(
+            p.syscall(nr::WRITE, [fd, scratch + 128, 5, 0, 0, 0]),
+            ret(5)
+        );
+        assert_eq!(
+            p.syscall(nr::READ, [fd, buf, 64, 0, 0, 0]),
+            err(Errno::EAGAIN)
+        );
+        p.mm.write_user(scratch + 128, b"hello").unwrap();
+        assert_eq!(
+            p.syscall(nr::WRITE, [fd, scratch + 128, 5, 0, 0, 0]),
+            ret(5)
+        );
+        assert_eq!(
+            p.syscall(nr::WRITE, [fd, scratch + 128, 2, 0, 0, 0]),
+            ret(2)
+        );
+        // The answers queue up as a stream.
+        assert_eq!(p.syscall(nr::READ, [fd, buf, 64, 0, 0, 0]), ret(17));
+        let mut got = [0u8; 17];
+        p.mm.read_user(buf, &mut got).unwrap();
+        let pid = IDS.pid.to_le_bytes();
+        assert_eq!(
+            got,
+            [&pid[..], &[2], b"hello", &pid[..], &[3], b"he"].concat()[..]
+        );
+        // Datagram sockets cannot reach it.
+        let dgram = socket(&mut p, DGRAM);
+        assert_eq!(
+            p.syscall(nr::CONNECT, [dgram, scratch, len, 0, 0, 0]),
+            err(Errno::EPROTOTYPE)
+        );
+        p.mm.write_user(scratch + 128, b"x").unwrap();
+        assert_eq!(
+            p.syscall(nr::SENDTO, [dgram, scratch + 128, 1, 0, scratch, len]),
+            err(Errno::EPROTOTYPE)
+        );
+        // Nor sequenced-packet ones.
+        let seq = socket(&mut p, SEQPACKET);
+        assert_eq!(
+            p.syscall(nr::CONNECT, [seq, scratch, len, 0, 0, 0]),
+            err(Errno::EPROTOTYPE)
+        );
+        // Each connection is its own.
+        let other = socket(&mut p, STREAM | SOCK_NONBLOCK);
+        assert_eq!(
+            p.syscall(nr::CONNECT, [other, scratch, len, 0, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            p.syscall(nr::WRITE, [other, scratch + 128, 1, 0, 0, 0]),
+            ret(1)
+        );
+        assert_eq!(p.syscall(nr::READ, [other, buf, 64, 0, 0, 0]), ret(6));
+        p.mm.read_user(buf, &mut got[..6]).unwrap();
+        assert_eq!(got[..6], [&pid[..], &[1], b"x"].concat()[..]);
     }
 
     #[test]

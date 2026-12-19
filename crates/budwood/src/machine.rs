@@ -42,6 +42,7 @@ use lx::syscall::{
 };
 use lx::wait::Waiter;
 
+use crate::properties::PropertyService;
 use crate::scheduler::{Ready, Scheduler, ThreadContext};
 use crate::shim;
 
@@ -81,6 +82,8 @@ pub struct Launch<'a> {
     pub provided: Vec<(Vec<u8>, Arc<[u8]>)>,
     /// Services taking the datagrams sent to these socket paths.
     pub services: Vec<(Vec<u8>, Arc<dyn DatagramService>)>,
+    /// Android's property service, with its area, if the system has one.
+    pub properties: Option<PropertyService>,
     /// The bytes `AT_RANDOM` points to.
     pub random: [u8; 16],
 }
@@ -223,6 +226,11 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     }
     for (path, service) in &launch.services {
         kernel.serve_datagrams(path, Arc::clone(service));
+    }
+    if let Some(properties) = &launch.properties {
+        properties
+            .attach(&kernel)
+            .map_err(|e| RunError::Internal(format!("cannot serve the property area: {e:?}")))?;
     }
     let root = Root::new(launch.root).with_ids(launch.owners);
     clean_dev_socket(launch.root, &root);

@@ -455,6 +455,17 @@ impl OpenFile {
         }
     }
 
+    /// The runtime's host file at `host`, opened read-only as the guest
+    /// file `path`. It keeps its host path, so a shared mapping of it maps
+    /// the file itself, which the runtime may change.
+    pub fn from_host_path(path: &[u8], host: &Path) -> Result<Self, Errno> {
+        let file = std::fs::File::open(host).map_err(|e| Errno::from_io(&e))?;
+        Ok(Self {
+            host_path: host.to_path_buf(),
+            ..Self::unnamed(file.into(), path, OpenFlags::RDONLY, None)
+        })
+    }
+
     /// Wraps a duplicate of the runtime's own descriptor `fd` (a standard
     /// stream), or `None` if it is not open.
     pub fn from_host_stdio(fd: RawFd, path: &[u8]) -> Option<Self> {
@@ -1022,6 +1033,22 @@ mod tests {
         // descriptor.
         assert!(file.host_path().starts_with("/dev/fd"));
         assert_eq!(host_stat(file.host_path(), true).unwrap().st_nlink, 0);
+    }
+
+    #[test]
+    fn a_runtime_file_keeps_its_host_path() {
+        let dir = TempDir::new();
+        let host = dir.path().join("area");
+        std::fs::write(&host, b"live").unwrap();
+        let file = OpenFile::from_host_path(b"/dev/__properties__", &host).unwrap();
+        // So a shared mapping can reopen the file itself read-write.
+        assert_eq!(file.host_path(), host);
+        assert_eq!(file.host_access(), libc::O_RDONLY);
+        assert!(file.reopen_read_write().is_some());
+        assert_eq!(
+            OpenFile::from_host_path(b"/x", &dir.path().join("gone")).err(),
+            Some(Errno::ENOENT)
+        );
     }
 
     /// The first `len` bytes of a host mapping.

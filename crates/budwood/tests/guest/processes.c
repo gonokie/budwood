@@ -405,6 +405,23 @@ static void close_and_reap(int fd, i64 child) {
 }
 
 /* Unix stream socketpair crossing parent and forked child. */
+/* A child's descriptors are closed by the time its parent reaps it: a pipe
+ * it held the write end of is at end of file. */
+static int test_exit_closes(void) {
+    int fds[2];
+    CHECK(syscall2(NR_pipe2, fds, 04000 /* O_NONBLOCK */) == 0);
+    i64 pid = do_fork();
+    CHECK(pid >= 0);
+    if (pid == 0) exit_group(0); /* still holding both ends */
+    CHECK(syscall1(NR_close, fds[1]) == 0);
+    int status = -1;
+    CHECK(syscall4(NR_wait4, pid, &status, 0, 0) == pid && status == 0);
+    char byte;
+    CHECK(syscall3(NR_read, fds[0], &byte, 1) == 0);
+    put("exit-closes ok\n");
+    return 0;
+}
+
 static int test_socket_ipc(void) {
     int sock = -1;
     i64 child = fork_with_socketpair(&sock);
@@ -731,6 +748,7 @@ int main(int argc, char **argv, char **envp) {
         return test_mt_fork_exec(argv[2]);
     }
     if (str_eq(argv[1], "sigchld")) return test_sigchld();
+    if (str_eq(argv[1], "exit-closes")) return test_exit_closes();
     if (str_eq(argv[1], "socket-ipc")) return test_socket_ipc();
     if (str_eq(argv[1], "memfd-seals")) return test_memfd_seals();
     if (str_eq(argv[1], "job-control")) return test_job_control();

@@ -118,6 +118,11 @@ impl FdTable {
         Ok(())
     }
 
+    /// Closes every descriptor, as an exiting process does.
+    pub fn close_all(&mut self) {
+        self.entries.clear();
+    }
+
     /// Closes every descriptor marked close-on-exec, as `execve` does.
     pub fn close_cloexec(&mut self) {
         for slot in &mut self.entries {

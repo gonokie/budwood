@@ -149,8 +149,11 @@ impl Process {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use crate::errno::Errno;
     use crate::fs::OpenFlags;
+    use crate::layout::to_usize;
     use crate::process::Process;
     use crate::syscall::table::nr;
     use crate::syscall::testing::{err, process, ret};
@@ -180,6 +183,17 @@ mod tests {
     ) -> Result<SyscallResult, SyscallError> {
         p.mm.write_user(buf, data).unwrap();
         p.syscall(nr::WRITE, [fd, buf, data.len() as u64, 0, 0, 0])
+    }
+
+    #[test]
+    fn an_exiting_process_closes_every_descriptor() {
+        let (mut p, scratch) = process();
+        let (read, _write) = pipe(&mut p, scratch, NONBLOCK);
+        let reader = Arc::clone(p.fds.get(to_usize(read)).unwrap());
+        assert_eq!(reader.read(&mut [0; 1]), Err(Errno::EAGAIN), "a writer");
+        p.close_files();
+        assert_eq!(reader.read(&mut [0; 1]), Ok(0), "end of file");
+        assert_eq!(p.fds.get(to_usize(read)).map(|_| ()), Err(Errno::EBADF));
     }
 
     #[test]

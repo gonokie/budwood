@@ -428,6 +428,26 @@ fn usage_errors() {
 }
 
 #[test]
+fn root_changes_its_ids_as_on_linux() {
+    // Under a root, the guest is root.
+    let root = std::env::temp_dir().join(format!("budwood-credentials-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::copy(guest("processes", Link::Static), root.join("processes")).unwrap();
+    let r = run(
+        &["--root", root.to_str().unwrap()],
+        std::path::Path::new("/processes"),
+        &["credentials"],
+    )
+    .success();
+    assert_eq!(
+        r.stdout,
+        "child uid 10057\nuids 0 9999 9999 gids 0 0 0 auxv 0 9999\ncredentials ok\n"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn stale_dev_socket_files_are_cleared_between_runs() {
     let root = std::env::temp_dir().join(format!("budwood-dev-socket-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

@@ -195,7 +195,7 @@ impl Process {
     pub(super) fn sys_setpriority(&mut self, which: u64, who: u64, nice: u64) -> SysResult {
         let targets = self.priority_targets(which, who)?;
         let nice = ((nice & 0xffff_ffff) as u32).cast_signed().clamp(-20, 19);
-        let privileged = self.ids().uid == 0;
+        let privileged = self.credentials().privileged();
         // Each thread is set on its own, as Linux does: lowering a thread's
         // nice value takes CAP_SYS_NICE (RLIMIT_NICE is 0), and a refusal
         // leaves the others set.

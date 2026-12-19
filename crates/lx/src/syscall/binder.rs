@@ -179,7 +179,9 @@ impl Process {
             // Whether the driver warns of a flood of one-way calls, which
             // it does not.
             BINDER_ENABLE_ONEWAY_SPAM_DETECTION => self.mm.read_user(arg, &mut [0; 4])?,
-            BINDER_SET_CONTEXT_MGR => binder.become_manager(self.ids().uid, 0, 0, 0)?,
+            BINDER_SET_CONTEXT_MGR => {
+                binder.become_manager(self.credentials().uid.effective, 0, 0, 0)?;
+            }
             BINDER_SET_CONTEXT_MGR_EXT => {
                 // The manager's own `flat_binder_object`: its type and
                 // flags, then its address and cookie.
@@ -187,7 +189,7 @@ impl Process {
                 self.mm.read_user(arg, &mut object)?;
                 let flags = u32::from_le_bytes(object[4..8].try_into().expect("four bytes"));
                 let (ptr, cookie) = (u64_at(&object, 8), u64_at(&object, 16));
-                binder.become_manager(self.ids().uid, ptr, cookie, flags)?;
+                binder.become_manager(self.credentials().uid.effective, ptr, cookie, flags)?;
             }
             BINDER_GET_NODE_INFO_FOR_REF => {
                 // A handle, then counts and room that must be zero.
@@ -273,7 +275,7 @@ impl Process {
                 let sender = Sender {
                     tid,
                     pid: ids.pid,
-                    euid: ids.uid,
+                    euid: self.credentials().uid.effective,
                 };
                 let fds = &self.fds;
                 let files = |fd: u32| fds.get(to_usize(u64::from(fd))).ok().cloned();

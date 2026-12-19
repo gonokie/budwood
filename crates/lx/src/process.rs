@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::creds::Credentials;
 use crate::errno::Errno;
 use crate::fs::{FdTable, Follow, OpenFile, Root};
 use crate::kernel::Kernel;
@@ -26,9 +27,9 @@ pub struct Identity {
     pub pid: u32,
     /// Parent process ID.
     pub ppid: u32,
-    /// User ID (real and effective).
+    /// Real user ID, which every ID starts as.
     pub uid: u32,
-    /// Group ID (real and effective).
+    /// Real group ID, which every ID starts as.
     pub gid: u32,
 }
 
@@ -75,6 +76,8 @@ pub struct Process {
     /// The address space.
     pub mm: AddressSpace,
     ids: Identity,
+    /// The user and group IDs; `ids` has the real ones.
+    creds: Credentials,
     root: Root,
     cwd: Vec<u8>,
     pub(crate) fds: FdTable,
@@ -164,6 +167,7 @@ impl Process {
                 },
             )]),
             current: ids.pid,
+            creds: Credentials::new(ids.uid, ids.gid),
             initial_pgid: ids.pid,
             initial_sid: ids.pid,
             exit_signal: Some(Signal::SIGCHLD),
@@ -192,6 +196,23 @@ impl Process {
     /// The process's identity.
     pub fn ids(&self) -> Identity {
         self.ids
+    }
+
+    /// The user and group IDs.
+    pub fn credentials(&self) -> &Credentials {
+        &self.creds
+    }
+
+    /// Changes the IDs with `change`, which leaves them as they were if it
+    /// fails, and keeps the real ones where others see them.
+    pub(crate) fn change_credentials<T>(
+        &mut self,
+        change: impl FnOnce(&mut Credentials) -> T,
+    ) -> T {
+        let result = change(&mut self.creds);
+        (self.ids.uid, self.ids.gid) = (self.creds.uid.real, self.creds.gid.real);
+        self.kernel.set_uid(self.ids.pid, self.ids.uid);
+        result
     }
 
     /// The process group ID.
@@ -428,6 +449,7 @@ impl Process {
     pub(crate) fn set_ids_for_test(&mut self, id: u32) {
         self.ids.uid = id;
         self.ids.gid = id;
+        self.creds = Credentials::new(id, id);
     }
 
     /// `argv` as `/proc/self/cmdline` shows it.
@@ -440,7 +462,7 @@ impl Process {
     pub fn execve(&mut self, path: &[u8], exec: &ExecArgs<'_>) -> Result<Loaded, LoadError> {
         self.hwcap = exec.hwcap;
         let (loaded, resolved_guest, cmdline) =
-            load_into(&self.root, &self.cwd, &mut self.mm, self.ids, path, exec)?;
+            load_into(&self.root, &self.cwd, &mut self.mm, &self.creds, path, exec)?;
         self.apply_exec_metadata(loaded, resolved_guest, cmdline);
         Ok(loaded)
     }
@@ -481,6 +503,7 @@ impl Process {
             signals: self.signals.fork(),
             threads: BTreeMap::from([(child_pid, child_thread)]),
             current: child_pid,
+            creds: self.creds.clone(),
             initial_pgid: self.pgid(),
             initial_sid: self.sid(),
             exit_signal,
@@ -520,7 +543,7 @@ impl Process {
             random,
         };
         let (loaded, resolved_guest, cmdline) =
-            load_into(&self.root, &self.cwd, &mut fresh, self.ids, path, &exec)
+            load_into(&self.root, &self.cwd, &mut fresh, &self.creds, path, &exec)
                 .map_err(|err| err.to_errno())?;
 
         // Commit point: give the new address space a fresh ASID if available,
@@ -567,6 +590,7 @@ impl Process {
     }
 
     fn apply_exec_metadata(&mut self, loaded: Loaded, resolved_guest: Vec<u8>, cmdline: Vec<u8>) {
+        self.creds.exec();
         // Linux names the thread after the file's last path component.
         let base = resolved_guest
             .rsplit(|&b| b == b'/')
@@ -642,7 +666,7 @@ fn load_into(
     root: &Root,
     cwd: &[u8],
     mm: &mut AddressSpace,
-    ids: Identity,
+    creds: &Credentials,
     path: &[u8],
     exec: &ExecArgs<'_>,
 ) -> Result<(Loaded, Vec<u8>, Vec<u8>), LoadError> {
@@ -679,8 +703,10 @@ fn load_into(
                 args: &cur_args,
                 env: exec.env,
                 aux: AuxInfo {
-                    uid: ids.uid,
-                    gid: ids.gid,
+                    uid: creds.uid.real,
+                    euid: creds.uid.effective,
+                    gid: creds.gid.real,
+                    egid: creds.gid.effective,
                     hwcap: exec.hwcap,
                 },
                 random: exec.random,

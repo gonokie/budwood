@@ -20,6 +20,17 @@
 #define NR_tgkill 131
 #define NR_rt_sigaction 134
 #define NR_rt_sigprocmask 135
+#define NR_setregid 143
+#define NR_setreuid 145
+#define NR_setuid 146
+#define NR_setresuid 147
+#define NR_getresuid 148
+#define NR_setresgid 149
+#define NR_getresgid 150
+#define NR_getgroups 158
+#define NR_setgroups 159
+#define NR_getuid 174
+#define NR_geteuid 175
 #define NR_setpgid 154
 #define NR_getpgid 155
 #define NR_setsid 157
@@ -814,6 +825,79 @@ static int test_session(void) {
     return 0;
 }
 
+#define AT_UID 11
+#define AT_EUID 12
+
+static void put_ids(int nr) {
+    u32 ids[3] = {0, 0, 0};
+    CHECK(syscall3(nr, &ids[0], &ids[1], &ids[2]) == 0);
+    for (int i = 0; i < 3; i++) {
+        put(" ");
+        put_dec(ids[i]);
+    }
+}
+
+/* Run as root: drops root and takes it back as Zygote does, then becomes
+ * an app for good in a child, then execs with root only as the real ID. */
+static int test_credentials(const char *self) {
+    CHECK(syscall0(NR_getuid) == 0);
+    CHECK(syscall2(NR_setregid, 0, 9999) == 0);
+    CHECK(syscall2(NR_setreuid, 0, 9999) == 0);
+    CHECK(syscall0(NR_geteuid) == 9999);
+    CHECK(syscall2(NR_setgroups, 0, 0) == -EPERM);
+    CHECK(syscall2(NR_setreuid, 0, 0) == 0);
+    CHECK(syscall2(NR_setregid, 0, 0) == 0);
+    u32 groups[3] = {3003, 1004, 0};
+    CHECK(syscall2(NR_setgroups, 2, groups) == 0);
+    CHECK(syscall2(NR_getgroups, 3, groups) == 2);
+    CHECK(groups[0] == 1004 && groups[1] == 3003);
+
+    i64 child = do_fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(syscall3(NR_setresgid, 10057, 10057, 10057) == 0);
+        CHECK(syscall3(NR_setresuid, 10057, 10057, 10057) == 0);
+        CHECK(syscall1(NR_setuid, 0) == -EPERM);
+        exit_group(0);
+    }
+    struct siginfo_k info;
+    memset(&info, 0, sizeof info);
+    CHECK(syscall6(NR_waitid, P_PID, child, (i64)&info, WEXITED, 0, 0) == 0);
+    CHECK(info.si_status == 0);
+    put("child uid ");
+    put_dec(info.si_uid);
+    put("\n");
+
+    child = do_fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(syscall3(NR_setresuid, 0, 9999, 0) == 0);
+        const char *argv[3] = {self, "exec-ids", 0};
+        const char *envp[1] = {0};
+        syscall3(NR_execve, self, argv, envp);
+        exit_group(98);
+    }
+    i32 status = 0;
+    CHECK(syscall4(NR_wait4, child, &status, 0, 0) == child);
+    CHECK(status == 0);
+    put("credentials ok\n");
+    return 0;
+}
+
+/* After an exec, the saved IDs are the effective ones. */
+static int test_exec_ids(void) {
+    put("uids");
+    put_ids(NR_getresuid);
+    put(" gids");
+    put_ids(NR_getresgid);
+    put(" auxv ");
+    put_dec(getauxval(AT_UID));
+    put(" ");
+    put_dec(getauxval(AT_EUID));
+    put("\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc >= 2);
@@ -835,5 +919,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(argv[1], "job-control")) return test_job_control();
     if (str_eq(argv[1], "session")) return test_session();
     if (str_eq(argv[1], "shared-futex")) return test_shared_futex();
+    if (str_eq(argv[1], "credentials")) return test_credentials(argv[0]);
+    if (str_eq(argv[1], "exec-ids")) return test_exec_ids();
     return 2;
 }

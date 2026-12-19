@@ -68,6 +68,11 @@ then beta.
 - The properties Android's init derives at boot: the product's names,
   `ro.build.fingerprint` and the ABI lists, from the partitions' own
   ([#162](https://github.com/gonokie/budwood/issues/162)).
+- Credentials: real, effective, saved and filesystem user and group IDs
+  and supplementary groups, with Linux's rules for `setuid`, `setgid`,
+  `setreuid`, `setregid`, `setresuid`, `setresgid`, `getresuid`,
+  `getresgid`, `setfsuid`, `setfsgid`, `getgroups` and `setgroups`
+  ([#167](https://github.com/gonokie/budwood/issues/167)).
 
 ### Changed
 

@@ -98,16 +98,28 @@ pub fn build(top: u64, contents: &StackContents<'_>) -> Result<InitialStack, Sta
         return Err(StackError::TooLarge);
     }
 
-    // Strings sit just below an 8-byte end marker at the top.
-    let mut cursor = top - 8;
-    let mut place = |s: &[u8]| {
-        cursor -= s.len() as u64 + 1;
-        cursor
+    // Strings sit just below an 8-byte end marker at the top, as Linux's
+    // execve copies them: the path at the top, below it the environment's
+    // strings in order, and below those the arguments' in order, each block
+    // contiguous. Programs that rename themselves overwrite the arguments
+    // in place, sizing them from argv[0] to the end of the last.
+    let execfn_addr = top - 8 - (contents.execfn.len() as u64 + 1);
+    let block = |strings: &[Vec<u8>], end: u64| {
+        let len: u64 = strings.iter().map(|s| s.len() as u64 + 1).sum();
+        let mut at = end - len;
+        let addrs = strings
+            .iter()
+            .map(|s| {
+                let addr = at;
+                at += s.len() as u64 + 1;
+                addr
+            })
+            .collect::<Vec<u64>>();
+        (addrs, end - len)
     };
-    let execfn_addr = place(contents.execfn);
-    let env_addrs: Vec<u64> = contents.env.iter().map(|s| place(s)).collect();
-    let arg_addrs: Vec<u64> = contents.args.iter().map(|s| place(s)).collect();
-    let random_addr = align_down(cursor - 16, 16);
+    let (env_addrs, env_start) = block(contents.env, execfn_addr);
+    let (arg_addrs, arg_start) = block(contents.args, env_start);
+    let random_addr = align_down(arg_start - 16, 16);
 
     let mut auxv = contents.auxv.to_vec();
     auxv.extend([
@@ -202,6 +214,78 @@ mod tests {
 
     fn strings(items: &[&str]) -> Vec<Vec<u8>> {
         items.iter().map(|s| s.as_bytes().to_vec()).collect()
+    }
+
+    #[test]
+    fn strings_are_one_block_in_execves_order() {
+        let args = strings(&["/system/bin/app_process64", "-Xzygote", "", "--zygote"]);
+        let env = strings(&["A=1", "", "PATH=/system/bin"]);
+        let stack = build(
+            TOP,
+            &StackContents {
+                args: &args,
+                env: &env,
+                execfn: b"/system/bin/app_process64",
+                auxv: &[],
+                random: [0; 16],
+            },
+        )
+        .unwrap();
+        let word = |addr: u64| {
+            let at = to_usize(addr - stack.sp);
+            u64::from_le_bytes(stack.bytes[at..at + 8].try_into().unwrap())
+        };
+        let argc = to_usize(word(stack.sp));
+        let pointers = |first: u64, count: usize| -> Vec<u64> {
+            (0..count).map(|i| word(first + 8 * i as u64)).collect()
+        };
+        let arg_addrs = pointers(stack.sp + 8, argc);
+        let env_addrs = pointers(stack.sp + 8 * (argc as u64 + 2), env.len());
+        // Each string starts where the one before ends, arguments first.
+        let all: Vec<(u64, &Vec<u8>)> = arg_addrs
+            .iter()
+            .copied()
+            .zip(&args)
+            .chain(env_addrs.iter().copied().zip(&env))
+            .collect();
+        for pair in all.windows(2) {
+            let ((at, s), (next, _)) = (pair[0], pair[1]);
+            assert_eq!(
+                at + s.len() as u64 + 1,
+                next,
+                "{:?}",
+                String::from_utf8_lossy(s)
+            );
+        }
+        // Then the path, just below the end marker.
+        let (last, last_env) = all[all.len() - 1];
+        let execfn = last + last_env.len() as u64 + 1;
+        assert_eq!(
+            execfn + b"/system/bin/app_process64".len() as u64 + 1,
+            TOP - 8
+        );
+        let parsed = parse(&stack);
+        let at_execfn = parsed.auxv.iter().find(|(key, _)| *key == auxv::AT_EXECFN);
+        assert_eq!(at_execfn, Some(&(auxv::AT_EXECFN, execfn)));
+        // Android sizes the argument block so, to rename itself in place.
+        let block = arg_addrs[argc - 1] + args[argc - 1].len() as u64 + 1 - arg_addrs[0];
+        let expected: usize = args.iter().map(|s| s.len() + 1).sum();
+        assert_eq!(block, expected as u64);
+        // With no arguments or environment, the path still tops the stack.
+        let bare = build(
+            TOP,
+            &StackContents {
+                args: &[],
+                env: &[],
+                execfn: b"/x",
+                auxv: &[],
+                random: [0; 16],
+            },
+        )
+        .unwrap();
+        let parsed = parse(&bare);
+        let at_execfn = parsed.auxv.iter().find(|(key, _)| *key == auxv::AT_EXECFN);
+        assert_eq!(at_execfn, Some(&(auxv::AT_EXECFN, TOP - 8 - 3)));
     }
 
     #[test]

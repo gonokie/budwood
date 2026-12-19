@@ -87,6 +87,10 @@ then beta.
 
 ### Fixed
 
+- Argument and environment strings are laid out as `execve` lays them
+  out, one block in order, so programs that rename themselves in place
+  (as Android's Zygote does) size it right
+  ([#163](https://github.com/gonokie/budwood/issues/163)).
 - A blocking read, write, `poll`, `epoll_wait`, `connect` or `accept` that
   another process made ready just before it went to sleep no longer
   sleeps forever ([#131](https://github.com/gonokie/budwood/issues/131)).

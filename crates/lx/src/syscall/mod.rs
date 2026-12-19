@@ -231,6 +231,7 @@ impl Process {
             nr::GETPRIORITY => self.sys_getpriority(a0, a1),
             nr::SETPRIORITY => self.sys_setpriority(a0, a1, a2),
             nr::PRLIMIT64 => self.sys_prlimit64(a0, a1, a2, a3),
+            nr::GETRUSAGE => self.sys_getrusage(a0, a1),
             nr::GETRLIMIT => self.sys_prlimit64(0, a0, 0, a1),
             nr::SETRLIMIT => self.sys_prlimit64(0, a0, a1, 0),
             nr::GETTIMEOFDAY => self.sys_gettimeofday(a0, a1),

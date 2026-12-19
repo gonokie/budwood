@@ -38,10 +38,13 @@ budwood grows one milestone and system call at a time, and today runs:
   processes, cross-process `memfd` seals, job control) and >64 guest threads on
   an M:N vCPU worker pool;
 - ART (`dalvikvm64`) running DEX files, including its `userfaultfd` compacting
-  garbage collector and dual-view JIT (`memfd` seals).
+  garbage collector and dual-view JIT (`memfd` seals);
+- Binder (`/dev/binder`) and Android's `servicemanager`, with system
+  properties that programs set and wait for, so Android's `service` tool
+  finds and calls services through it.
 
-Not yet: Binder (`/dev/binder` and `servicemanager`, [#8](https://github.com/gonokie/budwood/issues/8)), the Android framework
-(Zygote, `system_server`, APKs), graphics and input, and IP networking ([#1](https://github.com/gonokie/budwood/issues/1)).
+Not yet: the Android framework (Zygote, `system_server`, APKs), graphics and
+input, and IP networking ([#1](https://github.com/gonokie/budwood/issues/1)).
 An unimplemented system call stops the program with a message naming it (or
 returns `ENOSYS` under `--permissive`). See the [roadmap](#roadmap) and the
 [open issues](https://github.com/gonokie/budwood/issues).
@@ -160,9 +163,10 @@ What it gives up:
 
 - **Every system call is written by hand.** Programs that need a call
   budwood lacks stop until it is added; compatibility grows issue by issue.
-- **What a kernel brings for free has to be built:** Binder ([#8](https://github.com/gonokie/budwood/issues/8)), framework
-  services ([#68](https://github.com/gonokie/budwood/issues/68), [#69](https://github.com/gonokie/budwood/issues/69)), graphics and input (M2d), and IP networking ([#1](https://github.com/gonokie/budwood/issues/1)); see
-  the [roadmap](#roadmap).
+- **What a kernel brings for free has to be built:** Binder
+  ([#8](https://github.com/gonokie/budwood/issues/8)) has been; framework services
+  ([#68](https://github.com/gonokie/budwood/issues/68), [#69](https://github.com/gonokie/budwood/issues/69)), graphics and input (M2d), and IP
+  networking ([#1](https://github.com/gonokie/budwood/issues/1)) are still to come; see the [roadmap](#roadmap).
 - **It is not a sandbox.** Programs act with your permissions; see
   [SECURITY.md](SECURITY.md).
 
@@ -295,8 +299,8 @@ verifiable program or workload you can run.
 | **M0: Proof of concept** | ✅ Done | Static AArch64 binaries, `linker64`, and `dalvikvm64` print from a DEX file | Completed |
 | **M1: ART & single-process Linux ABI** | ✅ Done | Unmodified `toybox`, `getprop`, and ART (including compacting GC and JIT) run end to end | Completed |
 | **M2a: Processes & scheduling** | ✅ Done | Multi-process `fork`/`execve`/`wait4`, >64 threads, job control, and Android `/system/bin/sh` pipelines work | [Milestone 1](https://github.com/gonokie/budwood/milestone/1) |
-| **M2b: Binder** | 🔜 Next | `servicemanager` runs and two guest processes discover and call a service through `/dev/binder` | [Milestone 2](https://github.com/gonokie/budwood/milestone/2) |
-| **M2c: Framework without a screen** | 📋 Planned | Zygote and `system_server` start, and a first APK runs its `onCreate` | [Milestone 3](https://github.com/gonokie/budwood/milestone/3) |
+| **M2b: Binder** | ✅ Done | `servicemanager` runs and Android's `service` tool finds and calls services through it; guest processes register, call and watch services of their own through `/dev/binder` | [Milestone 2](https://github.com/gonokie/budwood/milestone/2) |
+| **M2c: Framework without a screen** | 🔜 Next | Zygote and `system_server` start, and a first APK runs its `onCreate` | [Milestone 3](https://github.com/gonokie/budwood/milestone/3) |
 | **M2d: Screen, input & native windows** | 📋 Planned | An APK draws into a native macOS window and responds to mouse and keyboard input | [Milestone 4](https://github.com/gonokie/budwood/milestone/4) |
 
 ### Completed milestones
@@ -313,7 +317,7 @@ verifiable program or workload you can run.
 
 </details>
 
-<details open>
+<details>
 <summary><strong>M2a: Processes &amp; scheduling (✅ Done)</strong></summary>
 
 - **Address spaces &amp; TLB isolation:** 16-bit ASID-tagged stage-1 page tables and split ASID-scoped TLB vs I-cache flushes ([#102](https://github.com/gonokie/budwood/issues/102)).
@@ -324,13 +328,21 @@ verifiable program or workload you can run.
 
 </details>
 
+<details open>
+<summary><strong>M2b: Binder (✅ Done)</strong></summary>
+
+- **`/dev/binder`:** `BINDER_VERSION`, `BINDER_SET_MAX_THREADS`, the mmap'd receive buffer, the context manager and looper ([#135](https://github.com/gonokie/budwood/issues/135)); calls, replies and one-way calls ([#136](https://github.com/gonokie/budwood/issues/136)); nodes, handles, reference counts, file descriptors and security contexts ([#137](https://github.com/gonokie/budwood/issues/137)); death notifications ([#138](https://github.com/gonokie/budwood/issues/138)).
+- **Android's `servicemanager`:** runs with SELinux shown as present and permissive, and Android's `service` tool lists and finds services through it ([#139](https://github.com/gonokie/budwood/issues/139)).
+- **System properties:** Android's property service, so programs set properties and wait for them across processes ([#151](https://github.com/gonokie/budwood/issues/151)), on futexes shared between processes ([#152](https://github.com/gonokie/budwood/issues/152)).
+- **Along the way:** `rt_sigsuspend` ([#149](https://github.com/gonokie/budwood/issues/149)) and `getrusage` ([#155](https://github.com/gonokie/budwood/issues/155)) for Android's shell.
+
+</details>
+
 ### Up next
 
-- **M2b: Binder** ([Milestone 2](https://github.com/gonokie/budwood/milestone/2), [#8](https://github.com/gonokie/budwood/issues/8))
-  - Implement `/dev/binder` (plus `/dev/hwbinder` and `/dev/vndbinder` as needed): `BINDER_WRITE_READ`, `BINDER_VERSION`, `BINDER_SET_MAX_THREADS`, mmap'd receive buffers, binder object and file-descriptor translation, reference counting, and death notifications.
-  - Run Android's `servicemanager` and verify service registration and cross-process calls end to end.
 - **M2c: Framework without a screen** ([Milestone 3](https://github.com/gonokie/budwood/milestone/3))
-  - Start Zygote and `system_server` ([#68](https://github.com/gonokie/budwood/issues/68)).
+  - Start Zygote and `system_server` ([#68](https://github.com/gonokie/budwood/issues/68)), whose system services register with `servicemanager` and call each other: Binder's end-to-end workload.
+  - Binder scatter-gather and `/dev/hwbinder`, if a HIDL HAL needs them ([#146](https://github.com/gonokie/budwood/issues/146)); the framework and AIDL HALs use `/dev/binder` alone.
   - Run a first APK through `onCreate` ([#69](https://github.com/gonokie/budwood/issues/69)), adding IP networking ([#1](https://github.com/gonokie/budwood/issues/1)) and any remaining framework syscalls as needed.
 - **M2d: Screen, input, and native macOS windows** ([Milestone 4](https://github.com/gonokie/budwood/milestone/4))
   - Graphics (gfxstream / Metal-backed rendering) and input forwarding.

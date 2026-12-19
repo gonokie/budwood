@@ -7,8 +7,8 @@ use std::sync::Arc;
 use super::{SysError, SysResult, SyscallResult};
 use crate::errno::Errno;
 use crate::fs::{
-    Description, Follow, Name, Node, Object, OpenFile, OpenFlags, PATH_MAX, Resolved, STAT_SIZE,
-    fd_arg, host_stat, linux_stat,
+    Description, Follow, IdMap, Name, Node, Object, OpenFile, OpenFlags, PATH_MAX, Resolved,
+    STAT_SIZE, fd_arg, host_stat, linux_stat,
 };
 use crate::layout::{PAGE_SIZE, align_down, to_usize};
 use crate::process::Process;
@@ -73,6 +73,17 @@ fn host_ok(result: libc::c_int) -> Result<(), Errno> {
 fn chmod_host(path: &std::path::Path, mode: u32) -> Result<(), Errno> {
     let path = c_path(path)?;
     host_ok(crate::platform::chmod_nofollow(&path, mode))
+}
+
+/// The flags `fchownat` takes.
+const PATH_FLAGS: u64 = AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH;
+
+/// Sets the owner of a host path to host IDs `uid` and `gid`, not following
+/// a final host link (the guest's links were resolved already).
+fn chown_host(path: &std::path::Path, uid: u32, gid: u32) -> Result<(), Errno> {
+    let path = c_path(path)?;
+    // SAFETY: the path is NUL-terminated.
+    host_ok(unsafe { libc::lchown(path.as_ptr(), uid, gid) })
 }
 
 /// `statfs` of selinuxfs: its type, and a writable mount with nothing in
@@ -309,6 +320,61 @@ impl Process {
     pub(super) fn sys_fstat(&mut self, fd: u64, buf: u64) -> SysResult {
         let stat = self.fds.get(fd_arg(fd)?)?.stat(self.root().ids())?;
         self.mm.write_user(buf, &stat)?;
+        Ok(0)
+    }
+
+    /// The host owner a chown to guest `uid` and `gid` sets, as in a Linux
+    /// user namespace: -1 leaves an ID as it is, and an ID the namespace
+    /// does not map is `EINVAL`.
+    fn host_owner(&self, uid: u64, gid: u64) -> Result<(u32, u32), Errno> {
+        const UNCHANGED: u32 = u32::MAX;
+        let ids = self.root().ids();
+        let map = |guest: u64, to_host: fn(IdMap, u32) -> Option<u32>| match (guest & 0xffff_ffff)
+            as u32
+        {
+            UNCHANGED => Ok(UNCHANGED),
+            guest => to_host(ids, guest).ok_or(Errno::EINVAL),
+        };
+        Ok((map(uid, IdMap::host_uid)?, map(gid, IdMap::host_gid)?))
+    }
+
+    pub(super) fn sys_fchown(&mut self, fd: u64, uid: u64, gid: u64) -> SysResult {
+        let file = self.host_file(fd, "fchown")?;
+        let (uid, gid) = self.host_owner(uid, gid)?;
+        file.chown(uid, gid)?;
+        Ok(0)
+    }
+
+    pub(super) fn sys_fchownat(
+        &mut self,
+        dirfd: u64,
+        path: u64,
+        uid: u64,
+        gid: u64,
+        flags: u64,
+    ) -> SysResult {
+        if flags & !PATH_FLAGS != 0 {
+            return Err(Errno::EINVAL.into());
+        }
+        let path = self.read_path(path)?;
+        let host = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+            self.empty_path_host(dirfd, "fchownat")?
+        } else {
+            // What the runtime makes up belongs to nobody to give away.
+            if path.starts_with(b"/") && self.is_generated(&path) {
+                return Err(Errno::EPERM.into());
+            }
+            let follow = if flags & AT_SYMLINK_NOFOLLOW == 0 {
+                Follow::Yes
+            } else {
+                Follow::No
+            };
+            self.resolve_at(dirfd, &path, follow)?.host
+        };
+        // Linux finds the file before it looks at the IDs.
+        std::fs::symlink_metadata(&host).map_err(|e| Errno::from_io(&e))?;
+        let (uid, gid) = self.host_owner(uid, gid)?;
+        chown_host(&host, uid, gid)?;
         Ok(0)
     }
 
@@ -738,7 +804,7 @@ mod tests {
     use super::*;
     use crate::fs::testing::TempDir;
     use crate::syscall::table::nr;
-    use crate::syscall::testing::{err, process_in, ret};
+    use crate::syscall::testing::{IDS, err, process_in, ret};
     use crate::syscall::{SyscallError, SyscallResult};
     use crate::wait::WaitEnd;
 
@@ -1447,6 +1513,144 @@ mod tests {
             g.call(nr::FACCESSAT, [CWD, other, 0, 0, 0, 0]),
             err(Errno::ENOENT)
         );
+    }
+
+    /// A guest whose root shows the host user and group as root's, as
+    /// `--root` does.
+    fn rooted_guest() -> Guest {
+        let dir = root();
+        let root = crate::fs::Root::new(dir.path()).with_ids(IdMap::current_user_as(0, 0));
+        let (p, scratch) =
+            crate::syscall::testing::process_rooted(&crate::kernel::Kernel::new(), IDS, root);
+        Guest {
+            p,
+            scratch,
+            _dir: dir,
+        }
+    }
+
+    const UNCHANGED: u64 = u32::MAX as u64;
+    const NOFOLLOW: u64 = AT_SYMLINK_NOFOLLOW;
+
+    #[test]
+    fn chown_to_root_is_the_host_user_under_a_root() {
+        let mut g = rooted_guest();
+        let hosts = g.string(0, "/etc/hosts");
+        for (uid, gid) in [
+            (0, 0),
+            (UNCHANGED, 0),
+            (0, UNCHANGED),
+            (UNCHANGED, UNCHANGED),
+        ] {
+            assert_eq!(
+                g.call(nr::FCHOWNAT, [CWD, hosts, uid, gid, 0, 0]),
+                ret(0),
+                "{uid} {gid}"
+            );
+        }
+        // Only the low 32 bits count.
+        assert_eq!(
+            g.call(nr::FCHOWNAT, [CWD, hosts, 1 << 32, u64::MAX, 0, 0]),
+            ret(0)
+        );
+        // Android's other users are not mapped.
+        for (uid, gid) in [(1000, 0), (0, 1000), (1000, UNCHANGED)] {
+            assert_eq!(
+                g.call(nr::FCHOWNAT, [CWD, hosts, uid, gid, 0, 0]),
+                err(Errno::EINVAL),
+                "{uid} {gid}"
+            );
+        }
+        // The path is looked up first.
+        let missing = g.string(1, "/etc/missing");
+        assert_eq!(
+            g.call(nr::FCHOWNAT, [CWD, missing, 1000, 0, 0, 0]),
+            err(Errno::ENOENT)
+        );
+        assert_eq!(
+            g.call(nr::FCHOWNAT, [CWD, hosts, 0, 0, 0x2, 0]),
+            err(Errno::EINVAL),
+            "unknown flags"
+        );
+        // A link itself, or what it leads to.
+        symlink("/etc/gone", g._dir.path().join("etc/dangling")).unwrap();
+        let dangling = g.string(1, "/etc/dangling");
+        assert_eq!(
+            g.call(nr::FCHOWNAT, [CWD, dangling, 0, 0, NOFOLLOW, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            g.call(nr::FCHOWNAT, [CWD, dangling, 0, 0, 0, 0]),
+            err(Errno::ENOENT)
+        );
+        // A descriptor's file, with AT_EMPTY_PATH alone.
+        let fd = g.open("/etc/hosts", 0);
+        let empty = g.string(1, "");
+        assert_eq!(
+            g.call(nr::FCHOWNAT, [fd, empty, 0, 0, AT_EMPTY_PATH, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            g.call(nr::FCHOWNAT, [fd, empty, 1000, 0, AT_EMPTY_PATH, 0]),
+            err(Errno::EINVAL)
+        );
+        assert_eq!(
+            g.call(nr::FCHOWNAT, [fd, empty, 0, 0, 0, 0]),
+            err(Errno::ENOENT),
+            "an empty path without the flag"
+        );
+        // With the flag, a path still counts: from /etc, "hosts".
+        let etc = g.open("/etc", 0);
+        let relative = g.string(2, "hosts");
+        assert_eq!(
+            g.call(nr::FCHOWNAT, [etc, relative, 0, 0, AT_EMPTY_PATH, 0]),
+            ret(0)
+        );
+        let gone = g.string(2, "gone");
+        assert_eq!(
+            g.call(nr::FCHOWNAT, [etc, gone, 0, 0, AT_EMPTY_PATH, 0]),
+            err(Errno::ENOENT)
+        );
+        assert_eq!(g.call(nr::FCHOWN, [fd, 0, 0, 0, 0, 0]), ret(0));
+        assert_eq!(
+            g.call(nr::FCHOWN, [fd, 0, 1000, 0, 0, 0]),
+            err(Errno::EINVAL)
+        );
+        assert_eq!(g.call(nr::FCHOWN, [99, 0, 0, 0, 0, 0]), err(Errno::EBADF));
+        // Not through an O_PATH descriptor.
+        const O_PATH: u64 = 0o10_000_000;
+        let path_only = g.open("/etc/hosts", O_PATH);
+        assert_eq!(
+            g.call(nr::FCHOWN, [path_only, 0, 0, 0, 0, 0]),
+            err(Errno::EBADF)
+        );
+        // What the runtime makes up is nobody's to give.
+        let maps = g.string(1, "/proc/self/maps");
+        assert_eq!(
+            g.call(nr::FCHOWNAT, [CWD, maps, 0, 0, 0, 0]),
+            err(Errno::EPERM)
+        );
+    }
+
+    #[test]
+    fn chown_without_a_root_is_the_hosts_to_allow() {
+        let mut g = Guest::new();
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        // SAFETY: getgid has no preconditions.
+        let gid = unsafe { libc::getgid() };
+        let hosts = g.string(0, "/etc/hosts");
+        assert_eq!(
+            g.call(nr::FCHOWNAT, [CWD, hosts, uid.into(), gid.into(), 0, 0]),
+            ret(0)
+        );
+        if uid != 0 {
+            assert_eq!(
+                g.call(nr::FCHOWNAT, [CWD, hosts, 0, UNCHANGED, 0, 0]),
+                err(Errno::EPERM),
+                "another user's"
+            );
+        }
     }
 
     #[test]

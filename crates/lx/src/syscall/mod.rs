@@ -211,6 +211,8 @@ impl Process {
             nr::RENAMEAT => self.sys_renameat2(a0, a1, a2, a3, 0),
             nr::RENAMEAT2 => self.sys_renameat2(a0, a1, a2, a3, a4),
             nr::FCHMOD => self.sys_fchmod(a0, a1),
+            nr::FCHOWN => self.sys_fchown(a0, a1, a2),
+            nr::FCHOWNAT => self.sys_fchownat(a0, a1, a2, a3, a4),
             nr::FCHMODAT => self.sys_fchmodat(a0, a1, a2, 0),
             nr::FCHMODAT2 => self.sys_fchmodat(a0, a1, a2, a3),
             nr::STATFS => self.sys_statfs(a0, a1),
@@ -358,6 +360,15 @@ pub(crate) mod testing {
         ids: Identity,
         root: &std::path::Path,
     ) -> (Process, u64) {
+        process_rooted(kernel, ids, Root::new(root))
+    }
+
+    /// [`process_of`], with `root` as it is (its ID map, say).
+    pub(crate) fn process_rooted(
+        kernel: &Arc<Kernel>,
+        ids: Identity,
+        root: Root,
+    ) -> (Process, u64) {
         let ram = GuestRam::new(RAM_IPA_BASE, 1024 * PAGE_SIZE).unwrap();
         let mut mm = AddressSpace::new(Arc::new(ram)).unwrap();
         mm.set_window_space(crate::shared::WindowSpace::new(Box::new(
@@ -371,10 +382,7 @@ pub(crate) mod testing {
                 VmaKind::Anonymous,
             )
             .unwrap();
-        (
-            Process::new(kernel, mm, ids, Root::new(root), b"/").unwrap(),
-            scratch,
-        )
+        (Process::new(kernel, mm, ids, root, b"/").unwrap(), scratch)
     }
 
     /// A process with a kernel of its own (see [`process_of`]), rooted at

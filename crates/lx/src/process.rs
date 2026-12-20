@@ -66,6 +66,9 @@ pub(crate) struct Thread {
     pub(crate) clear_child_tid: u64,
     /// How `restart_syscall` goes on with the call a signal last cut short.
     pub(crate) restart: Option<RestartBlock>,
+    /// The SELinux contexts. A clone shares them, as an exec's surviving
+    /// thread does; new threads and processes get a copy.
+    pub(crate) security: crate::selinux::SharedAttrs,
 }
 
 /// A guest process.
@@ -164,6 +167,7 @@ impl Process {
                     nice: 0,
                     clear_child_tid: 0,
                     restart: None,
+                    security: crate::selinux::SharedAttrs::default(),
                 },
             )]),
             current: ids.pid,
@@ -362,6 +366,7 @@ impl Process {
             nice: parent.nice,
             clear_child_tid,
             restart: None,
+            security: parent.security.inherit(),
         };
         self.threads.insert(tid, thread);
         tid
@@ -503,6 +508,7 @@ impl Process {
         child_thread.signals.pending = Default::default();
         child_thread.clear_child_tid = clear_child_tid;
         child_thread.restart = None;
+        child_thread.security = child_thread.security.inherit();
         let ids = Identity {
             pid: child_pid,
             ppid: self.ids.pid,
@@ -607,6 +613,7 @@ impl Process {
 
     fn apply_exec_metadata(&mut self, loaded: Loaded, resolved_guest: Vec<u8>, cmdline: Vec<u8>) {
         self.creds.exec();
+        self.thread().security.lock().exec();
         // Linux names the thread after the file's last path component.
         let base = resolved_guest
             .rsplit(|&b| b == b'/')

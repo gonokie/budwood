@@ -963,6 +963,80 @@ static int test_exec_ids(void) {
     return 0;
 }
 
+#define NR_openat 56
+#define AT_FDCWD (-100)
+#define O_RDWR 2
+
+/* Writes `context` to attribute `name` of the calling thread. */
+static i64 set_attr(const char *name, const char *context) {
+    char path[64] = "/proc/thread-self/attr/";
+    u64 at = str_len(path);
+    for (u64 i = 0; name[i]; i++) path[at++] = name[i];
+    path[at] = 0;
+    i64 fd = syscall4(NR_openat, AT_FDCWD, path, O_RDWR, 0);
+    if (fd < 0) return fd;
+    i64 written = syscall3(NR_write, fd, context, str_len(context));
+    syscall1(NR_close, fd);
+    return written;
+}
+
+/* Prints attribute `name` of the calling thread, without its NUL. */
+static void put_attr(const char *name) {
+    char path[64] = "/proc/self/attr/";
+    u64 at = str_len(path);
+    for (u64 i = 0; name[i]; i++) path[at++] = name[i];
+    path[at] = 0;
+    i64 fd = syscall4(NR_openat, AT_FDCWD, path, 0, 0);
+    CHECK(fd >= 0);
+    char buf[128];
+    i64 len = syscall3(NR_read, fd, buf, sizeof buf - 1);
+    CHECK(len >= 0);
+    syscall1(NR_close, fd);
+    if (len > 0 && buf[len - 1] == 0) len--;
+    buf[len] = 0;
+    put(" ");
+    put(name);
+    put(" '");
+    put(buf);
+    put("'");
+}
+
+/* A child sets the context its exec runs as, as init does for services,
+ * and a context for the files it creates, which the exec clears. */
+static int test_exec_context(const char *self) {
+    i64 child = do_fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(set_attr("exec", "u:r:system_server:s0") == 20);
+        CHECK(set_attr("fscreate", "u:object_r:system_data_file:s0") == 30);
+        CHECK(set_attr("current", "not a context") == -EINVAL);
+        put("before");
+        put_attr("current");
+        put_attr("exec");
+        put("\n");
+        const char *argv[3] = {self, "after-exec-context", 0};
+        const char *envp[1] = {0};
+        syscall3(NR_execve, self, argv, envp);
+        exit_group(98);
+    }
+    i32 status = 0;
+    CHECK(syscall4(NR_wait4, child, &status, 0, 0) == child);
+    CHECK(status == 0);
+    put("parent");
+    put_attr("current");
+    put("\n");
+    return 0;
+}
+
+static int test_after_exec_context(void) {
+    put("after");
+    put_attr("current");
+    put_attr("exec");
+    put_attr("fscreate");
+    put("\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc >= 2);
@@ -988,5 +1062,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(argv[1], "exec-ids")) return test_exec_ids();
     if (str_eq(argv[1], "capabilities")) return test_capabilities(argv[0]);
     if (str_eq(argv[1], "exec-caps")) return test_exec_caps();
+    if (str_eq(argv[1], "exec-context")) return test_exec_context(argv[0]);
+    if (str_eq(argv[1], "after-exec-context")) return test_after_exec_context();
     return 2;
 }

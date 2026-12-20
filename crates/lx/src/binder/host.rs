@@ -28,6 +28,12 @@ pub const PING_TRANSACTION: u32 = 0x5f50_4e47;
 pub const INTERFACE_TRANSACTION: u32 = 0x5f4e_5446;
 /// `LAST_CALL_TRANSACTION`: the last code an interface's own calls use.
 pub const LAST_CALL_TRANSACTION: u32 = 0x00ff_ffff;
+/// `getInterfaceVersion()`, which every stable AIDL interface has: its
+/// last code.
+pub const GET_INTERFACE_VERSION: u32 = LAST_CALL_TRANSACTION;
+/// `getInterfaceHash()`, which every stable AIDL interface has: the code
+/// before.
+pub const GET_INTERFACE_HASH: u32 = LAST_CALL_TRANSACTION - 1;
 /// `UNKNOWN_TRANSACTION`, libbinder's status for a code a node does not
 /// know: `-EBADMSG`.
 pub const UNKNOWN_TRANSACTION: i32 = -74;
@@ -370,5 +376,17 @@ impl State {
         };
         let _ = self.call(host, HOST_SENDER, &tr, Ok(payload));
         self.thread(host, HOST_TID).todo.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_interfaces_end_with_their_version_and_hash() {
+        // As every AIDL stub numbers them: the version last, the hash before.
+        assert_eq!(GET_INTERFACE_VERSION, 16_777_215);
+        assert_eq!(GET_INTERFACE_HASH, 16_777_214);
     }
 }

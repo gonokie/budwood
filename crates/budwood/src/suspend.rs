@@ -20,11 +20,9 @@
 use std::sync::Arc;
 
 use lx::binder::Sender;
-use lx::binder::host::{HostService, UNKNOWN_TRANSACTION};
+use lx::binder::host::{GET_INTERFACE_VERSION, HostService, UNKNOWN_TRANSACTION};
 use lx::binder::parcel::Parcel;
 
-/// `getInterfaceVersion()`, which every stable interface has.
-const GET_INTERFACE_VERSION: u32 = 0x00ff_fffe;
 /// The version of the stable interfaces, as the image's libraries are
 /// built against (`-V1`).
 const VERSION: i32 = 1;

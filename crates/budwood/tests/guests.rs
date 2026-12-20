@@ -502,6 +502,20 @@ fn an_app_keeps_the_capabilities_it_asks_for() {
 }
 
 #[test]
+fn null_stdio_gives_the_program_dev_null_as_init_does() {
+    let exe = guest("syscalls", Link::Static);
+    let r = run(&["--stdio", "null"], &exe, &["null-stdio"]);
+    // 3 says every check passed; budwood saw none of the program's output.
+    assert_eq!(r.code, 3, "{}", r.stderr);
+    assert_eq!(r.stdout, "");
+    assert!(!r.stderr.contains("lost"), "{}", r.stderr);
+    // Without it, the program writes to budwood's own streams.
+    let r = run(&["--stdio", "inherit"], &exe, &["null-stdio"]);
+    assert_ne!(r.code, 3);
+    assert!(r.stdout.starts_with("lost\n"), "{}", r.stdout);
+}
+
+#[test]
 fn stale_dev_socket_files_are_cleared_between_runs() {
     let root = std::env::temp_dir().join(format!("budwood-dev-socket-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

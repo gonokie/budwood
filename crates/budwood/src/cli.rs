@@ -27,6 +27,11 @@ Options:
       --trace          Print every system call to stderr
       --permissive     Return ENOSYS for unimplemented system calls instead of stopping
       --memory <MIB>   Guest RAM in MiB [default: 4096]
+      --stdio <inherit|null>
+                       Give the program budwood's standard streams
+                       (inherit, the default) or /dev/null, as Android's
+                       init gives its services; budwood's own output still
+                       goes to its stderr
       --socket <NAME[:TYPE]>
                        Bind a socket at /dev/socket/NAME and pass it in
                        ANDROID_SOCKET_NAME, as Android's init does; TYPE is
@@ -67,6 +72,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
         ram_size: DEFAULT_MEMORY_MIB << 20,
         trace: false,
         permissive: false,
+        null_stdio: false,
     };
     let mut root = None;
     let mut sockets = Vec::new();
@@ -79,6 +85,14 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
             Some("--memory") => {
                 let value = args.next().ok_or("--memory needs a value")?;
                 config.ram_size = parse_memory(&value)?;
+            }
+            Some("--stdio") => {
+                let value = args.next().ok_or("--stdio needs a value")?;
+                config.null_stdio = match value.to_str() {
+                    Some("inherit") => false,
+                    Some("null") => true,
+                    _ => return Err(format!("invalid --stdio value {}", value.to_string_lossy())),
+                };
             }
             Some("--root") => {
                 root = Some(PathBuf::from(args.next().ok_or("--root needs a value")?));
@@ -232,8 +246,22 @@ mod tests {
         else {
             panic!("expected Run");
         };
-        assert!(config.permissive);
+        assert!(config.permissive && !config.null_stdio);
         assert_eq!(config.ram_size, 64 << 20);
+        let stdio = |value: &str| match parse_strs(&["--stdio", value, "p"]) {
+            Ok(Command::Run { config, .. }) => Ok(config.null_stdio),
+            other => Err(format!("{other:?}")),
+        };
+        assert_eq!(stdio("null"), Ok(true));
+        assert_eq!(stdio("inherit"), Ok(false));
+        assert_eq!(
+            parse_strs(&["--stdio", "tty", "p"]),
+            Err("invalid --stdio value tty".into())
+        );
+        assert_eq!(
+            parse_strs(&["--stdio"]),
+            Err("--stdio needs a value".into())
+        );
         assert_eq!(parse_strs(&["-h"]), Ok(Command::Help));
         assert_eq!(parse_strs(&["--version", "p"]), Ok(Command::Version));
         let Command::Run { program, .. } = parse_strs(&["--", "-dash"]).unwrap() else {

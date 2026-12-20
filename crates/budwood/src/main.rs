@@ -12,7 +12,7 @@ use budwood::android::DeclaredHal;
 use budwood::android::{self, AreaFull, PropertyArea};
 use budwood::apexservice::{self, ApexService};
 use budwood::cli::{self, Command};
-use budwood::compositor::{self, Compositor, HEADLESS};
+use budwood::compositor::{self, Compositor, HEADLESS, Transactions};
 use budwood::data;
 use budwood::health;
 use budwood::logd;
@@ -176,6 +176,10 @@ fn run(
             binder_services.push((
                 compositor::NAME.to_owned(),
                 Arc::new(Compositor::new(HEADLESS)),
+            ));
+            binder_services.push((
+                compositor::TRANSACTIONS_NAME.to_owned(),
+                Arc::new(Transactions),
             ));
         }
     }

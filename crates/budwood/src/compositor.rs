@@ -13,6 +13,10 @@
 //!   display as its default.
 //! - Display event connections, whose channel is a socket pair, as on a
 //!   device. No vsync or hotplug event is sent on it yet.
+//! - Client connections (`ISurfaceComposerClient`), which make layers:
+//!   each has a handle and its own ID, and nothing is drawn on it yet.
+//! - Transactions, which libgui sends to the older `ISurfaceComposer`
+//!   (as `SurfaceFlinger`): taken, and nothing done with them yet.
 //! - Listeners for region sampling, FPS, tunnel mode and HDR layers are
 //!   accepted, and never called: nothing is sampled or counted, no layer
 //!   is tunnelled, and none is HDR.
@@ -26,17 +30,21 @@
 //! that matters.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use lx::binder::Sender;
-use lx::binder::host::{HostService, UNKNOWN_TRANSACTION};
-use lx::binder::parcel::{EX_UNSUPPORTED_OPERATION, Parcel};
+use lx::binder::host::{BAD_VALUE, HostService, UNKNOWN_TRANSACTION};
+use lx::binder::parcel::{EX_UNSUPPORTED_OPERATION, Parcel, Reader};
 use lx::fs::{Description, SocketType, Ucred, UnixSocket};
 
 /// The compositor's name in servicemanager.
 pub const NAME: &str = "SurfaceFlingerAIDL";
+/// The name of its older interface, which takes transactions.
+pub const TRANSACTIONS_NAME: &str = "SurfaceFlinger";
 
 /// `ISurfaceComposer`'s calls budwood answers.
 const CREATE_DISPLAY_EVENT_CONNECTION: u32 = 2;
+const CREATE_CONNECTION: u32 = 3;
 const GET_PHYSICAL_DISPLAY_IDS: u32 = 6;
 const GET_PHYSICAL_DISPLAY_TOKEN: u32 = 7;
 const GET_STATIC_DISPLAY_INFO: u32 = 12;
@@ -57,6 +65,14 @@ const ADD_HDR_LAYER_INFO_LISTENER: u32 = 50;
 const REMOVE_HDR_LAYER_INFO_LISTENER: u32 = 51;
 /// Its last call: `removeActivePictureListener`.
 const LAST_CALL: u32 = 76;
+
+/// `ISurfaceComposerClient`'s.
+const CREATE_SURFACE: u32 = 1;
+/// Its last call: `getSchedulingPolicy`.
+const LAST_CLIENT_CALL: u32 = 6;
+
+/// The older `ISurfaceComposer`'s one call.
+const SET_TRANSACTION_STATE: u32 = 8;
 
 /// `IDisplayEventConnection`'s.
 const STEAL_RECEIVE_CHANNEL: u32 = 1;
@@ -200,8 +216,10 @@ fn unsupported(code: u32, last: u32) -> Result<Parcel, i32> {
 #[derive(Debug)]
 pub struct Compositor {
     display: Display,
-    /// The display's token: a node, and nothing else.
+    /// The display's token.
     token: Arc<dyn HostService>,
+    /// The layers made, through every client.
+    layers: Arc<Layers>,
 }
 
 impl Compositor {
@@ -210,6 +228,7 @@ impl Compositor {
         Self {
             display,
             token: Arc::new(Token),
+            layers: Arc::default(),
         }
     }
 }
@@ -224,6 +243,11 @@ impl HostService for Compositor {
         match code {
             CREATE_DISPLAY_EVENT_CONNECTION => Parcel::ok(|r| {
                 r.service(Arc::new(EventConnection));
+            }),
+            CREATE_CONNECTION => Parcel::ok(|r| {
+                r.service(Arc::new(Client {
+                    layers: Arc::clone(&self.layers),
+                }));
             }),
             GET_PHYSICAL_DISPLAY_IDS => Parcel::ok(|r| {
                 r.i32(1).i64(DISPLAY_ID);
@@ -252,7 +276,73 @@ impl HostService for Compositor {
     }
 }
 
-/// The display's token, which callers name it by: it answers nothing.
+/// The layers, as their IDs count them.
+#[derive(Debug, Default)]
+struct Layers {
+    last_id: AtomicI32,
+}
+
+impl Layers {
+    /// A new layer's ID.
+    fn next_id(&self) -> i32 {
+        self.last_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
+
+/// An `ISurfaceComposerClient`: a connection that makes layers.
+#[derive(Debug)]
+struct Client {
+    layers: Arc<Layers>,
+}
+
+impl HostService for Client {
+    fn descriptor(&self) -> &str {
+        "android.gui.ISurfaceComposerClient"
+    }
+
+    fn call(&self, code: u32, data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
+        match code {
+            CREATE_SURFACE => {
+                let mut args = Reader::new(data);
+                args.interface_token().ok_or(BAD_VALUE)?;
+                let name = args.string().ok_or(BAD_VALUE)?.unwrap_or_default();
+                let id = self.layers.next_id();
+                // `CreateSurfaceResult`: the layer's handle, its ID, its
+                // name as SurfaceFlinger makes it unique, and no transform
+                // hint.
+                present(|p| {
+                    p.service(Arc::new(Token))
+                        .i32(id)
+                        .string(Some(&format!("{name}#{id}")))
+                        .i32(0);
+                })
+            }
+            _ => unsupported(code, LAST_CLIENT_CALL),
+        }
+    }
+}
+
+/// The older `ISurfaceComposer`, which libgui sends transactions to.
+#[derive(Debug, Default)]
+pub struct Transactions;
+
+impl HostService for Transactions {
+    fn descriptor(&self) -> &str {
+        "android.ui.ISurfaceComposer"
+    }
+
+    fn call(&self, code: u32, _data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
+        match code {
+            // Applied, as far as anything shows: nothing is drawn yet. Its
+            // reply is a status alone, with no exception before it.
+            SET_TRANSACTION_STATE => Ok(Parcel::new()),
+            _ => Err(UNKNOWN_TRANSACTION),
+        }
+    }
+}
+
+/// A token callers name something by, the display or a layer: a node,
+/// which answers nothing.
 #[derive(Debug)]
 struct Token;
 
@@ -382,6 +472,7 @@ mod tests {
             "budwood's display has no such feature",
         );
         for code in [1, 34, 68, 76] {
+            assert_ne!(code, CREATE_CONNECTION);
             assert_eq!(
                 call(&compositor, code),
                 Ok(refused.clone().into_data()),
@@ -391,6 +482,95 @@ mod tests {
         assert_eq!(call(&compositor, 77), Err(UNKNOWN_TRANSACTION));
         assert_eq!(call(&Token, 1), Err(UNKNOWN_TRANSACTION));
         assert_eq!(Token.descriptor(), "");
+    }
+
+    /// `createSurface(name, ...)`'s parcel, its name as given.
+    fn create_surface(name: Option<&str>) -> Vec<u8> {
+        let mut call = Parcel::new();
+        call.interface_token("android.gui.ISurfaceComposerClient")
+            .string(name)
+            // Flags, and no parent.
+            .i32(0)
+            .i32(0);
+        call.into_data()
+    }
+
+    /// A parcel's data, in words.
+    fn words_of(data: &[u8]) -> Vec<u32> {
+        data.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&w| u32::from_le_bytes(w))
+            .collect()
+    }
+
+    /// A String16 as a parcel holds it, in words.
+    fn string16(s: &str) -> Vec<u32> {
+        let mut p = Parcel::new();
+        p.string(Some(s));
+        words_of(&p.into_data())
+    }
+
+    #[test]
+    fn clients_make_layers_with_their_own_ids() {
+        let compositor = Compositor::new(HEADLESS);
+        let connection = compositor.call(3, &[], SENDER).unwrap();
+        assert_eq!(
+            connection.into_parts().1,
+            [4],
+            "a binder after no exception"
+        );
+        let client = Client {
+            layers: Arc::clone(&compositor.layers),
+        };
+        assert_eq!(client.descriptor(), "android.gui.ISurfaceComposerClient");
+        for (id, name, made) in [(1, Some("Display Root"), "Display Root#1"), (2, None, "#2")] {
+            let reply = client.call(1, &create_surface(name), SENDER).unwrap();
+            let made = string16(made);
+            // The size, the handle and its stability, the ID, the name, the hint.
+            let size = 4 * (1 + 7 + 1 + made.len() + 1);
+            let (data, objects) = reply.into_parts();
+            // No exception, present, its size, then the handle.
+            assert_eq!(objects, [12], "{name:?}");
+            let words = words_of(&data);
+            assert_eq!(words[..3], [0, 1, u32::try_from(size).unwrap()]);
+            // After the handle and its stability: the ID, the name, no hint.
+            let rest = [&[id][..], &made, &[0]].concat();
+            assert_eq!(words[10..], rest[..], "{name:?}");
+        }
+        // Another client's layers take the IDs after.
+        let other = Client {
+            layers: Arc::clone(&compositor.layers),
+        };
+        let reply = other.call(1, &create_surface(Some("x")), SENDER).unwrap();
+        assert_eq!(reply.into_parts().0[40..44], 3u32.to_le_bytes());
+        // Unreadable arguments, and the calls not answered.
+        assert_eq!(
+            client.call(1, &[], SENDER).map(Parcel::into_data),
+            Err(BAD_VALUE)
+        );
+        let mut no_name = Parcel::new();
+        no_name.interface_token("android.gui.ISurfaceComposerClient");
+        let no_name = no_name.into_data();
+        assert_eq!(
+            client.call(1, &no_name, SENDER).map(Parcel::into_data),
+            Err(BAD_VALUE)
+        );
+        assert!(call(&client, 6).is_ok_and(|r| r[..4] == (-7i32).to_le_bytes()));
+        assert_eq!(call(&client, 7), Err(UNKNOWN_TRANSACTION));
+    }
+
+    #[test]
+    fn transactions_are_taken() {
+        assert_eq!(Transactions.descriptor(), "android.ui.ISurfaceComposer");
+        assert_eq!(call(&Transactions, 8), Ok(Vec::new()), "a status alone");
+        for code in [1, 7, 9] {
+            assert_eq!(
+                call(&Transactions, code),
+                Err(UNKNOWN_TRANSACTION),
+                "{code}"
+            );
+        }
     }
 
     #[test]

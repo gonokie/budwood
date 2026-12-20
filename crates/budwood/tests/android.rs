@@ -378,15 +378,16 @@ fn servicemanager_serves_the_service_tool() {
     // budwood's own services register as soon as servicemanager runs.
     assert_eq!(
         r.stdout,
-        "Found 8 services:\n\
-         0\tSurfaceFlingerAIDL: [android.gui.ISurfaceComposer]\n\
-         1\tandroid.hardware.health.IHealth/default: [android.hardware.health.IHealth]\n\
-         2\tandroid.hardware.power.IPower/default: [android.hardware.power.IPower]\n\
-         3\tandroid.system.suspend.ISystemSuspend/default: [android.system.suspend.ISystemSuspend]\n\
-         4\tapexservice: [android.apex.IApexService]\n\
-         5\tmanager: [android.os.IServiceManager]\n\
-         6\tsuspend_control: [android.system.suspend.ISuspendControlService]\n\
-         7\tsuspend_control_internal: \
+        "Found 9 services:\n\
+         0\tSurfaceFlinger: [android.ui.ISurfaceComposer]\n\
+         1\tSurfaceFlingerAIDL: [android.gui.ISurfaceComposer]\n\
+         2\tandroid.hardware.health.IHealth/default: [android.hardware.health.IHealth]\n\
+         3\tandroid.hardware.power.IPower/default: [android.hardware.power.IPower]\n\
+         4\tandroid.system.suspend.ISystemSuspend/default: [android.system.suspend.ISystemSuspend]\n\
+         5\tapexservice: [android.apex.IApexService]\n\
+         6\tmanager: [android.os.IServiceManager]\n\
+         7\tsuspend_control: [android.system.suspend.ISuspendControlService]\n\
+         8\tsuspend_control_internal: \
          [android.system.suspend.internal.ISuspendControlServiceInternal]\n\
          Service manager: found\ntrue\n"
     );

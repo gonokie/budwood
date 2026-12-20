@@ -320,6 +320,67 @@ static int test_xattrs(const char *dir) {
     return 0;
 }
 
+/* inotify on the directory argv[2]: names made, moved and removed there,
+ * read as Linux packs them, and the watch removed. */
+
+#define NR_inotify_init1 26
+#define NR_inotify_add_watch 27
+#define NR_inotify_rm_watch 28
+#define NR_renameat 38
+#define IN_NONBLOCK 04000
+#define IN_MOVED_FROM 0x40
+#define IN_MOVED_TO 0x80
+#define IN_CREATE 0x100
+#define IN_DELETE 0x200
+#define IN_IGNORED 0x8000
+#define IN_ISDIR 0x40000000
+#define EAGAIN 11
+
+struct inotify_event_k {
+    i32 wd;
+    u32 mask;
+    u32 cookie;
+    u32 len;
+    char name[];
+};
+
+static int test_inotify(const char *dir) {
+    char sub[512], moved[512];
+    join(sub, dir, "sub");
+    join(moved, dir, "moved");
+    int fd = (int)syscall1(NR_inotify_init1, IN_NONBLOCK);
+    CHECK(fd >= 0);
+    i64 wd = syscall3(NR_inotify_add_watch, fd, dir, IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO);
+    CHECK(wd == 1);
+    CHECK(syscall3(NR_mkdirat, AT_FDCWD, sub, 0755) == 0);
+    CHECK(syscall4(NR_renameat, AT_FDCWD, sub, AT_FDCWD, moved) == 0);
+    CHECK(syscall3(NR_unlinkat, AT_FDCWD, moved, AT_REMOVEDIR) == 0);
+    CHECK(syscall2(NR_inotify_rm_watch, fd, wd) == 0);
+
+    _Alignas(8) char buf[512] = {0};
+    i64 len = syscall3(NR_read, fd, buf, sizeof buf);
+    /* Four events of a short name each, and the watch's end. */
+    CHECK(len == 4 * 32 + 16);
+    u32 want[] = {IN_CREATE | IN_ISDIR, IN_MOVED_FROM | IN_ISDIR, IN_MOVED_TO | IN_ISDIR,
+                  IN_DELETE | IN_ISDIR, IN_IGNORED};
+    const char *names[] = {"sub", "sub", "moved", "moved", ""};
+    u32 cookie = 0;
+    i64 at = 0;
+    for (int i = 0; i < 5; i++) {
+        struct inotify_event_k *event = (struct inotify_event_k *)(buf + at);
+        CHECK(event->wd == wd && event->mask == want[i]);
+        CHECK(str_eq(event->len ? event->name : "", names[i]));
+        if (i == 1) cookie = event->cookie;
+        if (i == 2) CHECK(cookie != 0 && event->cookie == cookie);
+        at += 16 + event->len;
+    }
+    CHECK(at == len);
+    CHECK(syscall3(NR_read, fd, buf, sizeof buf) == -EAGAIN);
+    CHECK(syscall1(NR_close, fd) == 0);
+    put("inotify ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc >= 2);
@@ -330,5 +391,6 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(argv[1], "null-stdio")) return test_null_stdio();
     if (str_eq(argv[1], "storage") && argc == 3) return test_storage(argv[2]);
     if (str_eq(argv[1], "xattrs") && argc == 3) return test_xattrs(argv[2]);
+    if (str_eq(argv[1], "inotify") && argc == 3) return test_inotify(argv[2]);
     return 2;
 }

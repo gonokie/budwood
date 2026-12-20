@@ -322,6 +322,7 @@ impl Process {
     fn bind_path(&self, socket: &Arc<UnixSocket>, path: Vec<u8>, mode: u32) -> Result<(), Errno> {
         let resolved = self.root().resolve(self.cwd(), &path, Follow::No)?;
         let node = create_socket_file(&resolved.host, mode)?;
+        self.notify_created(&resolved.host);
         let mut sun_path = path;
         sun_path.push(0);
         let address = Address {

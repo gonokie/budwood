@@ -136,6 +136,15 @@ then beta.
   services now answer `getInterfaceVersion` on its own code, `0xffffff`;
   the health and suspend services answered it on `getInterfaceHash`'s
   ([#211](https://github.com/gonokie/budwood/issues/211)).
+- inotify: `inotify_init1`, `inotify_add_watch` and `inotify_rm_watch`,
+  with instances that read, poll and work with epoll and `FIONREAD`. budwood
+  raises the events for the changes guests make to names: made (open with
+  `O_CREAT`, `mkdir`, binding a socket), removed, moved (one cookie for
+  both ends), and a watched file deleted or moved itself. Events about
+  what is done to a file's contents are not raised yet, nor are changes
+  made outside the guests. Android's EventHub can watch `/dev/input`, so
+  InputManagerService starts
+  ([#213](https://github.com/gonokie/budwood/issues/213)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

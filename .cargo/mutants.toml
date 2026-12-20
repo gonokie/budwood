@@ -12,6 +12,13 @@ exclude_re = [
     'fs/eventfd.rs:\d+:\d+: replace \| with \^ in readiness$',
     # An access mode and `O_NONBLOCK`, which have no bits in common.
     'replace \| with \^ in Description::binder$',
+    'replace \| with \^ in Description::inotify$',
+    # An inotify event and `IN_ISDIR`, which have no bits in common.
+    'replace \| with \^ in Process::notify_name$',
+    # Work saved without a visible result: with nothing watched, a change
+    # told to every instance is heard by none.
+    "replace Kernel::inotify_watching -> bool with true",
+    "replace Inotify::watching -> bool with true",
     # Durability without a visible result: whether `sync()` asks the host
     # to flush is seen only after a power cut.
     "replace sys_sync -> u64 with 0",

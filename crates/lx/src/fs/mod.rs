@@ -5,6 +5,7 @@ mod epoll;
 mod eventfd;
 mod file;
 mod ids;
+pub(crate) mod inotify;
 mod owner;
 mod path;
 mod pipe;
@@ -18,6 +19,10 @@ pub(crate) mod xattr;
 pub use description::{Description, Object};
 pub use epoll::{EPOLLET, EPOLLONESHOT, Epoll, earliest};
 pub use eventfd::EventFd;
+pub use inotify::Inotify;
+
+/// Which host file: its device and inode.
+pub(crate) type FileId = (u64, u64);
 pub(crate) use file::seal;
 pub use file::{
     DirEntry, Listing, Lock, OpenFile, OpenFlags, STAT_SIZE, host_stat, linux_stat, stat_path,

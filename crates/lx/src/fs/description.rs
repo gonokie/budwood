@@ -13,6 +13,7 @@ use super::epoll::Epoll;
 use super::eventfd::EventFd;
 use super::file::{OpenFile, OpenFlags, STAT_SIZE};
 use super::ids::IdMap;
+use super::inotify::Inotify;
 use super::pipe::PipeEnd;
 use super::socket::{SocketHandle, UnixSocket};
 use super::timerfd::TimerFd;
@@ -43,6 +44,9 @@ pub enum Object {
     Pipe(PipeEnd),
     /// An eventfd.
     EventFd(EventFd),
+    /// An inotify instance, which the kernel also holds to tell it of
+    /// changes.
+    Inotify(Arc<Inotify>),
     /// A timerfd.
     Timer(TimerFd),
     /// An epoll instance.
@@ -93,6 +97,14 @@ impl Description {
             OpenFlags::RDONLY
         };
         Self::object(Object::Pipe(end), access | flags & OpenFlags::NONBLOCK)
+    }
+
+    /// An inotify instance, with `O_NONBLOCK` from `flags`.
+    pub fn inotify(inotify: Arc<Inotify>, flags: u32) -> Self {
+        Self::object(
+            Object::Inotify(inotify),
+            OpenFlags::RDONLY | flags & OpenFlags::NONBLOCK,
+        )
     }
 
     /// An eventfd, with `O_NONBLOCK` from `flags`.
@@ -191,6 +203,7 @@ impl Description {
             Self::Object { object, .. } => match object {
                 Object::Pipe(end) => format!("pipe:[{}]", end.ino()).into_bytes(),
                 Object::EventFd(_) => b"anon_inode:[eventfd]".to_vec(),
+                Object::Inotify(_) => b"anon_inode:inotify".to_vec(),
                 Object::Timer(_) => b"anon_inode:[timerfd]".to_vec(),
                 Object::Epoll(_) => b"anon_inode:[eventpoll]".to_vec(),
                 Object::Userfaultfd(_) => b"anon_inode:[userfaultfd]".to_vec(),
@@ -246,9 +259,11 @@ impl Description {
         (st.st_mode, st.st_ino) = match object {
             Object::Pipe(end) => (to_mode(S_IFIFO + 0o600), end.ino()),
             // An anonymous inode has no file type bits.
-            Object::EventFd(_) | Object::Timer(_) | Object::Epoll(_) | Object::Userfaultfd(_) => {
-                (0o600, 0)
-            }
+            Object::EventFd(_)
+            | Object::Inotify(_)
+            | Object::Timer(_)
+            | Object::Epoll(_)
+            | Object::Userfaultfd(_) => (0o600, 0),
             Object::Socket(socket) => (to_mode(S_IFSOCK + 0o777), socket.ino()),
             // Android's `/dev/binder` is open to everyone.
             Object::Binder(_) => (to_mode(S_IFCHR + 0o666), 0),
@@ -271,6 +286,7 @@ impl Description {
             Self::Object { object, .. } => match object {
                 Object::Pipe(end) => end.read(buf),
                 Object::EventFd(eventfd) => eventfd.read(buf),
+                Object::Inotify(inotify) => inotify.read(buf),
                 Object::Timer(timer) => timer.read(buf),
                 Object::Userfaultfd(uffd) => uffd.read(buf),
                 Object::Epoll(_) | Object::Binder(_) => Err(Errno::EINVAL),
@@ -296,6 +312,7 @@ impl Description {
                 Object::Pipe(end) => end.write(data, atomic),
                 Object::EventFd(eventfd) => eventfd.write(data),
                 Object::Timer(_)
+                | Object::Inotify(_)
                 | Object::Epoll(_)
                 | Object::Userfaultfd(_)
                 | Object::Binder(_) => Err(Errno::EINVAL),
@@ -343,6 +360,7 @@ impl Description {
             Self::Object { object, .. } => match object {
                 Object::Pipe(end) => end.poll(),
                 Object::EventFd(eventfd) => eventfd.poll(),
+                Object::Inotify(inotify) => inotify.poll(),
                 Object::Timer(timer) => timer.poll(),
                 Object::Epoll(epoll) => epoll.poll(),
                 Object::Socket(socket) => socket.poll(),
@@ -363,6 +381,7 @@ impl Description {
         match self.object_ref() {
             Some(Object::Pipe(end)) => end.wait(waiter, events),
             Some(Object::EventFd(eventfd)) => eventfd.wait(waiter, events),
+            Some(Object::Inotify(inotify)) => inotify.wait(waiter, events),
             Some(Object::Timer(timer)) => timer.wait(waiter, events),
             Some(Object::Socket(socket)) => socket.wait(waiter, events),
             Some(Object::Userfaultfd(uffd)) => uffd.wait(waiter, events),
@@ -378,6 +397,7 @@ impl Description {
         match self.object_ref() {
             Some(Object::Pipe(end)) => end.watch(waiter, events),
             Some(Object::EventFd(eventfd)) => eventfd.watch(waiter, events),
+            Some(Object::Inotify(inotify)) => inotify.watch(waiter, events),
             Some(Object::Timer(timer)) => timer.watch(waiter, events),
             Some(Object::Socket(socket)) => {
                 socket.watch(waiter, events);

@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use super::host::HostService;
-use super::objects::BINDER_TYPE_BINDER;
+use super::objects::{BINDER_TYPE_BINDER, BINDER_TYPE_FD};
+use crate::fs::Description;
 
 /// `STRICT_MODE_PENALTY_GATHER`, which every interface token carries.
 const STRICT_MODE_PENALTY_GATHER: i32 = i32::MIN;
@@ -15,6 +16,9 @@ const UNSET_WORK_SOURCE: i32 = -1;
 pub const SYSTEM_HEADER: i32 = 0x5359_5354;
 /// `Stability::Level::SYSTEM`: a binder system processes may call.
 pub const STABILITY_SYSTEM: i32 = 0b00_1100;
+/// `EX_UNSUPPORTED_OPERATION`: the exception a call a service does not
+/// offer gives.
+pub const EX_UNSUPPORTED_OPERATION: i32 = -7;
 
 /// A parcel being written.
 #[derive(Debug, Default, Clone)]
@@ -25,6 +29,8 @@ pub struct Parcel {
     /// The runtime's services in it, by the offset of their objects, whose
     /// nodes are filled in as it is sent.
     services: Vec<(u64, Arc<dyn HostService>)>,
+    /// The files in it, by the number its objects give them.
+    files: Vec<Arc<Description>>,
 }
 
 impl Parcel {
@@ -41,6 +47,16 @@ impl Parcel {
     /// The runtime's services in it, by the offset of their objects.
     pub(super) fn take_services(&mut self) -> Vec<(u64, Arc<dyn HostService>)> {
         std::mem::take(&mut self.services)
+    }
+
+    /// The files in it, by the number its objects give them.
+    pub(super) fn take_files(&mut self) -> Vec<Arc<Description>> {
+        std::mem::take(&mut self.files)
+    }
+
+    /// The files in it, by the number its objects give them.
+    pub fn files(&self) -> &[Arc<Description>] {
+        &self.files
     }
 
     /// Its data so far.
@@ -62,6 +78,12 @@ impl Parcel {
 
     /// A 64-bit integer (`writeInt64`).
     pub fn i64(&mut self, value: i64) -> &mut Self {
+        self.data.extend_from_slice(&value.to_le_bytes());
+        self
+    }
+
+    /// A 32-bit float (`writeFloat`).
+    pub fn f32(&mut self, value: f32) -> &mut Self {
         self.data.extend_from_slice(&value.to_le_bytes());
         self
     }
@@ -122,6 +144,29 @@ impl Parcel {
     pub fn service(&mut self, service: Arc<dyn HostService>) -> &mut Self {
         self.services.push((self.data.len() as u64, service));
         self.binder(0, 0)
+    }
+
+    /// A file, as `writeDupFileDescriptor` sends one: the receiver gets a
+    /// descriptor of its own for it, which it owns.
+    pub fn file(&mut self, file: Arc<Description>) -> &mut Self {
+        let number = self.files.len() as u64;
+        self.files.push(file);
+        self.objects.push(self.data.len() as u64);
+        self.data
+            .extend_from_slice(&u64::from(BINDER_TYPE_FD).to_le_bytes());
+        self.data.extend_from_slice(&number.to_le_bytes());
+        // Taken over: the receiver closes it.
+        self.data.extend_from_slice(&1u64.to_le_bytes());
+        self
+    }
+
+    /// A reply that succeeded, as a service answers it: no exception,
+    /// then what `write` adds.
+    pub fn ok(write: impl FnOnce(&mut Self)) -> Result<Self, i32> {
+        let mut reply = Self::new();
+        reply.no_exception();
+        write(&mut reply);
+        Ok(reply)
     }
 
     /// The header of an AIDL reply that succeeded: no exception.
@@ -213,12 +258,44 @@ mod tests {
     }
 
     #[test]
+    fn files_are_objects_numbered_in_order() {
+        use crate::fs::{SocketType, UnixSocket};
+        let (a, b) = UnixSocket::pair(SocketType::Stream, crate::fs::Ucred::default());
+        let (a, b) = (
+            Arc::new(Description::socket(a, 0)),
+            Arc::new(Description::socket(b, 0)),
+        );
+        let mut p = Parcel::new();
+        p.i32(1).file(Arc::clone(&a)).file(Arc::clone(&b));
+        assert_eq!(p.files().len(), 2);
+        assert!(Arc::ptr_eq(&p.files()[0], &a) && Arc::ptr_eq(&p.files()[1], &b));
+        let files = p.take_files();
+        assert_eq!(files.len(), 2);
+        assert!(p.files().is_empty(), "taken");
+        let (data, objects) = p.into_parts();
+        assert_eq!(objects, [4, 28]);
+        let word = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+        for (at, number) in [(4, 0), (28, 1)] {
+            assert_eq!(word(at), u64::from(BINDER_TYPE_FD));
+            assert_eq!(word(at + 8), number, "its number");
+            assert_eq!(word(at + 16), 1, "the receiver owns it");
+        }
+    }
+
+    #[test]
     fn replies_say_whether_they_failed() {
         let mut p = Parcel::new();
         p.no_exception();
         assert_eq!(p.into_data(), [0; 4]);
+        let ok = Parcel::ok(|p| {
+            p.f32(1.5);
+        });
+        assert_eq!(
+            ok.unwrap().into_data(),
+            [[0; 4], 1.5f32.to_le_bytes()].concat()
+        );
         let mut p = Parcel::new();
-        p.exception(-7, "no");
+        p.exception(EX_UNSUPPORTED_OPERATION, "no");
         let data = p.into_data();
         assert_eq!(&data[..4], &(-7i32).to_le_bytes());
         assert_eq!(&data[4..8], &2i32.to_le_bytes());

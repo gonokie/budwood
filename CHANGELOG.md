@@ -103,6 +103,11 @@ then beta.
   granted, and nothing suspends, as macOS decides when the Mac sleeps. A
   reply from a service budwood answers can carry another as a binder
   ([#198](https://github.com/gonokie/budwood/issues/198)).
+- budwood answers Android's compositor (`SurfaceFlingerAIDL`) with one
+  display, 1080×2400 at 420 dpi and 60 Hz, that nothing is drawn on yet:
+  DisplayManager takes it as its default display. A reply from a service
+  budwood answers can carry files
+  ([#200](https://github.com/gonokie/budwood/issues/200)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

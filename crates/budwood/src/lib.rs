@@ -7,6 +7,7 @@
 pub mod android;
 pub mod apexservice;
 pub mod cli;
+pub mod compositor;
 pub mod logd;
 pub mod machine;
 pub mod properties;

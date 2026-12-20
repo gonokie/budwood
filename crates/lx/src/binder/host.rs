@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use super::parcel::Parcel;
 use super::{
-    BR_TRANSACTION_COMPLETE, Failure, Item, Payload, Sender, State, TF_ONE_WAY, Transaction,
-    TransactionData, Work,
+    BR_TRANSACTION_COMPLETE, Failure, Item, Payload, Sender, State, TF_ACCEPT_FDS, TF_ONE_WAY,
+    Transaction, TransactionData, Work,
 };
 use crate::process::Tid;
 
@@ -48,7 +48,8 @@ pub trait HostService: Send + Sync + std::fmt::Debug {
 
     /// Answers call `code` with parcel `data` from `sender`: the reply, or
     /// the status a call that failed gives. The reply may carry the
-    /// runtime's services ([`Parcel::service`]), and no other object. It
+    /// runtime's services ([`Parcel::service`]) and files ([`Parcel::file`]),
+    /// and no other object. It
     /// runs with the device locked, so it must not use Binder itself.
     fn call(&self, code: u32, data: &[u8], sender: Sender) -> Result<Parcel, i32>;
 }
@@ -222,8 +223,10 @@ impl State {
                 .push_back(Item::now(Work::Return(BR_TRANSACTION_COMPLETE)));
             return Ok(());
         }
+        let mut files = Vec::new();
         let ((data, offsets), flags) = match answered {
             Ok(mut parcel) => {
+                files = parcel.take_files();
                 let services = parcel.take_services();
                 let (mut data, offsets) = parcel.into_parts();
                 for (at, service) in services {
@@ -242,9 +245,20 @@ impl State {
         let reply = Payload {
             data,
             offsets,
-            files: &|_| None,
+            files: &|number| files.get(usize::try_from(number).ok()?).cloned(),
         };
-        let copied = self.copy_in((host, HOST_TID), me, &reply_tr, reply, false, false, None);
+        // Files go back only to a caller that takes them, as from any
+        // other replier.
+        let accept_fds = tr.flags & TF_ACCEPT_FDS != 0;
+        let copied = self.copy_in(
+            (host, HOST_TID),
+            me,
+            &reply_tr,
+            reply,
+            accept_fds,
+            false,
+            None,
+        );
         // Nothing reads what the runtime's own thread is told.
         self.thread(host, HOST_TID).todo.clear();
         let copied = copied?;
@@ -264,7 +278,7 @@ impl State {
                 reply: true,
                 data: copied.data,
                 security_ctx: None,
-                files: Vec::new(),
+                files: copied.files,
             },
         );
         self.give_thread(me, sender.tid, Item::now(Work::Transaction(id)));

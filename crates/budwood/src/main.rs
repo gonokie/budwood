@@ -11,6 +11,7 @@ use std::sync::Arc;
 use budwood::android::{self, AreaFull, PropertyArea};
 use budwood::apexservice::{self, ApexService};
 use budwood::cli::{self, Command};
+use budwood::compositor::{self, Compositor, HEADLESS};
 use budwood::logd;
 use budwood::machine::{self, Launch, Outcome};
 use budwood::properties::PropertyService;
@@ -138,6 +139,11 @@ fn run(
             ));
             // Nothing suspends a macOS process but macOS.
             binder_services.extend(suspend::services());
+            // Nor is anything composed but by macOS.
+            binder_services.push((
+                compositor::NAME.to_owned(),
+                Arc::new(Compositor::new(HEADLESS)),
+            ));
         }
     }
     let launch = Launch {

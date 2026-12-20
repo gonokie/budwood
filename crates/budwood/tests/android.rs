@@ -327,6 +327,38 @@ fn properties_set_in_one_process_are_seen_in_another() {
 }
 
 #[test]
+fn installd_runs_in_the_data_budwood_lays_out() {
+    let Some(root) = android_root() else { return };
+    // installd makes /data/misc/user/0 as it starts, and registers once it
+    // has: it exits if what init and vold make at boot is not there.
+    let r = android(
+        &root,
+        environment(&root),
+        "/system/bin/sh",
+        &[
+            "-c",
+            "/system/bin/servicemanager & manager=$!; /system/bin/installd & installd=$!; \
+             for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do \
+               service check installd | grep -q ': found' && break; sleep 0.5; done; \
+             service check installd; \
+             stat -c '%a %u %g %n' /data/user /data/user/0 /data/user_de/0 /data/misc_ce/0 \
+               /data/misc/user/0; \
+             status=$?; kill $installd $manager; wait; exit $status",
+        ],
+    )
+    .success();
+    assert_eq!(
+        r.stdout,
+        "Service installd: found\n\
+         511 1000 1000 /data/user\n\
+         771 1000 1000 /data/user/0\n\
+         771 1000 1000 /data/user_de/0\n\
+         1771 1000 9998 /data/misc_ce/0\n\
+         750 1000 9997 /data/misc/user/0\n"
+    );
+}
+
+#[test]
 fn servicemanager_serves_the_service_tool() {
     let Some(root) = android_root() else { return };
     // The tool waits for servicemanager to say it is ready, through a

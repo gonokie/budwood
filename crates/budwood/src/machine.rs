@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Write as _};
 use std::num::NonZeroUsize;
 use std::os::unix::fs::FileTypeExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::Scope;
@@ -123,6 +123,9 @@ pub struct Launch<'a> {
     pub sockets: Vec<InitSocket>,
     /// File systems to mount before the program starts, at guest paths.
     pub tmpfs: Vec<(Vec<u8>, Arc<Tmpfs>)>,
+    /// Host directories to bind at guest paths before the program starts,
+    /// after the file systems, as `mount --bind` does.
+    pub binds: Vec<(Vec<u8>, PathBuf)>,
     /// Binder services budwood answers, by the name servicemanager gives
     /// them.
     pub binder_services: Vec<(String, Arc<dyn HostService>)>,
@@ -282,6 +285,9 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     let root = Root::new(launch.root).with_ids(launch.owners);
     for (at, tmpfs) in &launch.tmpfs {
         root.mount(at, tmpfs.host().to_path_buf(), Some(Arc::clone(tmpfs)));
+    }
+    for (at, host) in &launch.binds {
+        root.mount(at, host.clone(), None);
     }
     clean_dev_socket(launch.root, &root);
     let mut process =

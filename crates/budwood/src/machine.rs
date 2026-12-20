@@ -26,7 +26,7 @@ use hvf::{MemFlags, Reg, Stage2, SysReg, Vcpu, VcpuExit, Vm};
 use lx::arch::{esr, sysreg};
 use lx::errno::Errno;
 use lx::exception::{self, SignalAddress, Trap};
-use lx::fs::{DatagramService, Follow, IdMap, Root, SocketType};
+use lx::fs::{DatagramService, Follow, IdMap, Root, SocketType, Tmpfs};
 use lx::kernel::{ExitNotice, ExitStatus, Kernel, PidInUse};
 use lx::layout::{HOST_PAGE_SIZE, KERNEL_BASE, KERNEL_SIZE, RAM_IPA_BASE};
 use lx::loader::LoadError;
@@ -120,6 +120,8 @@ pub struct Launch<'a> {
     pub services: Vec<(Vec<u8>, Arc<dyn DatagramService>)>,
     /// Sockets to make for the program, as init would.
     pub sockets: Vec<InitSocket>,
+    /// File systems to mount before the program starts, at guest paths.
+    pub tmpfs: Vec<(Vec<u8>, Arc<Tmpfs>)>,
     /// Android's property service, with its area, if the system has one.
     pub properties: Option<PropertyService>,
     /// The bytes `AT_RANDOM` points to.
@@ -271,6 +273,9 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
             .map_err(|e| RunError::Internal(format!("cannot serve the property area: {e:?}")))?;
     }
     let root = Root::new(launch.root).with_ids(launch.owners);
+    for (at, tmpfs) in &launch.tmpfs {
+        root.mount(at, tmpfs.host().to_path_buf(), Some(Arc::clone(tmpfs)));
+    }
     clean_dev_socket(launch.root, &root);
     let mut process =
         Process::new(&kernel, mm, launch.ids, root, launch.cwd).map_err(RunError::Root)?;

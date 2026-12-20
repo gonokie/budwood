@@ -14,6 +14,7 @@ use budwood::cli::{self, Command};
 use budwood::logd;
 use budwood::machine::{self, Launch, Outcome};
 use budwood::properties::PropertyService;
+use budwood::suspend;
 use lx::binder::host::HostService;
 use lx::fs::IdMap;
 use lx::process::Identity;
@@ -135,6 +136,8 @@ fn run(
                 apexservice::NAME.to_owned(),
                 Arc::new(ApexService::new(android::active_apexes(&root, &apexes))),
             ));
+            // Nothing suspends a macOS process but macOS.
+            binder_services.extend(suspend::services());
         }
     }
     let launch = Launch {

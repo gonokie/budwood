@@ -343,11 +343,16 @@ fn servicemanager_serves_the_service_tool() {
         ],
     )
     .success();
-    // budwood's own apexservice registers as soon as servicemanager runs.
+    // budwood's own services register as soon as servicemanager runs.
     assert_eq!(
         r.stdout,
-        "Found 2 services:\n0\tapexservice: [android.apex.IApexService]\n\
-         1\tmanager: [android.os.IServiceManager]\n\
+        "Found 5 services:\n\
+         0\tandroid.system.suspend.ISystemSuspend/default: [android.system.suspend.ISystemSuspend]\n\
+         1\tapexservice: [android.apex.IApexService]\n\
+         2\tmanager: [android.os.IServiceManager]\n\
+         3\tsuspend_control: [android.system.suspend.ISuspendControlService]\n\
+         4\tsuspend_control_internal: \
+         [android.system.suspend.internal.ISuspendControlServiceInternal]\n\
          Service manager: found\ntrue\n"
     );
 }

@@ -72,7 +72,7 @@ const BC_ENTER_LOOPER: u32 = 0x630c;
 const BC_EXIT_LOOPER: u32 = 0x630d;
 
 /// `O_CREAT | O_EXCL`: a new file, which a device is not.
-const CREATE_NEW: u32 = OpenFlags::CREAT | OpenFlags::EXCL;
+pub(super) const CREATE_NEW: u32 = OpenFlags::CREAT | OpenFlags::EXCL;
 
 /// `struct binder_write_read`: what to send, and room for what comes back.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

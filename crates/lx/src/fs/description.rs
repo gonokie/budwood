@@ -18,6 +18,7 @@ use super::socket::{SocketHandle, UnixSocket};
 use super::timerfd::TimerFd;
 use crate::binder::Binder;
 use crate::errno::Errno;
+use crate::selinux::{AttrFile, ContextQuery};
 use crate::userfaultfd::Userfaultfd;
 use crate::wait::Waiter;
 
@@ -52,6 +53,10 @@ pub enum Object {
     Userfaultfd(Arc<Userfaultfd>),
     /// An open Binder device.
     Binder(Binder),
+    /// An open `/proc/<pid>/attr/<name>` file.
+    Attr(AttrFile),
+    /// An open selinuxfs `context` file.
+    Context(ContextQuery),
 }
 
 /// `S_IFIFO`.
@@ -60,6 +65,17 @@ const S_IFIFO: u32 = 0o010_000;
 const S_IFSOCK: u32 = 0o140_000;
 /// `S_IFCHR`.
 const S_IFCHR: u32 = 0o020_000;
+/// `S_IFREG`.
+const S_IFREG: u32 = 0o100_000;
+
+/// The status flags a [`Description::special`] file keeps from its open.
+const SPECIAL_FLAGS: u32 = OpenFlags::ACCMODE | OpenFlags::NONBLOCK;
+
+/// `DEFAULT_POLLMASK`: a file that is always ready, as Linux's are.
+const DEFAULT_POLLMASK: u32 = {
+    use crate::wait::events;
+    events::IN | events::OUT | events::RDNORM | events::WRNORM
+};
 
 impl From<OpenFile> for Description {
     fn from(file: OpenFile) -> Self {
@@ -110,6 +126,12 @@ impl Description {
             Object::Binder(binder),
             OpenFlags::RDWR | flags & OpenFlags::NONBLOCK,
         )
+    }
+
+    /// A file the runtime makes on the fly, such as a thread's SELinux
+    /// context, open as `flags` says.
+    pub fn special(object: Object, flags: u32) -> Self {
+        Self::object(object, flags & SPECIAL_FLAGS)
     }
 
     /// An epoll instance.
@@ -174,6 +196,8 @@ impl Description {
                 Object::Userfaultfd(_) => b"anon_inode:[userfaultfd]".to_vec(),
                 Object::Socket(socket) => format!("socket:[{}]", socket.ino()).into_bytes(),
                 Object::Binder(binder) => binder.path().to_vec(),
+                Object::Attr(attr) => attr.path().to_vec(),
+                Object::Context(_) => b"/sys/fs/selinux/context".to_vec(),
             },
         }
     }
@@ -228,6 +252,7 @@ impl Description {
             Object::Socket(socket) => (to_mode(S_IFSOCK + 0o777), socket.ino()),
             // Android's `/dev/binder` is open to everyone.
             Object::Binder(_) => (to_mode(S_IFCHR + 0o666), 0),
+            Object::Attr(_) | Object::Context(_) => (to_mode(S_IFREG + 0o666), 0),
         };
         st.st_nlink = 1;
         // SAFETY: getuid cannot fail.
@@ -249,6 +274,8 @@ impl Description {
                 Object::Timer(timer) => timer.read(buf),
                 Object::Userfaultfd(uffd) => uffd.read(buf),
                 Object::Epoll(_) | Object::Binder(_) => Err(Errno::EINVAL),
+                Object::Attr(attr) => Ok(attr.read(buf)),
+                Object::Context(query) => Ok(query.read(buf)),
                 Object::Socket(socket) => {
                     // Descriptors that came with the bytes are dropped.
                     let data = socket.recv(buf.len(), false)?.data;
@@ -273,6 +300,8 @@ impl Description {
                 | Object::Userfaultfd(_)
                 | Object::Binder(_) => Err(Errno::EINVAL),
                 Object::Socket(socket) => socket.socket().send(data, Vec::new(), None),
+                Object::Attr(attr) => attr.write(data),
+                Object::Context(query) => query.write(data),
             },
         }
     }
@@ -319,6 +348,7 @@ impl Description {
                 Object::Socket(socket) => socket.poll(),
                 Object::Userfaultfd(uffd) => uffd.poll(self.is_nonblocking()),
                 Object::Binder(binder) => binder.poll(),
+                Object::Attr(_) | Object::Context(_) => DEFAULT_POLLMASK,
             },
         }
     }
@@ -337,7 +367,7 @@ impl Description {
             Some(Object::Socket(socket)) => socket.wait(waiter, events),
             Some(Object::Userfaultfd(uffd)) => uffd.wait(waiter, events),
             Some(Object::Binder(binder)) => binder.wait(waiter, events),
-            Some(Object::Epoll(_)) | None => {}
+            Some(Object::Epoll(_) | Object::Attr(_) | Object::Context(_)) | None => {}
         }
     }
 
@@ -354,7 +384,7 @@ impl Description {
             }
             Some(Object::Userfaultfd(uffd)) => uffd.watch(waiter, events),
             Some(Object::Binder(binder)) => binder.watch(waiter, events),
-            Some(Object::Epoll(_)) | None => {}
+            Some(Object::Epoll(_) | Object::Attr(_) | Object::Context(_)) | None => {}
         }
     }
 

@@ -80,6 +80,11 @@ then beta.
   `user.budwood.owner` extended attribute, so `chown` to Android's
   other users succeeds and `stat` shows them
   ([#188](https://github.com/gonokie/budwood/issues/188)).
+- Each thread has its own SELinux contexts, which programs set by writing
+  `/proc/self/attr/` (as `setcon` does) and an `execve` takes from
+  `attr/exec`; selinuxfs's `context` file checks a context's form. Zygote
+  can now start system_server under its own context
+  ([#190](https://github.com/gonokie/budwood/issues/190)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

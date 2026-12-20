@@ -5,6 +5,7 @@
 use crate::errno::Errno;
 use crate::fs::{DirEntry, Listing, OpenFile};
 use crate::process::{Process, Tid};
+use crate::selinux::{AttrFile, AttrName};
 use crate::vma::{Backing, Vma, VmaKind};
 
 /// Where the name column starts in `/proc/self/maps` (Linux pads the
@@ -55,13 +56,6 @@ fn maps_line(vma: &Vma) -> Option<String> {
     })
 }
 
-/// Whether `rest`, after `/proc/<pid>/`, is the process's or one of its
-/// threads' SELinux context: `attr/current` or `task/<tid>/attr/current`.
-/// Every thread has the one context, so the thread is not checked.
-fn is_attr_current(rest: &[u8]) -> bool {
-    task_file(rest).map_or(rest, |(_, file)| file) == b"attr/current"
-}
-
 /// A `task/<tid>/<file>` path below `/proc/<pid>/`, as the tid and file.
 fn task_file(rest: &[u8]) -> Option<(Tid, &[u8])> {
     let task = rest.strip_prefix(b"task/")?;
@@ -71,6 +65,34 @@ fn task_file(rest: &[u8]) -> Option<(Tid, &[u8])> {
 }
 
 impl Process {
+    /// The SELinux attribute file at canonical guest path `path`, if it is
+    /// one: `attr/<name>` below `/proc/thread-self/`, `/proc/self/`,
+    /// `/proc/<pid>/` or one of its `task/<tid>/`. `/proc/self` is the
+    /// main thread, as on Linux.
+    pub(crate) fn attr_file(&self, path: &[u8]) -> Option<AttrFile> {
+        let pid = format!("/proc/{}/", self.ids().pid);
+        let (tid, file) = if let Some(file) = path.strip_prefix(b"/proc/thread-self/") {
+            (self.current_tid(), file)
+        } else {
+            let rest = path
+                .strip_prefix(b"/proc/self/")
+                .or_else(|| path.strip_prefix(pid.as_bytes()))?;
+            match task_file(rest) {
+                Some((tid, file)) if self.has_thread(tid) => (tid, file),
+                Some(_) => return None,
+                None => (self.ids().pid, rest),
+            }
+        };
+        let name = AttrName::from_name(file.strip_prefix(b"attr/")?)?;
+        let thread = if self.has_thread(tid) {
+            self.thread_by_tid(tid)
+        } else {
+            self.leader()
+        };
+        let own = tid == self.current_tid();
+        Some(AttrFile::new(path, thread.security.clone(), name, own))
+    }
+
     /// The generated or runtime-provided file at canonical guest path
     /// `path`, opened read-only, or `None` if it is not one.
     pub(crate) fn open_generated(&self, path: &[u8]) -> Option<Result<OpenFile, Errno>> {
@@ -124,6 +146,9 @@ impl Process {
         if let Some(contents) = self.kernel().provided_file(path) {
             return Some(contents.to_vec());
         }
+        if let Some(attr) = self.attr_file(path) {
+            return Some(attr.contents());
+        }
         let pid = self.ids().pid.to_string();
         if let Some(rest) = path
             .strip_prefix(b"/proc/self/")
@@ -133,7 +158,6 @@ impl Process {
                 b"maps" => Some(self.maps()),
                 b"stat" => Some(self.stat_line(None).into_bytes()),
                 b"cmdline" => Some(self.cmdline().to_vec()),
-                _ if is_attr_current(rest) => Some(crate::selinux::CONTEXT.to_vec()),
                 _ => match task_file(rest) {
                     Some((tid, b"stat")) if self.has_thread(tid) => {
                         Some(self.stat_line(Some(tid)).into_bytes())
@@ -146,7 +170,6 @@ impl Process {
             return Some(contents);
         }
         match path {
-            b"/proc/thread-self/attr/current" => Some(crate::selinux::CONTEXT.to_vec()),
             b"/sys/devices/system/cpu/possible"
             | b"/sys/devices/system/cpu/present"
             | b"/sys/devices/system/cpu/online" => {

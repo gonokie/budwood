@@ -12,6 +12,7 @@ use crate::fs::{
 };
 use crate::layout::{PAGE_SIZE, align_down, to_usize};
 use crate::process::Process;
+use crate::selinux::ContextQuery;
 
 /// `dirfd` meaning the working directory.
 pub(super) const AT_FDCWD: i32 = -100;
@@ -249,6 +250,15 @@ impl Process {
         self.root().resolve(&base, path, follow)
     }
 
+    /// The SELinux file at guest path `path`, which opens writable, if it
+    /// is one: a thread's attribute, or selinuxfs's `context`.
+    fn security_file(&self, path: &[u8]) -> Option<Object> {
+        if path == b"/sys/fs/selinux/context" {
+            return Some(Object::Context(ContextQuery::default()));
+        }
+        self.attr_file(path).map(Object::Attr)
+    }
+
     pub(super) fn sys_openat(&mut self, dirfd: u64, path: u64, flags: u64, mode: u64) -> SysResult {
         let path = self.read_path(path)?;
         let flags = OpenFlags((flags & 0xffff_ffff) as u32);
@@ -262,6 +272,19 @@ impl Process {
             } else {
                 Follow::Yes
             };
+        if let Some(object) = self.security_file(&path) {
+            if flags.has(OpenFlags::DIRECTORY) {
+                return Err(Errno::ENOTDIR.into());
+            }
+            if flags.has(super::binder::CREATE_NEW) {
+                return Err(Errno::EEXIST.into());
+            }
+            let file = Description::special(object, flags.0);
+            let fd = self
+                .fds
+                .insert(Arc::new(file), flags.has(OpenFlags::CLOEXEC))?;
+            return Ok(fd as u64);
+        }
         if path.starts_with(b"/")
             && let Some(file) = self.open_generated(&path)
         {
@@ -1471,6 +1494,114 @@ mod tests {
                 "{path} is not the context"
             );
         }
+    }
+
+    #[test]
+    fn selinux_contexts_are_each_threads_own() {
+        let mut g = Guest::new();
+        let buf = g.scratch + 8192;
+        let rdwr = u64::from(OpenFlags::RDWR);
+        let write = |g: &mut Guest, fd: u64, data: &[u8]| {
+            g.p.mm.write_user(buf, data).unwrap();
+            g.call(nr::WRITE, [fd, buf, data.len() as u64, 0, 0, 0])
+        };
+        let read = |g: &mut Guest, path: &str| {
+            let fd = g.open(path, 0);
+            let len = g.value(nr::READ, [fd, buf, 256, 0, 0, 0]);
+            g.value(nr::CLOSE, [fd, 0, 0, 0, 0, 0]);
+            g.read_bytes(buf, usize::try_from(len).unwrap())
+        };
+        // setcon, as libselinux does it.
+        let fd = g.open("/proc/thread-self/attr/current", rdwr);
+        assert_eq!(write(&mut g, fd, b"u:r:system_server:s0\0"), ret(21));
+        assert_eq!(write(&mut g, fd, b"system_server"), err(Errno::EINVAL));
+        assert_eq!(
+            read(&mut g, "/proc/self/attr/current"),
+            b"u:r:system_server:s0\0"
+        );
+        // It is a file anyone may read and write.
+        let st = g.scratch + 4096;
+        g.value(nr::FSTAT, [fd, st, 0, 0, 0, 0]);
+        let mode = u32::from_le_bytes(g.read_bytes(st + 16, 4).try_into().unwrap());
+        assert_eq!(mode, 0o100_666);
+        assert_eq!(
+            g.p.fds.get(usize::try_from(fd).unwrap()).unwrap().poll(),
+            0x145,
+            "always ready"
+        );
+        // Its status flags are the open's.
+        let flags = OpenFlags::RDWR | OpenFlags::NONBLOCK | OpenFlags::CLOEXEC | OpenFlags::CREAT;
+        let nonblocking = g.open("/proc/self/attr/sockcreate", u64::from(flags));
+        assert_eq!(
+            g.call(nr::FCNTL, [nonblocking, F_GETFL, 0, 0, 0, 0]),
+            ret(u64::from(OpenFlags::RDWR | OpenFlags::NONBLOCK))
+        );
+        let read_only = g.open("/proc/self/attr/current", 0);
+        assert_eq!(write(&mut g, read_only, b"u:r:su:s0"), err(Errno::EBADF));
+        let write_only = g.open("/proc/self/attr/current", u64::from(OpenFlags::WRONLY));
+        assert_eq!(
+            g.call(nr::READ, [write_only, buf, 8, 0, 0, 0]),
+            err(Errno::EBADF)
+        );
+        for (flags, errno) in [
+            (OpenFlags::DIRECTORY, Errno::ENOTDIR),
+            (OpenFlags::CREAT | OpenFlags::EXCL, Errno::EEXIST),
+        ] {
+            let path = g.string(0, "/proc/self/attr/exec");
+            assert_eq!(
+                g.call(nr::OPENAT, [CWD, path, u64::from(flags), 0, 0, 0]),
+                err(errno)
+            );
+        }
+        // A new thread starts with a copy, and changes only its own.
+        let leader = g.p.current_tid();
+        let tid = g.p.add_thread(0);
+        g.p.switch_to(tid);
+        let own = format!("/proc/self/task/{tid}/attr/current");
+        assert_eq!(read(&mut g, &own), b"u:r:system_server:s0\0");
+        let fd = g.open(&own, rdwr);
+        assert_eq!(write(&mut g, fd, b"u:r:shell:s0\n"), ret(13));
+        assert_eq!(
+            read(&mut g, "/proc/thread-self/attr/current"),
+            b"u:r:shell:s0\0"
+        );
+        assert_eq!(
+            read(&mut g, "/proc/self/attr/current"),
+            b"u:r:system_server:s0\0"
+        );
+        let theirs = g.open("/proc/self/attr/current", rdwr);
+        assert_eq!(write(&mut g, theirs, b"u:r:shell:s0"), err(Errno::EACCES));
+        g.p.switch_to(leader);
+        let theirs = format!("/proc/{}/task/{tid}/attr/current", g.p.ids().pid);
+        assert_eq!(read(&mut g, &theirs), b"u:r:shell:s0\0");
+        let gone = format!("/proc/self/task/{}/attr/current", tid + 1);
+        assert_eq!(g.p.attr_file(gone.as_bytes()).map(|f| f.contents()), None);
+        assert!(g.p.generated_file(b"/proc/self/cmdline").is_some());
+        // So does a new process.
+        let child = g.p.fork_process(None, 0).unwrap();
+        let fd = g.open("/proc/self/attr/fscreate", rdwr);
+        assert_eq!(write(&mut g, fd, b"u:object_r:system_file:s0"), ret(25));
+        assert_eq!(
+            read(&mut g, "/proc/self/attr/fscreate"),
+            b"u:object_r:system_file:s0\0"
+        );
+        assert_eq!(
+            child.generated_file(b"/proc/self/attr/fscreate"),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            child.generated_file(b"/proc/self/attr/current"),
+            Some(b"u:r:system_server:s0\0".to_vec())
+        );
+        // selinuxfs checks contexts.
+        let fd = g.open("/sys/fs/selinux/context", rdwr);
+        assert_eq!(write(&mut g, fd, b"u:r:su"), err(Errno::EINVAL));
+        assert_eq!(
+            write(&mut g, fd, b"u:r:untrusted_app:s0:c512,c768"),
+            ret(30)
+        );
+        assert_eq!(g.call(nr::READ, [fd, buf, 256, 0, 0, 0]), ret(31));
+        assert_eq!(g.read_bytes(buf, 31), b"u:r:untrusted_app:s0:c512,c768\0");
     }
 
     #[test]

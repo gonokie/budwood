@@ -502,6 +502,17 @@ fn an_app_keeps_the_capabilities_it_asks_for() {
 }
 
 #[test]
+fn an_exec_runs_as_the_selinux_context_set_for_it() {
+    let r = run(&[], &guest("processes", Link::Static), &["exec-context"]).success();
+    assert_eq!(
+        r.stdout,
+        "before current 'u:r:su:s0' exec 'u:r:system_server:s0'\n\
+         after current 'u:r:system_server:s0' exec '' fscreate ''\n\
+         parent current 'u:r:su:s0'\n"
+    );
+}
+
+#[test]
 fn null_stdio_gives_the_program_dev_null_as_init_does() {
     let exe = guest("syscalls", Link::Static);
     let r = run(&["--stdio", "null"], &exe, &["null-stdio"]);

@@ -259,6 +259,30 @@ fn art_compacts_its_heap_with_userfaultfd() {
 }
 
 #[test]
+fn mnt_is_a_tmpfs_filled_as_init_fills_it() {
+    let Some(root) = android_root() else { return };
+    let r = android(
+        &root,
+        environment(&root),
+        "/system/bin/sh",
+        &[
+            "-c",
+            "/system/bin/toybox stat -c '%A %n' /mnt/user/0/emulated/0 /mnt/pass_through/0 && \
+             /system/bin/toybox readlink /mnt/sdcard",
+        ],
+    )
+    .success();
+    assert_eq!(
+        r.stdout,
+        "drwxr-xr-x /mnt/user/0/emulated/0\ndrwx--x--- /mnt/pass_through/0\n/storage/self/primary\n"
+    );
+    assert!(
+        !root.join("mnt/user").exists(),
+        "nothing is written to the image"
+    );
+}
+
+#[test]
 fn shell_forks_pipes_and_runs_android_programs() {
     let Some(root) = android_root() else { return };
     let dir = root.join("data/local/tmp/budwood-tests");

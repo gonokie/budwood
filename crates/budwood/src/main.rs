@@ -96,6 +96,7 @@ fn run(
     let mut owners = IdMap::Identity;
     let mut provided = Vec::new();
     let mut property_service = None;
+    let mut tmpfs = Vec::new();
     if root != Path::new("/") {
         // A separate root is a system image: run as its root user, with
         // the extracted files (owned by the host user) as root's, the way a
@@ -116,6 +117,10 @@ fn run(
             match PropertyService::new(area, &std::env::temp_dir()) {
                 Ok(service) => property_service = Some(service),
                 Err(e) => return fail(format!("cannot make the property area: {e}")),
+            }
+            match android::mnt_tmpfs() {
+                Ok(mnt) => tmpfs.push((b"/mnt".to_vec(), mnt)),
+                Err(e) => return fail(format!("cannot make /mnt: {e}")),
             }
             let apexes = android::installed_apexes(&root);
             provided.push((
@@ -140,6 +145,7 @@ fn run(
             Arc::new(logd::Logd::new(std::io::stderr())),
         )],
         sockets,
+        tmpfs,
         properties: property_service,
         random,
     };

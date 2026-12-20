@@ -94,6 +94,9 @@ then beta.
   as Android's init gives its services, while budwood's own output
   stays on its stderr
   ([#184](https://github.com/gonokie/budwood/issues/184)).
+- For an Android root, `/mnt` is a tmpfs holding the storage tree
+  `init.rc` makes there, so nothing is written to the image
+  ([#186](https://github.com/gonokie/budwood/issues/186)).
 - `unshare`, for a mount namespace of one's own as root, and for the
   sharing flags a lone thread shares with no one
   ([#171](https://github.com/gonokie/budwood/issues/171)).

@@ -13,6 +13,9 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
+
+use lx::fs::Tmpfs;
 
 /// Where Bionic looks for the property area.
 pub const PROPERTY_AREA_PATH: &[u8] = b"/dev/__properties__";
@@ -44,6 +47,62 @@ const DEVICE_PROPERTIES: &[(&str, &str)] = &[
 
 /// Where apexd lists the active APEXes.
 pub const APEX_INFO_LIST_PATH: &[u8] = b"/apex/apex-info-list.xml";
+
+/// The directories Android's `init.rc` makes in `/mnt`, with their
+/// permissions, in the order it makes them: the storage tree Zygote binds
+/// for each app (`/mnt/user/<user>`, `/mnt/pass_through/<user>`) and the
+/// rest of what `on post-fs` sets up there.
+const MNT_DIRECTORIES: &[(&str, u32)] = &[
+    ("secure", 0o700),
+    ("secure/asec", 0o700),
+    ("asec", 0o755),
+    ("obb", 0o755),
+    ("media_rw", 0o750),
+    ("user", 0o755),
+    ("user/0", 0o755),
+    ("user/0/self", 0o755),
+    ("user/0/emulated", 0o755),
+    ("user/0/emulated/0", 0o755),
+    ("pass_through", 0o700),
+    ("pass_through/0", 0o710),
+    ("pass_through/0/self", 0o710),
+    ("pass_through/0/emulated", 0o710),
+    ("pass_through/0/emulated/0", 0o710),
+    ("expand", 0o771),
+    ("appfuse", 0o711),
+    ("runtime", 0o700),
+    ("runtime/default", 0o755),
+    ("runtime/default/self", 0o755),
+    ("runtime/read", 0o755),
+    ("runtime/read/self", 0o755),
+    ("runtime/write", 0o755),
+    ("runtime/write/self", 0o755),
+    ("runtime/full", 0o755),
+    ("runtime/full/self", 0o755),
+];
+
+/// The links `init.rc` makes in `/mnt`, as (link, target).
+const MNT_LINKS: &[(&str, &str)] = &[
+    ("sdcard", "/storage/self/primary"),
+    ("runtime/default/self/primary", "/mnt/user/0/primary"),
+];
+
+/// A file system for `/mnt` as Android's first-stage init mounts it (a
+/// tmpfs, `0755`) and `init.rc` fills it, so nothing is written to the
+/// system image.
+pub fn mnt_tmpfs() -> std::io::Result<Arc<Tmpfs>> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmpfs = Tmpfs::new(0o755).map_err(|errno| std::io::Error::other(format!("{errno:?}")))?;
+    for (dir, mode) in MNT_DIRECTORIES {
+        let path = tmpfs.host().join(dir);
+        std::fs::create_dir(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(*mode))?;
+    }
+    for (link, target) in MNT_LINKS {
+        std::os::unix::fs::symlink(target, tmpfs.host().join(link))?;
+    }
+    Ok(tmpfs)
+}
 
 /// Whether `root` holds an Android system image.
 pub fn is_android_root(root: &Path) -> bool {
@@ -661,6 +720,37 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::lookup;
     use super::*;
+
+    #[test]
+    fn mnt_holds_what_init_makes_there() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mnt = mnt_tmpfs().unwrap();
+        let mode = |dir: &str| {
+            std::fs::symlink_metadata(mnt.host().join(dir))
+                .unwrap()
+                .permissions()
+                .mode()
+        };
+        assert_eq!(mode(""), 0o40755);
+        assert_eq!(mode("user/0/emulated/0"), 0o40755);
+        assert_eq!(mode("pass_through/0/emulated"), 0o40710);
+        assert_eq!(mode("secure"), 0o40700);
+        assert_eq!(mode("media_rw"), 0o40750);
+        assert_eq!(mode("expand"), 0o40771);
+        assert_eq!(mode("appfuse"), 0o40711);
+        assert_eq!(mode("runtime/full/self"), 0o40755);
+        let entries = std::fs::read_dir(mnt.host()).unwrap().count();
+        assert_eq!(entries, 10, "nine directories and /mnt/sdcard");
+        let link = |at: &str| std::fs::read_link(mnt.host().join(at)).unwrap();
+        assert_eq!(link("sdcard"), Path::new("/storage/self/primary"));
+        assert_eq!(
+            link("runtime/default/self/primary"),
+            Path::new("/mnt/user/0/primary")
+        );
+        let host = mnt.host().to_path_buf();
+        drop(mnt);
+        assert!(!host.exists(), "gone with the last mount");
+    }
 
     fn derived(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         let mut properties = pairs

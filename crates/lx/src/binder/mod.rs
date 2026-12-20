@@ -58,7 +58,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use buffer::Buffer;
-use objects::{Node, ObjectError, Ref, RefChange};
+use objects::{Node, Ref, RefChange};
 
 use crate::errno::Errno;
 use crate::fs::{Description, OpenFile};
@@ -70,7 +70,7 @@ use crate::wait::{WaitQueue, Waiter, events};
 pub const PROTOCOL_VERSION: i32 = 8;
 
 /// The devices there are, by guest path.
-pub const DEVICES: [&[u8]; 1] = [b"/dev/binder"];
+pub const DEVICES: [&[u8]; 2] = [b"/dev/binder", b"/dev/hwbinder"];
 
 /// The most of its receive buffer a process can use, however much of it
 /// it maps, as on Linux.
@@ -195,6 +195,9 @@ pub struct Payload<'a> {
     pub data: Vec<u8>,
     /// The objects' offsets in it.
     pub offsets: Vec<u64>,
+    /// The contents of the buffers its buffer objects point to, in their
+    /// order (see [`objects::buffers`]).
+    pub buffers: Vec<Vec<u8>>,
     /// The sender's open file with a descriptor.
     pub files: &'a dyn Fn(u32) -> Option<Arc<Description>>,
 }
@@ -207,10 +210,6 @@ impl std::fmt::Debug for Payload<'_> {
             .finish_non_exhaustive()
     }
 }
-
-/// A transaction carried what the runtime does not support yet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Unsupported(pub &'static str);
 
 /// `struct binder_extended_error`: why a thread's last transaction failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,31 +533,73 @@ impl State {
         let Payload {
             mut data,
             offsets,
+            buffers,
             files,
         } = payload;
         let found =
             objects::objects(&data, &offsets).map_err(|_| (BR_FAILED_REPLY, Errno::EINVAL))?;
-        let translated = self.translate((me, tid), target, &mut data, &found, files, accept_fds)?;
+        // The data, then the offsets, then each buffer, each from a
+        // multiple of 8, then the security context.
         let data_size = data.len() as u64;
         let offsets_size = 8 * offsets.len() as u64;
+        let mut end = data_size.next_multiple_of(8) + offsets_size;
+        let mut placed = Vec::with_capacity(buffers.len());
+        for contents in &buffers {
+            placed.push(end);
+            end += (contents.len() as u64).next_multiple_of(8);
+        }
+        let context_at = end;
+        if security {
+            end += SECURITY_CONTEXT.len() as u64;
+        }
+        let Some(buffer) = self.procs.get_mut(&target).and_then(|p| p.buffer.as_mut()) else {
+            return Err((BR_DEAD_REPLY, Errno::ESRCH));
+        };
+        let offset = buffer
+            .alloc(end, oneway)
+            .map_err(|errno| (BR_FAILED_REPLY, errno))?;
+        let at = buffer.guest + offset;
+        let mut scatter = objects::Scatter {
+            buffers,
+            offsets: placed,
+            at,
+        };
+        let translated = self.translate(
+            (me, tid),
+            target,
+            &mut data,
+            &found,
+            &mut scatter,
+            files,
+            accept_fds,
+        );
+        let buffer = self
+            .procs
+            .get_mut(&target)
+            .and_then(|p| p.buffer.as_mut())
+            .expect("allocated in");
+        let translated = match translated {
+            Ok(translated) => translated,
+            Err(failure) => {
+                buffer.unalloc(offset);
+                return Err(failure);
+            }
+        };
         let mut bytes = data;
         bytes.resize(bytes.len().next_multiple_of(8), 0);
         bytes.extend(offsets.iter().flat_map(|offset| offset.to_le_bytes()));
-        let context_at = bytes.len() as u64;
+        for contents in scatter.buffers {
+            bytes.extend_from_slice(&contents);
+            bytes.resize(bytes.len().next_multiple_of(8), 0);
+        }
         if security {
             bytes.extend_from_slice(SECURITY_CONTEXT);
         }
-        let Some(buffer) = self.procs.get_mut(&target).and_then(|p| p.buffer.as_mut()) else {
+        if let Err(errno) = buffer.write(offset, &bytes) {
+            buffer.unalloc(offset);
             self.release_holds(target, translated.holds);
-            return Err((BR_DEAD_REPLY, Errno::ESRCH));
-        };
-        let offset = match buffer.put(&bytes, oneway) {
-            Ok(offset) => offset,
-            Err(errno) => {
-                self.release_holds(target, translated.holds);
-                return Err((BR_FAILED_REPLY, errno));
-            }
-        };
+            return Err((BR_FAILED_REPLY, errno));
+        }
         let allocation = buffer.used.get_mut(&offset).expect("just allocated");
         allocation.holds = translated.holds;
         allocation.node = node;
@@ -725,9 +766,9 @@ impl State {
         self.thread(me, sender.tid).stack = to_parent;
         // The replier's transaction is complete whatever becomes of the
         // reply, as on Linux.
-        self.thread(me, sender.tid)
-            .todo
-            .push_back(Item::now(Work::Return(BR_TRANSACTION_COMPLETE)));
+        let todo = &mut self.thread(me, sender.tid).todo;
+        todo.push_back(Item::now(Work::Return(BR_TRANSACTION_COMPLETE)));
+        let complete_at = todo.len() - 1;
         let Some((caller, caller_tid)) = from.filter(|&from| self.live_thread(from).is_some())
         else {
             self.fail_caller(Some(id), BR_DEAD_REPLY, Errno::ESRCH);
@@ -750,6 +791,13 @@ impl State {
                 return Ok(());
             }
         };
+        // As on Linux, the completion comes after what sending the reply
+        // gave the replier to read: news of the nodes it sent, which it
+        // must take up while its reply still holds them.
+        let todo = &mut self.thread(me, sender.tid).todo;
+        if let Some(complete) = todo.remove(complete_at) {
+            todo.push_back(complete);
+        }
         self.forget(id);
         self.thread(caller, caller_tid).stack = from_parent;
         let reply = self.new_id();
@@ -1188,13 +1236,7 @@ impl Binder {
         tr: &TransactionData,
         reply: bool,
         payload: Result<Payload<'_>, Errno>,
-    ) -> Result<(), Unsupported> {
-        if let Ok(payload) = &payload
-            && let Err(ObjectError::Unsupported(what)) =
-                objects::objects(&payload.data, &payload.offsets)
-        {
-            return Err(Unsupported(what));
-        }
+    ) {
         let mut state = self.lock();
         let sent = if reply {
             state.reply(self.id, sender, tr, payload)
@@ -1204,7 +1246,6 @@ impl Binder {
         if let Err((command, errno)) = sent {
             state.thread(self.id, sender.tid).fail(command, errno);
         }
-        Ok(())
     }
 
     /// `BC_FREE_BUFFER`: thread `tid` frees the buffer it received at guest
@@ -1383,11 +1424,10 @@ mod tests {
             let payload = Payload {
                 data: data.to_vec(),
                 offsets: Vec::new(),
+                buffers: Vec::new(),
                 files: &|_| None,
             };
-            self.binder
-                .transact(sender, tr, reply, Ok(payload))
-                .unwrap();
+            self.binder.transact(sender, tr, reply, Ok(payload));
         }
 
         /// Sends `objects`, each a `flat_binder_object`, as the data of a
@@ -1414,11 +1454,10 @@ mod tests {
             let payload = Payload {
                 data,
                 offsets: (0..objects.len() as u64).map(|i| 24 * i).collect(),
+                buffers: Vec::new(),
                 files,
             };
-            self.binder
-                .transact(sender, tr, reply, Ok(payload))
-                .unwrap();
+            self.binder.transact(sender, tr, reply, Ok(payload));
         }
 
         /// The object at index `index` of a transaction it received: its
@@ -1440,6 +1479,37 @@ mod tests {
             let mut returns = decode(&read.bytes);
             assert_eq!(returns.remove(0), Ret::Plain(BR_NOOP));
             Some(returns)
+        }
+
+        /// Sends from thread `tid` the call `tr` with `data`, its objects at
+        /// `offsets`, and `buffers` for its buffer objects.
+        fn send_scattered(
+            &self,
+            tid: Tid,
+            tr: &TransactionData,
+            (data, offsets): (Vec<u8>, Vec<u64>),
+            buffers: Vec<Vec<u8>>,
+            files: &dyn Fn(u32) -> Option<Arc<Description>>,
+        ) {
+            let sender = Sender {
+                tid,
+                pid: self.binder.pid,
+                euid: EUID,
+            };
+            let payload = Payload {
+                data,
+                offsets,
+                buffers,
+                files,
+            };
+            self.binder.transact(sender, tr, false, Ok(payload));
+        }
+
+        /// `len` bytes of the buffer it received, from guest address `at`.
+        fn bytes(&self, at: u64, len: usize) -> Vec<u8> {
+            let mut bytes = vec![0; len];
+            self.file.pread(&mut bytes, at - self.base).unwrap();
+            bytes
         }
 
         /// The data of a transaction it received.
@@ -1770,8 +1840,7 @@ mod tests {
         };
         client
             .binder
-            .transact(sender, &call(1, 0), false, Err(Errno::EFAULT))
-            .unwrap();
+            .transact(sender, &call(1, 0), false, Err(Errno::EFAULT));
         fails(BR_FAILED_REPLY, Errno::EFAULT);
         client.send(20, &call(1, 0), true, b"");
         fails(BR_FAILED_REPLY, Errno::EPROTO);
@@ -2173,6 +2242,23 @@ mod tests {
     }
 
     #[test]
+    fn a_replier_hears_of_the_nodes_it_sent_before_its_reply_is_complete() {
+        let (_context, manager, client) = manager_and_client();
+        client.send(20, &call(1, 0), false, b"");
+        received(manager.read(10), &[]);
+        let binder = [kind(BINDER_TYPE_BINDER, 0), 0x6000, 0x6008];
+        manager.send_objects(10, &call(0, 0), true, &[binder], &no_files);
+        assert_eq!(
+            manager.read(10),
+            Some(vec![
+                Ret::Node(BR_INCREFS, 0x6000, 0x6008),
+                Ret::Node(BR_ACQUIRE, 0x6000, 0x6008),
+                Ret::Plain(BR_TRANSACTION_COMPLETE),
+            ])
+        );
+    }
+
+    #[test]
     fn handles_reach_the_node_from_any_process() {
         let (context, manager, client) = manager_and_client();
         client.looper(20);
@@ -2290,6 +2376,227 @@ mod tests {
         fails(&client, 20, Errno::EINVAL);
     }
 
+    /// A `binder_buffer_object` for a buffer of `len` bytes, with `parent`
+    /// and the offset in its buffer if it has one.
+    fn buffer_object(len: u64, parent: Option<(u64, u64)>) -> Vec<u8> {
+        let flags = if parent.is_some() {
+            objects::BINDER_BUFFER_FLAG_HAS_PARENT
+        } else {
+            0
+        };
+        let (index, offset) = parent.unwrap_or((0, 0));
+        let mut object = Vec::with_capacity(40);
+        object.extend_from_slice(&objects::BINDER_TYPE_PTR.to_le_bytes());
+        object.extend_from_slice(&flags.to_le_bytes());
+        // The sender's address, which the receiver never sees.
+        for word in [0x5000, len, index, offset] {
+            object.extend_from_slice(&u64::to_le_bytes(word));
+        }
+        object
+    }
+
+    /// A `binder_fd_array_object` for `count` descriptors at `offset` in
+    /// the buffer of object `parent`.
+    fn fd_array(count: u64, parent: u64, offset: u64) -> Vec<u8> {
+        let mut object = objects::BINDER_TYPE_FDA.to_le_bytes().to_vec();
+        object.extend_from_slice(&[0; 4]);
+        for word in [count, parent, offset] {
+            object.extend_from_slice(&u64::to_le_bytes(word));
+        }
+        object
+    }
+
+    /// Data of `objects` one after the other, and their offsets.
+    fn laid_out(objects: &[Vec<u8>]) -> (Vec<u8>, Vec<u64>) {
+        let mut data = Vec::new();
+        let mut offsets = Vec::new();
+        for object in objects {
+            offsets.push(data.len() as u64);
+            data.extend_from_slice(object);
+        }
+        (data, offsets)
+    }
+
+    /// A manager that takes files, and a client.
+    fn manager_taking_files_and_client() -> (Arc<Context>, Side, Side) {
+        let context = Context::new(DEVICES[1]);
+        let manager = Side::new(&context, 10);
+        manager
+            .binder
+            .become_manager(EUID, 0x1, 0x2, FLAT_BINDER_FLAG_ACCEPTS_FDS)
+            .unwrap();
+        manager.looper(10);
+        let client = Side::new(&context, 20);
+        client.binder.seen(20);
+        (context, manager, client)
+    }
+
+    #[test]
+    fn buffers_follow_the_offsets_and_are_fixed_up_in_their_parents() {
+        let (context, manager, client) = manager_taking_files_and_client();
+        let file = Arc::new(Description::binder(Binder::open(&context, 20), 0));
+        let files = |fd: u32| (fd == 7).then(|| Arc::clone(&file));
+        // A parent of 24 bytes: an address to fix at 8, a descriptor at 16.
+        let mut parent = vec![0xaa; 24];
+        parent[16..20].copy_from_slice(&7u32.to_le_bytes());
+        let objects = [
+            buffer_object(24, None),
+            buffer_object(5, Some((0, 8))),
+            fd_array(1, 0, 16),
+        ];
+        let buffers = vec![parent, b"hello".to_vec()];
+        // A one-way call first, unfreed, so that the buffers' allocation is
+        // not at the start of the receiver's buffer.
+        client.send(20, &call(9, TF_ONE_WAY), false, b"first");
+        received(manager.read(10), &[]);
+        client.send_scattered(20, &call(1, 0), laid_out(&objects), buffers, &files);
+        let read = manager.binder.read(10, 1024, true, None).unwrap();
+        let tr = match &decode(&read.bytes)[..] {
+            [Ret::Plain(BR_NOOP), Ret::Transaction(BR_TRANSACTION, tr)] => *tr,
+            other => panic!("{other:?}"),
+        };
+        assert_ne!(tr.buffer, manager.base, "after the first call's");
+        assert_eq!((tr.data_size, tr.offsets_size), (112, 24));
+        // The data, the offsets, then each buffer from a multiple of 8.
+        let (parent_at, child_at) = (tr.buffer + 136, tr.buffer + 160);
+        let data = manager.data(&tr);
+        assert_eq!(
+            objects::buffers(
+                &data,
+                &[
+                    (0, objects::BINDER_TYPE_PTR),
+                    (40, objects::BINDER_TYPE_PTR)
+                ]
+            ),
+            [(parent_at, 24), (child_at, 5)]
+        );
+        let parent = manager.bytes(parent_at, 24);
+        assert_eq!(parent[..8], [0xaa; 8], "as sent");
+        assert_eq!(parent[8..16], child_at.to_le_bytes(), "the child's address");
+        assert_eq!(manager.bytes(child_at, 5), b"hello");
+        // The descriptor is the reader's to write.
+        assert_eq!(read.files.len(), 1);
+        assert_eq!(read.files[0].0, parent_at + 16);
+        assert!(Arc::ptr_eq(&read.files[0].1, &file));
+    }
+
+    #[test]
+    fn buffer_fixups_are_checked_as_linux_checks_them() {
+        let (context, manager, client) = manager_taking_files_and_client();
+        let file = Arc::new(Description::binder(Binder::open(&context, 20), 0));
+        let files = |fd: u32| (fd == 7).then(|| Arc::clone(&file));
+        let send = |objects: &[Vec<u8>], buffers: &[&[u8]]| {
+            let buffers = buffers.iter().map(|b| b.to_vec()).collect();
+            client.send_scattered(20, &call(1, 0), laid_out(objects), buffers, &files);
+            client.binder.take_extended_error(20).param
+        };
+        let fd = 7u32.to_le_bytes();
+        let fds = [fd, fd].concat();
+        let einval = -Errno::EINVAL.get();
+        // What is wrong, the objects, and their buffers.
+        type Case<'a> = (&'a str, Vec<Vec<u8>>, Vec<&'a [u8]>);
+        let cases: [Case<'_>; 10] = [
+            (
+                "its own parent",
+                vec![buffer_object(8, Some((0, 0)))],
+                vec![&[0; 8]],
+            ),
+            (
+                "a parent after it",
+                vec![buffer_object(8, Some((1, 0))), buffer_object(8, None)],
+                vec![&[0; 8], &[0; 8]],
+            ),
+            (
+                "a parent past the address",
+                vec![buffer_object(8, None), buffer_object(8, Some((0, 1)))],
+                vec![&[0; 8], &[0; 8]],
+            ),
+            (
+                "a parent fixed up out of order",
+                vec![
+                    buffer_object(16, None),
+                    buffer_object(8, Some((0, 8))),
+                    buffer_object(8, Some((0, 0))),
+                ],
+                vec![&[0; 16], &[0; 8], &[0; 8]],
+            ),
+            (
+                // The last one's parent field names the first, but it has
+                // no parent.
+                "a parent not the last fixed up or its ancestor",
+                vec![
+                    buffer_object(16, None),
+                    buffer_object(8, None),
+                    buffer_object(8, Some((0, 8))),
+                ],
+                vec![&[0; 16], &[0; 8], &[0; 8]],
+            ),
+            (
+                "an array with no buffer before",
+                vec![fd_array(0, 0, 0)],
+                vec![],
+            ),
+            (
+                "an array in an unaligned place",
+                vec![buffer_object(8, None), fd_array(1, 0, 2)],
+                vec![&[0; 8]],
+            ),
+            (
+                "an array past its parent",
+                vec![buffer_object(4, None), fd_array(2, 0, 0)],
+                vec![&fd],
+            ),
+            (
+                "an array of a parent that is one",
+                vec![buffer_object(8, None), fd_array(1, 0, 0), fd_array(1, 1, 0)],
+                vec![&fds],
+            ),
+            (
+                "an array of a huge count",
+                vec![buffer_object(8, None), fd_array(u64::MAX, 0, 0)],
+                vec![&fds],
+            ),
+        ];
+        for (what, objects, buffers) in cases {
+            assert_eq!(send(&objects, &buffers), einval, "{what}");
+        }
+        // A descriptor that is not open.
+        let closed = 8u32.to_le_bytes();
+        assert_eq!(
+            send(&[buffer_object(4, None), fd_array(1, 0, 0)], &[&closed]),
+            -Errno::EBADF.get()
+        );
+        // In order: two children of one parent, then its descriptors.
+        let ok = [
+            buffer_object(24, None),
+            buffer_object(8, Some((0, 0))),
+            buffer_object(8, Some((0, 8))),
+            fd_array(2, 0, 16),
+        ];
+        let parent = [&[0; 16][..], &fds].concat();
+        assert_eq!(send(&ok, &[&parent, &[1; 8], &[2; 8]]), 0, "sent");
+        // What failed took no room in the receiver's buffer.
+        let state = context.lock();
+        let buffer = state.procs[&manager.binder.id].buffer.as_ref().unwrap();
+        assert_eq!(buffer.used.len(), 1, "the one sent");
+        drop(state);
+        // Without taking files, an array is refused.
+        let (_context, _plain, client) = manager_and_client();
+        let files = |_: u32| None;
+        let buffers = vec![fds.clone()];
+        client.send_scattered(
+            20,
+            &call(1, 0),
+            laid_out(&[buffer_object(8, None), fd_array(2, 0, 0)]),
+            buffers,
+            &files,
+        );
+        assert_eq!(
+            client.binder.take_extended_error(20).param,
+            -Errno::EPERM.get()
+        );
+    }
+
     #[test]
     fn files_go_to_the_reader_and_are_dropped_unread() {
         let context = Context::new(DEVICES[0]);
@@ -2364,6 +2671,12 @@ mod tests {
             .pread(&mut context_string, at - manager.base)
             .unwrap();
         assert_eq!(context_string, SECURITY_CONTEXT);
+        // The allocation holds the data, padded, and the context after it.
+        let state = context.lock();
+        let buffer = state.procs[&manager.binder.id].buffer.as_ref().unwrap();
+        let size = (8 + SECURITY_CONTEXT.len() as u64).next_multiple_of(8);
+        assert_eq!(buffer.used[&(tr.buffer - buffer.guest)].size, size);
+        drop(state);
         // Not in the reply.
         manager.send(10, &call(0, 0), true, b"");
         let returns = client.read(20).unwrap();
@@ -2433,6 +2746,7 @@ mod tests {
         let payload = Payload {
             data: vec![1],
             offsets: vec![8],
+            buffers: Vec::new(),
             files: &no_files,
         };
         assert_eq!(

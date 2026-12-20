@@ -627,6 +627,113 @@ static int test_death(void) {
     return 0;
 }
 
+/* Scatter-gather, as HIDL sends it on /dev/hwbinder: a parent buffer, a
+ * child buffer whose address is fixed up in it, and an array of
+ * descriptors in it. */
+
+#define BC_TRANSACTION_SG 0x40486311U
+#define BINDER_TYPE_PTR 0x70742a85U
+#define BINDER_TYPE_FDA 0x66646185U
+#define BINDER_BUFFER_FLAG_HAS_PARENT 1U
+
+struct buffer_object {
+    u32 type, flags;
+    u64 buffer, length, parent, parent_offset;
+};
+
+struct fd_array_object {
+    u32 type, pad;
+    u64 num_fds, parent, parent_offset;
+};
+
+/* The parent buffer: the child's address, then a descriptor. */
+struct parent {
+    u64 child;
+    u32 fd, pad;
+};
+
+static i64 open_hwbinder(void) {
+    return syscall4(NR_openat, AT_FDCWD, "/dev/hwbinder", O_RDWR | O_CLOEXEC, 0);
+}
+
+/* The client of `scatter`: sends the manager the write end of a pipe in
+ * a descriptor array, and waits for what comes through it. */
+static void scatter_client(void) {
+    i64 fd = open_hwbinder();
+    CHECK(fd >= 0);
+    CHECK(map_buffer(fd, PROT_READ) > 0);
+    int pipe_fds[2];
+    CHECK(syscall2(NR_pipe2, pipe_fds, O_CLOEXEC) == 0);
+    static char child[5] = "hidl";
+    static struct parent parent;
+    parent = (struct parent){0x1111, (u32)pipe_fds[1], 0};
+    struct {
+        struct buffer_object parent, child;
+        struct fd_array_object fds;
+    } data = {
+        {BINDER_TYPE_PTR, 0, (u64)&parent, sizeof parent, 0, 0},
+        {BINDER_TYPE_PTR, BINDER_BUFFER_FLAG_HAS_PARENT, (u64)child, sizeof child, 0, 0},
+        {BINDER_TYPE_FDA, 0, 1, 0, 8},
+    };
+    static const u64 offsets[3] = {0, sizeof(struct buffer_object), 2 * sizeof(struct buffer_object)};
+    struct {
+        struct transaction tr;
+        u64 buffers_size;
+    } sg = {{0, 0, 3, TF_ONE_WAY, 0, 0, sizeof data, sizeof offsets, (u64)&data, (u64)offsets},
+            sizeof parent + 8};
+    struct commands c = {.size = 0};
+    add(&c, BC_TRANSACTION_SG, &sg, sizeof sg);
+    read_until(fd, &c, BR_TRANSACTION_COMPLETE);
+    CHECK(syscall1(NR_close, pipe_fds[1]) == 0);
+    char got[3] = {0};
+    CHECK(syscall3(NR_read, pipe_fds[0], got, 2) == 2);
+    CHECK(mem_eq(got, "ok", 2));
+    exit_group(0);
+}
+
+static int test_scatter(void) {
+    i64 fd = open_hwbinder();
+    CHECK(fd >= 0);
+    CHECK(map_buffer(fd, PROT_READ) > 0);
+    struct object manager = {BINDER_TYPE_BINDER, FLAT_BINDER_FLAG_ACCEPTS_FDS, 0x1234, 0x5678};
+    CHECK(ioctl(fd, BINDER_SET_CONTEXT_MGR_EXT, &manager) == 0);
+    i64 pid = do_fork();
+    if (pid == 0) scatter_client();
+
+    struct commands c = {.size = 0};
+    add(&c, BC_ENTER_LOOPER, 0, 0);
+    struct transaction tr;
+    for (int got_call = 0; !got_call;) {
+        u8 in[256];
+        u64 got = talk(fd, &c, in, sizeof in), at = 0;
+        while (at < got) {
+            u32 command = next_return(in, &at, &tr);
+            if (command == BR_TRANSACTION) got_call = 1;
+            else CHECK(command == BR_NOOP);
+        }
+    }
+    CHECK(tr.code == 3 && tr.offsets_size == 24);
+    const struct buffer_object *objects = (const struct buffer_object *)tr.buffer;
+    /* Both buffers are in the receive buffer, after the offsets. */
+    u64 after = tr.offsets + tr.offsets_size;
+    const struct parent *parent = (const struct parent *)objects[0].buffer;
+    const char *child = (const char *)objects[1].buffer;
+    CHECK(objects[0].buffer == after && objects[0].length == sizeof *parent);
+    CHECK(objects[1].buffer == after + sizeof *parent && objects[1].length == 5);
+    /* The child's address, fixed up in its parent, and its bytes. */
+    CHECK(parent->child == (u64)child && mem_eq(child, "hidl", 5));
+    /* The descriptor in the parent is one of this process's now. */
+    i32 pipe_fd = (i32)parent->fd;
+    CHECK(pipe_fd > 2 && pipe_fd != fd);
+    CHECK(syscall3(NR_write, pipe_fd, "ok", 2) == 2);
+    CHECK(syscall1(NR_close, pipe_fd) == 0);
+    add(&c, BC_FREE_BUFFER, &tr.buffer, 8);
+    talk(fd, &c, 0, 0);
+    CHECK(wait_child(pid) == 0);
+    put("scatter ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc == 2);
@@ -635,6 +742,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(argv[1], "calls")) return test_calls();
     if (str_eq(argv[1], "objects")) return test_objects();
     if (str_eq(argv[1], "death")) return test_death();
+    if (str_eq(argv[1], "scatter")) return test_scatter();
     CHECK(!"unknown scenario");
     return 1;
 }

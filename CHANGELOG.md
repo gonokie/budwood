@@ -156,6 +156,18 @@ then beta.
   yet. WindowManagerService builds the display's window hierarchy, so
   system_server gets through `setWindowManager`
   ([#219](https://github.com/gonokie/budwood/issues/219)).
+- Binder scatter-gather and `/dev/hwbinder`, for HIDL: `BC_TRANSACTION_SG`
+  and `BC_REPLY_SG`, buffer objects copied after the offsets with their
+  addresses fixed up in their parents, and descriptor arrays installed in
+  the receiver, with Linux's checks on parents and their order.
+  `/dev/hwbinder` is a device of its own, with its own context manager.
+  Android's hwservicemanager runs, and system_server registers its HIDL
+  services through it
+  ([#146](https://github.com/gonokie/budwood/issues/146)).
+- A replier hears of the nodes its reply sends before it hears that the
+  reply is complete, as on Linux. Before, libhwbinder could free an object
+  its reply sent before taking it up, and crash
+  ([#146](https://github.com/gonokie/budwood/issues/146)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

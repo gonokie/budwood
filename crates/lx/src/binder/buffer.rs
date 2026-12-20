@@ -102,16 +102,6 @@ impl Buffer {
         Some(allocation)
     }
 
-    /// Allocates room for `data` and copies it there: its offset.
-    pub(super) fn put(&mut self, data: &[u8], oneway: bool) -> Result<u64, Errno> {
-        let offset = self.alloc(data.len() as u64, oneway)?;
-        if let Err(errno) = self.write(offset, data) {
-            self.unalloc(offset);
-            return Err(errno);
-        }
-        Ok(offset)
-    }
-
     /// Writes `data` at `offset`.
     pub(super) fn write(&self, offset: u64, data: &[u8]) -> Result<(), Errno> {
         // Room was allocated: only a host out of space writes less.

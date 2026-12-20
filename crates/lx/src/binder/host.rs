@@ -211,6 +211,7 @@ impl State {
         let payload = Payload {
             data,
             offsets,
+            buffers: Vec::new(),
             files: &|_| None,
         };
         // A manager that cannot take it (it has no buffer) is not one that
@@ -238,7 +239,8 @@ impl State {
     /// along with the call's `BR_TRANSACTION_COMPLETE`. The binders the
     /// call sends become the runtime's handles, held while it is answered
     /// and after only if the service keeps them; the one-way calls the
-    /// reply asks for are sent once it is. The runtime takes no files.
+    /// reply asks for are sent once it is. The runtime takes no files, and
+    /// no buffer objects, which only HIDL sends (`EINVAL`).
     pub(super) fn answer_hosted(
         &mut self,
         me: u64,
@@ -251,11 +253,27 @@ impl State {
         let Payload {
             mut data,
             offsets,
+            buffers,
             files,
         } = payload;
-        let found =
-            objects::objects(&data, &offsets).map_err(|_| (BR_FAILED_REPLY, Errno::EINVAL))?;
-        let translated = self.translate((me, sender.tid), host, &mut data, &found, files, false)?;
+        let found = objects::objects(&data, &offsets)
+            .ok()
+            .filter(|_| buffers.is_empty())
+            .ok_or((BR_FAILED_REPLY, Errno::EINVAL))?;
+        let mut none = objects::Scatter {
+            buffers,
+            offsets: Vec::new(),
+            at: 0,
+        };
+        let translated = self.translate(
+            (me, sender.tid),
+            host,
+            &mut data,
+            &found,
+            &mut none,
+            files,
+            false,
+        )?;
         let binders: Vec<u32> = found
             .iter()
             .filter(|&&(at, _)| u32_at(&data, at) == Some(BINDER_TYPE_HANDLE))
@@ -306,6 +324,7 @@ impl State {
         let reply = Payload {
             data,
             offsets,
+            buffers: Vec::new(),
             files: &|number| files.get(usize::try_from(number).ok()?).cloned(),
         };
         // Files go back only to a caller that takes them, as from any
@@ -375,6 +394,7 @@ impl State {
         let payload = Payload {
             data,
             offsets,
+            buffers: Vec::new(),
             files: &|number| files.get(usize::try_from(number).ok()?).cloned(),
         };
         let _ = self.call(host, HOST_SENDER, &tr, Ok(payload));

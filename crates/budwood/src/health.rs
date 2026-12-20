@@ -15,7 +15,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use lx::binder::Sender;
-use lx::binder::host::{HostService, UNKNOWN_TRANSACTION};
+use lx::binder::host::{GET_INTERFACE_VERSION, HostService, UNKNOWN_TRANSACTION};
 use lx::binder::parcel::{EX_UNSUPPORTED_OPERATION, Parcel};
 
 /// The HAL's name in servicemanager.
@@ -40,8 +40,6 @@ const GET_CHARGE_STATUS: u32 = 9;
 const GET_HEALTH_INFO: u32 = 12;
 /// Its last call: `getBatteryHealthData`.
 const LAST_CALL: u32 = 15;
-/// `getInterfaceVersion()`, which every stable interface has.
-const GET_INTERFACE_VERSION: u32 = 0x00ff_fffe;
 
 /// `IHealthInfoCallback.healthInfoChanged(info)`, one-way.
 const HEALTH_INFO_CHANGED: u32 = 1;

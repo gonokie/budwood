@@ -17,6 +17,7 @@ use budwood::data;
 use budwood::health;
 use budwood::logd;
 use budwood::machine::{self, Launch, Outcome};
+use budwood::power;
 use budwood::properties::PropertyService;
 use budwood::suspend;
 use lx::binder::host::HostService;
@@ -149,14 +150,22 @@ fn run(
             ));
             // Nothing suspends a macOS process but macOS.
             binder_services.extend(suspend::services());
-            // Nor powered: the health HAL, which servicemanager lets
-            // register only once a manifest declares it.
+            // Nor powered: the health and power HALs, which servicemanager
+            // lets register only once a manifest declares them.
             binder_services.push(health::service());
-            let declared = [DeclaredHal {
-                package: health::PACKAGE,
-                version: health::VERSION,
-                instance: health::INSTANCE,
-            }];
+            binder_services.push(power::service());
+            let declared = [
+                DeclaredHal {
+                    package: health::PACKAGE,
+                    version: health::VERSION,
+                    instance: health::INSTANCE,
+                },
+                DeclaredHal {
+                    package: power::PACKAGE,
+                    version: power::VERSION,
+                    instance: power::INSTANCE,
+                },
+            ];
             if let Some(manifest) = android::vendor_manifest(&root, &declared) {
                 provided.push((
                     android::VENDOR_MANIFEST_PATH.to_vec(),

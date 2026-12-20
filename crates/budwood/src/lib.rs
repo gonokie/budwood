@@ -12,6 +12,7 @@ pub mod data;
 pub mod health;
 pub mod logd;
 pub mod machine;
+pub mod power;
 pub mod properties;
 mod scheduler;
 pub mod shim;

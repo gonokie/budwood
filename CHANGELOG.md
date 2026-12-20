@@ -130,6 +130,12 @@ then beta.
   it closes any descriptor of it, and all of them when it exits. SQLite
   can lock its databases, so system_server gets past installing the
   system providers ([#208](https://github.com/gonokie/budwood/issues/208)).
+- The power HAL, answered by budwood for a Mac with nothing to tune:
+  boosts and modes accepted and ignored, no hint sessions or headroom,
+  and a `SupportInfo` that says so, so HintManagerService starts. Stable
+  services now answer `getInterfaceVersion` on its own code, `0xffffff`;
+  the health and suspend services answered it on `getInterfaceHash`'s
+  ([#211](https://github.com/gonokie/budwood/issues/211)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

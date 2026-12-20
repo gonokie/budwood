@@ -20,6 +20,7 @@ use budwood::machine::{self, Launch, Outcome};
 use budwood::power;
 use budwood::properties::PropertyService;
 use budwood::suspend;
+use budwood::vold;
 use lx::binder::host::HostService;
 use lx::fs::IdMap;
 use lx::process::Identity;
@@ -154,6 +155,8 @@ fn run(
             // lets register only once a manifest declares them.
             binder_services.push(health::service());
             binder_services.push(power::service());
+            // Nor are its disks anything but macOS's.
+            binder_services.extend(vold::services());
             let declared = [
                 DeclaredHal {
                     package: health::PACKAGE,

@@ -31,17 +31,18 @@ pub(super) struct Entry {
     id: FileId,
     is_dir: bool,
     /// Its links: a file with others left is not deleted by an unlink.
-    links: u64,
+    links: u32,
 }
 
 impl Entry {
     /// The file at `host`, if there is one.
     pub(super) fn at(host: &Path) -> Option<Self> {
         let st = host_stat(host, false).ok()?;
+        let (_, _, links, _, _) = crate::platform::stat_fields(&st);
         Some(Self {
             id: id_of(&st),
             is_dir: st.st_mode & libc::S_IFMT == libc::S_IFDIR,
-            links: u64::from(st.st_nlink),
+            links,
         })
     }
 

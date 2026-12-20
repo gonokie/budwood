@@ -14,6 +14,77 @@ pub(crate) use imp::{
     pwrite_at, rename_with_flags, reuse_host_pages, stat_fields, sync_fd,
 };
 
+/// What an extended attribute call works on: a host path, whose last
+/// component is never followed (the guest's links are resolved already),
+/// or an open host descriptor.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum XattrTarget<'a> {
+    /// A host path.
+    Path(&'a std::ffi::CStr),
+    /// An open host descriptor.
+    Fd(std::os::fd::RawFd),
+}
+
+/// `value` if the last host call failed for want of the attribute, or of
+/// extended attributes on that file system; else that failure.
+fn if_absent<T>(value: T) -> Result<T, crate::errno::Errno> {
+    let errno = std::io::Error::last_os_error().raw_os_error();
+    if errno == Some(imp::NO_ATTRIBUTE) || errno == Some(libc::ENOTSUP) {
+        Ok(value)
+    } else {
+        Err(crate::errno::Errno::last_host())
+    }
+}
+
+/// Extended attribute `name` of `target` (at most 64 bytes, as the
+/// runtime's own are), or `None` if it has none.
+pub(crate) fn get_xattr(
+    target: XattrTarget<'_>,
+    name: &std::ffi::CStr,
+) -> Result<Option<Vec<u8>>, crate::errno::Errno> {
+    let mut buf = vec![0u8; 64];
+    let len = match target {
+        XattrTarget::Path(path) => imp::path_getxattr(path, name, &mut buf),
+        XattrTarget::Fd(fd) => imp::fd_getxattr(fd, name, &mut buf),
+    };
+    match usize::try_from(len) {
+        Ok(len) => {
+            buf.truncate(len);
+            Ok(Some(buf))
+        }
+        Err(_) => if_absent(None),
+    }
+}
+
+/// Sets extended attribute `name` of `target` to `value`.
+pub(crate) fn set_xattr(
+    target: XattrTarget<'_>,
+    name: &std::ffi::CStr,
+    value: &[u8],
+) -> Result<(), crate::errno::Errno> {
+    let result = match target {
+        XattrTarget::Path(path) => imp::path_setxattr(path, name, value),
+        XattrTarget::Fd(fd) => imp::fd_setxattr(fd, name, value),
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(crate::errno::Errno::last_host())
+    }
+}
+
+/// Removes extended attribute `name` of `target`, if it has one.
+pub(crate) fn remove_xattr(
+    target: XattrTarget<'_>,
+    name: &std::ffi::CStr,
+) -> Result<(), crate::errno::Errno> {
+    let result = match target {
+        XattrTarget::Path(path) => imp::path_removexattr(path, name),
+        XattrTarget::Fd(fd) => imp::fd_removexattr(fd, name),
+    };
+    if result == 0 { Ok(()) } else { if_absent(()) }
+}
+
 const ST_RDONLY: u64 = 0x0001;
 const ST_NOSUID: u64 = 0x0002;
 const ST_NODEV: u64 = 0x0004;

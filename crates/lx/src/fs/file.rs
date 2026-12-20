@@ -300,6 +300,21 @@ pub const STAT_SIZE: usize = 128;
 /// owners shown through `ids`. File type and permission bits have the same
 /// values on both systems.
 pub fn linux_stat(st: &libc::stat, ids: IdMap) -> [u8; STAT_SIZE] {
+    stat_with_owner(st, (ids.uid(st.st_uid), ids.gid(st.st_gid)))
+}
+
+/// `linux_stat` of host path `host` (following a final host link if
+/// `follow`), with the guest owner the file keeps, if any.
+pub fn stat_path(host: &Path, follow: bool, ids: IdMap) -> Result<[u8; STAT_SIZE], Errno> {
+    let st = host_stat(host, follow)?;
+    let path = std::ffi::CString::new(host.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
+    let target = crate::platform::XattrTarget::Path(&path);
+    let owner = super::owner::guest_owner(ids, target, (st.st_uid, st.st_gid));
+    Ok(stat_with_owner(&st, owner))
+}
+
+/// Encodes host metadata as Linux's `struct stat`, owned by `(uid, gid)`.
+fn stat_with_owner(st: &libc::stat, (uid, gid): (u32, u32)) -> [u8; STAT_SIZE] {
     let mut out = [0u8; STAT_SIZE];
     let mut put =
         |offset: usize, bytes: &[u8]| out[offset..offset + bytes.len()].copy_from_slice(bytes);
@@ -308,8 +323,8 @@ pub fn linux_stat(st: &libc::stat, ids: IdMap) -> [u8; STAT_SIZE] {
     put(8, &st.st_ino.to_le_bytes());
     put(16, &mode.to_le_bytes());
     put(20, &nlink.to_le_bytes());
-    put(24, &ids.uid(st.st_uid).to_le_bytes());
-    put(28, &ids.gid(st.st_gid).to_le_bytes());
+    put(24, &uid.to_le_bytes());
+    put(28, &gid.to_le_bytes());
     put(32, &rdev.to_le_bytes());
     put(48, &st.st_size.to_le_bytes());
     put(56, &blksize.to_le_bytes());
@@ -582,17 +597,15 @@ impl OpenFile {
         Ok(())
     }
 
-    /// Changes the file's owner to host IDs `uid` and `gid` (`u32::MAX`
-    /// for either leaves it), as `fchown(2)`.
-    pub fn chown(&self, uid: u32, gid: u32) -> Result<(), Errno> {
+    /// Changes the file's owner to guest IDs `uid` and `gid` (`u32::MAX`
+    /// for either leaves it), as `fchown(2)`, through `ids`.
+    pub fn chown(&self, ids: IdMap, uid: u32, gid: u32) -> Result<(), Errno> {
         if self.is_path_only() {
             return Err(Errno::EBADF);
         }
-        // SAFETY: fchown has no memory-safety preconditions.
-        if unsafe { libc::fchown(self.host_fd(), uid, gid) } != 0 {
-            return Err(Errno::last_host());
-        }
-        Ok(())
+        let st = self.host_stat()?;
+        let target = crate::platform::XattrTarget::Fd(self.host_fd());
+        super::owner::chown(ids, target, (st.st_uid, st.st_gid), uid, gid)
     }
 
     /// The host descriptor.
@@ -930,9 +943,12 @@ impl OpenFile {
     }
 
     /// The file's metadata as a Linux `struct stat`, with owners shown
-    /// through `ids`.
+    /// through `ids`, or the guest owner it keeps.
     pub fn stat(&self, ids: IdMap) -> Result<[u8; STAT_SIZE], Errno> {
-        Ok(linux_stat(&self.host_stat()?, ids))
+        let st = self.host_stat()?;
+        let target = crate::platform::XattrTarget::Fd(self.host_fd());
+        let owner = super::owner::guest_owner(ids, target, (st.st_uid, st.st_gid));
+        Ok(stat_with_owner(&st, owner))
     }
 
     /// Whether this is a regular file or a directory: what `poll` always

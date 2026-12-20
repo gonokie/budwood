@@ -5,6 +5,7 @@ mod epoll;
 mod eventfd;
 mod file;
 mod ids;
+mod owner;
 mod path;
 mod pipe;
 mod socket;
@@ -16,8 +17,11 @@ pub use description::{Description, Object};
 pub use epoll::{EPOLLET, EPOLLONESHOT, Epoll, earliest};
 pub use eventfd::EventFd;
 pub(crate) use file::seal;
-pub use file::{DirEntry, Listing, Lock, OpenFile, OpenFlags, STAT_SIZE, host_stat, linux_stat};
+pub use file::{
+    DirEntry, Listing, Lock, OpenFile, OpenFlags, STAT_SIZE, host_stat, linux_stat, stat_path,
+};
 pub use ids::{IdMap, OVERFLOW_ID};
+pub(crate) use owner::chown_path;
 pub use path::{Follow, PATH_MAX, Resolved, Root, Tmpfs};
 pub use pipe::{PIPE_BUF, PipeEnd, pipe};
 pub use socket::{

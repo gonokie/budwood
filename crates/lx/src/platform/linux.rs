@@ -23,6 +23,60 @@ pub(crate) fn fd_name(fd: RawFd) -> Option<Vec<u8>> {
     Some(link.into_os_string().into_vec())
 }
 
+/// The host's errno for an attribute a file does not have.
+pub(crate) const NO_ATTRIBUTE: libc::c_int = libc::ENODATA;
+
+/// `lgetxattr`.
+pub(crate) fn path_getxattr(path: &CStr, name: &CStr, buf: &mut [u8]) -> isize {
+    // SAFETY: `buf` has room for its length; the strings are NUL-terminated.
+    unsafe {
+        libc::lgetxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    }
+}
+
+/// `fgetxattr`.
+pub(crate) fn fd_getxattr(fd: RawFd, name: &CStr, buf: &mut [u8]) -> isize {
+    // SAFETY: as for `path_getxattr`.
+    unsafe { libc::fgetxattr(fd, name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) }
+}
+
+/// `lsetxattr`.
+pub(crate) fn path_setxattr(path: &CStr, name: &CStr, value: &[u8]) -> libc::c_int {
+    // SAFETY: `value` holds its length; the strings are NUL-terminated.
+    unsafe {
+        libc::lsetxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    }
+}
+
+/// `fsetxattr`.
+pub(crate) fn fd_setxattr(fd: RawFd, name: &CStr, value: &[u8]) -> libc::c_int {
+    // SAFETY: as for `path_setxattr`.
+    unsafe { libc::fsetxattr(fd, name.as_ptr(), value.as_ptr().cast(), value.len(), 0) }
+}
+
+/// `lremovexattr`.
+pub(crate) fn path_removexattr(path: &CStr, name: &CStr) -> libc::c_int {
+    // SAFETY: the strings are NUL-terminated.
+    unsafe { libc::lremovexattr(path.as_ptr(), name.as_ptr()) }
+}
+
+/// `fremovexattr`.
+pub(crate) fn fd_removexattr(fd: RawFd, name: &CStr) -> libc::c_int {
+    // SAFETY: `name` is NUL-terminated.
+    unsafe { libc::fremovexattr(fd, name.as_ptr()) }
+}
+
 /// Drops the host pages at `ptr..ptr + len`; they read back as zero.
 pub(crate) fn discard_host_pages(ptr: *mut u8, len: usize) {
     // SAFETY: the caller passes a page-aligned range inside a live private

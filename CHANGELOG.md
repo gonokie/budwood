@@ -145,6 +145,11 @@ then beta.
   made outside the guests. Android's EventHub can watch `/dev/input`, so
   InputManagerService starts
   ([#213](https://github.com/gonokie/budwood/issues/213)).
+- The compositor accepts listeners for region sampling, FPS, tunnel mode
+  and HDR layer information, and never calls them. WindowManagerService
+  registers a tunnel mode listener as it starts and gave up when refused,
+  so it now starts
+  ([#217](https://github.com/gonokie/budwood/issues/217)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

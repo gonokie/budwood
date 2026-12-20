@@ -76,6 +76,10 @@ then beta.
 - `--socket NAME[:TYPE]` binds a socket at `/dev/socket/NAME` and passes
   it to the program in `ANDROID_SOCKET_NAME`, as Android's init does for a
   service ([#170](https://github.com/gonokie/budwood/issues/170)).
+- Under a root, a file owner the host cannot hold is kept in a
+  `user.budwood.owner` extended attribute, so `chown` to Android's
+  other users succeeds and `stat` shows them
+  ([#188](https://github.com/gonokie/budwood/issues/188)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

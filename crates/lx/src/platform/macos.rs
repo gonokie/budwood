@@ -40,6 +40,65 @@ pub(crate) fn fd_name(fd: RawFd) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// The host's errno for an attribute a file does not have.
+pub(crate) const NO_ATTRIBUTE: libc::c_int = libc::ENOATTR;
+
+/// `getxattr` of host path `path`, its final link not followed.
+pub(crate) fn path_getxattr(path: &CStr, name: &CStr, buf: &mut [u8]) -> isize {
+    let nofollow = libc::XATTR_NOFOLLOW;
+    // SAFETY: `buf` has room for its length; the strings are NUL-terminated.
+    unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            0,
+            nofollow,
+        )
+    }
+}
+
+/// `fgetxattr`.
+pub(crate) fn fd_getxattr(fd: RawFd, name: &CStr, buf: &mut [u8]) -> isize {
+    // SAFETY: `buf` has room for its length; `name` is NUL-terminated.
+    unsafe { libc::fgetxattr(fd, name.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0) }
+}
+
+/// `setxattr` of host path `path`, its final link not followed.
+pub(crate) fn path_setxattr(path: &CStr, name: &CStr, value: &[u8]) -> libc::c_int {
+    let nofollow = libc::XATTR_NOFOLLOW;
+    // SAFETY: `value` holds its length; the strings are NUL-terminated.
+    unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            nofollow,
+        )
+    }
+}
+
+/// `fsetxattr`.
+pub(crate) fn fd_setxattr(fd: RawFd, name: &CStr, value: &[u8]) -> libc::c_int {
+    // SAFETY: `value` holds its length; `name` is NUL-terminated.
+    unsafe { libc::fsetxattr(fd, name.as_ptr(), value.as_ptr().cast(), value.len(), 0, 0) }
+}
+
+/// `removexattr` of host path `path`, its final link not followed.
+pub(crate) fn path_removexattr(path: &CStr, name: &CStr) -> libc::c_int {
+    // SAFETY: the strings are NUL-terminated.
+    unsafe { libc::removexattr(path.as_ptr(), name.as_ptr(), libc::XATTR_NOFOLLOW) }
+}
+
+/// `fremovexattr`.
+pub(crate) fn fd_removexattr(fd: RawFd, name: &CStr) -> libc::c_int {
+    // SAFETY: `name` is NUL-terminated.
+    unsafe { libc::fremovexattr(fd, name.as_ptr(), 0) }
+}
+
 /// Tells macOS the host pages at `ptr..ptr + len` hold nothing worth keeping:
 /// they leave the process footprint and may be reclaimed, reading back as
 /// zero or old contents until [`reuse_host_pages`] is called.

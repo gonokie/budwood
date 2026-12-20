@@ -92,13 +92,15 @@ pub(crate) fn chown(
     }
 }
 
-/// [`chown`] of host path `host`, its final component not followed.
-pub(crate) fn chown_path(
-    ids: IdMap,
-    host: &std::path::Path,
-    uid: u32,
-    gid: u32,
-) -> Result<(), Errno> {
+/// `chown` of the host file at `host` (its final component not followed)
+/// to guest `uid` and `gid`, as a guest's `chown` would under `ids`: an
+/// owner the map has no host owner for is kept with the file, as the
+/// runtime keeps it.
+///
+/// # Errors
+///
+/// The file cannot be looked at, or its owner cannot be changed or kept.
+pub fn chown_path(ids: IdMap, host: &std::path::Path, uid: u32, gid: u32) -> Result<(), Errno> {
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt as _;
     let meta = std::fs::symlink_metadata(host).map_err(|e| Errno::from_io(&e))?;

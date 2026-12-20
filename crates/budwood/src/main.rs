@@ -13,6 +13,7 @@ use budwood::android::{self, AreaFull, PropertyArea};
 use budwood::apexservice::{self, ApexService};
 use budwood::cli::{self, Command};
 use budwood::compositor::{self, Compositor, HEADLESS};
+use budwood::data;
 use budwood::health;
 use budwood::logd;
 use budwood::machine::{self, Launch, Outcome};
@@ -103,6 +104,7 @@ fn run(
     let mut provided = Vec::new();
     let mut property_service = None;
     let mut tmpfs = Vec::new();
+    let mut binds = Vec::new();
     let mut binder_services: Vec<(String, Arc<dyn HostService>)> = Vec::new();
     if root != Path::new("/") {
         // A separate root is a system image: run as its root user, with
@@ -124,6 +126,12 @@ fn run(
             match PropertyService::new(area, &std::env::temp_dir()) {
                 Ok(service) => property_service = Some(service),
                 Err(e) => return fail(format!("cannot make the property area: {e}")),
+            }
+            // What init and vold make in /data at boot, installd and
+            // system_server expect.
+            match data::prepare(&root, owners) {
+                Ok(data_data) => binds.push((data::USER_0.as_bytes().to_vec(), data_data)),
+                Err(e) => return fail(format!("cannot lay out /data: {e}")),
             }
             match android::mnt_tmpfs() {
                 Ok(mnt) => tmpfs.push((b"/mnt".to_vec(), mnt)),
@@ -179,6 +187,7 @@ fn run(
         )],
         sockets,
         tmpfs,
+        binds,
         binder_services,
         properties: property_service,
         random,

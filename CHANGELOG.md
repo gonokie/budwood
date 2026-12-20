@@ -114,6 +114,10 @@ then beta.
   root has none. A service budwood answers can keep the binders a call
   sends it and call them back, one way
   ([#202](https://github.com/gonokie/budwood/issues/202)).
+- budwood lays out an Android root's `/data` as init and vold do at boot,
+  from the image's own `post-fs-data` `mkdir`s and user 0's storage, with
+  `/data/data` bound at `/data/user/0`, so the image's installd runs
+  ([#204](https://github.com/gonokie/budwood/issues/204)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

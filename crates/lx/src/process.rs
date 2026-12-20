@@ -419,6 +419,7 @@ impl Process {
     /// it can be reaped.
     pub fn close_files(&mut self) {
         self.fds.close_all();
+        self.kernel().record_locks().release_all(self.ids.pid);
         // Some of them may have been sockets' last outside a queue.
         self.kernel().names().collect();
     }
@@ -604,7 +605,9 @@ impl Process {
         self.futexes.clear();
         self.kicks.clear();
         self.leader_status = None;
-        self.fds.close_cloexec();
+        for file in self.fds.close_cloexec() {
+            self.drop_record_locks(&file);
+        }
         self.signals.reset_for_exec();
         self.apply_exec_metadata(loaded, resolved_guest, cmdline);
         self.kernel.mark_exec(self.ids.pid);

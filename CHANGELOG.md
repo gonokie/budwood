@@ -124,6 +124,12 @@ then beta.
   macOS keeps under the prefix); every file has an SELinux label,
   unlabeled until one is set. installd's `restorecon` now works, so app
   data is created ([#206](https://github.com/gonokie/budwood/issues/206)).
+- `fcntl` record locks: `F_GETLK`, `F_SETLK` and `F_SETLKW`, and the
+  open-file-description `F_OFD_*` forms, kept by budwood so that guest
+  processes conflict as Linux's do. A process's locks on a file go when
+  it closes any descriptor of it, and all of them when it exits. SQLite
+  can lock its databases, so system_server gets past installing the
+  system providers ([#208](https://github.com/gonokie/budwood/issues/208)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

@@ -8,6 +8,7 @@ mod ids;
 mod owner;
 mod path;
 mod pipe;
+pub(crate) mod record_lock;
 mod socket;
 mod socket_file;
 mod table;

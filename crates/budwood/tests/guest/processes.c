@@ -1037,6 +1037,77 @@ static int test_after_exec_context(void) {
     return 0;
 }
 
+/* SQLite's locks between two processes, on the file `path`: the parent's
+ * write lock keeps the child out and is reported to it, the child waits
+ * for it, and the child's goes when it exits. */
+
+#define F_GETLK 5
+#define F_SETLK 6
+#define F_SETLKW 7
+#define F_RDLCK 0
+#define F_WRLCK 1
+#define F_UNLCK 2
+#define EAGAIN 11
+
+struct flock_k {
+    short l_type;
+    short l_whence;
+    i64 l_start;
+    i64 l_len;
+    i32 l_pid;
+};
+
+static i64 record_lock(int fd, int cmd, short type, i64 start, i64 len, struct flock_k *out) {
+    struct flock_k lock = {type, 0, start, len, 0};
+    i64 r = syscall3(NR_fcntl, fd, cmd, &lock);
+    if (out) *out = lock;
+    return r;
+}
+
+static int test_record_locks(const char *path) {
+    int fd = (int)syscall4(NR_openat, AT_FDCWD, path, O_RDWR, 0);
+    CHECK(fd >= 0);
+    CHECK(record_lock(fd, F_SETLK, F_WRLCK, 0, 10, 0) == 0);
+    int ready[2], got[2];
+    CHECK(syscall2(NR_pipe2, ready, 0) == 0 && syscall2(NR_pipe2, got, 0) == 0);
+    i64 parent = syscall0(NR_getpid);
+
+    i64 child = do_fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        /* Not inherited: the parent's lock keeps the child out. */
+        CHECK(record_lock(fd, F_SETLK, F_WRLCK, 0, 1, 0) == -EAGAIN);
+        CHECK(record_lock(fd, F_SETLK, F_RDLCK, 9, 1, 0) == -EAGAIN);
+        CHECK(record_lock(fd, F_SETLK, F_WRLCK, 10, 0, 0) == 0);
+        struct flock_k held;
+        CHECK(record_lock(fd, F_GETLK, F_RDLCK, 0, 0, &held) == 0);
+        CHECK(held.l_type == F_WRLCK && held.l_start == 0 && held.l_len == 10);
+        CHECK(held.l_pid == (i32)parent);
+        CHECK(syscall3(NR_write, ready[1], "r", 1) == 1);
+        /* Waits for the parent to let go. */
+        CHECK(record_lock(fd, F_SETLKW, F_WRLCK, 0, 10, 0) == 0);
+        CHECK(syscall3(NR_write, got[1], "g", 1) == 1);
+        exit_group(7);
+    }
+
+    char c = 0;
+    CHECK(syscall3(NR_read, ready[0], &c, 1) == 1 && c == 'r');
+    struct flock_k held;
+    CHECK(record_lock(fd, F_GETLK, F_WRLCK, 20, 1, &held) == 0);
+    CHECK(held.l_type == F_WRLCK && held.l_start == 10 && held.l_len == 0);
+    CHECK(held.l_pid == (i32)child);
+    CHECK(record_lock(fd, F_SETLK, F_UNLCK, 0, 0, 0) == 0);
+    CHECK(syscall3(NR_read, got[0], &c, 1) == 1 && c == 'g');
+    i32 status = 0;
+    CHECK(syscall4(NR_wait4, child, &status, 0, 0) == child);
+    CHECK(((status >> 8) & 0xff) == 7);
+    /* Gone with the child. */
+    CHECK(record_lock(fd, F_GETLK, F_WRLCK, 0, 0, &held) == 0);
+    CHECK(held.l_type == F_UNLCK);
+    put("record locks ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc >= 2);
@@ -1063,6 +1134,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(argv[1], "capabilities")) return test_capabilities(argv[0]);
     if (str_eq(argv[1], "exec-caps")) return test_exec_caps();
     if (str_eq(argv[1], "exec-context")) return test_exec_context(argv[0]);
+    if (str_eq(argv[1], "record-locks") && argc == 3) return test_record_locks(argv[2]);
     if (str_eq(argv[1], "after-exec-context")) return test_after_exec_context();
     return 2;
 }

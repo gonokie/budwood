@@ -515,6 +515,22 @@ fn an_app_keeps_the_capabilities_it_asks_for() {
 }
 
 #[test]
+fn record_locks_keep_processes_apart_as_sqlites_need() {
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("record-locks-{}", std::process::id()));
+    std::fs::write(&path, [0u8; 100]).unwrap();
+    let file = path.to_str().expect("a UTF-8 path");
+    let r = run(
+        &[],
+        &guest("processes", Link::Static),
+        &["record-locks", file],
+    )
+    .success();
+    assert_eq!(r.stdout, "record locks ok\n");
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn an_exec_runs_as_the_selinux_context_set_for_it() {
     let r = run(&[], &guest("processes", Link::Static), &["exec-context"]).success();
     assert_eq!(

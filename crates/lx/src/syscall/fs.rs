@@ -322,7 +322,11 @@ impl Process {
     }
 
     pub(super) fn sys_close(&mut self, fd: u64) -> SysResult {
-        self.fds.close(fd_arg(fd)?)?;
+        let fd = fd_arg(fd)?;
+        let file = Arc::clone(self.fds.get(fd)?);
+        self.fds.close(fd)?;
+        self.drop_record_locks(&file);
+        drop(file);
         // The descriptor may have been a socket's last outside a queue.
         self.kernel().names().collect();
         Ok(0)
@@ -721,8 +725,13 @@ impl Process {
             return Err(Errno::EINVAL.into());
         }
         let file = Arc::clone(self.fds.get(old)?);
+        let replaced = self.fds.get(new).ok().map(Arc::clone);
         self.fds.insert_at(new, file, flags != 0)?;
         // It closed whatever `new` was.
+        // Dropped at the end of the block, before the names are collected.
+        if let Some(replaced) = replaced {
+            self.drop_record_locks(&replaced);
+        }
         self.kernel().names().collect();
         Ok(new as u64)
     }

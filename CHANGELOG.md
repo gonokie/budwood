@@ -175,6 +175,13 @@ then beta.
   unsupported. StorageManagerService connects to both, and system_server
   gets past `fstrim`, where it could die on a missing vold
   ([#223](https://github.com/gonokie/budwood/issues/223)).
+- netd, answered by budwood for a Mac whose network is macOS's: it is
+  alive, networks, routes, interfaces, firewall and bandwidth rules,
+  permissions and DNS are accepted, there are no interfaces of its own,
+  no forwarding and no tethering, and IPsec, the CLAT, tethering and its
+  offload are unsupported. NetworkManagementService connects, where
+  system_server's watchdog killed it waiting
+  ([#224](https://github.com/gonokie/budwood/issues/224)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

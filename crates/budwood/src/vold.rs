@@ -26,7 +26,10 @@ use std::sync::Arc;
 
 use lx::binder::Sender;
 use lx::binder::host::{HostService, UNKNOWN_TRANSACTION};
-use lx::binder::parcel::{EX_UNSUPPORTED_OPERATION, Parcel};
+use lx::binder::parcel::Parcel;
+
+/// Why vold refuses what it does not do.
+const REFUSAL: &str = "macOS manages a Mac's disks";
 
 /// vold's name in servicemanager.
 pub const NAME: &str = "vold";
@@ -173,11 +176,7 @@ impl HostService for Vold {
                 r.bool(false);
             }),
             // Disks, volumes, OBBs, FUSE, checkpoints and statistics.
-            1..=LAST_CALL => {
-                let mut reply = Parcel::new();
-                reply.exception(EX_UNSUPPORTED_OPERATION, "macOS manages a Mac's disks");
-                Ok(reply)
-            }
+            1..=LAST_CALL => Parcel::unsupported(REFUSAL),
             _ => Err(UNKNOWN_TRANSACTION),
         }
     }
@@ -230,6 +229,8 @@ pub fn services() -> [(String, Arc<dyn HostService>); 2] {
 
 #[cfg(test)]
 mod tests {
+    use lx::binder::parcel::EX_UNSUPPORTED_OPERATION;
+
     use super::*;
     use crate::testing::{SENDER, reply, words};
 

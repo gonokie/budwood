@@ -15,7 +15,7 @@
 
 use lx::binder::Sender;
 use lx::binder::host::{HostService, UNKNOWN_TRANSACTION};
-use lx::binder::parcel::Parcel;
+use lx::binder::parcel::{EX_UNSUPPORTED_OPERATION, Parcel};
 
 use crate::android::ApexManifest;
 
@@ -37,8 +37,6 @@ const LAST_CALL: u32 = 23;
 
 /// `ApexInfo.Partition.SYSTEM`.
 const PARTITION_SYSTEM: i32 = 0;
-/// `EX_UNSUPPORTED_OPERATION`.
-const EX_UNSUPPORTED_OPERATION: i32 = -7;
 
 /// An active APEX, as `ApexInfo` describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]

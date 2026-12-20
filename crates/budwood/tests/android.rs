@@ -346,12 +346,13 @@ fn servicemanager_serves_the_service_tool() {
     // budwood's own services register as soon as servicemanager runs.
     assert_eq!(
         r.stdout,
-        "Found 5 services:\n\
-         0\tandroid.system.suspend.ISystemSuspend/default: [android.system.suspend.ISystemSuspend]\n\
-         1\tapexservice: [android.apex.IApexService]\n\
-         2\tmanager: [android.os.IServiceManager]\n\
-         3\tsuspend_control: [android.system.suspend.ISuspendControlService]\n\
-         4\tsuspend_control_internal: \
+        "Found 6 services:\n\
+         0\tSurfaceFlingerAIDL: [android.gui.ISurfaceComposer]\n\
+         1\tandroid.system.suspend.ISystemSuspend/default: [android.system.suspend.ISystemSuspend]\n\
+         2\tapexservice: [android.apex.IApexService]\n\
+         3\tmanager: [android.os.IServiceManager]\n\
+         4\tsuspend_control: [android.system.suspend.ISuspendControlService]\n\
+         5\tsuspend_control_internal: \
          [android.system.suspend.internal.ISuspendControlServiceInternal]\n\
          Service manager: found\ntrue\n"
     );

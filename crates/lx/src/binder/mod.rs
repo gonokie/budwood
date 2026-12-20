@@ -2815,6 +2815,69 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_carries_files_to_callers_that_take_them() {
+        /// Hands out one end of a socket pair.
+        #[derive(Debug)]
+        struct Ends(Arc<Description>);
+        impl host::HostService for Ends {
+            fn descriptor(&self) -> &str {
+                "test.IEnds"
+            }
+            fn call(&self, _: u32, _: &[u8], _: Sender) -> Result<parcel::Parcel, i32> {
+                let mut reply = parcel::Parcel::new();
+                reply.no_exception().file(Arc::clone(&self.0));
+                Ok(reply)
+            }
+        }
+        let (end, _) =
+            crate::fs::UnixSocket::pair(crate::fs::SocketType::SeqPacket, Default::default());
+        let end = Arc::new(Description::socket(end, 0));
+        let (context, manager, _) = manager_with_echo(true);
+        context.serve("ends", Arc::new(Ends(Arc::clone(&end))));
+        let tr = received(manager.read(10), &[]);
+        let [_, ends, _] = manager.object(&tr, 0);
+        manager
+            .binder
+            .update_ref(u32::try_from(ends).unwrap(), RefChange::IncStrong);
+        manager.binder.free_buffer(10, tr.buffer);
+        let to = TransactionData {
+            target: ends,
+            ..call(1, TF_ACCEPT_FDS)
+        };
+        manager.send(10, &to, false, &[]);
+        let read = manager.binder.read(10, 1024, true, None).unwrap();
+        let tr = match &decode(&read.bytes)[..] {
+            [
+                Ret::Plain(BR_NOOP),
+                Ret::Plain(BR_TRANSACTION_COMPLETE),
+                Ret::Transaction(BR_REPLY, tr),
+            ] => *tr,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((tr.data_size, tr.offsets_size), (4 + 24, 8));
+        assert_eq!(read.files.len(), 1);
+        assert_eq!(read.files[0].0, tr.buffer + 4 + 8, "the descriptor's place");
+        assert!(Arc::ptr_eq(&read.files[0].1, &end));
+        manager.binder.put_fd(tr.buffer + 4 + 8, 42).unwrap();
+        // Owned by the receiver, as `writeDupFileDescriptor` sends it.
+        assert_eq!(manager.object(&tr, 0), [kind(BINDER_TYPE_FD, 0), 42, 1]);
+        manager.binder.free_buffer(10, tr.buffer);
+        // A caller that takes no files gets none: the call fails, as one
+        // the driver refuses does.
+        manager.send(
+            10,
+            &TransactionData {
+                target: ends,
+                ..call(1, 0)
+            },
+            false,
+            &[],
+        );
+        assert_eq!(manager.read(10), Some(vec![Ret::Plain(BR_FAILED_REPLY)]));
+        assert!(manager.read(10).is_none(), "nothing more");
+    }
+
+    #[test]
     fn every_registration_comes_before_the_first_client() {
         let context = Context::new(DEVICES[0]);
         context.serve("one", Arc::new(Echo));

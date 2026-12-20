@@ -70,14 +70,6 @@ pub fn services() -> Vec<(String, Arc<dyn HostService>)> {
         .collect()
 }
 
-/// A reply with no exception, and what `write` adds.
-fn ok(write: impl FnOnce(&mut Parcel)) -> Result<Parcel, i32> {
-    let mut reply = Parcel::new();
-    reply.no_exception();
-    write(&mut reply);
-    Ok(reply)
-}
-
 /// `ISystemSuspend`: every wake lock is granted, and is the one lock.
 #[derive(Debug)]
 pub struct SystemSuspend {
@@ -106,10 +98,10 @@ impl HostService for SystemSuspend {
 
     fn call(&self, code: u32, _data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
         match code {
-            ACQUIRE_WAKE_LOCK => ok(|r| {
+            ACQUIRE_WAKE_LOCK => Parcel::ok(|r| {
                 r.service(Arc::clone(&self.lock));
             }),
-            GET_INTERFACE_VERSION => ok(|r| {
+            GET_INTERFACE_VERSION => Parcel::ok(|r| {
                 r.i32(VERSION);
             }),
             _ => Err(UNKNOWN_TRANSACTION),
@@ -128,8 +120,8 @@ impl HostService for WakeLock {
 
     fn call(&self, code: u32, _data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
         match code {
-            RELEASE => ok(|_| {}),
-            GET_INTERFACE_VERSION => ok(|r| {
+            RELEASE => Parcel::ok(|_| {}),
+            GET_INTERFACE_VERSION => Parcel::ok(|r| {
                 r.i32(VERSION);
             }),
             _ => Err(UNKNOWN_TRANSACTION),
@@ -148,17 +140,19 @@ impl HostService for ControlInternal {
 
     fn call(&self, code: u32, _data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
         match code {
-            ENABLE_AUTOSUSPEND => ok(|r| {
+            ENABLE_AUTOSUSPEND => Parcel::ok(|r| {
                 r.bool(true);
             }),
-            FORCE_SUSPEND => ok(|r| {
+            FORCE_SUSPEND => Parcel::ok(|r| {
                 r.bool(false);
             }),
             // No wake locks, wakeups or suspends to tell of.
-            GET_WAKE_LOCK_STATS | GET_WAKE_LOCK_STATS_FILTERED | GET_WAKEUP_STATS => ok(|r| {
-                r.i32(0);
-            }),
-            GET_SUSPEND_STATS => ok(|r| {
+            GET_WAKE_LOCK_STATS | GET_WAKE_LOCK_STATS_FILTERED | GET_WAKEUP_STATS => {
+                Parcel::ok(|r| {
+                    r.i32(0);
+                })
+            }
+            GET_SUSPEND_STATS => Parcel::ok(|r| {
                 r.i32(1).parcelable(|p| {
                     for _ in 0..SUSPEND_INFO_FIELDS {
                         p.i64(0);
@@ -181,10 +175,10 @@ impl HostService for Control {
 
     fn call(&self, code: u32, _data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
         match code {
-            REGISTER_CALLBACK | REGISTER_WAKELOCK_CALLBACK => ok(|r| {
+            REGISTER_CALLBACK | REGISTER_WAKELOCK_CALLBACK => Parcel::ok(|r| {
                 r.bool(true);
             }),
-            GET_INTERFACE_VERSION => ok(|r| {
+            GET_INTERFACE_VERSION => Parcel::ok(|r| {
                 r.i32(VERSION);
             }),
             _ => Err(UNKNOWN_TRANSACTION),

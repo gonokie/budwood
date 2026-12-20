@@ -1,4 +1,5 @@
-//! `memfd_create`, the seals on memfds, and `ftruncate`.
+//! `memfd_create`, the seals on memfds, `ftruncate`, and the ashmem
+//! ioctls Android's kernels answer on memfds.
 
 use std::sync::Arc;
 
@@ -26,6 +27,26 @@ const MFD_NAME_MAX: usize = 249;
 pub(super) const F_ADD_SEALS: u64 = 1033;
 /// `F_GET_SEALS`.
 pub(super) const F_GET_SEALS: u64 = 1034;
+
+/// The ioctl type of ashmem's requests, `__ASHMEMIOC`.
+const ASHMEMIOC: u64 = 0x77;
+/// `ASHMEM_GET_NAME`: `_IOR(__ASHMEMIOC, 2, char[ASHMEM_NAME_LEN])`.
+const ASHMEM_GET_NAME: u64 = 0x8100_7702;
+/// `ASHMEM_GET_SIZE`: `_IO(__ASHMEMIOC, 4)`.
+const ASHMEM_GET_SIZE: u64 = 0x7704;
+/// `ASHMEM_GET_PROT_MASK`: `_IO(__ASHMEMIOC, 6)`.
+const ASHMEM_GET_PROT_MASK: u64 = 0x7706;
+/// `PROT_READ | PROT_EXEC`: what a memfd's mappings may always do.
+const PROT_READ_EXEC: u64 = 0x5;
+/// `PROT_READ | PROT_WRITE | PROT_EXEC`: what an unsealed memfd's may.
+const PROT_ALL: u64 = 0x7;
+/// The seals against writes.
+const WRITE_SEALS: u32 = seal::WRITE | seal::FUTURE_WRITE;
+
+/// Whether ioctl `request` is one of ashmem's.
+pub(super) fn is_ashmem_request(request: u64) -> bool {
+    (request >> 8) & 0xff == ASHMEMIOC
+}
 
 impl Process {
     /// `memfd_create(name, flags)`: an anonymous file, open for reading
@@ -68,6 +89,37 @@ impl Process {
         let seals = u32::try_from(seals).map_err(|_| Errno::EINVAL)?;
         file.add_seals(seals)?;
         Ok(0)
+    }
+
+    /// Ashmem ioctl `request` on memfd `file`, as Android's kernels answer
+    /// them so that a memfd can stand in for an ashmem region: its size,
+    /// its name, and how it may be mapped. libcutils uses memfds for ashmem
+    /// only if `ASHMEM_GET_SIZE` works. Other ashmem requests are not
+    /// answered, as Linux answers unknown ones.
+    pub(super) fn memfd_ashmem_ioctl(
+        &mut self,
+        file: &OpenFile,
+        request: u64,
+        arg: u64,
+    ) -> SysResult {
+        match request {
+            ASHMEM_GET_SIZE => Ok(file.size()?),
+            ASHMEM_GET_PROT_MASK => Ok(if file.sealed(WRITE_SEALS) {
+                PROT_READ_EXEC
+            } else {
+                PROT_ALL
+            }),
+            ASHMEM_GET_NAME => {
+                let path = file.path();
+                let name = path
+                    .strip_prefix(b"/memfd:")
+                    .and_then(|name| name.strip_suffix(b" (deleted)"))
+                    .unwrap_or_default();
+                self.mm.write_user(arg, &[name, b"\0"].concat())?;
+                Ok(0)
+            }
+            _ => Err(Errno::ENOTTY.into()),
+        }
     }
 
     /// `ftruncate(fd, length)`. Pages of shared mappings that end up past
@@ -420,5 +472,71 @@ mod tests {
             ),
             ret(0)
         );
+    }
+
+    #[test]
+    fn memfds_answer_ashmem_requests() {
+        let (mut p, scratch) = process();
+        let fd = created(memfd(
+            &mut p,
+            scratch,
+            b"ApplicationSharedMemory",
+            MFD_ALLOW_SEALING,
+        ));
+        let ioctl = |p: &mut Process, request, arg| call(p, nr::IOCTL, [fd, request, arg]);
+        assert_eq!(ioctl(&mut p, ASHMEM_GET_SIZE, 0), ret(0));
+        assert_eq!(call(&mut p, nr::FTRUNCATE, [fd, 4096, 0]), ret(0));
+        assert_eq!(ioctl(&mut p, ASHMEM_GET_SIZE, 0), ret(4096));
+        let name = scratch + 1024;
+        assert_eq!(ioctl(&mut p, ASHMEM_GET_NAME, name), ret(0));
+        let mut got = [0xffu8; 24];
+        p.mm.read_user(name, &mut got).unwrap();
+        assert_eq!(&got, b"ApplicationSharedMemory\0");
+        assert_eq!(ioctl(&mut p, ASHMEM_GET_NAME, 0x10), err(Errno::EFAULT));
+        // How it may be mapped follows its seals, as ashmem_set_prot_region
+        // sets them.
+        assert_eq!(ioctl(&mut p, ASHMEM_GET_PROT_MASK, 0), ret(7));
+        let future = seal::FUTURE_WRITE.into();
+        assert_eq!(call(&mut p, nr::FCNTL, [fd, F_ADD_SEALS, future]), ret(0));
+        assert_eq!(ioctl(&mut p, ASHMEM_GET_PROT_MASK, 0), ret(5));
+        let sealed = created(memfd(&mut p, scratch, b"w", MFD_ALLOW_SEALING));
+        let write = seal::WRITE.into();
+        assert_eq!(
+            call(&mut p, nr::FCNTL, [sealed, F_ADD_SEALS, write]),
+            ret(0)
+        );
+        assert_eq!(
+            call(&mut p, nr::IOCTL, [sealed, ASHMEM_GET_PROT_MASK, 0]),
+            ret(5)
+        );
+        // Requests to change a region are ashmem's, not a memfd's.
+        const ASHMEM_SET_SIZE: u64 = 0x4008_7703;
+        assert_eq!(ioctl(&mut p, ASHMEM_SET_SIZE, 4096), err(Errno::ENOTTY));
+        // An unnamed one has an empty name.
+        let unnamed = created(memfd(&mut p, scratch, b"", 0));
+        assert_eq!(
+            call(&mut p, nr::IOCTL, [unnamed, ASHMEM_GET_NAME, name]),
+            ret(0)
+        );
+        p.mm.read_user(name, &mut got[..1]).unwrap();
+        assert_eq!(got[0], 0);
+    }
+
+    #[test]
+    fn other_files_are_not_ashmem() {
+        let (mut p, _) = process();
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("budwood-ashmem-{}", std::process::id()));
+        std::fs::write(&dir, b"x").unwrap();
+        let file = OpenFile::from_host_path(b"/x", &dir).unwrap();
+        std::fs::remove_file(&dir).unwrap();
+        let fd = p.fds.insert(Arc::new(file.into()), false).unwrap() as u64;
+        assert!(matches!(
+            call(&mut p, nr::IOCTL, [fd, ASHMEM_GET_SIZE, 0]),
+            Err(SyscallError::Unsupported(_))
+        ));
+        assert!(is_ashmem_request(ASHMEM_GET_NAME));
+        assert!(!is_ashmem_request(0x5401));
+        assert!(!is_ashmem_request(0x7700_0000));
     }
 }

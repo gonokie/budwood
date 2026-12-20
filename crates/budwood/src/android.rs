@@ -38,11 +38,15 @@ const PROPERTY_FILES: &[&str] = &[
 /// without it, ART falls back to a collector its boot image was not
 /// compiled for, and runs without the image.
 ///
-/// Its init's property service takes Bionic's second protocol.
+/// Its init's property service takes Bionic's second protocol. It has no
+/// GPU, so Zygote does not preload graphics drivers. Its memfds answer
+/// ashmem's ioctls, as Android's kernels' do, and it has no `/dev/ashmem`,
+/// so libcutils makes shared memory regions from memfds.
 const DEVICE_PROPERTIES: &[(&str, &str)] = &[
     ("ro.dalvik.vm.enable_uffd_gc", "true"),
     ("ro.property_service.version", "2"),
     ("ro.zygote.disable_gl_preload", "true"),
+    ("sys.use_memfd", "true"),
 ];
 
 /// Where apexd lists the active APEXes.

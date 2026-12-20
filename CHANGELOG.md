@@ -85,6 +85,12 @@ then beta.
   `attr/exec`; selinuxfs's `context` file checks a context's form. Zygote
   can now start system_server under its own context
   ([#190](https://github.com/gonokie/budwood/issues/190)).
+- Memfds answer ashmem's `ASHMEM_GET_SIZE`, `ASHMEM_GET_NAME` and
+  `ASHMEM_GET_PROT_MASK`, as Android's kernels' do, and Android systems get
+  `sys.use_memfd`, so libcutils makes shared memory regions from memfds
+  ([#192](https://github.com/gonokie/budwood/issues/192)). They also get
+  `ro.zygote.disable_gl_preload`, as budwood has no GPU, which
+  [#179](https://github.com/gonokie/budwood/pull/179) set without saying.
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

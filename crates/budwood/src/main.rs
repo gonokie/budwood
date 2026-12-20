@@ -8,10 +8,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use budwood::android::DeclaredHal;
 use budwood::android::{self, AreaFull, PropertyArea};
 use budwood::apexservice::{self, ApexService};
 use budwood::cli::{self, Command};
 use budwood::compositor::{self, Compositor, HEADLESS};
+use budwood::health;
 use budwood::logd;
 use budwood::machine::{self, Launch, Outcome};
 use budwood::properties::PropertyService;
@@ -139,6 +141,20 @@ fn run(
             ));
             // Nothing suspends a macOS process but macOS.
             binder_services.extend(suspend::services());
+            // Nor powered: the health HAL, which servicemanager lets
+            // register only once a manifest declares it.
+            binder_services.push(health::service());
+            let declared = [DeclaredHal {
+                package: health::PACKAGE,
+                version: health::VERSION,
+                instance: health::INSTANCE,
+            }];
+            if let Some(manifest) = android::vendor_manifest(&root, &declared) {
+                provided.push((
+                    android::VENDOR_MANIFEST_PATH.to_vec(),
+                    Arc::from(manifest.into_bytes()),
+                ));
+            }
             // Nor is anything composed but by macOS.
             binder_services.push((
                 compositor::NAME.to_owned(),

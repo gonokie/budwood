@@ -31,6 +31,11 @@ pub struct Parcel {
     services: Vec<(u64, Arc<dyn HostService>)>,
     /// The files in it, by the number its objects give them.
     files: Vec<Arc<Description>>,
+    /// The runtime's handles a reply asks it to keep.
+    kept: Vec<u32>,
+    /// The one-way calls a reply asks the runtime to send after it: to
+    /// which handle, with which code and parcel.
+    calls: Vec<(u32, u32, Parcel)>,
 }
 
 impl Parcel {
@@ -57,6 +62,42 @@ impl Parcel {
     /// The files in it, by the number its objects give them.
     pub fn files(&self) -> &[Arc<Description>] {
         &self.files
+    }
+
+    /// Asks the runtime, as this reply goes, to keep its handle `handle`
+    /// (one a call sent it) for as long as it lives, to call later.
+    pub fn keep(&mut self, handle: u32) -> &mut Self {
+        self.kept.push(handle);
+        self
+    }
+
+    /// Asks the runtime to send, once this reply has gone, the one-way
+    /// call `code` with `data` to its handle `handle`: as a service calls
+    /// back the callbacks it is given.
+    pub fn then_call(&mut self, handle: u32, code: u32, data: Self) -> &mut Self {
+        self.calls.push((handle, code, data));
+        self
+    }
+
+    /// The handles a reply asks the runtime to keep.
+    pub fn kept(&self) -> &[u32] {
+        &self.kept
+    }
+
+    /// The one-way calls a reply asks the runtime to send after it: to
+    /// which handle, with which code and parcel.
+    pub fn calls(&self) -> &[(u32, u32, Self)] {
+        &self.calls
+    }
+
+    /// The handles a reply asks the runtime to keep.
+    pub(super) fn take_kept(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.kept)
+    }
+
+    /// The one-way calls a reply asks the runtime to send after it.
+    pub(super) fn take_calls(&mut self) -> Vec<(u32, u32, Self)> {
+        std::mem::take(&mut self.calls)
     }
 
     /// Its data so far.
@@ -280,6 +321,28 @@ mod tests {
             assert_eq!(word(at + 8), number, "its number");
             assert_eq!(word(at + 16), 1, "the receiver owns it");
         }
+    }
+
+    #[test]
+    fn replies_ask_to_keep_handles_and_call_after() {
+        let mut news = Parcel::new();
+        news.i32(5);
+        let mut p = Parcel::new();
+        p.keep(3)
+            .keep(4)
+            .then_call(3, 1, news.clone())
+            .then_call(4, 2, Parcel::new());
+        assert_eq!(p.kept(), [3, 4]);
+        let calls: Vec<_> = p
+            .calls()
+            .iter()
+            .map(|(h, c, d)| (*h, *c, d.data().to_vec()))
+            .collect();
+        assert_eq!(calls, [(3, 1, news.data().to_vec()), (4, 2, Vec::new())]);
+        assert_eq!(p.take_kept(), [3, 4]);
+        assert_eq!(p.take_calls().len(), 2);
+        assert!(p.kept().is_empty() && p.calls().is_empty(), "taken");
+        assert!(p.data().is_empty(), "none of it is data");
     }
 
     #[test]

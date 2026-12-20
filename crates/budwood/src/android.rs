@@ -12,6 +12,7 @@
 //! the APEXes already extracted there and provides the list.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -51,6 +52,42 @@ const DEVICE_PROPERTIES: &[(&str, &str)] = &[
 
 /// Where apexd lists the active APEXes.
 pub const APEX_INFO_LIST_PATH: &[u8] = b"/apex/apex-info-list.xml";
+
+/// Where a device's vendor partition declares its HALs, as servicemanager
+/// reads them to tell which it may register and clients may wait for.
+pub const VENDOR_MANIFEST_PATH: &[u8] = b"/vendor/etc/vintf/manifest.xml";
+
+/// An AIDL HAL budwood answers, as a VINTF manifest declares it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeclaredHal {
+    /// Its package, such as `android.hardware.health`.
+    pub package: &'static str,
+    /// Its interface version.
+    pub version: i32,
+    /// Its interface and instance, such as `IHealth/default`.
+    pub instance: &'static str,
+}
+
+/// A device manifest declaring `hals`, for a root whose vendor partition
+/// declares nothing: budwood answers for the vendor's HALs. `None` if the
+/// root has a vendor manifest of its own, which stays.
+pub fn vendor_manifest(root: &Path, hals: &[DeclaredHal]) -> Option<String> {
+    let own = std::str::from_utf8(VENDOR_MANIFEST_PATH).expect("ASCII");
+    if root.join(own.trim_start_matches('/')).exists() {
+        return None;
+    }
+    let mut xml = String::from("<manifest version=\"1.0\" type=\"device\">\n");
+    for hal in hals {
+        let _ = write!(
+            xml,
+            "    <hal format=\"aidl\">\n        <name>{}</name>\n        \
+             <version>{}</version>\n        <fqname>{}</fqname>\n    </hal>\n",
+            hal.package, hal.version, hal.instance
+        );
+    }
+    xml.push_str("</manifest>\n");
+    Some(xml)
+}
 
 /// The directories Android's `init.rc` makes in `/mnt`, with their
 /// permissions, in the order it makes them: the storage tree Zygote binds
@@ -738,6 +775,47 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::lookup;
     use super::*;
+
+    #[test]
+    fn the_vendor_manifest_declares_budwoods_hals_unless_the_root_has_one() {
+        let root = std::env::temp_dir().join(format!("budwood-vintf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let hals = [
+            DeclaredHal {
+                package: "android.hardware.health",
+                version: 4,
+                instance: "IHealth/default",
+            },
+            DeclaredHal {
+                package: "test.hal",
+                version: 1,
+                instance: "IThing/other",
+            },
+        ];
+        assert_eq!(
+            vendor_manifest(&root, &hals).as_deref(),
+            Some(
+                "<manifest version=\"1.0\" type=\"device\">\n\
+                 \x20   <hal format=\"aidl\">\n\
+                 \x20       <name>android.hardware.health</name>\n\
+                 \x20       <version>4</version>\n\
+                 \x20       <fqname>IHealth/default</fqname>\n\
+                 \x20   </hal>\n\
+                 \x20   <hal format=\"aidl\">\n\
+                 \x20       <name>test.hal</name>\n\
+                 \x20       <version>1</version>\n\
+                 \x20       <fqname>IThing/other</fqname>\n\
+                 \x20   </hal>\n\
+                 </manifest>\n"
+            )
+        );
+        let own = root.join("vendor/etc/vintf");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("manifest.xml"), "<manifest/>").unwrap();
+        assert_eq!(vendor_manifest(&root, &hals), None, "the root's own stays");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn mnt_holds_what_init_makes_there() {

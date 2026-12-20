@@ -111,7 +111,7 @@ pub fn objects(data: &[u8], offsets: &[u64]) -> Result<Vec<(usize, u32)>, Object
     Ok(found)
 }
 
-fn u32_at(data: &[u8], at: usize) -> Option<u32> {
+pub(super) fn u32_at(data: &[u8], at: usize) -> Option<u32> {
     let bytes = data.get(at..at.checked_add(4)?)?;
     Some(u32::from_le_bytes(bytes.try_into().ok()?))
 }

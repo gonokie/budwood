@@ -222,6 +222,62 @@ impl Parcel {
     }
 }
 
+/// Reads a call's parcel, as a service takes its arguments: each read
+/// gives `None` past the end, or where the data is not what was asked for.
+#[derive(Debug, Clone)]
+pub struct Reader<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    /// Reads `data` from its start.
+    pub fn new(data: &'a [u8]) -> Self {
+        Self { data, at: 0 }
+    }
+
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let bytes = self.data.get(self.at..self.at.checked_add(len)?)?;
+        self.at += len;
+        Some(bytes)
+    }
+
+    /// A 32-bit integer.
+    pub fn i32(&mut self) -> Option<i32> {
+        let bytes = self.take(4)?;
+        Some(i32::from_le_bytes(bytes.try_into().ok()?))
+    }
+
+    /// A string (`readString16`), `Some(None)` if null.
+    pub fn string(&mut self) -> Option<Option<String>> {
+        let len = self.i32()?;
+        if len == -1 {
+            return Some(None);
+        }
+        let units = usize::try_from(len).ok()?;
+        let bytes = self.take((units + 1).checked_mul(2)?.next_multiple_of(4))?;
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(units)
+            .map(|&unit| u16::from_le_bytes(unit))
+            .collect();
+        String::from_utf16(&units).ok().map(Some)
+    }
+
+    /// The token that starts a call (`enforceInterface`): the interface it
+    /// names.
+    pub fn interface_token(&mut self) -> Option<String> {
+        self.i32()?;
+        self.i32()?;
+        if self.i32()? != SYSTEM_HEADER {
+            return None;
+        }
+        self.string()?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,5 +419,32 @@ mod tests {
         assert_eq!(&data[..4], &(-7i32).to_le_bytes());
         assert_eq!(&data[4..8], &2i32.to_le_bytes());
         assert_eq!(&data[data.len() - 4..], &[0; 4], "no stack trace");
+    }
+
+    #[test]
+    fn readers_take_what_parcels_hold() {
+        let mut parcel = Parcel::new();
+        parcel
+            .interface_token("android.gui.ISurfaceComposerClient")
+            .string(Some("Display Root"))
+            .string(None)
+            .string(Some(""))
+            .i32(-5);
+        let data = parcel.into_data();
+        let mut reader = Reader::new(&data);
+        assert_eq!(
+            reader.interface_token().as_deref(),
+            Some("android.gui.ISurfaceComposerClient")
+        );
+        assert_eq!(reader.string(), Some(Some("Display Root".to_owned())));
+        assert_eq!(reader.string(), Some(None));
+        assert_eq!(reader.string(), Some(Some(String::new())));
+        assert_eq!(reader.i32(), Some(-5));
+        assert_eq!(reader.i32(), None, "past the end");
+        // A string longer than what is left, and a token without its header.
+        assert_eq!(Reader::new(&9i32.to_le_bytes()).string(), None);
+        assert_eq!(Reader::new(&[0; 12]).interface_token(), None);
+        let unpaired = [1, 0, 0, 0, 0x00, 0xd8, 0, 0];
+        assert_eq!(Reader::new(&unpaired).string(), None, "not UTF-16");
     }
 }

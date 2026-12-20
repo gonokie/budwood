@@ -37,6 +37,9 @@ pub const GET_INTERFACE_HASH: u32 = LAST_CALL_TRANSACTION - 1;
 /// `UNKNOWN_TRANSACTION`, libbinder's status for a code a node does not
 /// know: `-EBADMSG`.
 pub const UNKNOWN_TRANSACTION: i32 = -74;
+/// `BAD_VALUE`, libbinder's status for a call whose arguments cannot be
+/// read: `-EINVAL`.
+pub const BAD_VALUE: i32 = -22;
 /// `TF_STATUS_CODE`: a reply that is only a status, as libbinder sends
 /// when a call fails before its node answers.
 pub const TF_STATUS_CODE: u32 = 0x08;
@@ -388,5 +391,12 @@ mod tests {
         // As every AIDL stub numbers them: the version last, the hash before.
         assert_eq!(GET_INTERFACE_VERSION, 16_777_215);
         assert_eq!(GET_INTERFACE_HASH, 16_777_214);
+    }
+
+    #[test]
+    fn statuses_are_libbinders() {
+        // Linux's errno values, negated, whatever the host's are.
+        assert_eq!(UNKNOWN_TRANSACTION, -74, "-EBADMSG");
+        assert_eq!(BAD_VALUE, -22, "-EINVAL");
     }
 }

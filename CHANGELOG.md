@@ -150,6 +150,12 @@ then beta.
   registers a tunnel mode listener as it starts and gave up when refused,
   so it now starts
   ([#217](https://github.com/gonokie/budwood/issues/217)).
+- The compositor makes surfaces: client connections create layers, each
+  with a handle and its own ID, and transactions are taken, through the
+  older interface registered as `SurfaceFlinger`. Nothing is drawn on them
+  yet. WindowManagerService builds the display's window hierarchy, so
+  system_server gets through `setWindowManager`
+  ([#219](https://github.com/gonokie/budwood/issues/219)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

@@ -43,26 +43,33 @@ pub(crate) fn fd_name(fd: RawFd) -> Option<Vec<u8>> {
 /// The host's errno for an attribute a file does not have.
 pub(crate) const NO_ATTRIBUTE: libc::c_int = libc::ENOATTR;
 
-/// `getxattr` of host path `path`, its final link not followed.
-pub(crate) fn path_getxattr(path: &CStr, name: &CStr, buf: &mut [u8]) -> isize {
-    let nofollow = libc::XATTR_NOFOLLOW;
-    // SAFETY: `buf` has room for its length; the strings are NUL-terminated.
-    unsafe {
-        libc::getxattr(
-            path.as_ptr(),
-            name.as_ptr(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            0,
-            nofollow,
-        )
-    }
+// The attribute reads below take `out`, null to ask for a size, or room
+// for `len` bytes; their callers promise it. Path forms do not follow a
+// final link.
+const NOFOLLOW: libc::c_int = libc::XATTR_NOFOLLOW;
+
+/// `getxattr` of host path `path`.
+pub(crate) unsafe fn path_getxattr(path: &CStr, name: &CStr, out: *mut u8, len: usize) -> isize {
+    // SAFETY: `out` is as promised; the strings are NUL-terminated.
+    unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), out.cast(), len, 0, NOFOLLOW) }
 }
 
 /// `fgetxattr`.
-pub(crate) fn fd_getxattr(fd: RawFd, name: &CStr, buf: &mut [u8]) -> isize {
-    // SAFETY: `buf` has room for its length; `name` is NUL-terminated.
-    unsafe { libc::fgetxattr(fd, name.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0) }
+pub(crate) unsafe fn fd_getxattr(fd: RawFd, name: &CStr, out: *mut u8, len: usize) -> isize {
+    // SAFETY: as for `path_getxattr`.
+    unsafe { libc::fgetxattr(fd, name.as_ptr(), out.cast(), len, 0, 0) }
+}
+
+/// `listxattr` of host path `path`.
+pub(crate) unsafe fn path_listxattr(path: &CStr, out: *mut u8, len: usize) -> isize {
+    // SAFETY: as for `path_getxattr`.
+    unsafe { libc::listxattr(path.as_ptr(), out.cast(), len, NOFOLLOW) }
+}
+
+/// `flistxattr`.
+pub(crate) unsafe fn fd_listxattr(fd: RawFd, out: *mut u8, len: usize) -> isize {
+    // SAFETY: as for `path_getxattr`.
+    unsafe { libc::flistxattr(fd, out.cast(), len, 0) }
 }
 
 /// `setxattr` of host path `path`, its final link not followed.

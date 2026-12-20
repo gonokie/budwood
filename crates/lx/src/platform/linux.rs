@@ -26,23 +26,31 @@ pub(crate) fn fd_name(fd: RawFd) -> Option<Vec<u8>> {
 /// The host's errno for an attribute a file does not have.
 pub(crate) const NO_ATTRIBUTE: libc::c_int = libc::ENODATA;
 
+// The attribute reads below take `out`, null to ask for a size, or room
+// for `len` bytes; their callers promise it.
+
 /// `lgetxattr`.
-pub(crate) fn path_getxattr(path: &CStr, name: &CStr, buf: &mut [u8]) -> isize {
-    // SAFETY: `buf` has room for its length; the strings are NUL-terminated.
-    unsafe {
-        libc::lgetxattr(
-            path.as_ptr(),
-            name.as_ptr(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-        )
-    }
+pub(crate) unsafe fn path_getxattr(path: &CStr, name: &CStr, out: *mut u8, len: usize) -> isize {
+    // SAFETY: `out` is as promised; the strings are NUL-terminated.
+    unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), out.cast(), len) }
 }
 
 /// `fgetxattr`.
-pub(crate) fn fd_getxattr(fd: RawFd, name: &CStr, buf: &mut [u8]) -> isize {
+pub(crate) unsafe fn fd_getxattr(fd: RawFd, name: &CStr, out: *mut u8, len: usize) -> isize {
     // SAFETY: as for `path_getxattr`.
-    unsafe { libc::fgetxattr(fd, name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) }
+    unsafe { libc::fgetxattr(fd, name.as_ptr(), out.cast(), len) }
+}
+
+/// `llistxattr`.
+pub(crate) unsafe fn path_listxattr(path: &CStr, out: *mut u8, len: usize) -> isize {
+    // SAFETY: as for `path_getxattr`.
+    unsafe { libc::llistxattr(path.as_ptr(), out.cast(), len) }
+}
+
+/// `flistxattr`.
+pub(crate) unsafe fn fd_listxattr(fd: RawFd, out: *mut u8, len: usize) -> isize {
+    // SAFETY: as for `path_getxattr`.
+    unsafe { libc::flistxattr(fd, out.cast(), len) }
 }
 
 /// `lsetxattr`.

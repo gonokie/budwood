@@ -43,17 +43,78 @@ pub(crate) fn get_xattr(
     name: &std::ffi::CStr,
 ) -> Result<Option<Vec<u8>>, crate::errno::Errno> {
     let mut buf = vec![0u8; 64];
-    let len = match target {
-        XattrTarget::Path(path) => imp::path_getxattr(path, name, &mut buf),
-        XattrTarget::Fd(fd) => imp::fd_getxattr(fd, name, &mut buf),
-    };
-    match usize::try_from(len) {
+    match usize::try_from(getxattr(target, name, &mut buf)) {
         Ok(len) => {
             buf.truncate(len);
             Ok(Some(buf))
         }
         Err(_) => if_absent(None),
     }
+}
+
+/// `buf`'s address for an attribute read: null when it is empty, which
+/// asks for a size.
+fn out_ptr(buf: &mut [u8]) -> *mut u8 {
+    if buf.is_empty() {
+        std::ptr::null_mut()
+    } else {
+        buf.as_mut_ptr()
+    }
+}
+
+/// Reads extended attribute `name` of `target` into `buf` (its size, if
+/// empty), as the host's `getxattr` answers.
+fn getxattr(target: XattrTarget<'_>, name: &std::ffi::CStr, buf: &mut [u8]) -> isize {
+    let (out, len) = (out_ptr(buf), buf.len());
+    match target {
+        // SAFETY: `out` is null or has room for `len` bytes.
+        XattrTarget::Path(path) => unsafe { imp::path_getxattr(path, name, out, len) },
+        // SAFETY: as above.
+        XattrTarget::Fd(fd) => unsafe { imp::fd_getxattr(fd, name, out, len) },
+    }
+}
+
+/// Calls `call` with a buffer of the size it gives when asked (an empty
+/// buffer): the bytes read, or `absent` if the file has no such
+/// attribute, or no attributes. An attribute that grows between the two
+/// calls fails them with `ERANGE`, as Linux's would.
+fn read_sized(
+    absent: Option<Vec<u8>>,
+    mut call: impl FnMut(&mut [u8]) -> isize,
+) -> Result<Option<Vec<u8>>, crate::errno::Errno> {
+    let Ok(size) = usize::try_from(call(&mut [])) else {
+        return if_absent(absent);
+    };
+    let mut buf = vec![0u8; size];
+    let Ok(len) = usize::try_from(call(&mut buf)) else {
+        return if_absent(absent);
+    };
+    buf.truncate(len);
+    Ok(Some(buf))
+}
+
+/// Extended attribute `name` of `target`, whatever its size, or `None` if
+/// it has none.
+pub(crate) fn get_xattr_whole(
+    target: XattrTarget<'_>,
+    name: &std::ffi::CStr,
+) -> Result<Option<Vec<u8>>, crate::errno::Errno> {
+    read_sized(None, |buf| getxattr(target, name, buf))
+}
+
+/// The names of `target`'s extended attributes, each NUL-terminated:
+/// none on a file system without them.
+pub(crate) fn list_xattr(target: XattrTarget<'_>) -> Result<Vec<u8>, crate::errno::Errno> {
+    let names = read_sized(Some(Vec::new()), |buf| {
+        let (out, len) = (out_ptr(buf), buf.len());
+        match target {
+            // SAFETY: `out` is null or has room for `len` bytes.
+            XattrTarget::Path(path) => unsafe { imp::path_listxattr(path, out, len) },
+            // SAFETY: as above.
+            XattrTarget::Fd(fd) => unsafe { imp::fd_listxattr(fd, out, len) },
+        }
+    })?;
+    Ok(names.unwrap_or_default())
 }
 
 /// Sets extended attribute `name` of `target` to `value`.

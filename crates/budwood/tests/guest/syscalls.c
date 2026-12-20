@@ -200,6 +200,126 @@ static int test_null_stdio(void) {
     return 3;
 }
 
+/* Extended attributes on files in the directory argv[2]: a file, a
+ * directory, the link `link` there to `file` (followed, and not by the
+ * l- forms), open descriptors, and the errors Linux gives. */
+
+#define NR_setxattr 5
+#define NR_lsetxattr 6
+#define NR_fsetxattr 7
+#define NR_getxattr 8
+#define NR_lgetxattr 9
+#define NR_fgetxattr 10
+#define NR_listxattr 11
+#define NR_flistxattr 13
+#define NR_removexattr 14
+#define NR_fremovexattr 16
+#define NR_mkdirat 34
+#define XATTR_CREATE 1
+#define XATTR_REPLACE 2
+#define O_PATH 010000000
+#define AT_REMOVEDIR 0x200
+#define E2BIG 7
+#define EBADF 9
+#define EEXIST 17
+#define EINVAL 22
+#define ERANGE 34
+#define ENODATA 61
+#define EOPNOTSUPP 95
+
+/* Whether the `len` bytes at `a` are `b`, NUL included. */
+static int bytes_eq(const char *a, i64 len, const char *b) {
+    if (len != (i64)str_len(b) + 1) return 0;
+    for (i64 i = 0; i < len; i++)
+        if (a[i] != b[i]) return 0;
+    return 1;
+}
+
+/* Whether the NUL-separated `list` of `len` bytes holds `name`. */
+static int listed(const char *list, i64 len, const char *name) {
+    for (i64 at = 0; at < len; at += (i64)str_len(list + at) + 1)
+        if (str_eq(list + at, name)) return 1;
+    return 0;
+}
+
+static int test_xattrs(const char *dir) {
+    char file[512], sub[512], link[512];
+    join(file, dir, "file");
+    join(sub, dir, "dir");
+    join(link, dir, "link");
+    int fd = (int)syscall4(NR_openat, AT_FDCWD, file, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    CHECK(fd >= 0);
+    CHECK(syscall3(NR_mkdirat, AT_FDCWD, sub, 0755) == 0);
+    char buf[256] = {0};
+
+    /* Set, replaced, read back: its length first, then too small a buffer. */
+    CHECK(syscall4(NR_getxattr, file, "user.a", buf, sizeof buf) == -ENODATA);
+    CHECK(syscall5(NR_setxattr, file, "user.a", "one", 3, XATTR_REPLACE) == -ENODATA);
+    CHECK(syscall5(NR_setxattr, file, "user.a", "one", 3, XATTR_CREATE) == 0);
+    CHECK(syscall5(NR_setxattr, file, "user.a", "two", 3, XATTR_CREATE) == -EEXIST);
+    CHECK(syscall5(NR_setxattr, file, "user.a", "two", 4, XATTR_REPLACE) == 0);
+    CHECK(syscall4(NR_getxattr, file, "user.a", 0, 0) == 4);
+    CHECK(syscall4(NR_getxattr, file, "user.a", buf, 3) == -ERANGE);
+    CHECK(syscall4(NR_getxattr, file, "user.a", buf, sizeof buf) == 4);
+    CHECK(bytes_eq(buf, 4, "two"));
+
+    /* Every file has an SELinux label, unlabeled until one is set. */
+    i64 n = syscall4(NR_getxattr, sub, "security.selinux", buf, sizeof buf);
+    CHECK(bytes_eq(buf, n, "u:object_r:unlabeled:s0"));
+    CHECK(syscall5(NR_setxattr, sub, "security.selinux", "u:object_r:d:s0", 16, 0) == 0);
+    n = syscall4(NR_getxattr, sub, "security.selinux", buf, sizeof buf);
+    CHECK(bytes_eq(buf, n, "u:object_r:d:s0"));
+
+    /* The list, sized first. */
+    i64 size = syscall3(NR_listxattr, file, 0, 0);
+    CHECK(size == 7 + 17);
+    CHECK(syscall3(NR_listxattr, file, buf, 3) == -ERANGE);
+    CHECK(syscall3(NR_listxattr, file, buf, sizeof buf) == size);
+    CHECK(listed(buf, size, "user.a") && listed(buf, size, "security.selinux"));
+
+    /* The link: followed, or itself with the l- forms. */
+    CHECK(syscall4(NR_getxattr, link, "user.a", buf, sizeof buf) == 4);
+    CHECK(syscall5(NR_lsetxattr, link, "security.selinux", "u:object_r:l:s0", 16, 0) == 0);
+    n = syscall4(NR_lgetxattr, link, "security.selinux", buf, sizeof buf);
+    CHECK(bytes_eq(buf, n, "u:object_r:l:s0"));
+    n = syscall4(NR_getxattr, link, "security.selinux", buf, sizeof buf);
+    CHECK(bytes_eq(buf, n, "u:object_r:unlabeled:s0"));
+
+    /* An open file. */
+    CHECK(syscall4(NR_fgetxattr, fd, "user.a", buf, sizeof buf) == 4);
+    CHECK(syscall5(NR_fsetxattr, fd, "user.b", "x", 1, 0) == 0);
+    size = syscall3(NR_flistxattr, fd, buf, sizeof buf);
+    CHECK(listed(buf, size, "user.b"));
+    CHECK(syscall2(NR_fremovexattr, fd, "user.b") == 0);
+    CHECK(syscall2(NR_fremovexattr, fd, "user.b") == -ENODATA);
+    int path_only = (int)syscall4(NR_openat, AT_FDCWD, file, O_PATH, 0);
+    CHECK(path_only >= 0);
+    CHECK(syscall4(NR_fgetxattr, path_only, "user.a", buf, sizeof buf) == -EBADF);
+    int fds[2];
+    CHECK(syscall2(NR_pipe2, fds, 0) == 0);
+    CHECK(syscall4(NR_fgetxattr, fds[0], "user.a", buf, sizeof buf) == -EOPNOTSUPP);
+
+    /* What Linux refuses. */
+    CHECK(syscall5(NR_setxattr, file, "system.posix_acl_access", "", 0, 0) == -EOPNOTSUPP);
+    CHECK(syscall5(NR_setxattr, file, "user.a", "", 0, 4) == -EINVAL);
+    CHECK(syscall5(NR_setxattr, file, "user.a", buf, 65537, 0) == -E2BIG);
+    CHECK(syscall4(NR_getxattr, file, "", buf, sizeof buf) == -ERANGE);
+    CHECK(syscall4(NR_getxattr, "/proc/self/maps", "user.a", buf, sizeof buf) == -EOPNOTSUPP);
+
+    /* Removed. */
+    CHECK(syscall2(NR_removexattr, file, "user.a") == 0);
+    CHECK(syscall2(NR_removexattr, file, "user.a") == -ENODATA);
+    CHECK(syscall4(NR_getxattr, file, "user.a", buf, sizeof buf) == -ENODATA);
+
+    for (int i = 0; i < 2; i++) CHECK(syscall1(NR_close, fds[i]) == 0);
+    CHECK(syscall1(NR_close, path_only) == 0 && syscall1(NR_close, fd) == 0);
+    CHECK(syscall3(NR_unlinkat, AT_FDCWD, link, 0) == 0);
+    CHECK(syscall3(NR_unlinkat, AT_FDCWD, file, 0) == 0);
+    CHECK(syscall3(NR_unlinkat, AT_FDCWD, sub, AT_REMOVEDIR) == 0);
+    put("xattrs ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc >= 2);
@@ -209,5 +329,6 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(argv[1], "unknown")) return test_unknown();
     if (str_eq(argv[1], "null-stdio")) return test_null_stdio();
     if (str_eq(argv[1], "storage") && argc == 3) return test_storage(argv[2]);
+    if (str_eq(argv[1], "xattrs") && argc == 3) return test_xattrs(argv[2]);
     return 2;
 }

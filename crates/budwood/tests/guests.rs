@@ -317,6 +317,19 @@ fn storage_calls_a_database_makes() {
 }
 
 #[test]
+fn extended_attributes_are_kept_as_linux_keeps_them() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("xattrs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The link the guest looks at, to the file it makes.
+    std::os::unix::fs::symlink("file", dir.join("link")).unwrap();
+    let path = dir.to_str().expect("a UTF-8 path");
+    let r = run(&[], &guest("syscalls", Link::Static), &["xattrs", path]).success();
+    assert_eq!(r.stdout, "xattrs ok\n");
+    std::fs::remove_dir(&dir).unwrap();
+}
+
+#[test]
 fn unknown_syscall_is_fatal_in_strict_mode() {
     let r = run(&[], &guest("syscalls", Link::Static), &["unknown"]);
     assert_eq!(r.code, RUNTIME_ERROR);

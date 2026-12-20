@@ -49,7 +49,9 @@
 
 mod buffer;
 pub mod death;
+pub mod host;
 pub mod objects;
+pub mod parcel;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::{Deref, DerefMut};
@@ -284,6 +286,10 @@ struct State {
     graveyard: Vec<Arc<Description>>,
     /// Death notifications, by ID.
     deaths: BTreeMap<u64, death::Death>,
+    /// The runtime's own Binder process, once it serves something.
+    host: Option<u64>,
+    /// The services it answers, by node.
+    hosted: BTreeMap<u64, host::Hosted>,
 }
 
 /// A Binder process's state.
@@ -596,6 +602,10 @@ impl State {
             self.ref_node(me, handle)
                 .ok_or((BR_FAILED_REPLY, Errno::EINVAL))?
         };
+        if let Some(service) = self.hosted(node_id) {
+            let payload = payload.map_err(|errno| (BR_FAILED_REPLY, errno))?;
+            return self.answer_hosted(me, sender, tr, &payload.data, service.as_ref());
+        }
         let node = &self.nodes[&node_id];
         let target = node.owner.ok_or((BR_DEAD_REPLY, Errno::EINVAL))?;
         let (ptr, cookie, accept_fds, security) =
@@ -1032,6 +1042,21 @@ impl Context {
         })
     }
 
+    /// Answers `service` as `name`, registered with the context manager
+    /// (see [`host`]).
+    pub fn serve(&self, name: &str, service: Arc<dyn host::HostService>) {
+        self.lock().serve(name, service);
+    }
+
+    /// The names of the services the runtime answers on it.
+    pub fn served(&self) -> Vec<String> {
+        self.lock()
+            .hosted_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
     fn lock(&self) -> Locked<'_> {
         // Every update leaves the state consistent.
         Locked(Some(
@@ -1094,6 +1119,7 @@ impl Binder {
         state.hold_forever(node);
         state.manager = Some(node);
         state.manager_uid = Some(euid);
+        state.register_all();
         Ok(())
     }
 
@@ -2701,5 +2727,177 @@ mod tests {
         manager.binder.update_ref(2, RefChange::DecWeak);
         assert!(manager.binder.read(10, 1024, true, None).is_none());
         assert!(context.lock().deaths.is_empty());
+    }
+
+    /// A service the runtime answers in tests: it echoes the code and data
+    /// back, and fails code 99.
+    #[derive(Debug)]
+    struct Echo;
+
+    impl host::HostService for Echo {
+        fn descriptor(&self) -> &str {
+            "test.IEcho"
+        }
+
+        fn call(&self, code: u32, data: &[u8], sender: Sender) -> Result<Vec<u8>, i32> {
+            if code == 99 {
+                return Err(-38);
+            }
+            let mut reply = code.to_le_bytes().to_vec();
+            reply.extend_from_slice(&sender.euid.to_le_bytes());
+            reply.extend_from_slice(data);
+            Ok(reply)
+        }
+    }
+
+    /// A context manager that has read the runtime's registration of
+    /// `Echo` as `echo`: the manager, and its handle to the service.
+    fn manager_with_echo(serve_first: bool) -> (Arc<Context>, Side, u64) {
+        let context = Context::new(DEVICES[0]);
+        if serve_first {
+            context.serve("echo", Arc::new(Echo));
+        }
+        let manager = Side::new(&context, 10);
+        manager
+            .binder
+            .become_manager(EUID, 0xabc0, 0xdef0, 0)
+            .unwrap();
+        manager.looper(10);
+        if !serve_first {
+            context.serve("echo", Arc::new(Echo));
+        }
+        let tr = received(manager.read(10), &[]);
+        assert_eq!((tr.code, tr.flags), (host::ADD_SERVICE, TF_ONE_WAY));
+        assert_eq!(host::DUMP_FLAG_PRIORITY_DEFAULT, 1 << 3);
+        assert_eq!(
+            (tr.target, tr.cookie),
+            (0xabc0, 0xdef0),
+            "to the manager's node"
+        );
+        let data = manager.data(&tr);
+        let mut expected = parcel::Parcel::new();
+        expected
+            .interface_token(host::SERVICE_MANAGER)
+            .string(Some("echo"))
+            .binder(0, 0)
+            .bool(false)
+            .i32(host::DUMP_FLAG_PRIORITY_DEFAULT);
+        let (expected, offsets) = expected.into_parts();
+        assert_eq!(data.len(), expected.len());
+        let at = usize::try_from(offsets[0]).unwrap();
+        assert_eq!(data[..at], expected[..at], "the interface and name");
+        assert_eq!(
+            data[at + 24..],
+            expected[at + 24..],
+            "stability and the rest"
+        );
+        assert_eq!(tr.offsets_size, 8);
+        let [kind_and_flags, handle, _] = manager.object(&tr, 0);
+        assert_eq!(kind_and_flags, u64::from(BINDER_TYPE_HANDLE));
+        // As servicemanager does: it keeps the service, and frees the
+        // buffer, so that the next one-way call comes.
+        let desc = u32::try_from(handle).unwrap();
+        manager.binder.update_ref(desc, RefChange::IncStrong);
+        manager.binder.free_buffer(10, tr.buffer);
+        (context, manager, handle)
+    }
+
+    #[test]
+    fn the_runtimes_services_register_with_the_manager() {
+        for serve_first in [true, false] {
+            let (_context, _manager, handle) = manager_with_echo(serve_first);
+            assert_eq!(handle, 1);
+        }
+    }
+
+    #[test]
+    fn the_runtime_answers_calls_to_its_services() {
+        let (_context, manager, handle) = manager_with_echo(true);
+        let to = |code, flags| TransactionData {
+            target: handle,
+            ..call(code, flags)
+        };
+        manager.send(10, &to(7, 0), false, b"hi!!");
+        let tr = received(manager.read(10), &[BR_TRANSACTION_COMPLETE]);
+        assert_eq!(tr.flags, 0);
+        assert_eq!(
+            manager.data(&tr),
+            [&7u32.to_le_bytes()[..], &EUID.to_le_bytes(), b"hi!!"].concat()
+        );
+        // The calls every node answers.
+        manager.send(10, &to(host::PING_TRANSACTION, 0), false, &[]);
+        let tr = received(manager.read(10), &[BR_TRANSACTION_COMPLETE]);
+        assert_eq!(tr.data_size, 0);
+        manager.send(10, &to(host::INTERFACE_TRANSACTION, 0), false, &[]);
+        let tr = received(manager.read(10), &[BR_TRANSACTION_COMPLETE]);
+        let mut descriptor = parcel::Parcel::new();
+        descriptor.string(Some("test.IEcho"));
+        assert_eq!(manager.data(&tr), descriptor.into_data());
+        // Failures are status codes.
+        for (code, status) in [
+            (99, -38),
+            (0x5f44_4d50, host::UNKNOWN_TRANSACTION),
+            (0, -74),
+        ] {
+            manager.send(10, &to(code, 0), false, &[]);
+            let tr = received(manager.read(10), &[BR_TRANSACTION_COMPLETE]);
+            assert_eq!(tr.flags, host::TF_STATUS_CODE, "{code:#x}");
+            assert_eq!(manager.data(&tr), status.to_le_bytes(), "{code:#x}");
+        }
+        // A one-way call is done when sent.
+        manager.send(10, &to(7, TF_ONE_WAY), false, b"x");
+        assert_eq!(
+            manager.read(10),
+            Some(vec![Ret::Plain(BR_TRANSACTION_COMPLETE)])
+        );
+    }
+
+    #[test]
+    fn each_service_is_its_own_node() {
+        let (context, manager, echo) = manager_with_echo(true);
+        #[derive(Debug)]
+        struct Other;
+        impl host::HostService for Other {
+            fn descriptor(&self) -> &str {
+                "test.IOther"
+            }
+            fn call(&self, _: u32, _: &[u8], _: Sender) -> Result<Vec<u8>, i32> {
+                Ok(b"other".to_vec())
+            }
+        }
+        context.serve("other", Arc::new(Other));
+        assert_eq!(context.served(), ["echo", "other"]);
+        let tr = received(manager.read(10), &[]);
+        let [_, other, _] = manager.object(&tr, 0);
+        assert_ne!(other, echo);
+        manager.send(
+            10,
+            &TransactionData {
+                target: other,
+                ..call(1, 0)
+            },
+            false,
+            &[],
+        );
+        let tr = received(manager.read(10), &[BR_TRANSACTION_COMPLETE]);
+        assert_eq!(manager.data(&tr), b"other");
+    }
+
+    #[test]
+    fn a_new_manager_is_registered_with_too() {
+        let (context, manager, _) = manager_with_echo(true);
+        drop(manager);
+        let next = Side::new(&context, 30);
+        next.binder.become_manager(EUID, 0xabc0, 0xdef0, 0).unwrap();
+        next.looper(30);
+        let tr = received(next.read(30), &[]);
+        assert_eq!(tr.code, host::ADD_SERVICE);
+        // A manager with no buffer yet is not registered with.
+        let context = Context::new(DEVICES[0]);
+        context.serve("echo", Arc::new(Echo));
+        let bare = Binder::open(&context, 40);
+        bare.become_manager(EUID, 0xabc0, 0xdef0, 0).unwrap();
+        bare.looper(40, Looper::Enter);
+        assert!(context.lock().transactions.is_empty());
     }
 }

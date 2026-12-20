@@ -308,11 +308,7 @@ pub fn installed_apexes(root: &Path) -> Vec<ApexManifest> {
 pub fn apex_info_list(root: &Path, apexes: &[ApexManifest]) -> String {
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<apex-info-list>\n");
     for apex in apexes {
-        let file = ["capex", "apex"]
-            .iter()
-            .map(|ext| format!("/system/apex/{}.{ext}", apex.name))
-            .find(|path| root.join(&path[1..]).is_file())
-            .unwrap_or_else(|| format!("/system/apex/{}.apex", apex.name));
+        let file = apex_file(root, &apex.name);
         xml.push_str(&format!(
             "    <apex-info moduleName=\"{name}\" modulePath=\"{file}\" \
              preinstalledModulePath=\"{file}\" versionCode=\"{version}\" versionName=\"\" \
@@ -325,6 +321,24 @@ pub fn apex_info_list(root: &Path, apexes: &[ApexManifest]) -> String {
     }
     xml.push_str("</apex-info-list>\n");
     xml
+}
+
+/// The guest path of the package APEX `name` came from: its compressed
+/// or plain file under `/system/apex`.
+pub fn apex_file(root: &Path, name: &str) -> String {
+    ["capex", "apex"]
+        .iter()
+        .map(|ext| format!("/system/apex/{name}.{ext}"))
+        .find(|path| root.join(&path[1..]).is_file())
+        .unwrap_or_else(|| format!("/system/apex/{name}.apex"))
+}
+
+/// The APEXes `apexes` budwood activated, as `apexservice` reports them.
+pub fn active_apexes(root: &Path, apexes: &[ApexManifest]) -> Vec<crate::apexservice::ActiveApex> {
+    apexes
+        .iter()
+        .map(|apex| crate::apexservice::ActiveApex::new(apex, apex_file(root, &apex.name)))
+        .collect()
 }
 
 /// Escapes text for an XML attribute value.

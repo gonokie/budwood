@@ -855,6 +855,14 @@ impl Kernel {
         self.names().serve(Name::Path(path.to_vec()), service);
     }
 
+    /// Answers `service` on `/dev/binder` as `name`, registered with
+    /// servicemanager once it runs (see [`binder::host`]).
+    pub fn serve_binder(&self, name: &str, service: Arc<dyn binder::host::HostService>) {
+        self.binder_device(binder::DEVICES[0])
+            .expect("a Binder device")
+            .serve(name, service);
+    }
+
     /// Makes `service` take the stream connections made to the socket path
     /// `path` (canonical in the guest), as Android's init takes requests to
     /// set properties at `/dev/socket/property_service`.
@@ -924,6 +932,24 @@ mod tests {
             Ok(SyscallResult::Return(value)) => value,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn binder_services_are_served_on_dev_binder() {
+        #[derive(Debug)]
+        struct Nothing;
+        impl binder::host::HostService for Nothing {
+            fn descriptor(&self) -> &str {
+                "test.INothing"
+            }
+            fn call(&self, _: u32, _: &[u8], _: binder::Sender) -> Result<Vec<u8>, i32> {
+                Ok(Vec::new())
+            }
+        }
+        let kernel = Kernel::new();
+        kernel.serve_binder("nothing", Arc::new(Nothing));
+        let device = kernel.binder_device(b"/dev/binder").unwrap();
+        assert_eq!(device.served(), ["nothing"]);
     }
 
     #[test]

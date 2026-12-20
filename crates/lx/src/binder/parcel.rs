@@ -1,0 +1,201 @@
+//! Parcels as libbinder lays them out, for the calls the runtime makes and
+//! answers itself: 32-bit words, little-endian, strings as UTF-16.
+
+use super::objects::BINDER_TYPE_BINDER;
+
+/// `STRICT_MODE_PENALTY_GATHER`, which every interface token carries.
+const STRICT_MODE_PENALTY_GATHER: i32 = i32::MIN;
+/// `IPCThreadState::kUnsetWorkSource`.
+const UNSET_WORK_SOURCE: i32 = -1;
+/// The interface token header of system code, `'SYST'`, which system
+/// processes' libbinder expects.
+pub const SYSTEM_HEADER: i32 = 0x5359_5354;
+/// `Stability::Level::SYSTEM`: a binder system processes may call.
+pub const STABILITY_SYSTEM: i32 = 0b00_1100;
+
+/// A parcel being written.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Parcel {
+    data: Vec<u8>,
+    /// The offsets of the Binder objects in it.
+    objects: Vec<u64>,
+}
+
+impl Parcel {
+    /// An empty parcel.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Its data and the offsets of its objects.
+    pub fn into_parts(self) -> (Vec<u8>, Vec<u64>) {
+        (self.data, self.objects)
+    }
+
+    /// Its data.
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
+    }
+
+    /// A 32-bit integer (`writeInt32`), as booleans, bytes and enums are
+    /// written too.
+    pub fn i32(&mut self, value: i32) -> &mut Self {
+        self.data.extend_from_slice(&value.to_le_bytes());
+        self
+    }
+
+    /// A 64-bit integer (`writeInt64`).
+    pub fn i64(&mut self, value: i64) -> &mut Self {
+        self.data.extend_from_slice(&value.to_le_bytes());
+        self
+    }
+
+    /// A boolean, as a 32-bit integer.
+    pub fn bool(&mut self, value: bool) -> &mut Self {
+        self.i32(i32::from(value))
+    }
+
+    /// A string (`writeString16`): its length in UTF-16 units, then the
+    /// units and a NUL, padded to a word; `None` is length -1.
+    pub fn string(&mut self, value: Option<&str>) -> &mut Self {
+        let Some(value) = value else {
+            return self.i32(-1);
+        };
+        let units: Vec<u16> = value.encode_utf16().collect();
+        self.i32(i32::try_from(units.len()).expect("a short string"));
+        for unit in units.iter().chain(&[0]) {
+            self.data.extend_from_slice(&unit.to_le_bytes());
+        }
+        self.data.resize(self.data.len().next_multiple_of(4), 0);
+        self
+    }
+
+    /// The token that starts a call to `interface` (`writeInterfaceToken`).
+    pub fn interface_token(&mut self, interface: &str) -> &mut Self {
+        self.i32(STRICT_MODE_PENALTY_GATHER)
+            .i32(UNSET_WORK_SOURCE)
+            .i32(SYSTEM_HEADER)
+            .string(Some(interface))
+    }
+
+    /// A strong reference to the sender's own node at `ptr` with `cookie`
+    /// (`writeStrongBinder`), callable by system processes.
+    pub fn binder(&mut self, ptr: u64, cookie: u64) -> &mut Self {
+        self.objects.push(self.data.len() as u64);
+        self.data
+            .extend_from_slice(&u64::from(BINDER_TYPE_BINDER).to_le_bytes());
+        self.data.extend_from_slice(&ptr.to_le_bytes());
+        self.data.extend_from_slice(&cookie.to_le_bytes());
+        self.i32(STABILITY_SYSTEM)
+    }
+
+    /// A parcelable, as AIDL writes one: its size in bytes, counting the
+    /// size itself, then what `fields` writes.
+    pub fn parcelable(&mut self, fields: impl FnOnce(&mut Self)) -> &mut Self {
+        let start = self.data.len();
+        self.i32(0);
+        fields(self);
+        let size = i32::try_from(self.data.len() - start).expect("a small parcelable");
+        self.data[start..start + 4].copy_from_slice(&size.to_le_bytes());
+        self
+    }
+
+    /// The header of an AIDL reply that succeeded: no exception.
+    pub fn no_exception(&mut self) -> &mut Self {
+        self.i32(0)
+    }
+
+    /// An AIDL reply that failed with exception `code` and `message`.
+    pub fn exception(&mut self, code: i32, message: &str) -> &mut Self {
+        // The message, then no stack trace.
+        self.i32(code).string(Some(message)).i32(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_are_words() {
+        let mut p = Parcel::new();
+        p.i32(-2).i64(0x1_0000_0002).bool(true).bool(false);
+        assert_eq!(
+            p.into_data(),
+            [
+                &(-2i32).to_le_bytes()[..],
+                &0x1_0000_0002i64.to_le_bytes(),
+                &1i32.to_le_bytes(),
+                &0i32.to_le_bytes(),
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn strings_are_utf16_padded_to_a_word() {
+        let mut p = Parcel::new();
+        p.string(Some("ab"));
+        assert_eq!(p.into_data(), [2, 0, 0, 0, b'a', 0, b'b', 0, 0, 0, 0, 0]);
+        let mut p = Parcel::new();
+        p.string(Some("abc"));
+        assert_eq!(p.into_data(), [3, 0, 0, 0, b'a', 0, b'b', 0, b'c', 0, 0, 0]);
+        let mut p = Parcel::new();
+        p.string(Some("é"));
+        assert_eq!(p.into_data(), [1, 0, 0, 0, 0xe9, 0, 0, 0]);
+        let mut p = Parcel::new();
+        p.string(None).string(Some(""));
+        assert_eq!(
+            p.into_data(),
+            [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn a_call_starts_with_its_interface() {
+        let mut p = Parcel::new();
+        p.interface_token("a.I");
+        let data = p.into_data();
+        assert_eq!(&data[..4], &i32::MIN.to_le_bytes());
+        assert_eq!(&data[4..8], &(-1i32).to_le_bytes());
+        assert_eq!(&data[8..12], b"TSYS", "'SYST', little-endian");
+        assert_eq!(&data[12..16], &3i32.to_le_bytes());
+        assert_eq!(data.len(), 16 + 8);
+    }
+
+    #[test]
+    fn binders_are_objects_with_their_stability() {
+        let mut p = Parcel::new();
+        p.i32(7).binder(0x10, 0x20);
+        let (data, objects) = p.into_parts();
+        assert_eq!(objects, [4]);
+        assert_eq!(&data[4..12], &u64::from(BINDER_TYPE_BINDER).to_le_bytes());
+        assert_eq!(&data[12..20], &0x10u64.to_le_bytes());
+        assert_eq!(&data[20..28], &0x20u64.to_le_bytes());
+        assert_eq!(&data[28..], &12i32.to_le_bytes());
+    }
+
+    #[test]
+    fn parcelables_start_with_their_size() {
+        let mut p = Parcel::new();
+        p.i32(9).parcelable(|p| {
+            p.i64(1).string(Some("a"));
+        });
+        let data = p.into_data();
+        assert_eq!(&data[4..8], &20i32.to_le_bytes(), "4 + 8 + 8");
+        assert_eq!(data.len(), 24);
+    }
+
+    #[test]
+    fn replies_say_whether_they_failed() {
+        let mut p = Parcel::new();
+        p.no_exception();
+        assert_eq!(p.into_data(), [0; 4]);
+        let mut p = Parcel::new();
+        p.exception(-7, "no");
+        let data = p.into_data();
+        assert_eq!(&data[..4], &(-7i32).to_le_bytes());
+        assert_eq!(&data[4..8], &2i32.to_le_bytes());
+        assert_eq!(&data[data.len() - 4..], &[0; 4], "no stack trace");
+    }
+}

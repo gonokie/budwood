@@ -343,9 +343,56 @@ fn servicemanager_serves_the_service_tool() {
         ],
     )
     .success();
+    // budwood's own apexservice registers as soon as servicemanager runs.
     assert_eq!(
         r.stdout,
-        "Found 1 services:\n0\tmanager: [android.os.IServiceManager]\n\
+        "Found 2 services:\n0\tapexservice: [android.apex.IApexService]\n\
+         1\tmanager: [android.os.IServiceManager]\n\
          Service manager: found\ntrue\n"
+    );
+}
+
+#[test]
+fn apexservice_reports_the_apexes_budwood_activated() {
+    let Some(root) = android_root() else { return };
+    // getActivePackages (7), then submitStagedSession (1).
+    let r = android(
+        &root,
+        environment(&root),
+        "/system/bin/sh",
+        &[
+            "-c",
+            "/system/bin/servicemanager & \
+             service call apexservice 7 && service call apexservice 1; \
+             status=$?; kill $!; wait; exit $status",
+        ],
+    )
+    .success();
+    // `service call` dumps the reply's words in hex, after `Result: Parcel(`.
+    let words: Vec<Vec<u32>> = r
+        .stdout
+        .split("Result: Parcel(")
+        .skip(1)
+        .map(|reply| {
+            reply
+                .lines()
+                .filter_map(|line| line.trim().split_once(": "))
+                .flat_map(|(_, rest)| rest.split_whitespace().take_while(|w| w.len() == 8))
+                .map(|word| u32::from_str_radix(word, 16).unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(words.len(), 2, "{}", r.stdout);
+    let apexes = budwood::android::installed_apexes(&root).len();
+    assert!(apexes > 0);
+    assert_eq!(
+        words[0][..3],
+        [0, u32::try_from(apexes).unwrap(), 1],
+        "no exception, the count, present"
+    );
+    assert_eq!(
+        words[1][0],
+        (-7i32).cast_unsigned(),
+        "EX_UNSUPPORTED_OPERATION"
     );
 }

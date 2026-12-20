@@ -4,6 +4,8 @@
 
 use crate::errno::Errno;
 use crate::fs::{DirEntry, Listing, OpenFile};
+use crate::layout::PAGE_SIZE;
+use crate::mem::GuestRam;
 use crate::process::{Process, Tid};
 use crate::selinux::{AttrFile, AttrName};
 use crate::vma::{Backing, Vma, VmaKind};
@@ -54,6 +56,89 @@ fn maps_line(vma: &Vma) -> Option<String> {
         Some(name) => format!("{header:<MAPS_NAME_COLUMN$} {name}"),
         None => header,
     })
+}
+
+/// `ARM64`'s vmalloc area, in KiB, as Linux reports it for 4 KiB pages
+/// and 48-bit addresses.
+const VMALLOC_TOTAL_KB: u64 = 133_141_626_880;
+
+/// `/proc/meminfo` for the guest's RAM `ram`: every line Linux has, so
+/// that parsers find what they look for. The frames handed out are the
+/// programs' anonymous memory; host files are mapped as windows, outside
+/// RAM, so there is no page cache, and there is no swap.
+fn meminfo(ram: &GuestRam) -> String {
+    let kb = |bytes: u64| bytes / 1024;
+    let total = kb(ram.len());
+    let used = kb(ram.allocated_frames() * PAGE_SIZE).min(total);
+    let free = total - used;
+    let mut text = String::new();
+    let mut line = |label: &str, value: u64, unit: &str| {
+        text.push_str(&format!("{:<16}{value:>8}{unit}\n", format!("{label}:")));
+    };
+    for (label, value) in [
+        ("MemTotal", total),
+        ("MemFree", free),
+        ("MemAvailable", free),
+        ("Buffers", 0),
+        ("Cached", 0),
+        ("SwapCached", 0),
+        ("Active", used),
+        ("Inactive", 0),
+        ("Active(anon)", used),
+        ("Inactive(anon)", 0),
+        ("Active(file)", 0),
+        ("Inactive(file)", 0),
+        ("Unevictable", 0),
+        ("Mlocked", 0),
+        ("SwapTotal", 0),
+        ("SwapFree", 0),
+        ("Zswap", 0),
+        ("Zswapped", 0),
+        ("Dirty", 0),
+        ("Writeback", 0),
+        ("AnonPages", used),
+        ("Mapped", 0),
+        ("Shmem", 0),
+        ("KReclaimable", 0),
+        ("Slab", 0),
+        ("SReclaimable", 0),
+        ("SUnreclaim", 0),
+        ("KernelStack", 0),
+        ("ShadowCallStack", 0),
+        ("PageTables", 0),
+        ("SecPageTables", 0),
+        ("NFS_Unstable", 0),
+        ("Bounce", 0),
+        ("WritebackTmp", 0),
+        // Linux's default overcommit ratio, 50%, with no swap.
+        ("CommitLimit", total / 2),
+        ("Committed_AS", used),
+        ("VmallocTotal", VMALLOC_TOTAL_KB),
+        ("VmallocUsed", 0),
+        ("VmallocChunk", 0),
+        ("Percpu", 0),
+        ("AnonHugePages", 0),
+        ("ShmemHugePages", 0),
+        ("ShmemPmdMapped", 0),
+        ("FileHugePages", 0),
+        ("FilePmdMapped", 0),
+        ("CmaTotal", 0),
+        ("CmaFree", 0),
+        ("Unaccepted", 0),
+    ] {
+        line(label, value, " kB");
+    }
+    for label in [
+        "HugePages_Total",
+        "HugePages_Free",
+        "HugePages_Rsvd",
+        "HugePages_Surp",
+    ] {
+        line(label, 0, "");
+    }
+    line("Hugepagesize", 2048, " kB");
+    line("Hugetlb", 0, " kB");
+    text
 }
 
 /// A `task/<tid>/<file>` path below `/proc/<pid>/`, as the tid and file.
@@ -170,6 +255,7 @@ impl Process {
             return Some(contents);
         }
         match path {
+            b"/proc/meminfo" => Some(meminfo(self.mm.ram()).into_bytes()),
             b"/sys/devices/system/cpu/possible"
             | b"/sys/devices/system/cpu/present"
             | b"/sys/devices/system/cpu/online" => {
@@ -296,7 +382,6 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::layout::PAGE_SIZE;
     use crate::vma::{FileContents, Prot};
 
     #[derive(Debug)]
@@ -517,5 +602,61 @@ mod tests {
         // Each thread still has the one SELinux context.
         let attr = format!("/proc/self/task/{other}/attr/current");
         assert!(p.generated_file(attr.as_bytes()).is_some());
+    }
+
+    /// The fields of `/proc/meminfo`, in order: label and value.
+    fn meminfo_fields(text: &str) -> Vec<(String, u64)> {
+        text.lines()
+            .map(|line| {
+                assert!(
+                    line.find(|c: char| c.is_ascii_digit()).unwrap() > 15,
+                    "{line}"
+                );
+                let (label, rest) = line.split_once(':').unwrap();
+                let value = rest.trim().trim_end_matches(" kB").parse().unwrap();
+                (label.to_owned(), value)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn meminfo_counts_the_guests_ram() {
+        let (p, _) = crate::syscall::testing::process();
+        let text = String::from_utf8(p.generated_file(b"/proc/meminfo").unwrap()).unwrap();
+        // Linux's layout: a 16-column label, an 8-column value, the unit.
+        let first = text.lines().next().unwrap();
+        assert_eq!(&first[..16], "MemTotal:       ");
+        assert!(first.ends_with(" kB"));
+        assert_eq!(first.len(), 16 + 8 + 3);
+        let huge = text
+            .lines()
+            .find(|l| l.starts_with("HugePages_Total"))
+            .unwrap();
+        assert_eq!(huge, "HugePages_Total:       0");
+        let fields = meminfo_fields(&text);
+        assert_eq!(fields.len(), 54);
+        let get = |fields: &[(String, u64)], label: &str| {
+            fields.iter().find(|(l, _)| l == label).unwrap().1
+        };
+        let total = get(&fields, "MemTotal");
+        assert_eq!(total, p.mm.ram().len() / 1024);
+        let used = p.mm.ram().allocated_frames() * PAGE_SIZE / 1024;
+        assert!(used > 0, "the test process has pages");
+        assert_eq!(get(&fields, "MemFree"), total - used);
+        assert_eq!(get(&fields, "MemAvailable"), total - used);
+        for label in ["Active", "Active(anon)", "AnonPages", "Committed_AS"] {
+            assert_eq!(get(&fields, label), used, "{label}");
+        }
+        assert_eq!(get(&fields, "CommitLimit"), total / 2);
+        assert_eq!(get(&fields, "Hugepagesize"), 2048);
+        assert_eq!(get(&fields, "VmallocTotal"), VMALLOC_TOTAL_KB);
+        assert_eq!(get(&fields, "SwapTotal"), 0);
+        // Frames handed out and given back.
+        let frame = p.mm.ram().alloc_frame().unwrap();
+        let after = meminfo_fields(&meminfo(p.mm.ram()));
+        assert_eq!(get(&after, "MemFree"), total - used - 4);
+        assert_eq!(get(&after, "AnonPages"), used + 4);
+        p.mm.ram().free_frame(frame);
+        assert_eq!(meminfo_fields(&meminfo(p.mm.ram())), fields);
     }
 }

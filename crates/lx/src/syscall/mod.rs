@@ -21,6 +21,7 @@ mod objects;
 mod pending;
 mod poll;
 mod process;
+mod record_lock;
 mod signal;
 mod socket;
 mod storage;
@@ -207,6 +208,9 @@ impl Process {
             nr::GETDENTS64 => self.sys_getdents64(a0, a1, a2),
             nr::DUP => self.sys_dup(a0),
             nr::DUP3 => self.sys_dup3(a0, a1, a2),
+            nr::FCNTL if record_lock::is_lock_command(a1) => {
+                return outcome(self.sys_fcntl_lock(a0, a1, a2));
+            }
             nr::FCNTL => self.sys_fcntl(a0, a1, a2),
             nr::IOCTL => return outcome(self.sys_ioctl(a0, a1, a2)),
             nr::GETCWD => self.sys_getcwd(a0, a1),

@@ -131,13 +131,16 @@ impl FdTable {
         self.entries.clear();
     }
 
-    /// Closes every descriptor marked close-on-exec, as `execve` does.
-    pub fn close_cloexec(&mut self) {
+    /// Closes every descriptor marked close-on-exec, as `execve` does:
+    /// what they were open to.
+    pub fn close_cloexec(&mut self) -> Vec<Arc<Description>> {
+        let mut closed = Vec::new();
         for slot in &mut self.entries {
             if slot.as_ref().is_some_and(|e| e.cloexec) {
-                *slot = None;
+                closed.extend(slot.take().map(|e| e.file));
             }
         }
+        closed
     }
 }
 
@@ -242,7 +245,12 @@ mod tests {
         assert_eq!(child.cloexec(kept), Ok(false));
         assert_eq!(child.cloexec(closed), Ok(true));
 
-        child.close_cloexec();
+        let gone = child.close_cloexec();
+        assert_eq!(gone.len(), 1);
+        assert!(
+            Arc::ptr_eq(&gone[0], parent.get(closed).unwrap()),
+            "the one closed"
+        );
         assert!(child.get(kept).is_ok());
         assert_eq!(child.get(closed).unwrap_err(), Errno::EBADF);
         assert!(parent.get(closed).is_ok(), "parent table untouched");

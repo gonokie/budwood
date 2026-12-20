@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
 use crate::binder;
 use crate::errno::Errno;
+use crate::fs::record_lock::RecordLocks;
 use crate::fs::{DatagramService, Name, Namespace, OpenFile, StreamService};
 use crate::process::Process;
 use crate::shared::SharedFile;
@@ -288,6 +289,8 @@ pub struct Kernel {
     /// The waiters on futexes in shared mappings, by file and offset, with
     /// their bitsets. Taken after a process's lock.
     shared_futexes: Mutex<BTreeMap<SharedFutex, FutexQueue>>,
+    /// Every file's `fcntl` record locks. Taken after a process's lock.
+    record_locks: Mutex<RecordLocks>,
 }
 
 /// A file the runtime provides and changes: the host file each open opens,
@@ -833,6 +836,11 @@ impl Kernel {
     /// A file provided with [`Kernel::provide_file`].
     pub(crate) fn provided_file(&self, path: &[u8]) -> Option<Arc<[u8]>> {
         read(&self.provided).get(path).cloned()
+    }
+
+    /// The record locks, locked.
+    pub(crate) fn record_locks(&self) -> MutexGuard<'_, RecordLocks> {
+        lock(&self.record_locks)
     }
 
     /// The waiters on shared futexes, locked.

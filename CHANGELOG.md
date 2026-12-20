@@ -90,6 +90,10 @@ then beta.
 - Standard streams show in `/proc/self/fd` as what they are:
   `/dev/null`, a terminal or file by path, or `pipe:[ino]` and
   `socket:[ino]` ([#182](https://github.com/gonokie/budwood/issues/182)).
+- `--stdio null` gives the program `/dev/null` as its standard streams,
+  as Android's init gives its services, while budwood's own output
+  stays on its stderr
+  ([#184](https://github.com/gonokie/budwood/issues/184)).
 - `unshare`, for a mount namespace of one's own as root, and for the
   sharing flags a lone thread shares with no one
   ([#171](https://github.com/gonokie/budwood/issues/171)).

@@ -275,6 +275,23 @@ impl Process {
         self.current
     }
 
+    /// Makes descriptors 0-2 the host's `/dev/null`, as Android's init
+    /// gives its services: stdin read-only, stdout and stderr write-only.
+    /// The runtime's own streams stay its own.
+    pub fn null_stdio(&mut self) -> Result<(), Errno> {
+        for (fd, write) in [(0, false), (1, true), (2, true)] {
+            let null = std::fs::OpenOptions::new()
+                .read(!write)
+                .write(write)
+                .open("/dev/null")
+                .map_err(|e| Errno::from_io(&e))?;
+            let raw = std::os::fd::AsRawFd::as_raw_fd(&null);
+            let file = OpenFile::from_host_stdio(raw, b"/dev/null").ok_or(Errno::EBADF)?;
+            self.fds.insert_at(fd, Arc::new(file.into()), false)?;
+        }
+        Ok(())
+    }
+
     /// The number of live threads.
     pub fn thread_count(&self) -> usize {
         self.threads.len()

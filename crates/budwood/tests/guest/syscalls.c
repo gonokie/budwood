@@ -176,6 +176,30 @@ static int test_storage(const char *dir) {
     return 0;
 }
 
+#define NR_readlinkat 78
+#define AT_FDCWD_NULL -100
+
+/* Run with --stdio null: each stream reads in /proc/self/fd as /dev/null,
+ * the writes go nowhere, and stdin is at its end. */
+static int test_null_stdio(void) {
+    char buf[64];
+    CHECK(syscall3(NR_write, 1, "lost\n", 5) == 5);
+    CHECK(syscall3(NR_write, 2, "lost\n", 5) == 5);
+    const char *links[3] = {"/proc/self/fd/0", "/proc/self/fd/1", "/proc/self/fd/2"};
+    for (int fd = 0; fd < 3; fd++) {
+        i64 n = syscall4(NR_readlinkat, AT_FDCWD_NULL, links[fd], buf, sizeof buf - 1);
+        CHECK(n == 9);
+        buf[n] = 0;
+        CHECK(str_eq(buf, "/dev/null"));
+    }
+    /* Only now read stdin: an inherited one could wait forever. */
+    CHECK(syscall3(NR_read, 0, buf, sizeof buf) == 0);
+    /* Reading or writing the wrong way, as Linux's /dev/null opens do. */
+    CHECK(syscall3(NR_write, 0, "x", 1) == -EBADF);
+    CHECK(syscall3(NR_read, 1, buf, 1) == -EBADF);
+    return 3;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc >= 2);
@@ -183,6 +207,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(argv[1], "writev")) return test_writev();
     if (str_eq(argv[1], "big-write") && argc == 3) return test_big_write(argv[2]);
     if (str_eq(argv[1], "unknown")) return test_unknown();
+    if (str_eq(argv[1], "null-stdio")) return test_null_stdio();
     if (str_eq(argv[1], "storage") && argc == 3) return test_storage(argv[2]);
     return 2;
 }

@@ -55,6 +55,9 @@ pub struct Config {
     pub trace: bool,
     /// Return `ENOSYS` for unimplemented system calls instead of stopping.
     pub permissive: bool,
+    /// Give the program `/dev/null` as its standard streams, as Android's
+    /// init gives a service, instead of budwood's own.
+    pub null_stdio: bool,
 }
 
 /// A socket made for the program as Android's init makes a service's.
@@ -271,6 +274,11 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     clean_dev_socket(launch.root, &root);
     let mut process =
         Process::new(&kernel, mm, launch.ids, root, launch.cwd).map_err(RunError::Root)?;
+    if config.null_stdio {
+        process.null_stdio().map_err(|errno| {
+            RunError::Internal(format!("cannot open /dev/null for the program: {errno:?}"))
+        })?;
+    }
     let (pgid, sid) = launch.session;
     process.set_session(pgid, sid);
     let mut env = launch.env.to_vec();

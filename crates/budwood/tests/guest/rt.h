@@ -45,6 +45,7 @@ typedef unsigned long size_t;
 #define AT_EXECFN 31
 
 #define EPERM 1
+#define EBADF 9
 #define ENOMEM 12
 #define EFAULT 14
 #define EEXIST 17

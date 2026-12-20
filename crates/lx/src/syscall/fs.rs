@@ -1704,6 +1704,23 @@ mod tests {
     }
 
     #[test]
+    fn null_stdio_reads_nothing_and_takes_every_write() {
+        let mut g = Guest::new();
+        g.p.null_stdio().unwrap();
+        let buf = g.scratch + 4096;
+        g.p.mm.write_user(buf, b"gone").unwrap();
+        assert_eq!(g.call(nr::READ, [0, buf, 4, 0, 0, 0]), ret(0), "at its end");
+        assert_eq!(g.call(nr::WRITE, [1, buf, 4, 0, 0, 0]), ret(4));
+        assert_eq!(g.call(nr::WRITE, [2, buf, 4, 0, 0, 0]), ret(4));
+        assert_eq!(g.call(nr::WRITE, [0, buf, 4, 0, 0, 0]), err(Errno::EBADF));
+        assert_eq!(g.call(nr::READ, [1, buf, 4, 0, 0, 0]), err(Errno::EBADF));
+        assert_eq!(g.call(nr::READ, [2, buf, 4, 0, 0, 0]), err(Errno::EBADF));
+        let link = g.string(1, "/proc/self/fd/2");
+        assert_eq!(g.call(nr::READLINKAT, [CWD, link, buf, 64, 0, 0]), ret(9));
+        assert_eq!(g.read_bytes(buf, 9), b"/dev/null");
+    }
+
+    #[test]
     fn directory_listing() {
         let mut g = Guest::new();
         let fd = g.open("/usr/lib", u64::from(OpenFlags::DIRECTORY));

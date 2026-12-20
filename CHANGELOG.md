@@ -84,6 +84,9 @@ then beta.
 - `/proc/self/task/<tid>/stat` for each thread, with the thread's own
   ID, name, nice value, mask and pending signals
   ([#178](https://github.com/gonokie/budwood/issues/178)).
+- `/proc/self/fd` as a directory listing the open descriptors, taken
+  when it is read as Linux does
+  ([#180](https://github.com/gonokie/budwood/issues/180)).
 - `unshare`, for a mount namespace of one's own as root, and for the
   sharing flags a lone thread shares with no one
   ([#171](https://github.com/gonokie/budwood/issues/171)).

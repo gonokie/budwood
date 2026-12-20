@@ -604,7 +604,7 @@ impl State {
         };
         if let Some(service) = self.hosted(node_id) {
             let payload = payload.map_err(|errno| (BR_FAILED_REPLY, errno))?;
-            return self.answer_hosted(me, sender, tr, &payload.data, service.as_ref());
+            return self.answer_hosted(me, sender, tr, payload, service.as_ref());
         }
         let node = &self.nodes[&node_id];
         let target = node.owner.ok_or((BR_DEAD_REPLY, Errno::EINVAL))?;
@@ -2875,6 +2875,106 @@ mod tests {
         );
         assert_eq!(manager.read(10), Some(vec![Ret::Plain(BR_FAILED_REPLY)]));
         assert!(manager.read(10).is_none(), "nothing more");
+    }
+
+    #[test]
+    fn a_service_keeps_and_calls_back_the_binders_it_is_sent() {
+        /// Calls back what it is sent (1), and calls it again later (2).
+        #[derive(Debug, Default)]
+        struct Callbacks(Mutex<Option<u32>>);
+        impl host::HostService for Callbacks {
+            fn descriptor(&self) -> &str {
+                "test.ICallbacks"
+            }
+            fn call(&self, code: u32, data: &[u8], sender: Sender) -> Result<parcel::Parcel, i32> {
+                self.call_with_binders(code, data, &[], sender)
+            }
+            fn call_with_binders(
+                &self,
+                code: u32,
+                _: &[u8],
+                binders: &[u32],
+                _: Sender,
+            ) -> Result<parcel::Parcel, i32> {
+                let mut reply = parcel::Parcel::new();
+                let mut kept = self.0.lock().unwrap();
+                if code == 1 {
+                    reply.keep(binders[0]);
+                    *kept = Some(binders[0]);
+                }
+                let mut news = parcel::Parcel::new();
+                news.i32(i32::try_from(code).unwrap() * 10);
+                reply.then_call(kept.expect("a callback"), 7, news);
+                Ok(reply)
+            }
+        }
+        let (context, manager, _) = manager_with_echo(true);
+        context.serve("callbacks", Arc::new(Callbacks::default()));
+        let tr = received(manager.read(10), &[]);
+        let [_, service, _] = manager.object(&tr, 0);
+        manager
+            .binder
+            .update_ref(u32::try_from(service).unwrap(), RefChange::IncStrong);
+        manager.binder.free_buffer(10, tr.buffer);
+        // The manager sends its own binder, 0x77, as its callback.
+        let callback = [kind(BINDER_TYPE_BINDER, 0), 0x77, 0x88];
+        let to = |code| TransactionData {
+            target: service,
+            ..call(code, 0)
+        };
+        manager.send_objects(10, &to(1), false, &[callback], &|_| None);
+        let mut news = Vec::new();
+        for _ in 0..4 {
+            let Some(returns) = manager.read(10) else {
+                break;
+            };
+            for ret in returns {
+                match ret {
+                    Ret::Transaction(BR_REPLY, tr) => manager.binder.free_buffer(10, tr.buffer),
+                    Ret::Transaction(BR_TRANSACTION, tr) => {
+                        assert_eq!((tr.target, tr.cookie, tr.code), (0x77, 0x88, 7));
+                        assert_eq!(tr.flags & TF_ONE_WAY, TF_ONE_WAY);
+                        news.push(manager.data(&tr));
+                        manager.binder.free_buffer(10, tr.buffer);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            news,
+            [10i32.to_le_bytes()],
+            "called back once the reply went"
+        );
+        // Later, with every buffer freed, the kept handle still reaches it.
+        manager.send(10, &to(2), false, &[]);
+        let mut later = Vec::new();
+        for _ in 0..4 {
+            let Some(returns) = manager.read(10) else {
+                break;
+            };
+            for ret in returns {
+                if let Ret::Transaction(BR_TRANSACTION, tr) = ret {
+                    later.push(manager.data(&tr));
+                }
+            }
+        }
+        assert_eq!(later, [20i32.to_le_bytes()]);
+        let host_refs = |context: &Context| {
+            let state = context.lock();
+            state.procs[&state.host.unwrap()].refs.len()
+        };
+        assert_eq!(host_refs(&context), 1, "the kept callback");
+        // A binder sent to a service that keeps none is let go once the
+        // call is answered.
+        let (context, manager, echo) = manager_with_echo(true);
+        let echo_to = TransactionData {
+            target: echo,
+            ..call(1, 0)
+        };
+        let other = [kind(BINDER_TYPE_BINDER, 0), 0x99, 0];
+        manager.send_objects(10, &echo_to, false, &[other], &|_| None);
+        assert_eq!(host_refs(&context), 0);
     }
 
     #[test]

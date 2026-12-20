@@ -108,6 +108,12 @@ then beta.
   DisplayManager takes it as its default display. A reply from a service
   budwood answers can carry files
   ([#200](https://github.com/gonokie/budwood/issues/200)).
+- budwood answers Android's health HAL (`IHealth/default`) as a Mac on AC
+  power with a full battery, calling back the callbacks BatteryService
+  registers, and declares it in a vendor manifest it provides when the
+  root has none. A service budwood answers can keep the binders a call
+  sends it and call them back, one way
+  ([#202](https://github.com/gonokie/budwood/issues/202)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

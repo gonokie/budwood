@@ -3,18 +3,23 @@
 //! A [`HostService`] is a node of the runtime's own Binder process, which
 //! no guest thread serves: a call to it is answered on the host as it is
 //! sent, and its reply reaches the caller as any other would. Replies
-//! carry plain data only. Each service is registered with the context
+//! carry data, the runtime's services and files; the binders a call sends
+//! become the runtime's handles, which a service may keep and call back,
+//! one way. Each service is registered with the context
 //! manager under its name, as a service would register itself, once a
 //! process becomes the manager (again, if one goes and another comes), so
 //! that guest processes find it through servicemanager like any other.
 
 use std::sync::Arc;
 
+use super::objects::{self, BINDER_TYPE_HANDLE, u32_at};
 use super::parcel::Parcel;
 use super::{
-    BR_TRANSACTION_COMPLETE, Failure, Item, Payload, Sender, State, TF_ACCEPT_FDS, TF_ONE_WAY,
-    Transaction, TransactionData, Work,
+    BR_FAILED_REPLY, BR_TRANSACTION_COMPLETE, Failure, Item, Payload, RefChange, Sender, State,
+    TF_ACCEPT_FDS, TF_ONE_WAY, Transaction, TransactionData, Work,
 };
+use crate::errno::Errno;
+use crate::fs::Description;
 use crate::process::Tid;
 
 /// `PING_TRANSACTION`, `'_PNG'`: whether the node is there.
@@ -40,6 +45,12 @@ pub const DUMP_FLAG_PRIORITY_DEFAULT: i32 = 8;
 
 /// The thread of the runtime's own process that sends its calls.
 const HOST_TID: Tid = 0;
+/// That thread, as the calls it sends give it: root's.
+const HOST_SENDER: Sender = Sender {
+    tid: HOST_TID,
+    pid: 0,
+    euid: 0,
+};
 
 /// A service the runtime answers, on the host.
 pub trait HostService: Send + Sync + std::fmt::Debug {
@@ -48,10 +59,26 @@ pub trait HostService: Send + Sync + std::fmt::Debug {
 
     /// Answers call `code` with parcel `data` from `sender`: the reply, or
     /// the status a call that failed gives. The reply may carry the
-    /// runtime's services ([`Parcel::service`]) and files ([`Parcel::file`]),
-    /// and no other object. It
-    /// runs with the device locked, so it must not use Binder itself.
+    /// runtime's services ([`Parcel::service`]) and files
+    /// ([`Parcel::file`]), and no other object, and may ask the runtime to
+    /// keep handles ([`Parcel::keep`]) and to send one-way calls after it
+    /// ([`Parcel::then_call`]). It runs with the device locked, so it must
+    /// not use Binder itself.
     fn call(&self, code: u32, data: &[u8], sender: Sender) -> Result<Parcel, i32>;
+
+    /// Answers a call as [`HostService::call`] does, where `binders` are
+    /// the runtime's handles to the binders the call sends, in the order
+    /// it sends them: a service that takes callbacks answers here.
+    fn call_with_binders(
+        &self,
+        code: u32,
+        data: &[u8],
+        binders: &[u32],
+        sender: Sender,
+    ) -> Result<Parcel, i32> {
+        let _ = binders;
+        self.call(code, data, sender)
+    }
 }
 
 /// A service, and the name it is registered under, if it is: one a reply
@@ -73,6 +100,7 @@ fn answer(
     service: &dyn HostService,
     code: u32,
     data: &[u8],
+    binders: &[u32],
     sender: Sender,
 ) -> Result<Parcel, i32> {
     match code {
@@ -82,7 +110,7 @@ fn answer(
             reply.string(Some(service.descriptor()));
             Ok(reply)
         }
-        1..=LAST_CALL_TRANSACTION => service.call(code, data, sender),
+        1..=LAST_CALL_TRANSACTION => service.call_with_binders(code, data, binders, sender),
         _ => Err(UNKNOWN_TRANSACTION),
     }
 }
@@ -171,11 +199,6 @@ impl State {
             flags: TF_ONE_WAY,
             ..TransactionData::default()
         };
-        let sender = Sender {
-            tid: HOST_TID,
-            pid: 0,
-            euid: 0,
-        };
         let payload = Payload {
             data,
             offsets,
@@ -183,7 +206,7 @@ impl State {
         };
         // A manager that cannot take it (it has no buffer) is not one that
         // serves: the next one is registered with.
-        let _ = self.call(host, sender, &tr, Ok(payload));
+        let _ = self.call(host, HOST_SENDER, &tr, Ok(payload));
         // Nothing reads what the runtime's own thread is told.
         self.thread(host, HOST_TID).todo.clear();
     }
@@ -203,44 +226,73 @@ impl State {
 
     /// Answers a call from thread `sender` of process `me` to the
     /// runtime's `service`: its reply goes into the caller's buffer, read
-    /// along with the call's `BR_TRANSACTION_COMPLETE`. Of what the call
-    /// sent, only its data is looked at: objects in it are not translated,
-    /// and descriptors not taken.
+    /// along with the call's `BR_TRANSACTION_COMPLETE`. The binders the
+    /// call sends become the runtime's handles, held while it is answered
+    /// and after only if the service keeps them; the one-way calls the
+    /// reply asks for are sent once it is. The runtime takes no files.
     pub(super) fn answer_hosted(
         &mut self,
         me: u64,
         sender: Sender,
         tr: &TransactionData,
-        data: &[u8],
+        payload: Payload<'_>,
         service: &dyn HostService,
     ) -> Result<(), Failure> {
         let host = self.host.expect("a service the runtime answers");
-        let answered = answer(service, tr.code, data, sender);
-        let thread = self.thread(me, sender.tid);
+        let Payload {
+            mut data,
+            offsets,
+            files,
+        } = payload;
+        let found =
+            objects::objects(&data, &offsets).map_err(|_| (BR_FAILED_REPLY, Errno::EINVAL))?;
+        let translated = self.translate((me, sender.tid), host, &mut data, &found, files, false)?;
+        let binders: Vec<u32> = found
+            .iter()
+            .filter(|&&(at, _)| u32_at(&data, at) == Some(BINDER_TYPE_HANDLE))
+            .filter_map(|&(at, _)| u32_at(&data, at + 8))
+            .collect();
+        let answered = answer(service, tr.code, &data, &binders, sender);
+        let mut calls = Vec::new();
+        let result = self.reply_hosted(me, sender, tr, answered, &mut calls);
+        for (handle, code, parcel) in calls {
+            self.send_from_host(handle, code, parcel);
+        }
+        self.release_holds(host, translated.holds);
+        result
+    }
+
+    /// Sends the reply `answered` to a call from thread `sender` of
+    /// process `me`, and gives what it asks to call after in `calls`.
+    fn reply_hosted(
+        &mut self,
+        me: u64,
+        sender: Sender,
+        tr: &TransactionData,
+        answered: Result<Parcel, i32>,
+        calls: &mut Vec<(u32, u32, Parcel)>,
+    ) -> Result<(), Failure> {
+        let host = self.host.expect("a service the runtime answers");
+        let answered = answered.map(|mut parcel| {
+            for desc in parcel.take_kept() {
+                self.update_ref(host, desc, RefChange::IncStrong);
+            }
+            *calls = parcel.take_calls();
+            parcel
+        });
         if tr.flags & TF_ONE_WAY != 0 {
-            thread
+            self.thread(me, sender.tid)
                 .todo
                 .push_back(Item::now(Work::Return(BR_TRANSACTION_COMPLETE)));
             return Ok(());
         }
-        let mut files = Vec::new();
-        let ((data, offsets), flags) = match answered {
-            Ok(mut parcel) => {
-                files = parcel.take_files();
-                let services = parcel.take_services();
-                let (mut data, offsets) = parcel.into_parts();
-                for (at, service) in services {
-                    let ptr = self.host_ptr(service);
-                    let at = usize::try_from(at).expect("in the reply") + 8;
-                    data[at..at + 8].copy_from_slice(&ptr.to_le_bytes());
-                }
-                ((data, offsets), 0)
-            }
-            Err(status) => ((status.to_le_bytes().to_vec(), Vec::new()), TF_STATUS_CODE),
-        };
         let reply_tr = TransactionData {
-            flags,
+            flags: if answered.is_ok() { 0 } else { TF_STATUS_CODE },
             ..TransactionData::default()
+        };
+        let (data, offsets, files) = match answered {
+            Ok(parcel) => self.host_parts(parcel),
+            Err(status) => (status.to_le_bytes().to_vec(), Vec::new(), Vec::new()),
         };
         let reply = Payload {
             data,
@@ -283,5 +335,40 @@ impl State {
         );
         self.give_thread(me, sender.tid, Item::now(Work::Transaction(id)));
         Ok(())
+    }
+
+    /// What the runtime sends of `parcel`: its data, with the nodes of the
+    /// services in it filled in, its objects' offsets, and its files.
+    fn host_parts(&mut self, mut parcel: Parcel) -> (Vec<u8>, Vec<u64>, Vec<Arc<Description>>) {
+        let files = parcel.take_files();
+        let services = parcel.take_services();
+        let (mut data, offsets) = parcel.into_parts();
+        for (at, service) in services {
+            let ptr = self.host_ptr(service);
+            let at = usize::try_from(at).expect("in the parcel") + 8;
+            data[at..at + 8].copy_from_slice(&ptr.to_le_bytes());
+        }
+        (data, offsets, files)
+    }
+
+    /// Sends the one-way call `code`, with `parcel`, from the runtime's
+    /// thread to its handle `handle`. A call that cannot go is dropped, as
+    /// a one-way call's failure tells its sender nothing it could act on.
+    fn send_from_host(&mut self, handle: u32, code: u32, parcel: Parcel) {
+        let host = self.host.expect("a service the runtime answers");
+        let (data, offsets, files) = self.host_parts(parcel);
+        let tr = TransactionData {
+            target: u64::from(handle),
+            code,
+            flags: TF_ONE_WAY,
+            ..TransactionData::default()
+        };
+        let payload = Payload {
+            data,
+            offsets,
+            files: &|number| files.get(usize::try_from(number).ok()?).cloned(),
+        };
+        let _ = self.call(host, HOST_SENDER, &tr, Ok(payload));
+        self.thread(host, HOST_TID).todo.clear();
     }
 }

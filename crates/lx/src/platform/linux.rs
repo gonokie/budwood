@@ -15,6 +15,14 @@ pub(crate) const MNT_NOSUID: u64 = libc::ST_NOSUID;
 pub(crate) const MNT_NODEV: u64 = libc::ST_NODEV;
 pub(crate) const MNT_NOEXEC: u64 = libc::ST_NOEXEC;
 
+/// What `/proc/self/fd` shows for host descriptor `fd`: the host's own
+/// name for it, which is already Linux's.
+pub(crate) fn fd_name(fd: RawFd) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStringExt;
+    let link = std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()?;
+    Some(link.into_os_string().into_vec())
+}
+
 /// Drops the host pages at `ptr..ptr + len`; they read back as zero.
 pub(crate) fn discard_host_pages(ptr: *mut u8, len: usize) {
     // SAFETY: the caller passes a page-aligned range inside a live private

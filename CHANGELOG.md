@@ -87,6 +87,9 @@ then beta.
 - `/proc/self/fd` as a directory listing the open descriptors, taken
   when it is read as Linux does
   ([#180](https://github.com/gonokie/budwood/issues/180)).
+- Standard streams show in `/proc/self/fd` as what they are:
+  `/dev/null`, a terminal or file by path, or `pipe:[ino]` and
+  `socket:[ino]` ([#182](https://github.com/gonokie/budwood/issues/182)).
 - `unshare`, for a mount namespace of one's own as root, and for the
   sharing flags a lone thread shares with no one
   ([#171](https://github.com/gonokie/budwood/issues/171)).

@@ -9,10 +9,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use budwood::android::{self, AreaFull, PropertyArea};
+use budwood::apexservice::{self, ApexService};
 use budwood::cli::{self, Command};
 use budwood::logd;
 use budwood::machine::{self, Launch, Outcome};
 use budwood::properties::PropertyService;
+use lx::binder::host::HostService;
 use lx::fs::IdMap;
 use lx::process::Identity;
 
@@ -97,6 +99,7 @@ fn run(
     let mut provided = Vec::new();
     let mut property_service = None;
     let mut tmpfs = Vec::new();
+    let mut binder_services: Vec<(String, Arc<dyn HostService>)> = Vec::new();
     if root != Path::new("/") {
         // A separate root is a system image: run as its root user, with
         // the extracted files (owned by the host user) as root's, the way a
@@ -127,6 +130,11 @@ fn run(
                 android::APEX_INFO_LIST_PATH.to_vec(),
                 Arc::from(android::apex_info_list(&root, &apexes).into_bytes()),
             ));
+            // budwood activated them, so it answers for apexd.
+            binder_services.push((
+                apexservice::NAME.to_owned(),
+                Arc::new(ApexService::new(android::active_apexes(&root, &apexes))),
+            ));
         }
     }
     let launch = Launch {
@@ -146,6 +154,7 @@ fn run(
         )],
         sockets,
         tmpfs,
+        binder_services,
         properties: property_service,
         random,
     };

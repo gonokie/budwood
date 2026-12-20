@@ -91,6 +91,10 @@ then beta.
   ([#192](https://github.com/gonokie/budwood/issues/192)). They also get
   `ro.zygote.disable_gl_preload`, as budwood has no GPU, which
   [#179](https://github.com/gonokie/budwood/pull/179) set without saying.
+- budwood answers `apexservice` itself, for the APEXes it activated: a
+  Binder node of the runtime's own, registered with servicemanager once it
+  runs, which answers on the host. system_server no longer waits for apexd
+  ([#194](https://github.com/gonokie/budwood/issues/194)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

@@ -24,6 +24,7 @@ use std::thread::Scope;
 
 use hvf::{MemFlags, Reg, Stage2, SysReg, Vcpu, VcpuExit, Vm};
 use lx::arch::{esr, sysreg};
+use lx::binder::host::HostService;
 use lx::errno::Errno;
 use lx::exception::{self, SignalAddress, Trap};
 use lx::fs::{DatagramService, Follow, IdMap, Root, SocketType, Tmpfs};
@@ -122,6 +123,9 @@ pub struct Launch<'a> {
     pub sockets: Vec<InitSocket>,
     /// File systems to mount before the program starts, at guest paths.
     pub tmpfs: Vec<(Vec<u8>, Arc<Tmpfs>)>,
+    /// Binder services budwood answers, by the name servicemanager gives
+    /// them.
+    pub binder_services: Vec<(String, Arc<dyn HostService>)>,
     /// Android's property service, with its area, if the system has one.
     pub properties: Option<PropertyService>,
     /// The bytes `AT_RANDOM` points to.
@@ -266,6 +270,9 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     }
     for (path, service) in &launch.services {
         kernel.serve_datagrams(path, Arc::clone(service));
+    }
+    for (name, service) in &launch.binder_services {
+        kernel.serve_binder(name, Arc::clone(service));
     }
     if let Some(properties) = &launch.properties {
         properties

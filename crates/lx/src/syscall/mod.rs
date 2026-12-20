@@ -30,10 +30,12 @@ mod thread;
 mod time;
 mod trace;
 mod userfaultfd;
+mod xattr;
 
 use core::fmt;
 
 use crate::errno::Errno;
+use crate::fs::Follow;
 use crate::loader::Loaded;
 use crate::process::Process;
 use crate::signal::Signal;
@@ -218,6 +220,18 @@ impl Process {
             nr::FCHMOD => self.sys_fchmod(a0, a1),
             nr::FCHOWN => self.sys_fchown(a0, a1, a2),
             nr::FCHOWNAT => self.sys_fchownat(a0, a1, a2, a3, a4),
+            nr::SETXATTR => self.sys_setxattr(a0, a1, a2, a3, a4, Follow::Yes),
+            nr::LSETXATTR => self.sys_setxattr(a0, a1, a2, a3, a4, Follow::No),
+            nr::FSETXATTR => self.sys_fsetxattr(a0, a1, a2, a3, a4),
+            nr::GETXATTR => self.sys_getxattr(a0, a1, a2, a3, Follow::Yes),
+            nr::LGETXATTR => self.sys_getxattr(a0, a1, a2, a3, Follow::No),
+            nr::FGETXATTR => self.sys_fgetxattr(a0, a1, a2, a3),
+            nr::LISTXATTR => self.sys_listxattr(a0, a1, a2, Follow::Yes),
+            nr::LLISTXATTR => self.sys_listxattr(a0, a1, a2, Follow::No),
+            nr::FLISTXATTR => self.sys_flistxattr(a0, a1, a2),
+            nr::REMOVEXATTR => self.sys_removexattr(a0, a1, Follow::Yes),
+            nr::LREMOVEXATTR => self.sys_removexattr(a0, a1, Follow::No),
+            nr::FREMOVEXATTR => self.sys_fremovexattr(a0, a1),
             nr::FCHMODAT => self.sys_fchmodat(a0, a1, a2, 0),
             nr::FCHMODAT2 => self.sys_fchmodat(a0, a1, a2, a3),
             nr::STATFS => self.sys_statfs(a0, a1),

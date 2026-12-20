@@ -42,6 +42,7 @@ impl Errno {
     pub const ENOSYS: Self = Self(38);
     pub const ENOTEMPTY: Self = Self(39);
     pub const ELOOP: Self = Self(40);
+    pub const ENODATA: Self = Self(61);
     pub const EPROTO: Self = Self(71);
     pub const EOVERFLOW: Self = Self(75);
     pub const ENOTSOCK: Self = Self(88);
@@ -189,6 +190,7 @@ impl Errno {
             92 => "ENOPROTOOPT",
             93 => "EPROTONOSUPPORT",
             94 => "ESOCKTNOSUPPORT",
+            61 => "ENODATA",
             95 => "EOPNOTSUPP",
             97 => "EAFNOSUPPORT",
             98 => "EADDRINUSE",
@@ -281,6 +283,7 @@ mod tests {
         assert_eq!(format!("{:?}", Errno::ENOEXEC), "ENOEXEC");
         assert_eq!(format!("{:?}", Errno::ECHILD), "ECHILD");
         assert_eq!(format!("{:?}", Errno::EFBIG), "EFBIG");
+        assert_eq!(format!("{:?}", Errno::ENODATA), "ENODATA");
         assert_eq!(format!("{:?}", Errno(200)), "Errno(200)");
     }
 }

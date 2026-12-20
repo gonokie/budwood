@@ -118,6 +118,12 @@ then beta.
   from the image's own `post-fs-data` `mkdir`s and user 0's storage, with
   `/data/data` bound at `/data/user/0`, so the image's installd runs
   ([#204](https://github.com/gonokie/budwood/issues/204)).
+- Guests have extended attributes: the twelve `*xattr` calls, kept on the
+  host file apart from its own attributes and budwood's, with Linux's
+  namespaces, value limit and errors (names stop at 109 bytes, what
+  macOS keeps under the prefix); every file has an SELinux label,
+  unlabeled until one is set. installd's `restorecon` now works, so app
+  data is created ([#206](https://github.com/gonokie/budwood/issues/206)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

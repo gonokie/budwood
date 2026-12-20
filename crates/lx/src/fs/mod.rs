@@ -12,6 +12,7 @@ mod socket;
 mod socket_file;
 mod table;
 mod timerfd;
+pub(crate) mod xattr;
 
 pub use description::{Description, Object};
 pub use epoll::{EPOLLET, EPOLLONESHOT, Epoll, earliest};

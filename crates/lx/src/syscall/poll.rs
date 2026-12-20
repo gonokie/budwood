@@ -642,9 +642,9 @@ mod tests {
         );
         assert_eq!(p.syscall(nr::EPOLL_CREATE1, [0, 0, 0, 0, 0, 0]), ret(4));
         epoll_add(&mut p, 4, timer, IN | u64::from(EPOLLET), 1, scratch);
-        // Expiries at 5 ms and every 100 ms after: each look below comes
-        // about 10 ms after one, leaving the rest of the period as margin
-        // for a slow machine.
+        // Expiries at 5 ms and every 100 ms after. Each round looks about
+        // 10 ms after one; a round that a slow machine runs into the next
+        // expiry shows nothing, and the next round looks again.
         let (first, period) = (Duration::from_millis(5), Duration::from_millis(100));
         let spec = scratch + 64;
         timespec(&mut p, spec, period);
@@ -654,28 +654,54 @@ mod tests {
             p.syscall(nr::TIMERFD_SETTIME, [timer, 0, spec, 0, 0, 0]),
             ret(0)
         );
-        let after_expiry = |n: u32| {
-            let at = start + first + period * n + Duration::from_millis(10);
-            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+        // The last expiry by `at`.
+        let expiry = |at: Instant| {
+            let since = at.saturating_duration_since(start + first);
+            u32::try_from(since.as_millis() / period.as_millis()).expect("a short test")
         };
         let out = scratch + 512;
         let infinite = u64::from(u32::MAX);
+        let look = |p: &mut Process| p.syscall(nr::EPOLL_PWAIT, [4, out, 4, 0, 0, 8]);
         // Nothing wakes a timer's queue when it expires: the wait looks
         // again when it is due.
         assert_eq!(
             run_blocking(&mut p, nr::EPOLL_PWAIT, [4, out, 4, infinite, 0, 8]),
             ret(1)
         );
-        assert_eq!(p.syscall(nr::EPOLL_PWAIT, [4, out, 4, 0, 0, 8]), ret(0));
+        let again = look(&mut p);
+        // Whether the timer was read before a round: unknown after one that
+        // ran into the next expiry.
+        let mut read = (expiry(Instant::now()) == 0).then_some(false);
+        if read.is_some() {
+            assert_eq!(again, ret(0), "seen once");
+        }
         // Every expiry is news, as on Linux: one while the last is unread,
         // and one after a read before the next look.
-        after_expiry(1);
-        assert_eq!(p.syscall(nr::EPOLL_PWAIT, [4, out, 4, 0, 0, 8]), ret(1));
-        assert_eq!(p.syscall(nr::EPOLL_PWAIT, [4, out, 4, 0, 0, 8]), ret(0));
-        assert_eq!(p.syscall(nr::READ, [timer, scratch, 8, 0, 0, 0]), ret(8));
-        after_expiry(2);
-        assert_eq!(p.syscall(nr::EPOLL_PWAIT, [4, out, 4, 0, 0, 8]), ret(1));
-        assert_eq!(p.syscall(nr::EPOLL_PWAIT, [4, out, 4, 0, 0, 8]), ret(0));
+        let (mut unread, mut after_read) = (false, false);
+        for n in 1..=20 {
+            let at = start + first + period * n + Duration::from_millis(10);
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            let before = Instant::now();
+            let (news, none) = (look(&mut p), look(&mut p));
+            let in_time = expiry(before) == n && expiry(Instant::now()) == n;
+            if in_time && let Some(read) = read {
+                assert_eq!((news, none), (ret(1), ret(0)), "expiry {n}, read: {read}");
+                if read {
+                    after_read = true;
+                } else {
+                    unread = true;
+                }
+            }
+            if unread && after_read {
+                return;
+            }
+            // Once news while unread is shown, read for the other kind.
+            if unread {
+                assert_eq!(p.syscall(nr::READ, [timer, scratch, 8, 0, 0, 0]), ret(8));
+            }
+            read = (in_time && expiry(Instant::now()) == n).then_some(unread);
+        }
+        panic!("every round ran into the next expiry");
     }
 
     #[test]

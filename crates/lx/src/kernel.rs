@@ -20,6 +20,7 @@ use crate::binder;
 use crate::errno::Errno;
 use crate::fs::record_lock::RecordLocks;
 use crate::fs::{DatagramService, Name, Namespace, OpenFile, StreamService};
+use crate::fs::{FileId, Inotify};
 use crate::process::Process;
 use crate::shared::SharedFile;
 use crate::signal::Signal;
@@ -291,6 +292,11 @@ pub struct Kernel {
     shared_futexes: Mutex<BTreeMap<SharedFutex, FutexQueue>>,
     /// Every file's `fcntl` record locks. Taken after a process's lock.
     record_locks: Mutex<RecordLocks>,
+    /// The inotify instances, to tell of changes. Taken after a process's
+    /// lock, and before an instance's.
+    inotify: Mutex<Vec<Weak<Inotify>>>,
+    /// The last cookie that joined the two halves of a move.
+    move_cookie: std::sync::atomic::AtomicU32,
 }
 
 /// A file the runtime provides and changes: the host file each open opens,
@@ -838,6 +844,40 @@ impl Kernel {
         read(&self.provided).get(path).cloned()
     }
 
+    /// Tells `inotify` of changes from now on.
+    pub(crate) fn add_inotify(&self, inotify: &Arc<Inotify>) {
+        let mut all = lock(&self.inotify);
+        all.retain(|i| i.upgrade().is_some());
+        all.push(Arc::downgrade(inotify));
+    }
+
+    /// Whether any inotify instance watches anything: if none does, no
+    /// change need be looked into.
+    pub(crate) fn inotify_watching(&self) -> bool {
+        lock(&self.inotify)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|i| i.watching())
+    }
+
+    /// Tells every inotify instance that `mask` happened to `name` in
+    /// directory `dir`, or to `dir` itself if `name` is empty.
+    pub(crate) fn notify(&self, dir: FileId, mask: u32, cookie: u32, name: &[u8]) {
+        let all: Vec<Arc<Inotify>> = lock(&self.inotify)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for inotify in all {
+            inotify.notify(dir, mask, cookie, name);
+        }
+    }
+
+    /// A new cookie for a move's two events.
+    pub(crate) fn move_cookie(&self) -> u32 {
+        let order = std::sync::atomic::Ordering::Relaxed;
+        self.move_cookie.fetch_add(1, order).wrapping_add(1)
+    }
+
     /// The record locks, locked.
     pub(crate) fn record_locks(&self) -> MutexGuard<'_, RecordLocks> {
         lock(&self.record_locks)
@@ -913,6 +953,29 @@ fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn inotify_instances_are_told_while_they_live() {
+        let kernel = Kernel::new();
+        let (first, second) = (Inotify::new(), Inotify::new());
+        kernel.add_inotify(&first);
+        assert!(!kernel.inotify_watching(), "nothing watched");
+        first.add_watch((1, 2), 0x100).unwrap();
+        assert!(kernel.inotify_watching());
+        drop(Inotify::new());
+        let gone = Inotify::new();
+        kernel.add_inotify(&gone);
+        drop(gone);
+        kernel.add_inotify(&second);
+        assert_eq!(lock(&kernel.inotify).len(), 2, "the gone one forgotten");
+        kernel.notify((1, 2), 0x100, 0, b"x");
+        assert_eq!(first.available(), 32, "the first still told");
+        assert_ne!(
+            kernel.move_cookie(),
+            kernel.move_cookie(),
+            "each move its own"
+        );
+    }
     use std::path::Path;
 
     use super::*;

@@ -11,11 +11,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
-use super::Description;
+use super::{Description, FileId};
 use crate::wait::{WaitQueue, Waiter};
-
-/// Which file a lock is on: its host device and inode.
-pub(crate) type FileId = (u64, u64);
 
 /// The end of a lock that runs to the end of the file, however it grows.
 pub(crate) const TO_END: u64 = u64::MAX;

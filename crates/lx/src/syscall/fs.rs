@@ -306,7 +306,15 @@ impl Process {
         let resolved = self.resolve_at(dirfd, &path, follow)?;
         // The host applies its own umask too; it is normally no stricter.
         let mode = u32::try_from(mode & 0o7777).expect("masked") & !self.umask;
+        let creates = if flags.has(OpenFlags::CREAT) {
+            self.would_create(&resolved.host)
+        } else {
+            false
+        };
         let mut file = OpenFile::open(&resolved, flags, mode)?;
+        if creates {
+            self.notify_created(&resolved.host);
+        }
         // Reopened through its link, a memfd keeps its seals: they are the
         // file's.
         if follow == Follow::Yes
@@ -446,6 +454,7 @@ impl Process {
         let mode = libc::mode_t::try_from(mode & 0o7777 & !u64::from(self.umask)).expect("masked");
         // SAFETY: the path is NUL-terminated.
         host_ok(unsafe { libc::mkdir(c_path(&resolved.host)?.as_ptr(), mode) })?;
+        self.notify_created(&resolved.host);
         Ok(0)
     }
 
@@ -456,6 +465,7 @@ impl Process {
         let path = self.read_path(path)?;
         let resolved = self.resolve_at(dirfd, &path, Follow::No)?;
         let host = c_path(&resolved.host)?;
+        let watched = self.watched_entry(&resolved.host);
         if flags & AT_REMOVEDIR != 0 {
             // SAFETY: the path is NUL-terminated.
             host_ok(unsafe { libc::rmdir(host.as_ptr()) })?;
@@ -470,6 +480,9 @@ impl Process {
             if st.st_mode & libc::S_IFMT == libc::S_IFSOCK {
                 self.kernel().names().unbind(&Name::Node(Node::of(&st)));
             }
+        }
+        if let Some(entry) = watched {
+            self.notify_removed(&resolved.host, entry);
         }
         Ok(0)
     }
@@ -492,14 +505,26 @@ impl Process {
         }
         let old = self.read_path(old)?;
         let new = self.read_path(new)?;
-        let from = c_path(&self.resolve_at(old_dirfd, &old, Follow::No)?.host)?;
-        let to = c_path(&self.resolve_at(new_dirfd, &new, Follow::No)?.host)?;
+        let from_host = self.resolve_at(old_dirfd, &old, Follow::No)?.host;
+        let to_host = self.resolve_at(new_dirfd, &new, Follow::No)?.host;
+        let (from, to) = (c_path(&from_host)?, c_path(&to_host)?);
+        let moved = self.watched_entry(&from_host);
+        let replaced = moved.and(super::inotify::Entry::at(&to_host));
         crate::platform::rename_with_flags(
             &from,
             &to,
             flags == RENAME_NOREPLACE,
             flags == RENAME_EXCHANGE,
         )?;
+        if let Some(moved) = moved {
+            self.notify_moved(
+                &from_host,
+                &to_host,
+                moved,
+                replaced,
+                flags == RENAME_EXCHANGE,
+            );
+        }
         Ok(0)
     }
 
@@ -779,6 +804,11 @@ impl Process {
                         .map(SyscallResult::Return);
                 }
                 Some(Object::Binder(_)) => return self.binder_ioctl(file, request, arg),
+                Some(Object::Inotify(inotify)) if request == super::inotify::FIONREAD => {
+                    return self
+                        .inotify_fionread(inotify, arg)
+                        .map(SyscallResult::Return);
+                }
                 _ => {}
             }
             if let Some(host) = file.host()

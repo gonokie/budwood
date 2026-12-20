@@ -95,6 +95,9 @@ then beta.
   Binder node of the runtime's own, registered with servicemanager once it
   runs, which answers on the host. system_server no longer waits for apexd
   ([#194](https://github.com/gonokie/budwood/issues/194)).
+- `/proc/meminfo`, in Linux's layout, from the guest's RAM: its size, what
+  is free, and what programs use
+  ([#196](https://github.com/gonokie/budwood/issues/196)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

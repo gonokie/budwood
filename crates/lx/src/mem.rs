@@ -198,7 +198,6 @@ impl FrameAllocator {
         pending.into_iter().map(|n| self.block_ipa(n)).collect()
     }
 
-    #[cfg(test)]
     fn allocated(&self) -> u64 {
         (self.next_fresh - self.base) / PAGE_SIZE - self.recycled.len() as u64
     }
@@ -295,7 +294,6 @@ impl GuestRam {
     }
 
     /// Number of frames currently allocated.
-    #[cfg(test)]
     pub(crate) fn allocated_frames(&self) -> u64 {
         self.frames().allocated()
     }

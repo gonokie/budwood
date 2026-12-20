@@ -629,6 +629,15 @@ fn binder_objects_handles_and_descriptors_between_processes() {
 }
 
 #[test]
+fn binder_buffers_and_descriptor_arrays_between_processes() {
+    let exe = guest("binder", Link::Static);
+    for attempt in 0..10 {
+        let r = run(&[], &exe, &["scatter"]).success();
+        assert_eq!(r.stdout, "scatter ok\n", "attempt {attempt}");
+    }
+}
+
+#[test]
 fn binder_death_of_a_service_is_told_to_its_client() {
     let exe = guest("binder", Link::Static);
     for attempt in 0..10 {

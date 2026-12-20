@@ -1680,7 +1680,9 @@ mod tests {
             g.call(nr::FACCESSAT, [etc, relative, 6, 0, 0, 0]),
             err(Errno::ENOENT)
         );
-        let other = g.string(0, "/dev/hwbinder");
+        let hw = g.string(0, "/dev/hwbinder");
+        assert_eq!(g.call(nr::FACCESSAT, [CWD, hw, 6, 0, 0, 0]), ret(0));
+        let other = g.string(3, "/dev/vndbinder");
         assert_eq!(
             g.call(nr::FACCESSAT, [CWD, other, 0, 0, 0, 0]),
             err(Errno::ENOENT)

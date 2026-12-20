@@ -19,6 +19,9 @@ exclude_re = [
     # told to every instance is heard by none.
     "replace Kernel::inotify_watching -> bool with true",
     "replace Inotify::watching -> bool with true",
+    # A buffer object as its own parent fails the fixup order check
+    # anyway: no object before it can have it as an ancestor.
+    "replace < with <= in parent_buffer",
     # Durability without a visible result: whether `sync()` asks the host
     # to flush is seen only after a power cut.
     "replace sys_sync -> u64 with 0",

@@ -44,6 +44,11 @@ const BINDER_GET_EXTENDED_ERROR: u64 = 0xc00c_6211;
 const BC_TRANSACTION: u32 = 0x4040_6300;
 /// `BC_REPLY`: the reply to the call the thread serves.
 const BC_REPLY: u32 = 0x4040_6301;
+/// `BC_TRANSACTION_SG`: a call with buffer objects, and the room they take
+/// after it.
+const BC_TRANSACTION_SG: u32 = 0x4048_6311;
+/// `BC_REPLY_SG`: a reply with buffer objects.
+const BC_REPLY_SG: u32 = 0x4048_6312;
 /// `BC_FREE_BUFFER`: a received buffer is done with.
 const BC_FREE_BUFFER: u32 = 0x4008_6303;
 /// `BC_INCREFS`: a weak count on a reference, by handle.
@@ -118,6 +123,10 @@ impl WriteRead {
         bytes
     }
 }
+
+/// A transaction's data, its objects' offsets, and the contents of the
+/// buffers its buffer objects point to, as read from the sender.
+type ReadPayload = (Vec<u8>, Vec<u64>, Vec<Vec<u8>>);
 
 impl Process {
     /// Opens `path` if it names a Binder device, as `openat` with `flags`,
@@ -266,11 +275,19 @@ impl Process {
         let command = u32::from_le_bytes(command);
         let args = at.wrapping_add(4);
         match command {
-            BC_TRANSACTION | BC_REPLY => {
-                let mut tr = [0; TransactionData::SIZE];
-                self.mm.read_user(args, &mut tr)?;
-                let tr = TransactionData::from_bytes(&tr);
-                let payload = self.transaction_payload(&tr);
+            BC_TRANSACTION | BC_REPLY | BC_TRANSACTION_SG | BC_REPLY_SG => {
+                let scatter = matches!(command, BC_TRANSACTION_SG | BC_REPLY_SG);
+                let mut tr = [0; TransactionData::SIZE + 8];
+                let len = if scatter {
+                    tr.len()
+                } else {
+                    TransactionData::SIZE
+                };
+                self.mm.read_user(args, &mut tr[..len])?;
+                let (tr, buffers_size) = tr.split_at(TransactionData::SIZE);
+                let tr = TransactionData::from_bytes(tr.try_into().expect("its size"));
+                let buffers_size = u64::from_le_bytes(buffers_size.try_into().expect("8 bytes"));
+                let payload = self.transaction_payload(&tr, buffers_size);
                 let ids = self.ids();
                 let sender = Sender {
                     tid,
@@ -279,17 +296,15 @@ impl Process {
                 };
                 let fds = &self.fds;
                 let files = |fd: u32| fds.get(to_usize(u64::from(fd))).ok().cloned();
-                let payload = payload.map(|(data, offsets)| Payload {
+                let payload = payload.map(|(data, offsets, buffers)| Payload {
                     data,
                     offsets,
+                    buffers,
                     files: &files,
                 });
-                binder
-                    .transact(sender, &tr, command == BC_REPLY, payload)
-                    .map_err(|unsupported| {
-                        SysError::Unsupported(format!("{} (#146)", unsupported.0))
-                    })?;
-                Ok(4 + TransactionData::SIZE as u64)
+                let reply = matches!(command, BC_REPLY | BC_REPLY_SG);
+                binder.transact(sender, &tr, reply, payload);
+                Ok(4 + len as u64)
             }
             BC_INCREFS => self.binder_ref(binder, args, RefChange::IncWeak),
             BC_ACQUIRE => self.binder_ref(binder, args, RefChange::IncStrong),
@@ -373,8 +388,12 @@ impl Process {
     /// The data a transaction sends and the offsets of the Binder objects
     /// in it, read from the guest: `ENOSPC` if no receive buffer could hold
     /// them, `EINVAL` for offsets that are not whole.
-    fn transaction_payload(&mut self, tr: &TransactionData) -> Result<(Vec<u8>, Vec<u64>), Errno> {
-        if tr.data_size > BUFFER_MAX || tr.offsets_size > BUFFER_MAX {
+    fn transaction_payload(
+        &mut self,
+        tr: &TransactionData,
+        buffers_size: u64,
+    ) -> Result<ReadPayload, Errno> {
+        if tr.data_size > BUFFER_MAX || tr.offsets_size > BUFFER_MAX || buffers_size > BUFFER_MAX {
             return Err(Errno::ENOSPC);
         }
         if !tr.offsets_size.is_multiple_of(8) {
@@ -389,8 +408,24 @@ impl Process {
             .0
             .iter()
             .map(|offset| u64::from_le_bytes(*offset))
-            .collect();
-        Ok((data, offsets))
+            .collect::<Vec<u64>>();
+        // The buffers the buffer objects point to, each in the room
+        // `BC_*_SG` gave, from a multiple of 8, as Linux copies them. Bad
+        // objects fail as the transaction is sent.
+        let mut buffers = Vec::new();
+        if let Ok(found) = crate::binder::objects::objects(&data, &offsets) {
+            let mut room = buffers_size;
+            for (addr, len) in crate::binder::objects::buffers(&data, &found) {
+                room = len
+                    .checked_next_multiple_of(8)
+                    .and_then(|taken| room.checked_sub(taken))
+                    .ok_or(Errno::EINVAL)?;
+                let mut contents = vec![0; to_usize(len)];
+                self.mm.read_user(addr, &mut contents)?;
+                buffers.push(contents);
+            }
+        }
+        Ok((data, offsets, buffers))
     }
 
     /// Reads what was sent to the thread into the read buffer of `bwr`,
@@ -801,12 +836,12 @@ mod tests {
             bwr_at(&mut p, bwr).write_consumed,
             4 * commands.len() as u64
         );
-        // `BC_TRANSACTION_SG`, for #146.
-        let bwr = write_read(&mut p, scratch, &[0x4048_6311], 0);
+        // A command Linux does not have.
+        let bwr = write_read(&mut p, scratch, &[0x4048_6399], 0);
         assert_eq!(
             p.syscall(nr::IOCTL, [fd, BINDER_WRITE_READ, bwr, 0, 0, 0]),
             Err(SyscallError::Unsupported(
-                "Binder command 0x40486311".into()
+                "Binder command 0x40486399".into()
             ))
         );
     }
@@ -847,6 +882,7 @@ mod tests {
         Payload {
             data: data.to_vec(),
             offsets: Vec::new(),
+            buffers: Vec::new(),
             files: &no_files,
         }
     }
@@ -948,9 +984,7 @@ mod tests {
 
             // The reply is in the process's own buffer.
             let reply = TransactionData::default();
-            manager
-                .transact(OUTSIDE_THREAD, &reply, true, Ok(plain(b"ok")))
-                .unwrap();
+            manager.transact(OUTSIDE_THREAD, &reply, true, Ok(plain(b"ok")));
             let complete = manager.read(99, 1024, true, None).unwrap().bytes;
             assert_eq!(complete[4..], BR_TRANSACTION_COMPLETE.to_le_bytes());
             let bwr = write_read(&mut p, scratch, &[], 256);
@@ -1018,26 +1052,52 @@ mod tests {
         let failed = vec![BR_FAILED_REPLY; 5];
         assert_eq!(returns(&mut p, scratch, bwr).0[1..], failed);
 
-        // Offsets that are not whole, then a buffer object, for #146.
+        // Offsets that are not whole, then a buffer object without the
+        // room for its buffer.
         let mut objects = call;
         objects.offsets_size = 4;
         let bwr = write_read(&mut p, scratch, &transaction(BC_TRANSACTION, &objects), 0);
         assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
         assert_eq!(error(&mut p), (BR_FAILED_REPLY, -Errno::EINVAL.get()));
         let offsets = scratch + 5 * PAGE_SIZE;
-        p.mm.write_user(data, &[0x85, 0x2a, 0x74, 0x70, 0, 0, 0, 0])
-            .unwrap();
+        // A buffer object for 8 bytes at `data`, with no parent.
+        let mut object = vec![0x85, 0x2a, 0x74, 0x70, 0, 0, 0, 0];
+        object.extend_from_slice(&data.to_le_bytes());
+        object.extend_from_slice(&8u64.to_le_bytes());
+        object.resize(40, 0);
+        p.mm.write_user(data, &object).unwrap();
         p.mm.write_user(offsets, &0u64.to_le_bytes()).unwrap();
         objects.data_size = 40;
         objects.offsets_size = 8;
         objects.offsets = offsets;
-        let bwr = write_read(&mut p, scratch, &transaction(BC_TRANSACTION, &objects), 0);
-        assert_eq!(
-            p.syscall(nr::IOCTL, [fd, BINDER_WRITE_READ, bwr, 0, 0, 0]),
-            Err(SyscallError::Unsupported(
-                "Binder buffer objects (scatter-gather) (#146)".into()
-            ))
-        );
+        for (command, room, errno) in [
+            (BC_TRANSACTION, None, Some(Errno::EINVAL)),
+            (BC_TRANSACTION_SG, Some(4), Some(Errno::EINVAL)),
+            (BC_TRANSACTION_SG, Some(BUFFER_MAX + 8), Some(Errno::ENOSPC)),
+            // As much room as there may be: sent.
+            (BC_TRANSACTION_SG, Some(BUFFER_MAX), None),
+        ] {
+            let mut words = transaction(command, &objects);
+            if let Some(room) = room {
+                let room = room.to_le_bytes();
+                words.extend([
+                    u32::from_le_bytes(room[..4].try_into().unwrap()),
+                    u32::from_le_bytes(room[4..].try_into().unwrap()),
+                ]);
+            }
+            let bwr = write_read(&mut p, scratch, &words, 0);
+            assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
+            assert_eq!(
+                bwr_at(&mut p, bwr).write_consumed,
+                4 * words.len() as u64,
+                "{command:#x}"
+            );
+            assert_eq!(
+                error(&mut p),
+                errno.map_or((BR_OK, 0), |errno| (BR_FAILED_REPLY, -errno.get())),
+                "{command:#x} {room:?}"
+            );
+        }
     }
 
     fn u32_at_bytes(bytes: &[u8], at: usize) -> u32 {
@@ -1068,9 +1128,7 @@ mod tests {
             flags: TF_ONE_WAY,
             ..TransactionData::default()
         };
-        client
-            .transact(OUTSIDE_THREAD, &one_way, false, Ok(plain(b"")))
-            .unwrap();
+        client.transact(OUTSIDE_THREAD, &one_way, false, Ok(plain(b"")));
 
         // A looper reads the call, and with no other thread waiting, is
         // asked for one.

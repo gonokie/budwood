@@ -32,9 +32,12 @@ pub const BINDER_TYPE_WEAK_HANDLE: u32 = 0x7768_2a85;
 /// `BINDER_TYPE_FD`: a file descriptor.
 pub const BINDER_TYPE_FD: u32 = 0x6664_2a85;
 /// `BINDER_TYPE_FDA`: an array of file descriptors in a buffer object.
-const BINDER_TYPE_FDA: u32 = 0x6664_6185;
+pub const BINDER_TYPE_FDA: u32 = 0x6664_6185;
 /// `BINDER_TYPE_PTR`: a buffer object, for scatter-gather transactions.
-const BINDER_TYPE_PTR: u32 = 0x7074_2a85;
+pub const BINDER_TYPE_PTR: u32 = 0x7074_2a85;
+/// `BINDER_BUFFER_FLAG_HAS_PARENT`: a buffer object's address is also
+/// written into its parent's buffer.
+pub const BINDER_BUFFER_FLAG_HAS_PARENT: u32 = 0x01;
 
 /// `FLAT_BINDER_FLAG_ACCEPTS_FDS`: calls to the node may carry
 /// file descriptors.
@@ -54,6 +57,13 @@ pub const BR_DECREFS: u32 = 0x8010_720a;
 
 /// The size of a `flat_binder_object` or `binder_fd_object`.
 const OBJECT_SIZE: usize = 24;
+/// The size of a `binder_buffer_object`: its type and flags, then its
+/// buffer's address and length, its parent's index and the offset in the
+/// parent's buffer to write the address at.
+const BUFFER_OBJECT_SIZE: usize = 40;
+/// The size of a `binder_fd_array_object`: its type and padding, then how
+/// many descriptors, its parent's index and their offset in its buffer.
+const FD_ARRAY_OBJECT_SIZE: usize = 32;
 
 /// A change to a reference, from `BC_INCREFS` and the like.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,14 +78,10 @@ pub enum RefChange {
     DecWeak,
 }
 
-/// A transaction's objects could not be sent as they are.
+/// A transaction's objects could not be sent as they are: a bad offset,
+/// an object out of bounds, or an unknown type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ObjectError {
-    /// A bad offset, an object out of bounds, or an unknown type.
-    Invalid,
-    /// A kind of object the runtime does not translate yet.
-    Unsupported(&'static str),
-}
+pub struct ObjectError;
 
 /// The objects in `data` at `offsets`, checked as Linux checks them: each
 /// aligned to 4 bytes, after the one before, within the data, and of a
@@ -84,31 +90,181 @@ pub fn objects(data: &[u8], offsets: &[u64]) -> Result<Vec<(usize, u32)>, Object
     let mut found = Vec::with_capacity(offsets.len());
     let mut min = 0;
     for &offset in offsets {
-        let at = usize::try_from(offset).map_err(|_| ObjectError::Invalid)?;
+        let at = usize::try_from(offset).map_err(|_| ObjectError)?;
         if at % 4 != 0 || at < min {
-            return Err(ObjectError::Invalid);
+            return Err(ObjectError);
         }
-        let kind = u32_at(data, at).ok_or(ObjectError::Invalid)?;
+        let kind = u32_at(data, at).ok_or(ObjectError)?;
         let size = match kind {
             BINDER_TYPE_BINDER
             | BINDER_TYPE_WEAK_BINDER
             | BINDER_TYPE_HANDLE
             | BINDER_TYPE_WEAK_HANDLE
             | BINDER_TYPE_FD => OBJECT_SIZE,
-            BINDER_TYPE_PTR | BINDER_TYPE_FDA => {
-                return Err(ObjectError::Unsupported(
-                    "Binder buffer objects (scatter-gather)",
-                ));
-            }
-            _ => return Err(ObjectError::Invalid),
+            BINDER_TYPE_PTR => BUFFER_OBJECT_SIZE,
+            BINDER_TYPE_FDA => FD_ARRAY_OBJECT_SIZE,
+            _ => return Err(ObjectError),
         };
         if data.len().checked_sub(at).is_none_or(|room| room < size) {
-            return Err(ObjectError::Invalid);
+            return Err(ObjectError);
         }
         found.push((at, kind));
         min = at + size;
     }
     Ok(found)
+}
+
+/// The buffers the buffer objects among `objects` (as [`objects`] found
+/// them in `data`) point to, in their order: each one's address in the
+/// sender and its length.
+pub fn buffers(data: &[u8], objects: &[(usize, u32)]) -> Vec<(u64, u64)> {
+    objects
+        .iter()
+        .filter(|&&(_, kind)| kind == BINDER_TYPE_PTR)
+        .map(|&(at, _)| (u64_at(data, at + 8), u64_at(data, at + 16)))
+        .collect()
+}
+
+/// A transaction's buffers, as the receiver gets them: their contents,
+/// fixed up as objects are translated, and where they go.
+#[derive(Debug)]
+pub(super) struct Scatter {
+    /// Each buffer's contents.
+    pub(super) buffers: Vec<Vec<u8>>,
+    /// Each one's offset in the receiver's allocation.
+    pub(super) offsets: Vec<u64>,
+    /// The allocation's guest address.
+    pub(super) at: u64,
+}
+
+impl Scatter {
+    /// The receiver's address of buffer `index`.
+    fn address(&self, index: usize) -> u64 {
+        self.at + self.offsets[index]
+    }
+}
+
+/// Where the last buffer object's fixups were, as Linux keeps it to check
+/// their order: that object's index, and the least offset in its buffer
+/// the next fixup may be at.
+type LastFixup = Option<(usize, u64)>;
+
+/// The index of the buffer object `parent` names as parent of object
+/// `index`, and of its buffer: `EINVAL` unless it is a buffer object
+/// before it.
+fn parent_buffer(
+    objects: &[(usize, u32)],
+    buffer_of: &[Option<usize>],
+    index: usize,
+    parent: u64,
+) -> Result<(usize, usize), Failure> {
+    let parent = usize::try_from(parent)
+        .ok()
+        .filter(|&parent| parent < index && objects[parent].1 == BINDER_TYPE_PTR)
+        .ok_or((BR_FAILED_REPLY, Errno::EINVAL))?;
+    Ok((parent, buffer_of[parent].expect("a buffer object's")))
+}
+
+/// Whether a fixup at `offset` in the buffer of object `parent` comes in
+/// order after `last`, as Linux's `binder_validate_fixup` has it: the
+/// parent must be the last buffer object fixed up or one of its
+/// ancestors, and the offset past those already fixed up in it.
+fn fixup_in_order(
+    data: &[u8],
+    objects: &[(usize, u32)],
+    last: LastFixup,
+    parent: usize,
+    offset: u64,
+) -> bool {
+    let Some((mut object, mut min)) = last else {
+        return false;
+    };
+    while object != parent {
+        let at = objects[object].0;
+        if u32_at(data, at + 4).expect("checked bounds") & BINDER_BUFFER_FLAG_HAS_PARENT == 0 {
+            return false;
+        }
+        min = u64_at(data, at + 32).saturating_add(8);
+        object = usize::try_from(u64_at(data, at + 24)).expect("a checked parent");
+    }
+    offset >= min
+}
+
+/// Translates buffer object `index`, at `at` in `data`: its address
+/// becomes its buffer's in the receiver, written in its parent's buffer
+/// too if it has one.
+fn fix_buffer(
+    data: &mut [u8],
+    objects: &[(usize, u32)],
+    buffer_of: &[Option<usize>],
+    index: usize,
+    scatter: &mut Scatter,
+    last: &mut LastFixup,
+) -> Result<(), Failure> {
+    let at = objects[index].0;
+    let own = buffer_of[index].expect("a buffer object's");
+    let address = scatter.address(own);
+    put_u64(data, at + 8, address);
+    if u32_at(data, at + 4).expect("checked bounds") & BINDER_BUFFER_FLAG_HAS_PARENT != 0 {
+        let (parent, buffer) = parent_buffer(objects, buffer_of, index, u64_at(data, at + 24))?;
+        let offset = u64_at(data, at + 32);
+        let parent_buffer = &mut scatter.buffers[buffer];
+        let fits = usize::try_from(offset).ok().filter(|&offset| {
+            offset
+                .checked_add(8)
+                .is_some_and(|end| end <= parent_buffer.len())
+        });
+        let Some(offset_in) = fits else {
+            return Err((BR_FAILED_REPLY, Errno::EINVAL));
+        };
+        if !fixup_in_order(data, objects, *last, parent, offset) {
+            return Err((BR_FAILED_REPLY, Errno::EINVAL));
+        }
+        put_u64(parent_buffer, offset_in, address);
+    }
+    *last = Some((index, 0));
+    Ok(())
+}
+
+/// Translates descriptor array object `index`: each descriptor in its
+/// parent's buffer becomes one the receiver is given for the same file.
+#[expect(clippy::too_many_arguments, reason = "one object of a translation")]
+fn fix_fds(
+    data: &[u8],
+    objects: &[(usize, u32)],
+    buffer_of: &[Option<usize>],
+    index: usize,
+    scatter: &Scatter,
+    last: &mut LastFixup,
+    files: &dyn Fn(u32) -> Option<Arc<Description>>,
+    done: &mut Translated,
+) -> Result<(), Failure> {
+    let at = objects[index].0;
+    let count = u64_at(data, at + 8);
+    let (parent, buffer) = parent_buffer(objects, buffer_of, index, u64_at(data, at + 16))?;
+    let offset = u64_at(data, at + 24);
+    let parent_buffer = &scatter.buffers[buffer];
+    let span = count
+        .checked_mul(4)
+        .and_then(|len| Some((offset, offset.checked_add(len)?)))
+        .filter(|&(start, end)| start % 4 == 0 && end <= parent_buffer.len() as u64);
+    let Some((start, end)) = span else {
+        return Err((BR_FAILED_REPLY, Errno::EINVAL));
+    };
+    if !fixup_in_order(data, objects, *last, parent, start) {
+        return Err((BR_FAILED_REPLY, Errno::EINVAL));
+    }
+    for fd_at in (start..end).step_by(4) {
+        let fd = u32_at(
+            parent_buffer,
+            usize::try_from(fd_at).expect("within a buffer"),
+        )
+        .expect("checked bounds");
+        let file = files(fd).ok_or((BR_FAILED_REPLY, Errno::EBADF))?;
+        done.files.push((scatter.offsets[buffer] + fd_at, file));
+    }
+    *last = Some((parent, end));
+    Ok(())
 }
 
 pub(super) fn u32_at(data: &[u8], at: usize) -> Option<u32> {
@@ -469,29 +625,57 @@ impl State {
     }
 
     /// Translates the objects in `data` at `objects` from process `me`'s
-    /// thread `tid` for process `target`, as `objects` checked them. On
+    /// thread `tid` for process `target`, as `objects` checked them, with
+    /// the buffers the buffer objects among them point to in `scatter`. On
     /// failure, the references it took are released.
+    #[expect(clippy::too_many_arguments, reason = "what a transaction carries")]
     pub(super) fn translate(
         &mut self,
         (me, tid): (u64, Tid),
         target: u64,
         data: &mut [u8],
         objects: &[(usize, u32)],
+        scatter: &mut Scatter,
         files: &dyn Fn(u32) -> Option<Arc<Description>>,
         accept_fds: bool,
     ) -> Result<Translated, Failure> {
         let mut done = Translated::default();
-        for &(at, kind) in objects {
-            if let Err(failure) = self.translate_one(
-                (me, tid),
-                target,
-                data,
-                at,
-                kind,
-                files,
-                accept_fds,
-                &mut done,
-            ) {
+        // Each object's buffer, if it is a buffer object.
+        let mut buffer_of = Vec::with_capacity(objects.len());
+        let mut buffers = 0;
+        let mut last = None;
+        for (index, &(at, kind)) in objects.iter().enumerate() {
+            let result = match kind {
+                BINDER_TYPE_PTR => {
+                    buffer_of.push(Some(buffers));
+                    buffers += 1;
+                    fix_buffer(data, objects, &buffer_of, index, scatter, &mut last)
+                }
+                BINDER_TYPE_FDA => {
+                    buffer_of.push(None);
+                    if accept_fds {
+                        fix_fds(
+                            data, objects, &buffer_of, index, scatter, &mut last, files, &mut done,
+                        )
+                    } else {
+                        Err((BR_FAILED_REPLY, Errno::EPERM))
+                    }
+                }
+                _ => {
+                    buffer_of.push(None);
+                    self.translate_one(
+                        (me, tid),
+                        target,
+                        data,
+                        at,
+                        kind,
+                        files,
+                        accept_fds,
+                        &mut done,
+                    )
+                }
+            };
+            if let Err(failure) = result {
                 self.release_holds(target, done.holds);
                 return Err(failure);
             }
@@ -648,44 +832,28 @@ mod tests {
         // Each a valid object but for where it is.
         let mut unaligned = vec![0, 0];
         unaligned.extend(object(BINDER_TYPE_FD, 0, 3, 0));
-        assert_eq!(
-            objects(&unaligned, &[2]),
-            Err(ObjectError::Invalid),
-            "unaligned"
-        );
+        assert_eq!(objects(&unaligned, &[2]), Err(ObjectError), "unaligned");
         let mut overlapping = data.clone();
         put_u32(&mut overlapping, 20, BINDER_TYPE_FD);
         assert_eq!(objects(&overlapping, &[20]).map(|o| o.len()), Ok(1));
         assert_eq!(
             objects(&overlapping, &[0, 20]),
-            Err(ObjectError::Invalid),
+            Err(ObjectError),
             "overlapping"
         );
-        assert_eq!(
-            objects(&data, &[28]),
-            Err(ObjectError::Invalid),
-            "past the end"
-        );
-        assert_eq!(
-            objects(&data, &[48]),
-            Err(ObjectError::Invalid),
-            "no header"
-        );
-        assert_eq!(objects(&data, &[u64::MAX]), Err(ObjectError::Invalid));
-        assert_eq!(
-            objects(&data[..47], &[24]),
-            Err(ObjectError::Invalid),
-            "short"
-        );
+        assert_eq!(objects(&data, &[28]), Err(ObjectError), "past the end");
+        assert_eq!(objects(&data, &[48]), Err(ObjectError), "no header");
+        assert_eq!(objects(&data, &[u64::MAX]), Err(ObjectError));
+        assert_eq!(objects(&data[..47], &[24]), Err(ObjectError), "short");
         assert_eq!(objects(&data[..48], &[24]).map(|o| o.len()), Ok(1), "exact");
         let mut unknown = object(0x1234, 0, 0, 0);
-        assert_eq!(objects(&unknown, &[0]), Err(ObjectError::Invalid));
-        for kind in [BINDER_TYPE_PTR, BINDER_TYPE_FDA] {
-            put_u32(&mut unknown, 0, kind);
-            assert!(matches!(
-                objects(&unknown, &[0]),
-                Err(ObjectError::Unsupported(_))
-            ));
+        assert_eq!(objects(&unknown, &[0]), Err(ObjectError));
+        // Buffer objects take 40 bytes, and descriptor arrays 32.
+        let mut big = vec![0; 40];
+        for (kind, size) in [(BINDER_TYPE_PTR, 40), (BINDER_TYPE_FDA, 32)] {
+            put_u32(&mut big, 0, kind);
+            assert_eq!(objects(&big[..size], &[0]), Ok(vec![(0, kind)]));
+            assert_eq!(objects(&big[..size - 1], &[0]), Err(ObjectError), "short");
         }
         for kind in [
             BINDER_TYPE_WEAK_BINDER,

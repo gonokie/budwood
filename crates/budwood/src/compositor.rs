@@ -13,6 +13,9 @@
 //!   display as its default.
 //! - Display event connections, whose channel is a socket pair, as on a
 //!   device. No vsync or hotplug event is sent on it yet.
+//! - Listeners for region sampling, FPS, tunnel mode and HDR layers are
+//!   accepted, and never called: nothing is sampled or counted, no layer
+//!   is tunnelled, and none is HDR.
 //! - Boot display modes and brightness are unsupported; every other call
 //!   is an unsupported operation.
 //!
@@ -42,6 +45,16 @@ const GET_DYNAMIC_DISPLAY_INFO_FROM_TOKEN: u32 = 14;
 const GET_BOOT_DISPLAY_MODE_SUPPORT: u32 = 19;
 const GET_DESIRED_DISPLAY_MODE_SPECS: u32 = 47;
 const GET_DISPLAY_BRIGHTNESS_SUPPORT: u32 = 48;
+/// The listeners' registrations: region sampling, FPS, tunnel mode and
+/// HDR layer information, each added and then removed.
+const ADD_REGION_SAMPLING_LISTENER: u32 = 40;
+const REMOVE_REGION_SAMPLING_LISTENER: u32 = 41;
+const ADD_FPS_LISTENER: u32 = 42;
+const REMOVE_FPS_LISTENER: u32 = 43;
+const ADD_TUNNEL_MODE_ENABLED_LISTENER: u32 = 44;
+const REMOVE_TUNNEL_MODE_ENABLED_LISTENER: u32 = 45;
+const ADD_HDR_LAYER_INFO_LISTENER: u32 = 50;
+const REMOVE_HDR_LAYER_INFO_LISTENER: u32 = 51;
 /// Its last call: `removeActivePictureListener`.
 const LAST_CALL: u32 = 76;
 
@@ -223,6 +236,14 @@ impl HostService for Compositor {
                 present(|p| display.write_dynamic(p))
             }
             GET_DESIRED_DISPLAY_MODE_SPECS => present(|p| display.write_specs(p)),
+            ADD_REGION_SAMPLING_LISTENER
+            | REMOVE_REGION_SAMPLING_LISTENER
+            | ADD_FPS_LISTENER
+            | REMOVE_FPS_LISTENER
+            | ADD_TUNNEL_MODE_ENABLED_LISTENER
+            | REMOVE_TUNNEL_MODE_ENABLED_LISTENER
+            | ADD_HDR_LAYER_INFO_LISTENER
+            | REMOVE_HDR_LAYER_INFO_LISTENER => Parcel::ok(|_| {}),
             GET_BOOT_DISPLAY_MODE_SUPPORT | GET_DISPLAY_BRIGHTNESS_SUPPORT => Parcel::ok(|r| {
                 r.bool(false);
             }),
@@ -315,6 +336,14 @@ mod tests {
         );
         for code in [19, 48] {
             assert_eq!(call(&compositor, code), Ok(words(&[0, 0])), "unsupported");
+        }
+    }
+
+    #[test]
+    fn listeners_are_accepted() {
+        let compositor = Compositor::new(HEADLESS);
+        for code in [40, 41, 42, 43, 44, 45, 50, 51] {
+            assert_eq!(call(&compositor, code), Ok(words(&[0])), "{code}");
         }
     }
 

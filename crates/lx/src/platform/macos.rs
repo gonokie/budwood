@@ -15,6 +15,31 @@ pub(crate) const MNT_NOSUID: u64 = libc::MNT_NOSUID.cast_unsigned() as u64;
 pub(crate) const MNT_NODEV: u64 = libc::MNT_NODEV.cast_unsigned() as u64;
 pub(crate) const MNT_NOEXEC: u64 = libc::MNT_NOEXEC.cast_unsigned() as u64;
 
+/// What Linux's `/proc/self/fd` would show for host descriptor `fd`: a
+/// pipe or socket by its inode, anything else by the path it was opened
+/// at (`F_GETPATH`: `/dev/null`, a terminal, a file), if it has one.
+pub(crate) fn fd_name(fd: RawFd) -> Option<Vec<u8>> {
+    // SAFETY: an all-zero `stat` is a valid value for fstat to fill.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `st` is a valid, writable `stat`.
+    if unsafe { libc::fstat(fd, &raw mut st) } != 0 {
+        return None;
+    }
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFIFO => return Some(format!("pipe:[{}]", st.st_ino).into_bytes()),
+        libc::S_IFSOCK => return Some(format!("socket:[{}]", st.st_ino).into_bytes()),
+        _ => {}
+    }
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH writes at most PATH_MAX bytes, NUL included, to `buf`.
+    if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0)?;
+    buf.truncate(len);
+    Some(buf)
+}
+
 /// Tells macOS the host pages at `ptr..ptr + len` hold nothing worth keeping:
 /// they leave the process footprint and may be reclaimed, reading back as
 /// zero or old contents until [`reuse_host_pages`] is called.

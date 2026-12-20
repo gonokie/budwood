@@ -522,8 +522,9 @@ impl OpenFile {
     }
 
     /// Wraps a duplicate of the runtime's own descriptor `fd` (a standard
-    /// stream), or `None` if it is not open.
-    pub fn from_host_stdio(fd: RawFd, path: &[u8]) -> Option<Self> {
+    /// stream), or `None` if it is not open. Its `/proc/self/fd` link
+    /// names what the descriptor is, or `fallback` if nothing does.
+    pub fn from_host_stdio(fd: RawFd, fallback: &[u8]) -> Option<Self> {
         // SAFETY: F_DUPFD_CLOEXEC has no memory-safety preconditions.
         let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
         if dup < 0 {
@@ -541,7 +542,7 @@ impl OpenFile {
             host: unsafe { OwnedFd::from_raw_fd(dup) },
             // macOS's own magic link to the descriptor.
             host_path: format!("/dev/fd/{dup}").into(),
-            path: path.to_vec(),
+            path: crate::platform::fd_name(dup).unwrap_or_else(|| fallback.to_vec()),
             status: Mutex::new(access | OpenFlags::LARGEFILE),
             directory: Mutex::new(Directory::default()),
             listing: None,
@@ -1337,7 +1338,6 @@ mod tests {
     fn stdio_wrapping() {
         let stdin = OpenFile::from_host_stdio(0, b"/dev/stdin");
         if let Some(stdin) = stdin {
-            assert_eq!(stdin.path(), b"/dev/stdin");
             assert_ne!(
                 stdin.host_fd(),
                 0,
@@ -1345,5 +1345,40 @@ mod tests {
             );
         }
         assert!(OpenFile::from_host_stdio(-1, b"x").is_none());
+    }
+
+    #[test]
+    fn stdio_is_named_by_what_it_is() {
+        use std::os::fd::AsRawFd;
+        let name = |fd: RawFd| {
+            OpenFile::from_host_stdio(fd, b"/dev/stdin")
+                .unwrap()
+                .path()
+                .to_vec()
+        };
+        let ino = |fd: RawFd| {
+            // SAFETY: an all-zero `stat` is valid for fstat to fill.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: `st` is a valid, writable `stat`.
+            assert_eq!(unsafe { libc::fstat(fd, &raw mut st) }, 0);
+            st.st_ino
+        };
+        // As init gives Zygote its streams.
+        let null = std::fs::File::open("/dev/null").unwrap();
+        assert_eq!(name(null.as_raw_fd()), b"/dev/null");
+        // A file outside the root keeps its host path.
+        let dir = TempDir::new();
+        let path = dir.path().join("input");
+        std::fs::write(&path, b"x").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let canonical = std::fs::canonicalize(&path).unwrap();
+        assert_eq!(name(file.as_raw_fd()), canonical.as_os_str().as_bytes());
+        // Pipes and sockets by their inode, as Linux names them.
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let fd = reader.as_raw_fd();
+        assert_eq!(name(fd), format!("pipe:[{}]", ino(fd)).into_bytes());
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = socket.as_raw_fd();
+        assert_eq!(name(fd), format!("socket:[{}]", ino(fd)).into_bytes());
     }
 }

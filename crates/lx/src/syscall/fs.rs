@@ -772,6 +772,14 @@ impl Process {
                 Some(Object::Binder(_)) => return self.binder_ioctl(file, request, arg),
                 _ => {}
             }
+            if let Some(host) = file.host()
+                && host.seals().is_some()
+                && super::memfd::is_ashmem_request(request)
+            {
+                return self
+                    .memfd_ashmem_ioctl(host, request, arg)
+                    .map(SyscallResult::Return);
+            }
         }
         let result = match request {
             // Terminals are not emulated yet: report "not a terminal", which

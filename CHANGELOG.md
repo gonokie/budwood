@@ -168,6 +168,13 @@ then beta.
   reply is complete, as on Linux. Before, libhwbinder could free an object
   its reply sent before taking it up, and crash
   ([#146](https://github.com/gonokie/budwood/issues/146)).
+- vold and storaged, answered by budwood for a Mac whose disks are
+  macOS's: users, their storage and keys are accepted, every user's
+  storage is unlocked, there is no checkpoint, maintenance is done at once
+  (its listener hears so), and disks, volumes, OBBs and FUSE are
+  unsupported. StorageManagerService connects to both, and system_server
+  gets past `fstrim`, where it could die on a missing vold
+  ([#223](https://github.com/gonokie/budwood/issues/223)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

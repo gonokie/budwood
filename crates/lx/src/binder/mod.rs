@@ -2739,13 +2739,17 @@ mod tests {
             "test.IEcho"
         }
 
-        fn call(&self, code: u32, data: &[u8], sender: Sender) -> Result<Vec<u8>, i32> {
+        fn call(&self, code: u32, data: &[u8], sender: Sender) -> Result<parcel::Parcel, i32> {
             if code == 99 {
                 return Err(-38);
             }
-            let mut reply = code.to_le_bytes().to_vec();
-            reply.extend_from_slice(&sender.euid.to_le_bytes());
-            reply.extend_from_slice(data);
+            let mut reply = parcel::Parcel::new();
+            reply.i32(code.cast_signed()).i32(sender.euid.cast_signed());
+            for word in data.chunks(4) {
+                let mut padded = [0; 4];
+                padded[..word.len()].copy_from_slice(word);
+                reply.i32(i32::from_le_bytes(padded));
+            }
             Ok(reply)
         }
     }
@@ -2811,6 +2815,28 @@ mod tests {
     }
 
     #[test]
+    fn every_registration_comes_before_the_first_client() {
+        let context = Context::new(DEVICES[0]);
+        context.serve("one", Arc::new(Echo));
+        context.serve("two", Arc::new(Echo));
+        let manager = Side::new(&context, 10);
+        manager
+            .binder
+            .become_manager(EUID, 0xabc0, 0xdef0, 0)
+            .unwrap();
+        manager.looper(10);
+        let client = Side::new(&context, 20);
+        client.binder.seen(20);
+        client.send(20, &call(6, 0), false, &[]);
+        // Read without freeing a buffer between them.
+        let mut codes = Vec::new();
+        for _ in 0..3 {
+            codes.push(received(manager.read(10), &[]).code);
+        }
+        assert_eq!(codes, [host::ADD_SERVICE, host::ADD_SERVICE, 6]);
+    }
+
+    #[test]
     fn the_runtime_answers_calls_to_its_services() {
         let (_context, manager, handle) = manager_with_echo(true);
         let to = |code, flags| TransactionData {
@@ -2861,8 +2887,10 @@ mod tests {
             fn descriptor(&self) -> &str {
                 "test.IOther"
             }
-            fn call(&self, _: u32, _: &[u8], _: Sender) -> Result<Vec<u8>, i32> {
-                Ok(b"other".to_vec())
+            fn call(&self, _: u32, _: &[u8], _: Sender) -> Result<parcel::Parcel, i32> {
+                let mut reply = parcel::Parcel::new();
+                reply.i32(0x0b);
+                Ok(reply)
             }
         }
         context.serve("other", Arc::new(Other));
@@ -2880,7 +2908,76 @@ mod tests {
             &[],
         );
         let tr = received(manager.read(10), &[BR_TRANSACTION_COMPLETE]);
-        assert_eq!(manager.data(&tr), b"other");
+        assert_eq!(manager.data(&tr), 0x0bi32.to_le_bytes());
+    }
+
+    #[test]
+    fn a_reply_carries_the_runtimes_services() {
+        /// Hands out the one lock it has.
+        #[derive(Debug)]
+        struct Locks(Arc<dyn host::HostService>);
+        impl host::HostService for Locks {
+            fn descriptor(&self) -> &str {
+                "test.ILocks"
+            }
+            fn call(&self, _: u32, _: &[u8], _: Sender) -> Result<parcel::Parcel, i32> {
+                let mut reply = parcel::Parcel::new();
+                reply.no_exception().service(Arc::clone(&self.0));
+                Ok(reply)
+            }
+        }
+        let (context, manager, echo) = manager_with_echo(true);
+        context.serve("locks", Arc::new(Locks(Arc::new(Echo))));
+        let tr = received(manager.read(10), &[]);
+        let [_, locks, _] = manager.object(&tr, 0);
+        let desc = u32::try_from(locks).unwrap();
+        manager.binder.update_ref(desc, RefChange::IncStrong);
+        manager.binder.free_buffer(10, tr.buffer);
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            manager.send(
+                10,
+                &TransactionData {
+                    target: locks,
+                    ..call(1, 0)
+                },
+                false,
+                &[],
+            );
+            let tr = received(manager.read(10), &[BR_TRANSACTION_COMPLETE]);
+            assert_eq!((tr.data_size, tr.offsets_size), (4 + 24 + 4, 8));
+            assert_eq!(manager.data(&tr)[..4], [0; 4], "no exception");
+            let [kind_and_flags, lock, _] = manager.object(&tr, 0);
+            assert_eq!(kind_and_flags, u64::from(BINDER_TYPE_HANDLE));
+            assert_eq!(
+                manager.data(&tr)[28..],
+                12i32.to_le_bytes(),
+                "system stability"
+            );
+            handles.push(lock);
+        }
+        assert_eq!(handles[0], handles[1], "one node for the one lock");
+        assert_ne!(handles[0], echo, "not the registered echo: another");
+        assert_ne!(handles[0], locks);
+        assert_eq!(context.served(), ["echo", "locks"], "it is not registered");
+        // The lock answers as the service it is.
+        manager.send(
+            10,
+            &TransactionData {
+                target: handles[0],
+                ..call(5, 0)
+            },
+            false,
+            &[],
+        );
+        let tr = received(manager.read(10), &[BR_TRANSACTION_COMPLETE]);
+        assert_eq!(manager.data(&tr)[..4], 5i32.to_le_bytes());
+        let state = context.lock();
+        let host = &state.procs[&state.host.unwrap()];
+        assert!(
+            host.threads.values().all(|t| t.todo.is_empty()),
+            "nothing left for no one"
+        );
     }
 
     #[test]

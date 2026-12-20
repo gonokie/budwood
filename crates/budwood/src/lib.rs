@@ -12,3 +12,4 @@ pub mod machine;
 pub mod properties;
 mod scheduler;
 pub mod shim;
+pub mod suspend;

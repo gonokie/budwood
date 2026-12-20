@@ -46,17 +46,24 @@ pub trait HostService: Send + Sync + std::fmt::Debug {
     /// Its interface descriptor, as `INTERFACE_TRANSACTION` gives it.
     fn descriptor(&self) -> &str;
 
-    /// Answers call `code` with parcel `data` from `sender`: the reply's
-    /// data, or the status a call that failed gives. It runs with the
-    /// device locked, so it must not use Binder itself.
-    fn call(&self, code: u32, data: &[u8], sender: Sender) -> Result<Vec<u8>, i32>;
+    /// Answers call `code` with parcel `data` from `sender`: the reply, or
+    /// the status a call that failed gives. The reply may carry the
+    /// runtime's services ([`Parcel::service`]), and no other object. It
+    /// runs with the device locked, so it must not use Binder itself.
+    fn call(&self, code: u32, data: &[u8], sender: Sender) -> Result<Parcel, i32>;
 }
 
-/// A service and the name it is registered under.
+/// A service, and the name it is registered under, if it is: one a reply
+/// carried is reached through that reply alone.
 #[derive(Debug, Clone)]
 pub(super) struct Hosted {
-    name: String,
+    name: Option<String>,
     service: Arc<dyn HostService>,
+}
+
+/// Whether `a` and `b` are the same service.
+fn same(a: &Arc<dyn HostService>, b: &Arc<dyn HostService>) -> bool {
+    std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
 }
 
 /// What `service` answers call `code` with: the calls every node answers,
@@ -66,13 +73,13 @@ fn answer(
     code: u32,
     data: &[u8],
     sender: Sender,
-) -> Result<Vec<u8>, i32> {
+) -> Result<Parcel, i32> {
     match code {
-        PING_TRANSACTION => Ok(Vec::new()),
+        PING_TRANSACTION => Ok(Parcel::new()),
         INTERFACE_TRANSACTION => {
             let mut reply = Parcel::new();
             reply.string(Some(service.descriptor()));
-            Ok(reply.into_data())
+            Ok(reply)
         }
         1..=LAST_CALL_TRANSACTION => service.call(code, data, sender),
         _ => Err(UNKNOWN_TRANSACTION),
@@ -94,28 +101,50 @@ impl State {
     /// Serves `service` as `name`: a node of the runtime's own process,
     /// registered with the context manager now if there is one.
     pub(super) fn serve(&mut self, name: &str, service: Arc<dyn HostService>) {
-        let host = self.host_proc();
-        // Any address its other nodes do not have: IDs only grow.
-        let ptr = self.last_id;
-        let node = self.new_node(host, ptr, 0, 0);
-        self.hold_forever(node);
-        self.hosted.insert(
-            node,
-            Hosted {
-                name: name.to_owned(),
-                service,
-            },
-        );
+        let node = self.host_node(Some(name.to_owned()), service);
         if self.manager.is_some() {
             self.register(node);
         }
     }
 
+    /// A new node of the runtime's own process for `service`, which it
+    /// holds as long as it lives.
+    fn host_node(&mut self, name: Option<String>, service: Arc<dyn HostService>) -> u64 {
+        let host = self.host_proc();
+        // Any address its other nodes do not have: IDs only grow.
+        let ptr = self.last_id;
+        let node = self.new_node(host, ptr, 0, 0);
+        self.hold_forever(node);
+        self.hosted.insert(node, Hosted { name, service });
+        node
+    }
+
+    /// The address of `service`'s node, new if a reply carries it for the
+    /// first time.
+    fn host_ptr(&mut self, service: Arc<dyn HostService>) -> u64 {
+        let found = self.hosted.iter().find(|(_, h)| same(&h.service, &service));
+        let node = match found {
+            Some((&node, _)) => node,
+            None => self.host_node(None, service),
+        };
+        self.nodes[&node].ptr
+    }
+
     /// Registers every service the runtime answers with a new context
     /// manager.
     pub(super) fn register_all(&mut self) {
-        let nodes: Vec<u64> = self.hosted.keys().copied().collect();
+        let nodes: Vec<u64> = self
+            .hosted
+            .iter()
+            .filter_map(|(&node, h)| h.name.as_ref().map(|_| node))
+            .collect();
+        let manager = self.manager.expect("a manager to register with");
         for node in nodes {
+            // Queued for the manager's process all at once, not one after
+            // another as one-way calls to a node are: then each is read
+            // before any call made once the manager is up, and every
+            // service is there for the first client.
+            self.nodes.get_mut(&manager).expect("its node").has_async = false;
             self.register(node);
         }
     }
@@ -123,12 +152,15 @@ impl State {
     /// Registers the runtime's service at `node` with the context
     /// manager: a one-way `addService`, as nothing waits for its reply.
     fn register(&mut self, node: u64) {
-        let (Some(host), Some(hosted)) = (self.host, self.hosted.get(&node)) else {
+        let Some(host) = self.host else {
+            return;
+        };
+        let Some(name) = self.hosted.get(&node).and_then(|h| h.name.clone()) else {
             return;
         };
         let mut data = Parcel::new();
         data.interface_token(SERVICE_MANAGER)
-            .string(Some(&hosted.name))
+            .string(Some(&name))
             .binder(self.nodes[&node].ptr, 0)
             .bool(false)
             .i32(DUMP_FLAG_PRIORITY_DEFAULT);
@@ -157,7 +189,10 @@ impl State {
 
     /// The names of the services the runtime answers.
     pub(super) fn hosted_names(&self) -> Vec<&str> {
-        self.hosted.values().map(|h| h.name.as_str()).collect()
+        self.hosted
+            .values()
+            .filter_map(|h| h.name.as_deref())
+            .collect()
     }
 
     /// The runtime's service at `node`, if it is one.
@@ -187,9 +222,18 @@ impl State {
                 .push_back(Item::now(Work::Return(BR_TRANSACTION_COMPLETE)));
             return Ok(());
         }
-        let (data, flags) = match answered {
-            Ok(data) => (data, 0),
-            Err(status) => (status.to_le_bytes().to_vec(), TF_STATUS_CODE),
+        let ((data, offsets), flags) = match answered {
+            Ok(mut parcel) => {
+                let services = parcel.take_services();
+                let (mut data, offsets) = parcel.into_parts();
+                for (at, service) in services {
+                    let ptr = self.host_ptr(service);
+                    let at = usize::try_from(at).expect("in the reply") + 8;
+                    data[at..at + 8].copy_from_slice(&ptr.to_le_bytes());
+                }
+                ((data, offsets), 0)
+            }
+            Err(status) => ((status.to_le_bytes().to_vec(), Vec::new()), TF_STATUS_CODE),
         };
         let reply_tr = TransactionData {
             flags,
@@ -197,10 +241,13 @@ impl State {
         };
         let reply = Payload {
             data,
-            offsets: Vec::new(),
+            offsets,
             files: &|_| None,
         };
-        let copied = self.copy_in((host, HOST_TID), me, &reply_tr, reply, false, false, None)?;
+        let copied = self.copy_in((host, HOST_TID), me, &reply_tr, reply, false, false, None);
+        // Nothing reads what the runtime's own thread is told.
+        self.thread(host, HOST_TID).todo.clear();
+        let copied = copied?;
         self.thread(me, sender.tid).todo.push_back(Item {
             work: Work::Return(BR_TRANSACTION_COMPLETE),
             deferred: true,

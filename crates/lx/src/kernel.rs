@@ -942,8 +942,13 @@ mod tests {
             fn descriptor(&self) -> &str {
                 "test.INothing"
             }
-            fn call(&self, _: u32, _: &[u8], _: binder::Sender) -> Result<Vec<u8>, i32> {
-                Ok(Vec::new())
+            fn call(
+                &self,
+                _: u32,
+                _: &[u8],
+                _: binder::Sender,
+            ) -> Result<binder::parcel::Parcel, i32> {
+                Ok(binder::parcel::Parcel::new())
             }
         }
         let kernel = Kernel::new();

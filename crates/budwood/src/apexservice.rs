@@ -98,7 +98,7 @@ impl HostService for ApexService {
         DESCRIPTOR
     }
 
-    fn call(&self, code: u32, _data: &[u8], _sender: Sender) -> Result<Vec<u8>, i32> {
+    fn call(&self, code: u32, _data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
         let mut reply = Parcel::new();
         match code {
             GET_ALL_PACKAGES | GET_ACTIVE_PACKAGES => {
@@ -121,7 +121,7 @@ impl HostService for ApexService {
             }
             _ => return Err(UNKNOWN_TRANSACTION),
         }
-        Ok(reply.into_data())
+        Ok(reply)
     }
 }
 
@@ -161,7 +161,10 @@ mod tests {
         }
         let expected = expected.into_data();
         for code in [GET_ALL_PACKAGES, GET_ACTIVE_PACKAGES] {
-            assert_eq!(service.call(code, &[], SENDER), Ok(expected.clone()));
+            assert_eq!(
+                service.call(code, &[], SENDER).map(Parcel::into_data),
+                Ok(expected.clone())
+            );
         }
         // Each `ApexInfo` as the framework reads it.
         let mut one = Parcel::new();
@@ -193,13 +196,17 @@ mod tests {
         let mut none = Parcel::new();
         none.no_exception().i32(0);
         assert_eq!(
-            service.call(GET_SESSIONS, &[], SENDER),
+            service
+                .call(GET_SESSIONS, &[], SENDER)
+                .map(Parcel::into_data),
             Ok(none.into_data())
         );
         let mut ok = Parcel::new();
         ok.no_exception();
         assert_eq!(
-            service.call(MARK_BOOT_COMPLETED, &[], SENDER),
+            service
+                .call(MARK_BOOT_COMPLETED, &[], SENDER)
+                .map(Parcel::into_data),
             Ok(ok.into_data())
         );
         let mut refused = Parcel::new();
@@ -207,13 +214,15 @@ mod tests {
         let refused = refused.into_data();
         for code in [1, 2, 3, 5, 6, 9, 10, 11, 17, 19, 21, 22, LAST_CALL] {
             assert_eq!(
-                service.call(code, &[], SENDER),
+                service.call(code, &[], SENDER).map(Parcel::into_data),
                 Ok(refused.clone()),
                 "{code}"
             );
         }
         assert_eq!(
-            service.call(LAST_CALL + 1, &[], SENDER),
+            service
+                .call(LAST_CALL + 1, &[], SENDER)
+                .map(Parcel::into_data),
             Err(UNKNOWN_TRANSACTION)
         );
         assert_eq!(service.descriptor(), DESCRIPTOR);

@@ -98,6 +98,11 @@ then beta.
 - `/proc/meminfo`, in Linux's layout, from the guest's RAM: its size, what
   is free, and what programs use
   ([#196](https://github.com/gonokie/budwood/issues/196)).
+- budwood answers Android's suspend services (`ISystemSuspend`,
+  `suspend_control` and `suspend_control_internal`): wake locks are
+  granted, and nothing suspends, as macOS decides when the Mac sleeps. A
+  reply from a service budwood answers can carry another as a binder
+  ([#198](https://github.com/gonokie/budwood/issues/198)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

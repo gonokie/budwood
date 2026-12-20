@@ -1,6 +1,9 @@
 //! Parcels as libbinder lays them out, for the calls the runtime makes and
 //! answers itself: 32-bit words, little-endian, strings as UTF-16.
 
+use std::sync::Arc;
+
+use super::host::HostService;
 use super::objects::BINDER_TYPE_BINDER;
 
 /// `STRICT_MODE_PENALTY_GATHER`, which every interface token carries.
@@ -14,11 +17,14 @@ pub const SYSTEM_HEADER: i32 = 0x5359_5354;
 pub const STABILITY_SYSTEM: i32 = 0b00_1100;
 
 /// A parcel being written.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone)]
 pub struct Parcel {
     data: Vec<u8>,
     /// The offsets of the Binder objects in it.
     objects: Vec<u64>,
+    /// The runtime's services in it, by the offset of their objects, whose
+    /// nodes are filled in as it is sent.
+    services: Vec<(u64, Arc<dyn HostService>)>,
 }
 
 impl Parcel {
@@ -30,6 +36,16 @@ impl Parcel {
     /// Its data and the offsets of its objects.
     pub fn into_parts(self) -> (Vec<u8>, Vec<u64>) {
         (self.data, self.objects)
+    }
+
+    /// The runtime's services in it, by the offset of their objects.
+    pub(super) fn take_services(&mut self) -> Vec<(u64, Arc<dyn HostService>)> {
+        std::mem::take(&mut self.services)
+    }
+
+    /// Its data so far.
+    pub fn data(&self) -> &[u8] {
+        &self.data
     }
 
     /// Its data.
@@ -100,6 +116,14 @@ impl Parcel {
         self
     }
 
+    /// A strong reference to `service`, a service the runtime answers, as
+    /// a reply sends it: the runtime gives it a node, the first time, as
+    /// the reply goes.
+    pub fn service(&mut self, service: Arc<dyn HostService>) -> &mut Self {
+        self.services.push((self.data.len() as u64, service));
+        self.binder(0, 0)
+    }
+
     /// The header of an AIDL reply that succeeded: no exception.
     pub fn no_exception(&mut self) -> &mut Self {
         self.i32(0)
@@ -120,6 +144,8 @@ mod tests {
     fn values_are_words() {
         let mut p = Parcel::new();
         p.i32(-2).i64(0x1_0000_0002).bool(true).bool(false);
+        assert_eq!(&p.data()[..4], &(-2i32).to_le_bytes(), "so far");
+        assert_eq!(p.data().len(), 20);
         assert_eq!(
             p.into_data(),
             [

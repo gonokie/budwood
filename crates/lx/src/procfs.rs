@@ -3,7 +3,7 @@
 //! files the runtime provides.
 
 use crate::errno::Errno;
-use crate::fs::OpenFile;
+use crate::fs::{DirEntry, Listing, OpenFile};
 use crate::process::{Process, Tid};
 use crate::vma::{Backing, Vma, VmaKind};
 
@@ -77,6 +77,9 @@ impl Process {
         if let Some(host) = self.kernel().live_file(path) {
             return Some(OpenFile::from_host_path(path, &host));
         }
+        if let Some(listing) = self.generated_listing(path) {
+            return Some(OpenFile::listing(path, listing));
+        }
         let contents = self.generated_file(path)?;
         Some(OpenFile::from_contents(path, &contents))
     }
@@ -84,7 +87,35 @@ impl Process {
     /// Whether canonical guest path `path` is a generated or
     /// runtime-provided file.
     pub(crate) fn is_generated(&self, path: &[u8]) -> bool {
-        self.kernel().live_file(path).is_some() || self.generated_file(path).is_some()
+        self.kernel().live_file(path).is_some()
+            || self.generated_listing(path).is_some()
+            || self.generated_file(path).is_some()
+    }
+
+    /// The directory the runtime lists at canonical guest path `path`, or
+    /// `None` if it is not one.
+    pub(crate) fn generated_listing(&self, path: &[u8]) -> Option<Listing> {
+        let own = format!("/proc/{}/fd", self.ids().pid);
+        (path == b"/proc/self/fd" || path == own.as_bytes()).then_some(Listing::Fds)
+    }
+
+    /// The entries of `listing` as this process sees it now: for
+    /// `/proc/self/fd`, a link for each open descriptor.
+    pub(crate) fn list(&self, listing: Listing) -> Vec<DirEntry> {
+        let Listing::Fds = listing;
+        // Linux's procfs makes up inode numbers too; these only differ.
+        let dir = |ino: u64, name: &[u8]| DirEntry {
+            ino,
+            kind: libc::DT_DIR,
+            name: name.to_vec(),
+        };
+        let mut entries = vec![dir(1, b"."), dir(2, b"..")];
+        entries.extend(self.fds.open_fds().map(|fd| DirEntry {
+            ino: 3 + fd as u64,
+            kind: libc::DT_LNK,
+            name: fd.to_string().into_bytes(),
+        }));
+        entries
     }
 
     /// The contents of a generated file at canonical guest path `path`, or

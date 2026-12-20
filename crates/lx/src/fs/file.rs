@@ -173,11 +173,22 @@ struct Directory {
     loaded: bool,
 }
 
-#[derive(Debug)]
-struct DirEntry {
-    ino: u64,
-    kind: u8,
-    name: Vec<u8>,
+/// One entry of a directory listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    /// Its inode number.
+    pub ino: u64,
+    /// Its `d_type`.
+    pub kind: u8,
+    /// Its name.
+    pub name: Vec<u8>,
+}
+
+/// A directory whose entries the runtime makes up when it is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listing {
+    /// `/proc/self/fd`: the reader's open descriptors.
+    Fds,
 }
 
 /// `d_type` values (the same on Linux and macOS).
@@ -207,43 +218,48 @@ const fn dirent_size(name_len: usize) -> usize {
     (19 + name_len + 1).next_multiple_of(8)
 }
 
-impl Directory {
-    fn load(&mut self, host: &Path) -> Result<(), Errno> {
-        let io = |e: std::io::Error| Errno::from_io(&e);
-        let this = std::fs::metadata(host).map_err(io)?;
-        let parent = std::fs::metadata(host.join("..")).map_or(this.ino(), |m| m.ino());
-        let mut entries = vec![
-            DirEntry {
-                ino: this.ino(),
-                kind: libc::DT_DIR,
-                name: b".".to_vec(),
-            },
-            DirEntry {
-                ino: parent,
-                kind: libc::DT_DIR,
-                name: b"..".to_vec(),
-            },
-        ];
-        for entry in std::fs::read_dir(host).map_err(io)? {
-            let entry = entry.map_err(io)?;
-            let kind = entry.file_type().map_or(libc::DT_UNKNOWN, dirent_type);
-            entries.push(DirEntry {
-                ino: entry.ino(),
-                kind,
-                name: entry.file_name().as_bytes().to_vec(),
-            });
-        }
-        self.entries = entries;
-        self.loaded = true;
-        Ok(())
+/// The entries of host directory `host`, `.` and `..` first.
+fn host_entries(host: &Path) -> Result<Vec<DirEntry>, Errno> {
+    let io = |e: std::io::Error| Errno::from_io(&e);
+    let this = std::fs::metadata(host).map_err(io)?;
+    let parent = std::fs::metadata(host.join("..")).map_or(this.ino(), |m| m.ino());
+    let mut entries = vec![
+        DirEntry {
+            ino: this.ino(),
+            kind: libc::DT_DIR,
+            name: b".".to_vec(),
+        },
+        DirEntry {
+            ino: parent,
+            kind: libc::DT_DIR,
+            name: b"..".to_vec(),
+        },
+    ];
+    for entry in std::fs::read_dir(host).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        let kind = entry.file_type().map_or(libc::DT_UNKNOWN, dirent_type);
+        entries.push(DirEntry {
+            ino: entry.ino(),
+            kind,
+            name: entry.file_name().as_bytes().to_vec(),
+        });
     }
+    Ok(entries)
+}
 
+impl Directory {
     /// Encodes as many entries as fit in `capacity` bytes as
     /// `linux_dirent64` records, advancing the position. An empty result
-    /// means the end of the directory.
-    fn read(&mut self, host: &Path, capacity: usize) -> Result<Vec<u8>, Errno> {
+    /// means the end of the directory. The entries come from `load` at the
+    /// first read, and again after a rewind.
+    fn read(
+        &mut self,
+        capacity: usize,
+        load: impl FnOnce() -> Result<Vec<DirEntry>, Errno>,
+    ) -> Result<Vec<u8>, Errno> {
         if !self.loaded {
-            self.load(host)?;
+            self.entries = load()?;
+            self.loaded = true;
         }
         let mut out = Vec::new();
         while let Some(entry) = self.entries.get(self.position) {
@@ -358,6 +374,8 @@ pub struct OpenFile {
     path: Vec<u8>,
     status: Mutex<u32>,
     directory: Mutex<Directory>,
+    /// What the runtime lists in this directory, if it makes it up.
+    listing: Option<Listing>,
     /// A memfd's seals and writable-mapping count, shared by every description
     /// of it across processes; `None` for other files.
     memfd: Option<Arc<MemfdState>>,
@@ -390,6 +408,7 @@ impl OpenFile {
             path: resolved.guest.clone(),
             status: Mutex::new(flags.0 & OpenFlags::STATUS | OpenFlags::LARGEFILE),
             directory: Mutex::new(Directory::default()),
+            listing: None,
             memfd: None,
         })
     }
@@ -407,6 +426,41 @@ impl OpenFile {
         std::io::Write::write_all(&mut file, contents).map_err(|e| Errno::from_io(&e))?;
         std::io::Seek::rewind(&mut file).map_err(|e| Errno::from_io(&e))?;
         Ok(Self::unnamed(file.into(), path, OpenFlags::RDONLY, None))
+    }
+
+    /// A read-only directory at guest path `path` whose entries the
+    /// runtime gives at each read ([`OpenFile::read_listing`]). It is an
+    /// empty host directory, removed once open, so `fstat` and the rest see
+    /// a directory; like Linux's `/proc/self/fd`, it is `dr-x------`.
+    pub fn listing(path: &[u8], listing: Listing) -> Result<Self, Errno> {
+        let mut template = std::env::temp_dir()
+            .join("budwood-XXXXXX")
+            .into_os_string()
+            .into_vec();
+        template.push(0);
+        // SAFETY: `template` is a writable, NUL-terminated buffer ending in
+        // the six X's mkdtemp replaces.
+        if unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null() {
+            return Err(Errno::last_host());
+        }
+        template.pop();
+        let dir = std::path::PathBuf::from(std::ffi::OsString::from_vec(template));
+        let io = |e: std::io::Error| Errno::from_io(&e);
+        // Opened close-on-exec, as std opens files; gone whether or not
+        // that worked.
+        let opened = std::fs::File::open(&dir);
+        std::fs::remove_dir(&dir).map_err(io)?;
+        let host = opened.map_err(io)?;
+        host.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o500))
+            .map_err(io)?;
+        let mut file = Self::unnamed(host.into(), path, OpenFlags::RDONLY, None);
+        file.listing = Some(listing);
+        Ok(file)
+    }
+
+    /// What the runtime lists in this directory, if it makes it up.
+    pub fn listed(&self) -> Option<Listing> {
+        self.listing
     }
 
     /// A new, empty memfd named `name` (`memfd_create(2)`), with permission
@@ -446,6 +500,7 @@ impl OpenFile {
             path: path.to_vec(),
             status: Mutex::new(access | OpenFlags::LARGEFILE),
             directory: Mutex::new(Directory::default()),
+            listing: None,
             memfd: seals.map(|seals| {
                 Arc::new(MemfdState {
                     seals: Mutex::new(seals),
@@ -489,6 +544,7 @@ impl OpenFile {
             path: path.to_vec(),
             status: Mutex::new(access | OpenFlags::LARGEFILE),
             directory: Mutex::new(Directory::default()),
+            listing: None,
             memfd: None,
         })
     }
@@ -906,7 +962,20 @@ impl OpenFile {
         self.directory
             .lock()
             .expect("not poisoned")
-            .read(&self.host_path, capacity)
+            .read(capacity, || host_entries(&self.host_path))
+    }
+
+    /// [`OpenFile::read_directory`] for a directory the runtime lists,
+    /// whose entries `entries` gives when they are needed.
+    pub fn read_listing(
+        &self,
+        capacity: usize,
+        entries: impl FnOnce() -> Vec<DirEntry>,
+    ) -> Result<Vec<u8>, Errno> {
+        self.directory
+            .lock()
+            .expect("not poisoned")
+            .read(capacity, || Ok(entries()))
     }
 }
 

@@ -274,10 +274,10 @@ impl Process {
             if flags.access() != OpenFlags::RDONLY || flags.has(OpenFlags::CREAT) {
                 return Err(Errno::EACCES.into());
             }
-            if flags.has(OpenFlags::DIRECTORY) {
+            let file = file?;
+            if flags.has(OpenFlags::DIRECTORY) && !file.is_directory() {
                 return Err(Errno::ENOTDIR.into());
             }
-            let file = file?;
             let fd = self
                 .fds
                 .insert(Arc::new(file.into()), flags.has(OpenFlags::CLOEXEC))?;
@@ -581,11 +581,17 @@ impl Process {
                 Err(Errno::EACCES.into())
             };
         }
-        // Generated files are read-only, as `openat` opens them.
+        // Generated files are read-only, as `openat` opens them; the
+        // directories among them may be searched.
         if path.starts_with(b"/") && self.is_generated(&path) {
             const W_OK: u64 = 2;
-            const X_OK: u64 = 1;
-            return if mode & (W_OK | X_OK) == 0 {
+            const W_OR_X_OK: u64 = 3;
+            let denied = if self.generated_listing(&path).is_some() {
+                W_OK
+            } else {
+                W_OR_X_OK
+            };
+            return if mode & denied == 0 {
                 Ok(0)
             } else {
                 Err(Errno::EACCES.into())
@@ -685,7 +691,10 @@ impl Process {
         let capacity = to_usize(count.min(u64::from(u32::MAX)));
         self.mm
             .check_user(buf, capacity as u64, crate::vma::Access::Write)?;
-        let records = file.read_directory(capacity)?;
+        let records = match file.listed() {
+            Some(listing) => file.read_listing(capacity, || self.list(listing))?,
+            None => file.read_directory(capacity)?,
+        };
         self.mm.write_user(buf, &records)?;
         Ok(records.len() as u64)
     }
@@ -1714,6 +1723,103 @@ mod tests {
             g.call(nr::GETDENTS64, [file, buf, 4096, 0, 0, 0]),
             err(Errno::ENOTDIR)
         );
+    }
+
+    /// The inode numbers, names and types in `getdents64` records.
+    fn dirents(records: &[u8]) -> Vec<(u64, String, u8)> {
+        let mut out = Vec::new();
+        let mut rest = records;
+        while !rest.is_empty() {
+            let len = usize::from(u16::from_le_bytes([rest[16], rest[17]]));
+            let name = &rest[19..len];
+            let name = &name[..name.iter().position(|&b| b == 0).unwrap()];
+            let ino = u64::from_le_bytes(rest[..8].try_into().unwrap());
+            out.push((ino, String::from_utf8(name.to_vec()).unwrap(), rest[18]));
+            rest = &rest[len..];
+        }
+        out
+    }
+
+    #[test]
+    fn proc_self_fd_lists_the_open_descriptors() {
+        let mut g = Guest::new();
+        let hosts = g.open("/etc/hosts", 0);
+        let fd = g.open("/proc/self/fd", u64::from(OpenFlags::DIRECTORY));
+        assert_eq!((hosts, fd), (3, 4));
+        let buf = g.scratch + 4096;
+        let list = |g: &mut Guest| {
+            let n = g.value(nr::GETDENTS64, [fd, buf, 4096, 0, 0, 0]);
+            dirents(&g.read_bytes(buf, usize::try_from(n).unwrap()))
+        };
+        let (dir, link) = (libc::DT_DIR, libc::DT_LNK);
+        let own = |n: &str| (n.to_string(), link);
+        let kinds: Vec<(String, u8)> = list(&mut g).into_iter().map(|(_, n, k)| (n, k)).collect();
+        assert_eq!(
+            kinds,
+            [
+                (".".into(), dir),
+                ("..".into(), dir),
+                own("0"),
+                own("1"),
+                own("2"),
+                own("3"),
+                own("4")
+            ],
+            "its own descriptor too, as Linux lists it"
+        );
+        assert_eq!(g.call(nr::GETDENTS64, [fd, buf, 4096, 0, 0, 0]), ret(0));
+        // Read again after a rewind: what is open then.
+        assert_eq!(g.call(nr::CLOSE, [hosts, 0, 0, 0, 0, 0]), ret(0));
+        assert_eq!(g.call(nr::CLOSE, [1, 0, 0, 0, 0, 0]), ret(0));
+        assert_eq!(g.call(nr::LSEEK, [fd, 0, 0, 0, 0, 0]), ret(0));
+        let names: Vec<String> = list(&mut g).into_iter().map(|(_, n, _)| n).collect();
+        assert_eq!(names, [".", "..", "0", "2", "4"]);
+        // The inode numbers differ.
+        assert_eq!(g.call(nr::LSEEK, [fd, 0, 0, 0, 0, 0]), ret(0));
+        let inos: Vec<u64> = list(&mut g).into_iter().map(|(ino, ..)| ino).collect();
+        assert_eq!(inos, [1, 2, 3, 5, 7]);
+        // It is a directory, dr-x------, under its pid too.
+        let path = g.string(1, "/proc/self/fd");
+        assert_eq!(g.call(nr::NEWFSTATAT, [CWD, path, buf, 0, 0, 0]), ret(0));
+        let mode = u32::from_le_bytes(g.read_bytes(buf + 16, 4).try_into().unwrap());
+        assert_eq!(mode, 0o40500);
+        let by_pid = g.open("/proc/4242/fd", u64::from(OpenFlags::DIRECTORY));
+        assert_eq!(g.call(nr::FSTAT, [by_pid, buf, 0, 0, 0, 0]), ret(0));
+        let mode = u32::from_le_bytes(g.read_bytes(buf + 16, 4).try_into().unwrap());
+        assert_eq!(mode, 0o40500);
+        // Read-only, searchable, and nobody else's.
+        assert_eq!(g.call(nr::FACCESSAT, [CWD, path, 5, 0, 0, 0]), ret(0));
+        assert_eq!(
+            g.call(nr::FACCESSAT, [CWD, path, 2, 0, 0, 0]),
+            err(Errno::EACCES)
+        );
+        assert_eq!(
+            g.call(
+                nr::OPENAT,
+                [CWD, path, u64::from(OpenFlags::WRONLY), 0, 0, 0]
+            ),
+            err(Errno::EACCES)
+        );
+        let other = g.string(2, "/proc/4243/fd");
+        assert_eq!(
+            g.call(nr::OPENAT, [CWD, other, 0, 0, 0, 0]),
+            err(Errno::ENOENT)
+        );
+        // A file the runtime makes up is still no directory.
+        let maps = g.string(3, "/proc/self/maps");
+        assert_eq!(
+            g.call(
+                nr::OPENAT,
+                [CWD, maps, u64::from(OpenFlags::DIRECTORY), 0, 0, 0]
+            ),
+            err(Errno::ENOTDIR)
+        );
+        let x = g.string(3, "/proc/self/maps");
+        assert_eq!(
+            g.call(nr::FACCESSAT, [CWD, x, 1, 0, 0, 0]),
+            err(Errno::EACCES)
+        );
+        assert_eq!(g.call(nr::FACCESSAT, [CWD, x, 4, 0, 0, 0]), ret(0));
     }
 
     #[test]

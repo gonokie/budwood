@@ -118,6 +118,14 @@ impl FdTable {
         Ok(())
     }
 
+    /// The open descriptors, in order.
+    pub fn open_fds(&self) -> impl Iterator<Item = usize> + '_ {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(fd, slot)| slot.as_ref().map(|_| fd))
+    }
+
     /// Closes every descriptor, as an exiting process does.
     pub fn close_all(&mut self) {
         self.entries.clear();

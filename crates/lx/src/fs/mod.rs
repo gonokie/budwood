@@ -16,7 +16,7 @@ pub use description::{Description, Object};
 pub use epoll::{EPOLLET, EPOLLONESHOT, Epoll, earliest};
 pub use eventfd::EventFd;
 pub(crate) use file::seal;
-pub use file::{Lock, OpenFile, OpenFlags, STAT_SIZE, host_stat, linux_stat};
+pub use file::{DirEntry, Listing, Lock, OpenFile, OpenFlags, STAT_SIZE, host_stat, linux_stat};
 pub use ids::{IdMap, OVERFLOW_ID};
 pub use path::{Follow, PATH_MAX, Resolved, Root, Tmpfs};
 pub use pipe::{PIPE_BUF, PipeEnd, pipe};

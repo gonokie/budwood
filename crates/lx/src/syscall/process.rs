@@ -932,7 +932,7 @@ mod tests {
         };
         assert_eq!(loaded.entry, 0x40_0000);
         assert_eq!(p.exe(), b"/prog");
-        assert_eq!(&p.leader_name()[..5], b"prog\0");
+        assert_eq!(&p.leader().name[..5], b"prog\0");
         assert_eq!(p.cmdline(), b"/prog\0-v\0/script\0arg1\0");
         assert_eq!(p.thread_count(), 1);
         assert_eq!(p.current_tid(), IDS.pid);

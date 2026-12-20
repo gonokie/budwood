@@ -325,12 +325,6 @@ impl Process {
         self.threads.contains_key(&tid)
     }
 
-    /// The name `/proc/self/stat` shows: the main thread's, or the current
-    /// thread's once the main thread has exited.
-    pub(crate) fn leader_name(&self) -> [u8; 16] {
-        self.leader().name
-    }
-
     /// The main thread, or, once it has exited, the current one: what
     /// `/proc/self` describes.
     pub(crate) fn leader(&self) -> &Thread {

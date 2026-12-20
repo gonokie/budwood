@@ -39,6 +39,7 @@ const PROPERTY_FILES: &[&str] = &[
 const DEVICE_PROPERTIES: &[(&str, &str)] = &[
     ("ro.dalvik.vm.enable_uffd_gc", "true"),
     ("ro.property_service.version", "2"),
+    ("ro.zygote.disable_gl_preload", "true"),
 ];
 
 /// Where apexd lists the active APEXes.

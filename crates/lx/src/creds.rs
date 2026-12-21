@@ -52,6 +52,8 @@ pub mod cap {
     pub const MKNOD: u64 = 27;
     /// Override mandatory access control.
     pub const MAC_OVERRIDE: u64 = 32;
+    /// Make BPF maps and programs.
+    pub const BPF: u64 = 39;
 }
 
 /// The mask of capability `n` alone.

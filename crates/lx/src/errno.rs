@@ -68,6 +68,9 @@ impl Errno {
     pub const ERESTARTNOINTR: Self = Self(513);
     pub const ERESTARTNOHAND: Self = Self(514);
     pub const ERESTART_RESTARTBLOCK: Self = Self(516);
+    // The kernel's own code for an operation an object lacks, which BPF
+    // calls give programs as it is.
+    pub const ENOTSUPP: Self = Self(524);
 }
 
 impl Errno {
@@ -205,6 +208,7 @@ impl Errno {
             513 => "ERESTARTNOINTR",
             514 => "ERESTARTNOHAND",
             516 => "ERESTART_RESTARTBLOCK",
+            524 => "ENOTSUPP",
             _ => return None,
         })
     }
@@ -280,6 +284,7 @@ mod tests {
     fn debug_uses_names() {
         assert_eq!(format!("{:?}", Errno::ENOENT), "ENOENT");
         assert_eq!(format!("{:?}", Errno::E2BIG), "E2BIG");
+        assert_eq!(format!("{:?}", Errno::ENOTSUPP), "ENOTSUPP");
         assert_eq!(format!("{:?}", Errno::ENOEXEC), "ENOEXEC");
         assert_eq!(format!("{:?}", Errno::ECHILD), "ECHILD");
         assert_eq!(format!("{:?}", Errno::EFBIG), "EFBIG");

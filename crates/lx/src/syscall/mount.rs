@@ -126,11 +126,16 @@ impl Process {
         }
         match fs_type.as_deref() {
             None => Err(Errno::EINVAL.into()),
-            Some(b"tmpfs") => {
+            Some(kind @ (b"tmpfs" | b"bpf")) => {
                 if !target.host.is_dir() {
                     return Err(Errno::ENOTDIR.into());
                 }
-                let tmpfs = Tmpfs::new(tmpfs_mode(&data)?)?;
+                // A bpffs's options (`mode=`, `delegate_*=`) are not kept.
+                let tmpfs = if kind == b"bpf" {
+                    Tmpfs::bpf()?
+                } else {
+                    Tmpfs::new(tmpfs_mode(&data)?)?
+                };
                 let host = tmpfs.host().to_path_buf();
                 self.root().mount(&target.guest, host, Some(tmpfs));
                 Ok(0)
@@ -280,6 +285,23 @@ mod tests {
         assert_eq!(g.umount("/storage", 0), ret(0));
         assert_eq!(g.host("/storage"), g.dir.path().join("storage"));
         assert!(!host.exists());
+    }
+
+    #[test]
+    fn init_mounts_a_bpffs() {
+        let mut g = Guest::new();
+        // `mount bpf bpf /sys/fs/bpf nodev noexec nosuid`, here on /storage.
+        assert_eq!(g.mount("bpf", "/storage", "bpf", 2 | 4 | 8, ""), ret(0));
+        let host = g.host("/storage");
+        assert_ne!(host, g.dir.path().join("storage"));
+        let mode = std::fs::metadata(&host).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o1777);
+        assert!(g.p.root().in_bpffs(b"/storage/net_shared"));
+        assert!(!g.p.root().in_bpffs(b"/etc"));
+        assert_eq!(
+            g.mount("bpf", "/etc/file", "bpf", 0, ""),
+            err(Errno::ENOTDIR)
+        );
     }
 
     #[test]

@@ -283,6 +283,38 @@ fn mnt_is_a_tmpfs_filled_as_init_fills_it() {
 }
 
 #[test]
+fn the_bpffs_holds_what_netbpfload_would_have_pinned() {
+    let Some(root) = android_root() else { return };
+    // What the Connectivity module checks before system_server goes on.
+    let r = android(
+        &root,
+        environment(&root),
+        "/system/bin/sh",
+        &[
+            "-c",
+            "cd /sys/fs/bpf && /system/bin/toybox stat -c '%A %u %g %C %n' . net_shared \
+             net_shared/map_clatd_clat_egress4_map \
+             net_shared/prog_clatd_schedcls_ingress6_clat_ether \
+             netd_shared/map_netd_uid_owner_map",
+        ],
+    )
+    .success();
+    assert_eq!(
+        r.stdout,
+        "drwxrwxrwt 0 0 u:object_r:fs_bpf:s0 .\n\
+         drwxrwxrwt 0 0 u:object_r:fs_bpf_net_shared:s0 net_shared\n\
+         -rw-rw---- 0 1000 u:object_r:fs_bpf_net_shared:s0 net_shared/map_clatd_clat_egress4_map\n\
+         -r--r----- 0 1000 u:object_r:fs_bpf_net_shared:s0 \
+         net_shared/prog_clatd_schedcls_ingress6_clat_ether\n\
+         -r--rw---- 0 3007 u:object_r:fs_bpf_netd_readonly:s0 netd_shared/map_netd_uid_owner_map\n"
+    );
+    assert!(
+        !root.join("sys/fs").exists(),
+        "nothing is written to the image"
+    );
+}
+
+#[test]
 fn shell_forks_pipes_and_runs_android_programs() {
     let Some(root) = android_root() else { return };
     let dir = root.join("data/local/tmp/budwood-tests");

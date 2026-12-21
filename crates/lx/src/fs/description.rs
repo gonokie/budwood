@@ -61,6 +61,8 @@ pub enum Object {
     Attr(AttrFile),
     /// An open selinuxfs `context` file.
     Context(ContextQuery),
+    /// A BPF map or program.
+    Bpf(crate::bpf::Object),
 }
 
 /// `S_IFIFO`.
@@ -146,6 +148,13 @@ impl Description {
         Self::object(object, flags & SPECIAL_FLAGS)
     }
 
+    /// A BPF map or program, open for `access` (`O_RDONLY`, `O_WRONLY` or
+    /// `O_RDWR`), as `BPF_OBJ_GET` opens a map for reading or writing
+    /// alone.
+    pub fn bpf(object: crate::bpf::Object, access: u32) -> Self {
+        Self::object(Object::Bpf(object), access & OpenFlags::ACCMODE)
+    }
+
     /// An epoll instance.
     pub fn epoll(epoll: Epoll) -> Self {
         Self::object(Object::Epoll(epoll), OpenFlags::RDWR)
@@ -211,6 +220,7 @@ impl Description {
                 Object::Binder(binder) => binder.path().to_vec(),
                 Object::Attr(attr) => attr.path().to_vec(),
                 Object::Context(_) => b"/sys/fs/selinux/context".to_vec(),
+                Object::Bpf(object) => object.path().to_vec(),
             },
         }
     }
@@ -263,7 +273,8 @@ impl Description {
             | Object::Inotify(_)
             | Object::Timer(_)
             | Object::Epoll(_)
-            | Object::Userfaultfd(_) => (0o600, 0),
+            | Object::Userfaultfd(_)
+            | Object::Bpf(_) => (0o600, 0),
             Object::Socket(socket) => (to_mode(S_IFSOCK + 0o777), socket.ino()),
             // Android's `/dev/binder` is open to everyone.
             Object::Binder(_) => (to_mode(S_IFCHR + 0o666), 0),
@@ -289,7 +300,7 @@ impl Description {
                 Object::Inotify(inotify) => inotify.read(buf),
                 Object::Timer(timer) => timer.read(buf),
                 Object::Userfaultfd(uffd) => uffd.read(buf),
-                Object::Epoll(_) | Object::Binder(_) => Err(Errno::EINVAL),
+                Object::Epoll(_) | Object::Binder(_) | Object::Bpf(_) => Err(Errno::EINVAL),
                 Object::Attr(attr) => Ok(attr.read(buf)),
                 Object::Context(query) => Ok(query.read(buf)),
                 Object::Socket(socket) => {
@@ -315,7 +326,8 @@ impl Description {
                 | Object::Inotify(_)
                 | Object::Epoll(_)
                 | Object::Userfaultfd(_)
-                | Object::Binder(_) => Err(Errno::EINVAL),
+                | Object::Binder(_)
+                | Object::Bpf(_) => Err(Errno::EINVAL),
                 Object::Socket(socket) => socket.socket().send(data, Vec::new(), None),
                 Object::Attr(attr) => attr.write(data),
                 Object::Context(query) => query.write(data),
@@ -366,7 +378,7 @@ impl Description {
                 Object::Socket(socket) => socket.poll(),
                 Object::Userfaultfd(uffd) => uffd.poll(self.is_nonblocking()),
                 Object::Binder(binder) => binder.poll(),
-                Object::Attr(_) | Object::Context(_) => DEFAULT_POLLMASK,
+                Object::Attr(_) | Object::Context(_) | Object::Bpf(_) => DEFAULT_POLLMASK,
             },
         }
     }
@@ -386,7 +398,8 @@ impl Description {
             Some(Object::Socket(socket)) => socket.wait(waiter, events),
             Some(Object::Userfaultfd(uffd)) => uffd.wait(waiter, events),
             Some(Object::Binder(binder)) => binder.wait(waiter, events),
-            Some(Object::Epoll(_) | Object::Attr(_) | Object::Context(_)) | None => {}
+            Some(Object::Epoll(_) | Object::Attr(_) | Object::Context(_) | Object::Bpf(_))
+            | None => {}
         }
     }
 
@@ -404,7 +417,8 @@ impl Description {
             }
             Some(Object::Userfaultfd(uffd)) => uffd.watch(waiter, events),
             Some(Object::Binder(binder)) => binder.watch(waiter, events),
-            Some(Object::Epoll(_) | Object::Attr(_) | Object::Context(_)) | None => {}
+            Some(Object::Epoll(_) | Object::Attr(_) | Object::Context(_) | Object::Bpf(_))
+            | None => {}
         }
     }
 

@@ -23,6 +23,11 @@ pub use inotify::Inotify;
 
 /// Which host file: its device and inode.
 pub(crate) type FileId = (u64, u64);
+
+/// The host file `st` describes.
+pub(crate) fn file_id(st: &libc::stat) -> FileId {
+    (crate::platform::stat_fields(st).0, st.st_ino)
+}
 pub(crate) use file::seal;
 pub use file::{
     DirEntry, Listing, Lock, OpenFile, OpenFlags, STAT_SIZE, host_stat, linux_stat, stat_path,
@@ -38,6 +43,7 @@ pub use socket::{
 pub use socket_file::{Node, create_socket_file, socket_at};
 pub use table::{FdTable, MAX_FDS, fd_arg};
 pub use timerfd::{TimerFd, TimerSetting};
+pub use xattr::set_label;
 
 #[cfg(test)]
 pub(crate) mod testing {

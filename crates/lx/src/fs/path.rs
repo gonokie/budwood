@@ -66,16 +66,32 @@ struct Mount {
     /// What the guest path is on the host.
     host: PathBuf,
     /// The directory of a tmpfs, kept while any table holds the mount.
-    _tmpfs: Option<Arc<Tmpfs>>,
+    tmpfs: Option<Arc<Tmpfs>>,
 }
 
 /// A tmpfs's contents: an empty host directory, removed with its last mount.
+/// A bpffs is one too, where BPF objects may also be pinned.
 #[derive(Debug)]
-pub struct Tmpfs(PathBuf);
+pub struct Tmpfs {
+    dir: PathBuf,
+    bpf: bool,
+}
+
+/// A bpffs's permissions, as Linux makes its root: sticky, and anyone's.
+const BPFFS_MODE: u32 = 0o1777;
 
 impl Tmpfs {
     /// A new, empty file system with permissions `mode`.
     pub fn new(mode: u32) -> Result<Arc<Self>, Errno> {
+        Self::make(mode, false)
+    }
+
+    /// A new, empty bpffs, as `mount -t bpf` makes one.
+    pub fn bpf() -> Result<Arc<Self>, Errno> {
+        Self::make(BPFFS_MODE, true)
+    }
+
+    fn make(mode: u32, bpf: bool) -> Result<Arc<Self>, Errno> {
         use std::os::unix::fs::PermissionsExt as _;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let name = format!(
@@ -85,22 +101,37 @@ impl Tmpfs {
         );
         let dir = std::env::temp_dir().join(name);
         std::fs::create_dir(&dir).map_err(|e| Errno::from_io(&e))?;
-        let tmpfs = Arc::new(Self(dir));
+        let tmpfs = Arc::new(Self { dir, bpf });
         let permissions = std::fs::Permissions::from_mode(mode & 0o7777);
-        std::fs::set_permissions(&tmpfs.0, permissions).map_err(|e| Errno::from_io(&e))?;
+        std::fs::set_permissions(&tmpfs.dir, permissions).map_err(|e| Errno::from_io(&e))?;
         Ok(tmpfs)
     }
 
     /// Its host directory.
     pub fn host(&self) -> &Path {
-        &self.0
+        &self.dir
+    }
+
+    /// Whether it is a bpffs.
+    pub fn is_bpf(&self) -> bool {
+        self.bpf
     }
 }
 
 impl Drop for Tmpfs {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// The deepest of `mounts` that covers the guest path made of
+/// `components`, the latest of those at one path.
+fn covering<'a>(mounts: &'a [Mount], components: &[Vec<u8>]) -> Option<&'a Mount> {
+    // Of equally deep mounts, `max_by_key` takes the last: the latest.
+    mounts
+        .iter()
+        .filter(|m| components.starts_with(&m.at))
+        .max_by_key(|m| m.at.len())
 }
 
 /// The components of a canonical guest path.
@@ -151,12 +182,7 @@ impl Root {
             return PathBuf::from(device);
         }
         let mounts = self.mounts.read().unwrap_or_else(PoisonError::into_inner);
-        // Of equally deep mounts, `max_by_key` takes the last: the latest.
-        let mount = mounts
-            .iter()
-            .filter(|m| components.starts_with(&m.at))
-            .max_by_key(|m| m.at.len());
-        let (mut host, rest) = match mount {
+        let (mut host, rest) = match covering(&mounts, components) {
             Some(m) => (m.host.clone(), &components[m.at.len()..]),
             None => (self.host.clone(), components),
         };
@@ -172,7 +198,7 @@ impl Root {
         let mount = Mount {
             at: components(at),
             host,
-            _tmpfs: tmpfs,
+            tmpfs,
         };
         self.mounts
             .write()
@@ -204,6 +230,14 @@ impl Root {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .extend(below);
+    }
+
+    /// Whether the canonical guest path `path` is in a bpffs, or is one.
+    pub fn in_bpffs(&self, path: &[u8]) -> bool {
+        let mounts = self.mounts.read().unwrap_or_else(PoisonError::into_inner);
+        covering(&mounts, &components(path))
+            .and_then(|m| m.tmpfs.as_ref())
+            .is_some_and(|tmpfs| tmpfs.is_bpf())
     }
 
     /// Whether something is mounted at the canonical guest path `at`, or it
@@ -490,12 +524,38 @@ mod tests {
     }
 
     #[test]
+    fn a_bpffs_is_where_one_is_mounted_and_below() {
+        let (dir, root) = tree();
+        let bpf = Tmpfs::bpf().unwrap();
+        root.mount(b"/sys/fs/bpf", bpf.host().to_path_buf(), Some(bpf));
+        let plain = Tmpfs::new(0o755).unwrap();
+        root.mount(b"/dev", plain.host().to_path_buf(), Some(plain));
+        root.mount(b"/bin", dir.path().join("apex"), None);
+        assert!(root.in_bpffs(b"/sys/fs/bpf"));
+        assert!(root.in_bpffs(b"/sys/fs/bpf/net_shared/map_x"));
+        assert!(!root.in_bpffs(b"/sys/fs"));
+        assert!(!root.in_bpffs(b"/sys/fs/bpfx"));
+        assert!(!root.in_bpffs(b"/dev/x"));
+        assert!(!root.in_bpffs(b"/bin/x"));
+        assert!(!root.in_bpffs(b"/"));
+        // A plain mount over part of it is not.
+        root.mount(b"/sys/fs/bpf/plain", dir.path().join("apex"), None);
+        assert!(!root.in_bpffs(b"/sys/fs/bpf/plain/x"));
+        assert!(root.in_bpffs(b"/sys/fs/bpf/other"));
+    }
+
+    #[test]
     fn a_tmpfs_starts_empty_with_its_mode() {
         use std::os::unix::fs::PermissionsExt as _;
         let tmpfs = Tmpfs::new(0o40751).unwrap();
         let metadata = std::fs::metadata(tmpfs.host()).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o7777, 0o751);
         assert_eq!(std::fs::read_dir(tmpfs.host()).unwrap().count(), 0);
+        assert!(!tmpfs.is_bpf());
+        let bpf = Tmpfs::bpf().unwrap();
+        let metadata = std::fs::metadata(bpf.host()).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o7777, 0o1777);
+        assert!(bpf.is_bpf());
         let other = Tmpfs::new(0o755).unwrap();
         assert_ne!(other.host(), tmpfs.host());
         let dir = other.host().to_path_buf();

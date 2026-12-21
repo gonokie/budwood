@@ -9,6 +9,10 @@ use crate::process::Process;
 /// Each `struct utsname` field is 65 bytes.
 const UTS_FIELD: usize = 65;
 
+/// The kernel release `uname` gives: a current LTS kernel, as Android 16
+/// requires.
+pub const KERNEL_RELEASE: &[u8] = b"6.12.0";
+
 const GRND_NONBLOCK: u64 = 0x1;
 const GRND_RANDOM: u64 = 0x2;
 const GRND_INSECURE: u64 = 0x4;
@@ -20,7 +24,7 @@ impl Process {
         let fields: [&[u8]; 6] = [
             b"Linux",
             b"localhost",
-            b"6.12.0",
+            KERNEL_RELEASE,
             b"#1 SMP",
             b"aarch64",
             b"(none)",

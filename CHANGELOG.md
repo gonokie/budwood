@@ -196,6 +196,11 @@ then beta.
   give and the labels the policy's `genfscon bpf` rules give. The
   Connectivity module's BPF checks pass
   ([#226](https://github.com/gonokie/budwood/issues/226)).
+- budwood answers `dnsresolver` (`android.net.IDnsResolver`) for an
+  Android root. It takes every network's resolver configuration and
+  refuses what only a resolver that resolves could tell, since macOS
+  resolves a Mac's names. ConnectivityService starts
+  ([#231](https://github.com/gonokie/budwood/issues/231)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

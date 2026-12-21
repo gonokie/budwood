@@ -239,6 +239,11 @@ then beta.
 - `sched_*` and `prlimit64` accept worker thread IDs.
 - Stale socket files under `/dev/socket` are removed when starting from
   an Android root.
+- `scripts/android-rootfs.py` gives each file in the Android root the
+  owner, mode (setuid and setgid included) and SELinux label the image
+  gives it, as budwood keeps them. The Connectivity module's checks of
+  clatd pass. Roots built before need building again
+  ([#228](https://github.com/gonokie/budwood/issues/228)).
 
 ### Fixed
 

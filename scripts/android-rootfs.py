@@ -3,7 +3,8 @@
 
 The result is what an Android device's init and apexd would present to
 processes: /system and /system_ext from the image's dynamic partitions,
-every APEX in /system/apex unpacked at /apex/<name>, and what init sets up at
+every APEX in /system/apex unpacked at /apex/<name>, each file with the
+owner, mode and label the image gives it, and what init sets up at
 boot before any app runs (the /data directories, the dynamic linker's
 configuration from linkerconfig, and the classpaths from derive_classpath;
 the last two run under budwood). Run programs in it with
@@ -20,8 +21,12 @@ built before. budwood is found on PATH unless --budwood names it. Requires
 """
 
 import argparse
+import ctypes
 import hashlib
+import os
+import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import urllib.request
@@ -36,6 +41,7 @@ CACHE = Path.home() / "Library" / "Caches" / "budwood"
 
 EXT4_MAGIC_OFFSET, EXT4_MAGIC = 1080, b"\x53\xef"
 EROFS_MAGIC_OFFSET, EROFS_MAGIC = 1024, b"\xe2\xe1\xf5\xe0"
+LIBC = ctypes.CDLL(None, use_errno=True)
 
 
 def fail(message):
@@ -119,6 +125,98 @@ def filesystem_kind(image):
     raise fail(f"{image}: unknown filesystem")
 
 
+# Where budwood keeps what the host cannot: a guest owner, as `uid:gid`, and
+# the guest's security.selinux, as chown and setfilecon under budwood keep
+# them. The host owner stays the host user.
+OWNER_ATTR = "user.budwood.owner"
+LABEL_ATTR = "user.budwood.attr.security.selinux"
+XATTR_NOFOLLOW = 1
+
+# debugfs's report of an inode, and of its label.
+STAT = re.compile(
+    r"Type: (?P<kind>\S+)\s+Mode:\s+(?P<mode>[0-7]+)"
+    r".*?User:\s+(?P<uid>\d+)\s+Group:\s+(?P<gid>\d+)",
+    re.S,
+)
+LABEL = re.compile(r'^security\.selinux \(\d+\) = "(?P<label>[^"]*)"$', re.M)
+
+
+def tree(dest):
+    """Every path under `dest`, `dest` first, without following links."""
+    yield dest
+    for top, dirs, files in os.walk(dest):
+        for name in dirs + files:
+            yield Path(top) / name
+
+
+def image_metadata(image, dest, debugfs):
+    """What the ext4 `image` gives each file extracted from it at `dest`:
+    by host path, its kind, mode bits, owner and label (None if it has
+    none)."""
+    paths = {}
+    commands = []
+    for path in tree(dest):
+        inside = "/" + path.relative_to(dest).as_posix() if path != dest else "/"
+        if '"' in inside or "\n" in inside:
+            raise fail(f"{inside}: a name debugfs cannot be given")
+        paths[inside] = path
+        commands += [f'stat "{inside}"', f'ea_get "{inside}" security.selinux']
+    with tempfile.NamedTemporaryFile("w", suffix=".debugfs") as script:
+        script.write("\n".join(commands) + "\n")
+        script.flush()
+        result = subprocess.run(
+            [debugfs, "-f", script.name, image], capture_output=True, text=True, check=False
+        )
+    # Each command's report follows its echo, "debugfs: <command>".
+    reports = {}
+    for part in re.split(r"^debugfs: ", result.stdout + result.stderr, flags=re.M)[1:]:
+        command, _, report = part.partition("\n")
+        reports[command] = report
+    metadata = {}
+    for inside, path in paths.items():
+        found = STAT.search(reports.get(f'stat "{inside}"', ""))
+        if not found:
+            raise fail(f"debugfs did not report {inside} in {image}")
+        label = LABEL.search(reports.get(f'ea_get "{inside}" security.selinux', ""))
+        metadata[path] = (
+            found["kind"],
+            int(found["mode"], 8),
+            (int(found["uid"]), int(found["gid"])),
+            label["label"].replace("\\000", "") if label else None,
+        )
+    return metadata
+
+
+def set_attribute(path, name, value):
+    """Sets the extended attribute `name` of `path`, not following a link."""
+    data = value.encode()
+    if LIBC.setxattr(os.fsencode(path), name.encode(), data, len(data), 0, XATTR_NOFOLLOW) != 0:
+        error = ctypes.get_errno()
+        raise fail(f"cannot set {name} on {path}: {os.strerror(error)}")
+
+
+def keep_metadata(metadata):
+    """Gives each file the owner, mode and label `metadata` has for it."""
+    # Deepest first, so a directory is not closed to its owner before what
+    # is in it is changed.
+    for path in sorted(metadata, key=lambda p: len(p.parts), reverse=True):
+        kind, mode, owner, label = metadata[path]
+        if kind != "symlink":
+            # The host sets attributes only on a file its owner may write.
+            os.chmod(path, os.lstat(path).st_mode & 0o7777 | stat.S_IWUSR)
+        # Root's too: without one, a file's owner is its host owner's,
+        # whose group is wherever the root was built.
+        set_attribute(path, OWNER_ATTR, f"{owner[0]}:{owner[1]}")
+        if label is not None:
+            set_attribute(path, LABEL_ATTR, label + "\0")
+        if kind != "symlink":
+            if mode & stat.S_ISGID and os.lstat(path).st_gid not in os.getgroups():
+                # The host keeps setgid only on a file of a group of the
+                # user's, and clears it without saying so otherwise.
+                os.chown(path, -1, os.getgid())
+            os.chmod(path, mode)
+
+
 def extract_filesystem(image, dest, tools):
     dest.mkdir(parents=True, exist_ok=True)
     if filesystem_kind(image) == "ext4":
@@ -128,6 +226,8 @@ def extract_filesystem(image, dest, tools):
         )
         if not any(dest.iterdir()):
             raise fail(f"debugfs extracted nothing from {image}")
+        # rdump keeps no owners or labels, and drops setuid and setgid.
+        keep_metadata(image_metadata(image, dest, tools["debugfs"]))
     else:
         run(tools["fsck.erofs"], f"--extract={dest}", "--overwrite", "--no-preserve", image)
 

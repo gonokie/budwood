@@ -131,6 +131,9 @@ pub struct Launch<'a> {
     pub binder_services: Vec<(String, Arc<dyn HostService>)>,
     /// Android's property service, with its area, if the system has one.
     pub properties: Option<PropertyService>,
+    /// The BPF objects to pin before the program starts, as Android's
+    /// loader would have.
+    pub bpf: Vec<crate::bpfloader::Ready>,
     /// The bytes `AT_RANDOM` points to.
     pub random: [u8; 16],
 }
@@ -288,6 +291,10 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     }
     for (at, host) in &launch.binds {
         root.mount(at, host.clone(), None);
+    }
+    for pin in &launch.bpf {
+        pin.pin(&kernel, launch.owners)
+            .map_err(|e| RunError::Internal(format!("cannot pin a BPF object: {e}")))?;
     }
     clean_dev_socket(launch.root, &root);
     let mut process =

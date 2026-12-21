@@ -480,6 +480,8 @@ impl Process {
             if st.st_mode & libc::S_IFMT == libc::S_IFSOCK {
                 self.kernel().names().unbind(&Name::Node(Node::of(&st)));
             }
+            // A pin goes with its name.
+            self.kernel().unpin_bpf(crate::fs::file_id(&st));
         }
         if let Some(entry) = watched {
             self.notify_removed(&resolved.host, entry);

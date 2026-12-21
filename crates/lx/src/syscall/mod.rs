@@ -7,6 +7,7 @@
 //! The runtime decides whether to stop (strict mode) or return `ENOSYS`.
 
 mod binder;
+mod bpf;
 mod creds;
 mod deliver;
 mod fs;
@@ -45,6 +46,7 @@ use pending::Sender;
 use table::nr;
 
 pub use deliver::{Delivery, Fault};
+pub use info::KERNEL_RELEASE;
 pub(crate) use limits::Limits;
 pub(crate) use pending::SigInfo;
 pub use process::NewProcess;
@@ -298,6 +300,7 @@ impl Process {
             nr::SET_TID_ADDRESS => Ok(self.sys_set_tid_address(a0)),
             nr::UNSHARE => self.sys_unshare(a0),
             nr::MOUNT => self.sys_mount(a0, a1, a2, a3, a4),
+            nr::BPF => self.sys_bpf(a0, a1, a2),
             nr::UMOUNT2 => self.sys_umount2(a0, a1),
             nr::GETPPID => Ok(ids.ppid.into()),
             nr::UNAME => self.sys_uname(a0),

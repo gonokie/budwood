@@ -16,7 +16,9 @@ use crate::fs::inotify::{
     IN_ATTRIB, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_DONT_FOLLOW, IN_ISDIR, IN_MOVE_SELF,
     IN_MOVED_FROM, IN_MOVED_TO, IN_ONLYDIR,
 };
-use crate::fs::{Description, FileId, Follow, Inotify, Object, OpenFlags, fd_arg, host_stat};
+use crate::fs::{
+    Description, FileId, Follow, Inotify, Object, OpenFlags, fd_arg, file_id, host_stat,
+};
 use crate::process::Process;
 
 /// `IN_CLOEXEC` and `IN_NONBLOCK`, which `inotify_init1` takes.
@@ -40,7 +42,7 @@ impl Entry {
         let st = host_stat(host, false).ok()?;
         let (_, _, links, _, _) = crate::platform::stat_fields(&st);
         Some(Self {
-            id: id_of(&st),
+            id: file_id(&st),
             is_dir: st.st_mode & libc::S_IFMT == libc::S_IFDIR,
             links,
         })
@@ -49,10 +51,6 @@ impl Entry {
     fn dir_bit(self) -> u32 {
         if self.is_dir { IN_ISDIR } else { 0 }
     }
-}
-
-fn id_of(st: &libc::stat) -> FileId {
-    (crate::platform::stat_fields(st).0, st.st_ino)
 }
 
 impl Process {
@@ -131,7 +129,7 @@ impl Process {
         if let Ok(st) = host_stat(dir, true) {
             let mask = mask | entry.dir_bit();
             self.kernel()
-                .notify(id_of(&st), mask, cookie, name.as_bytes());
+                .notify(file_id(&st), mask, cookie, name.as_bytes());
         }
     }
 

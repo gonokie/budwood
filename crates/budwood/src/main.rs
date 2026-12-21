@@ -11,6 +11,7 @@ use std::sync::Arc;
 use budwood::android::DeclaredHal;
 use budwood::android::{self, AreaFull, PropertyArea};
 use budwood::apexservice::{self, ApexService};
+use budwood::bpfloader;
 use budwood::cli::{self, Command};
 use budwood::compositor::{self, Compositor, HEADLESS, Transactions};
 use budwood::data;
@@ -108,6 +109,7 @@ fn run(
     let mut property_service = None;
     let mut tmpfs = Vec::new();
     let mut binds = Vec::new();
+    let mut bpf = Vec::new();
     let mut binder_services: Vec<(String, Arc<dyn HostService>)> = Vec::new();
     if root != Path::new("/") {
         // A separate root is a system image: run as its root user, with
@@ -139,6 +141,19 @@ fn run(
             match android::mnt_tmpfs() {
                 Ok(mnt) => tmpfs.push((b"/mnt".to_vec(), mnt)),
                 Err(e) => return fail(format!("cannot make /mnt: {e}")),
+            }
+            // What init mounts and netbpfload pins at boot, which the
+            // Connectivity module looks for.
+            let build = properties
+                .get("ro.build.type")
+                .map_or("user", String::as_str);
+            match bpfloader::bpffs(&root, build) {
+                Ok((sys_fs, bpffs, pins)) => {
+                    tmpfs.push((b"/sys/fs".to_vec(), sys_fs));
+                    tmpfs.push((bpfloader::MOUNT.to_vec(), bpffs));
+                    bpf = pins;
+                }
+                Err(e) => return fail(format!("cannot load the BPF objects: {e}")),
             }
             let apexes = android::installed_apexes(&root);
             provided.push((
@@ -209,6 +224,7 @@ fn run(
         binds,
         binder_services,
         properties: property_service,
+        bpf,
         random,
     };
     match machine::run(config, &launch) {

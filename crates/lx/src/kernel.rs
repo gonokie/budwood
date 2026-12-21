@@ -13,10 +13,11 @@
 //! way round: the kernel's locks are taken last and held briefly.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
 use crate::binder;
+use crate::bpf;
 use crate::errno::Errno;
 use crate::fs::record_lock::RecordLocks;
 use crate::fs::{DatagramService, Name, Namespace, OpenFile, StreamService};
@@ -297,6 +298,9 @@ pub struct Kernel {
     inotify: Mutex<Vec<Weak<Inotify>>>,
     /// The last cookie that joined the two halves of a move.
     move_cookie: std::sync::atomic::AtomicU32,
+    /// The BPF objects pinned in a bpffs, by the identity of the host file
+    /// that names each.
+    bpf_pins: Mutex<BTreeMap<FileId, bpf::Object>>,
 }
 
 /// A file the runtime provides and changes: the host file each open opens,
@@ -837,6 +841,40 @@ impl Kernel {
             return 0;
         };
         self.wake_shared_futex(SharedFutex { file, offset })
+    }
+
+    /// Pins `object` at the host path `host`, in a bpffs: a new, empty
+    /// file with permissions `mode` that names it, for `BPF_OBJ_GET` to
+    /// open. Its owner and label are the host file's, as any other's.
+    ///
+    /// # Errors
+    ///
+    /// `EEXIST` if something is there, or the host's error making the
+    /// file.
+    pub fn pin_bpf(&self, host: &Path, object: bpf::Object, mode: u32) -> Result<(), Errno> {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(host)
+            .map_err(|e| Errno::from_io(&e))?;
+        // Exactly `mode`, whatever the host's umask.
+        file.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))
+            .map_err(|e| Errno::from_io(&e))?;
+        let st = crate::fs::host_stat(host, false)?;
+        lock(&self.bpf_pins).insert(crate::fs::file_id(&st), object);
+        Ok(())
+    }
+
+    /// The BPF object pinned at the host file `file`, if one is.
+    pub(crate) fn pinned_bpf(&self, file: FileId) -> Option<bpf::Object> {
+        lock(&self.bpf_pins).get(&file).cloned()
+    }
+
+    /// Forgets the pin at the host file `file`, which is gone.
+    pub(crate) fn unpin_bpf(&self, file: FileId) {
+        lock(&self.bpf_pins).remove(&file);
     }
 
     /// A file provided with [`Kernel::provide_file`].

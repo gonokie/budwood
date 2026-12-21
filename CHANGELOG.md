@@ -182,6 +182,20 @@ then beta.
   offload are unsupported. NetworkManagementService connects, where
   system_server's watchdog killed it waiting
   ([#224](https://github.com/gonokie/budwood/issues/224)).
+- The `bpf` system call, for BPF maps and pinned objects: hash, array,
+  per-CPU, LRU, LPM trie, device hash and ring buffer maps, kept with
+  Linux's rules for their keys, updates and iteration; pinning in and
+  opening from a bpffs, reading or writing alone; and objects' info.
+  Programs are pinned objects that run nothing, and guests cannot load
+  them. `mount -t bpf` makes a bpffs
+  ([#226](https://github.com/gonokie/budwood/issues/226)).
+- budwood plays netbpfload's part for an Android root: it reads the
+  Tethering APEX's BPF objects and pins their maps and programs under
+  `/sys/fs/bpf` as that loader would. It takes the variants for its
+  loader version and kernel, with the owners and modes their definitions
+  give and the labels the policy's `genfscon bpf` rules give. The
+  Connectivity module's BPF checks pass
+  ([#226](https://github.com/gonokie/budwood/issues/226)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

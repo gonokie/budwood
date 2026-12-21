@@ -11,6 +11,8 @@
 //! macOS's 127.
 
 use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
 
 use crate::errno::Errno;
 use crate::platform::{self, XattrTarget};
@@ -95,6 +97,20 @@ pub(crate) fn set(
     platform::set_xattr(target, &host, value)
 }
 
+/// Labels the host file at `host` with the SELinux context `context`, as
+/// a policy's file contexts label files: what `getfilecon` then gives,
+/// NUL-terminated as the kernel keeps labels.
+///
+/// # Errors
+///
+/// The host cannot set the attribute.
+pub fn set_label(host: &Path, context: &str) -> Result<(), Errno> {
+    let path = CString::new(host.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
+    let mut value = context.as_bytes().to_vec();
+    value.push(0);
+    set(XattrTarget::Path(&path), SELINUX, &value, 0)
+}
+
 /// The guest attributes of `target`, by name, each NUL-terminated.
 pub(crate) fn list(target: XattrTarget<'_>) -> Result<Vec<u8>, Errno> {
     let names = platform::list_xattr(target)?;
@@ -144,7 +160,6 @@ pub(crate) fn sized(value: &[u8], size: u64) -> Result<Option<&[u8]>, Errno> {
 mod tests {
     use super::*;
     use crate::fs::testing::TempDir;
-    use std::os::unix::ffi::OsStrExt as _;
 
     #[test]
     fn names_are_kept_apart_from_the_hosts() {
@@ -193,6 +208,21 @@ mod tests {
         assert_eq!(sized(b"abc", 2), Err(Errno::ERANGE));
         assert_eq!(sized(b"abc", 3), Ok(Some(&b"abc"[..])));
         assert_eq!(sized(b"", 1), Ok(Some(&b""[..])));
+    }
+
+    #[test]
+    fn a_label_set_is_what_getfilecon_gives() {
+        let dir = TempDir::new();
+        let path = dir.path().join("file");
+        std::fs::write(&path, b"").unwrap();
+        set_label(&path, "u:object_r:fs_bpf:s0").unwrap();
+        let host = CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            get(XattrTarget::Path(&host), SELINUX),
+            Ok(b"u:object_r:fs_bpf:s0\0".to_vec())
+        );
+        let missing = dir.path().join("missing");
+        assert_eq!(set_label(&missing, "u:object_r:x:s0"), Err(Errno::ENOENT));
     }
 
     #[test]

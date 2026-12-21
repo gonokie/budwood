@@ -16,10 +16,11 @@
 use std::sync::Arc;
 
 use lx::binder::Sender;
-use lx::binder::host::{
-    GET_INTERFACE_HASH, GET_INTERFACE_VERSION, HostService, UNKNOWN_TRANSACTION,
-};
-use lx::binder::parcel::{EX_UNSUPPORTED_OPERATION, Parcel};
+use lx::binder::host::{HostService, UNKNOWN_TRANSACTION, Version};
+use lx::binder::parcel::Parcel;
+
+/// Why the HAL refuses what it does not do.
+const REFUSAL: &str = "macOS schedules a Mac's processors";
 
 /// The HAL's name in servicemanager.
 pub const NAME: &str = "android.hardware.power.IPower/default";
@@ -27,10 +28,11 @@ pub const NAME: &str = "android.hardware.power.IPower/default";
 pub const PACKAGE: &str = "android.hardware.power";
 /// Its instance there.
 pub const INSTANCE: &str = "IPower/default";
-/// Its interface version.
-pub const VERSION: i32 = 6;
-/// Its interface's hash, as the image's version 6 has it.
-const HASH: &str = "13171cf98a48de298baf85167633376ea3db4ea0";
+/// Its interface version, and its hash, as the image's version 6 has it.
+pub const VERSION: Version = Version {
+    number: 6,
+    hash: "13171cf98a48de298baf85167633376ea3db4ea0",
+};
 
 /// `IPower`'s calls.
 const SET_MODE: u32 = 1;
@@ -78,6 +80,10 @@ impl HostService for Power {
         "android.hardware.power.IPower"
     }
 
+    fn version(&self) -> Option<Version> {
+        Some(VERSION)
+    }
+
     fn call(&self, code: u32, _data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
         match code {
             // Accepted, and nothing done: macOS sets the clocks.
@@ -95,21 +101,8 @@ impl HostService for Power {
             GET_SUPPORT_INFO => Parcel::ok(|r| {
                 r.i32(1).parcelable(SUPPORT_INFO);
             }),
-            GET_INTERFACE_VERSION => Parcel::ok(|r| {
-                r.i32(VERSION);
-            }),
-            GET_INTERFACE_HASH => Parcel::ok(|r| {
-                r.string(Some(HASH));
-            }),
             // Hint sessions, their channels, and headroom.
-            1..=LAST_CALL => {
-                let mut reply = Parcel::new();
-                reply.exception(
-                    EX_UNSUPPORTED_OPERATION,
-                    "macOS schedules a Mac's processors",
-                );
-                Ok(reply)
-            }
+            1..=LAST_CALL => Parcel::unsupported(REFUSAL),
             _ => Err(UNKNOWN_TRANSACTION),
         }
     }
@@ -122,20 +115,13 @@ pub fn service() -> (String, Arc<dyn HostService>) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use lx::binder::parcel::EX_UNSUPPORTED_OPERATION;
 
-    const SENDER: Sender = Sender {
-        tid: 1,
-        pid: 1,
-        euid: 1000,
-    };
+    use super::*;
+    use crate::testing::{reply, words};
 
     fn call(code: u32) -> Result<Vec<u8>, i32> {
-        Power.call(code, &[], SENDER).map(Parcel::into_data)
-    }
-
-    fn words(words: &[i32]) -> Vec<u8> {
-        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+        reply(&Power, code)
     }
 
     #[test]
@@ -190,10 +176,7 @@ mod tests {
 
     #[test]
     fn it_is_version_6_of_the_interface() {
-        assert_eq!(call(0x00ff_ffff), Ok(words(&[0, 6])));
-        let mut hash = Parcel::new();
-        hash.no_exception().string(Some(HASH));
-        assert_eq!(call(0x00ff_fffe), Ok(hash.into_data()));
+        assert_eq!(Power.version().map(|v| v.number), Some(6));
         assert_eq!(Power.descriptor(), "android.hardware.power.IPower");
         assert_eq!(service().0, NAME);
     }

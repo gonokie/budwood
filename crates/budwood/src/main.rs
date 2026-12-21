@@ -17,6 +17,7 @@ use budwood::data;
 use budwood::health;
 use budwood::logd;
 use budwood::machine::{self, Launch, Outcome};
+use budwood::netd;
 use budwood::power;
 use budwood::properties::PropertyService;
 use budwood::suspend;
@@ -157,6 +158,8 @@ fn run(
             binder_services.push(power::service());
             // Nor are its disks anything but macOS's.
             binder_services.extend(vold::services());
+            // And its network macOS's.
+            binder_services.push(netd::service());
             let declared = [
                 DeclaredHal {
                     package: health::PACKAGE,
@@ -165,7 +168,7 @@ fn run(
                 },
                 DeclaredHal {
                     package: power::PACKAGE,
-                    version: power::VERSION,
+                    version: power::VERSION.number,
                     instance: power::INSTANCE,
                 },
             ];

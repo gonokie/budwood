@@ -210,6 +210,14 @@ impl Parcel {
         Ok(reply)
     }
 
+    /// A reply refusing an operation the service does not support, for
+    /// `reason`: `UnsupportedOperationException`, as the caller sees it.
+    pub fn unsupported(reason: &str) -> Result<Self, i32> {
+        let mut reply = Self::new();
+        reply.exception(EX_UNSUPPORTED_OPERATION, reason);
+        Ok(reply)
+    }
+
     /// The header of an AIDL reply that succeeded: no exception.
     pub fn no_exception(&mut self) -> &mut Self {
         self.i32(0)
@@ -419,6 +427,7 @@ mod tests {
         assert_eq!(&data[..4], &(-7i32).to_le_bytes());
         assert_eq!(&data[4..8], &2i32.to_le_bytes());
         assert_eq!(&data[data.len() - 4..], &[0; 4], "no stack trace");
+        assert_eq!(Parcel::unsupported("no").map(Parcel::into_data), Ok(data));
     }
 
     #[test]

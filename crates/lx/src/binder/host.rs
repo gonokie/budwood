@@ -61,6 +61,15 @@ const HOST_SENDER: Sender = Sender {
     euid: 0,
 };
 
+/// A frozen version of a stable AIDL interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Version {
+    /// Its number.
+    pub number: i32,
+    /// Its hash, as the interface's frozen definition gives it.
+    pub hash: &'static str,
+}
+
 /// A service the runtime answers, on the host.
 pub trait HostService: Send + Sync + std::fmt::Debug {
     /// Its interface descriptor, as `INTERFACE_TRANSACTION` gives it.
@@ -88,6 +97,13 @@ pub trait HostService: Send + Sync + std::fmt::Debug {
         let _ = binders;
         self.call(code, data, sender)
     }
+
+    /// The version of its stable AIDL interface, if it has one: the
+    /// runtime answers `getInterfaceVersion` and `getInterfaceHash` with
+    /// it, as every stub does.
+    fn version(&self) -> Option<Version> {
+        None
+    }
 }
 
 /// A service, and the name it is registered under, if it is: one a reply
@@ -104,7 +120,7 @@ fn same(a: &Arc<dyn HostService>, b: &Arc<dyn HostService>) -> bool {
 }
 
 /// What `service` answers call `code` with: the calls every node answers,
-/// and its own.
+/// those every stable interface does, and its own.
 fn answer(
     service: &dyn HostService,
     code: u32,
@@ -112,14 +128,20 @@ fn answer(
     binders: &[u32],
     sender: Sender,
 ) -> Result<Parcel, i32> {
-    match code {
-        PING_TRANSACTION => Ok(Parcel::new()),
-        INTERFACE_TRANSACTION => {
+    match (code, service.version()) {
+        (GET_INTERFACE_VERSION, Some(version)) => Parcel::ok(|r| {
+            r.i32(version.number);
+        }),
+        (GET_INTERFACE_HASH, Some(version)) => Parcel::ok(|r| {
+            r.string(Some(version.hash));
+        }),
+        (PING_TRANSACTION, _) => Ok(Parcel::new()),
+        (INTERFACE_TRANSACTION, _) => {
             let mut reply = Parcel::new();
             reply.string(Some(service.descriptor()));
             Ok(reply)
         }
-        1..=LAST_CALL_TRANSACTION => service.call_with_binders(code, data, binders, sender),
+        (1..=LAST_CALL_TRANSACTION, _) => service.call_with_binders(code, data, binders, sender),
         _ => Err(UNKNOWN_TRANSACTION),
     }
 }
@@ -411,6 +433,71 @@ mod tests {
         // As every AIDL stub numbers them: the version last, the hash before.
         assert_eq!(GET_INTERFACE_VERSION, 16_777_215);
         assert_eq!(GET_INTERFACE_HASH, 16_777_214);
+    }
+
+    /// A service that answers every call of its own with its code.
+    #[derive(Debug)]
+    struct Echo(Option<Version>);
+
+    impl HostService for Echo {
+        fn descriptor(&self) -> &str {
+            "echo"
+        }
+
+        fn call(&self, code: u32, _data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
+            Parcel::ok(|r| {
+                r.i32(i32::try_from(code).expect("a call's code"));
+            })
+        }
+
+        fn version(&self) -> Option<Version> {
+            self.0
+        }
+    }
+
+    #[test]
+    fn the_runtime_answers_a_stable_interfaces_version_and_hash() {
+        let reply = |service: &Echo, code| {
+            answer(service, code, &[], &[], HOST_SENDER).map(Parcel::into_data)
+        };
+        let ok = |write: &dyn Fn(&mut Parcel)| Parcel::ok(|r| write(r)).map(Parcel::into_data);
+        let stable = Echo(Some(Version {
+            number: 3,
+            hash: "abc",
+        }));
+        assert_eq!(
+            reply(&stable, GET_INTERFACE_VERSION),
+            ok(&|r| {
+                r.i32(3);
+            })
+        );
+        assert_eq!(
+            reply(&stable, GET_INTERFACE_HASH),
+            ok(&|r| {
+                r.string(Some("abc"));
+            })
+        );
+        assert_eq!(
+            reply(&stable, 7),
+            ok(&|r| {
+                r.i32(7);
+            })
+        );
+        // A service of no stable interface answers them as its own.
+        let unstable = Echo(None);
+        for code in [GET_INTERFACE_VERSION, GET_INTERFACE_HASH] {
+            let own = i32::try_from(code).expect("a call's code");
+            assert_eq!(
+                reply(&unstable, code),
+                ok(&|r| {
+                    r.i32(own);
+                })
+            );
+        }
+        assert_eq!(
+            reply(&stable, LAST_CALL_TRANSACTION + 1),
+            Err(UNKNOWN_TRANSACTION)
+        );
     }
 
     #[test]

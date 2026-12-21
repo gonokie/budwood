@@ -207,6 +207,12 @@ impl Process {
         &self.creds
     }
 
+    /// Makes the process `credentials`' user, as one not yet started is
+    /// made a service's.
+    pub fn set_credentials(&mut self, credentials: Credentials) {
+        self.change_credentials(|creds| *creds = credentials);
+    }
+
     /// Changes the IDs with `change`, which leaves them as they were if it
     /// fails, and keeps the real ones where others see them.
     pub(crate) fn change_credentials<T>(

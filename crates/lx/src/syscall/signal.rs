@@ -63,6 +63,16 @@ pub struct ExternalSignal {
 }
 
 impl ExternalSignal {
+    /// `signal`, sent to `targets` from outside every process, as by init:
+    /// a `kill` from process 0, user root.
+    pub fn from_outside(targets: Vec<u32>, signal: Signal) -> Self {
+        Self {
+            targets,
+            self_outcome: SignalOutcome::Delivered,
+            info: SigInfo::sent(signal, super::pending::SI_USER, 0, 0),
+        }
+    }
+
     /// Delivers this signal to `target` (caller must not hold the sender's lock).
     pub fn deliver(&self, target: &mut Process) -> SignalOutcome {
         target.receive_signal(self.info.clone())

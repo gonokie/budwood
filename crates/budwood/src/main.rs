@@ -18,6 +18,7 @@ use budwood::data;
 use budwood::dnsresolver;
 use budwood::gatekeeper;
 use budwood::health;
+use budwood::init;
 use budwood::logd;
 use budwood::machine::{self, Launch, Outcome};
 use budwood::netd;
@@ -112,6 +113,7 @@ fn run(
     let mut tmpfs = Vec::new();
     let mut binds = Vec::new();
     let mut bpf = Vec::new();
+    let mut init_services = None;
     let mut binder_services: Vec<(String, Arc<dyn HostService>)> = Vec::new();
     if root != Path::new("/") {
         // A separate root is a system image: run as its root user, with
@@ -134,6 +136,9 @@ fn run(
                 Ok(service) => property_service = Some(service),
                 Err(e) => return fail(format!("cannot make the property area: {e}")),
             }
+            // The services init starts when asked, as its .rc files have
+            // them.
+            init_services = Some(Arc::new(init::Services::load(&root)));
             // What init and vold make in /data at boot, installd and
             // system_server expect.
             match data::prepare(&root, owners) {
@@ -232,6 +237,7 @@ fn run(
         properties: property_service,
         bpf,
         random,
+        init_services,
     };
     match machine::run(config, &launch) {
         Ok(Outcome::Exited(status)) => ExitCode::from(status),

@@ -432,6 +432,31 @@ fn servicemanager_serves_the_service_tool() {
 }
 
 #[test]
+fn control_messages_start_inits_services_when_asked() {
+    let Some(root) = android_root() else { return };
+    // servicemanager asks for a lazy service as init's: artd serves
+    // `aidl/artd`, and registers once started.
+    let r = android(
+        &root,
+        environment(&root),
+        "/system/bin/sh",
+        &[
+            "-c",
+            "/system/bin/servicemanager & \
+             until [ \"$(getprop servicemanager.ready)\" = true ]; do sleep 0.1; done; \
+             getprop init.svc.artd; \
+             setprop ctl.interface_start aidl/artd && \
+             until service check artd | grep -q found; do sleep 0.1; done; \
+             getprop init.svc.artd; \
+             setprop ctl.start no_such_service; echo $?; \
+             kill $!; wait",
+        ],
+    )
+    .success();
+    assert_eq!(r.stdout, "\nrunning\n1\n");
+}
+
+#[test]
 fn apexservice_reports_the_apexes_budwood_activated() {
     let Some(root) = android_root() else { return };
     // getActivePackages (7), then submitStagedSession (1).

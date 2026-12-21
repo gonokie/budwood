@@ -21,10 +21,12 @@ use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::Scope;
+use std::time::Duration;
 
 use hvf::{MemFlags, Reg, Stage2, SysReg, Vcpu, VcpuExit, Vm};
 use lx::arch::{esr, sysreg};
 use lx::binder::host::HostService;
+use lx::creds::Credentials;
 use lx::errno::Errno;
 use lx::exception::{self, SignalAddress, Trap};
 use lx::fs::{DatagramService, Follow, IdMap, Root, SocketType, Tmpfs};
@@ -43,6 +45,7 @@ use lx::syscall::{
 };
 use lx::wait::Waiter;
 
+use crate::init::{Request, Services};
 use crate::properties::PropertyService;
 use crate::scheduler::{Ready, Scheduler, ThreadContext};
 use crate::shim;
@@ -136,6 +139,9 @@ pub struct Launch<'a> {
     pub bpf: Vec<crate::bpfloader::Ready>,
     /// The bytes `AT_RANDOM` points to.
     pub random: [u8; 16],
+    /// Init's services, which control messages start and stop, if the
+    /// system has them.
+    pub init_services: Option<Arc<Services>>,
 }
 
 /// How the program ended.
@@ -249,27 +255,11 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
 
     let kernel = Kernel::new();
     let ram = Arc::new(GuestRam::new(RAM_IPA_BASE, config.ram_size).map_err(RunError::Memory)?);
-    let mut mm = AddressSpace::new(Arc::clone(&ram))?;
-    // Tag the process with a non-zero 16-bit ASID from the kernel pool so
-    // `TLBI ASIDE1IS` scopes invalidations to each address space.
-    let (asid, _) = kernel
-        .alloc_asid()
-        .ok_or_else(|| RunError::Internal("no ASID available".into()))?;
-    mm.set_asid(asid);
-    let shim_code_len = HOST_PAGE_SIZE;
-    mm.map_reserved(KERNEL_BASE, shim_code_len, KERNEL_SIZE - shim_code_len)
-        .map_err(|e| RunError::Internal(format!("cannot map the shim: {e:?}")))?;
+    let mm = address_space(&kernel, &ram)?;
     // A permanent shim-only page table that outlives every worker vCPU, so
     // newly spawned workers can safely boot their MMU even if the process that
     // spawned them exits or calls `execve` before the worker starts.
-    let mut boot_mm = AddressSpace::new(Arc::clone(&ram))?;
-    let (boot_asid, _) = kernel
-        .alloc_asid()
-        .ok_or_else(|| RunError::Internal("no ASID available".into()))?;
-    boot_mm.set_asid(boot_asid);
-    boot_mm
-        .map_reserved(KERNEL_BASE, shim_code_len, KERNEL_SIZE - shim_code_len)
-        .map_err(|e| RunError::Internal(format!("cannot map the boot shim: {e:?}")))?;
+    let boot_mm = address_space(&kernel, &ram)?;
     let boot_ttbr = boot_mm.translation_table_base();
     for (path, contents) in &launch.provided {
         kernel.provide_file(path, Arc::clone(contents));
@@ -297,8 +287,11 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
             .map_err(|e| RunError::Internal(format!("cannot pin a BPF object: {e}")))?;
     }
     clean_dev_socket(launch.root, &root);
+    if let (Some(properties), Some(services)) = (&launch.properties, &launch.init_services) {
+        properties.control(Arc::clone(services));
+    }
     let mut process =
-        Process::new(&kernel, mm, launch.ids, root, launch.cwd).map_err(RunError::Root)?;
+        Process::new(&kernel, mm, launch.ids, root.clone(), launch.cwd).map_err(RunError::Root)?;
     if config.null_stdio {
         process.null_stdio().map_err(|errno| {
             RunError::Internal(format!("cannot open /dev/null for the program: {errno:?}"))
@@ -315,6 +308,7 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
             })?;
         env.push(format!("{}={fd}", socket.variable()).into_bytes());
     }
+    let first_env = launch.env;
     let exec = ExecArgs {
         args: launch.args,
         env: &env,
@@ -344,7 +338,7 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
         .set_window_space(Arc::clone(&window_space));
     let processes = Mutex::new(HashMap::from([(root_pid, Arc::clone(&process))]));
     // Declared after the VM, so dropped before it.
-    let _windows = CloseWindows(window_space);
+    let windows = CloseWindows(window_space);
     let ipa_bits = Vm::default_ipa_bits()?;
     let host_cpus = std::thread::available_parallelism()
         .map(NonZeroUsize::get)
@@ -380,6 +374,15 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
         scheduler,
         outcome: Mutex::new(None),
         warned: Mutex::new(HashSet::new()),
+        init: Init {
+            services: launch.init_services.as_deref(),
+            properties: launch.properties.as_ref(),
+            ram: &ram,
+            root,
+            window_space: &windows.0,
+            env: first_env,
+            random: launch.random,
+        },
     };
     // The calling thread serves as worker 0; `clone` spawns more workers up to
     // the pool cap, and one timer thread drives deadlines and preemption.
@@ -396,6 +399,21 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
                 "cannot start scheduler timer: {error}"
             ))));
             return;
+        }
+        if let Some(services) = shared.init.services {
+            let init_shared = &shared;
+            let init = std::thread::Builder::new()
+                .name("budwood-init".into())
+                .spawn_scoped(scope, move || {
+                    let _guard = PanicGuard(init_shared);
+                    serve_services(init_shared, scope, services);
+                });
+            if let Err(error) = init {
+                shared.finish(Err(RunError::Internal(format!(
+                    "cannot start init's services: {error}"
+                ))));
+                return;
+            }
         }
         run_worker(&shared, scope, 0);
     });
@@ -523,6 +541,20 @@ struct Shared<'a> {
     outcome: Mutex<Option<Result<Outcome, RunError>>>,
     /// System calls already warned about in permissive mode.
     warned: Mutex<HashSet<u64>>,
+    /// What starting init's services takes.
+    init: Init<'a>,
+}
+
+/// What starting one of init's services takes: the first process's RAM,
+/// mounts and environment, and where the services' state is kept.
+struct Init<'a> {
+    services: Option<&'a Services>,
+    properties: Option<&'a PropertyService>,
+    ram: &'a Arc<GuestRam>,
+    root: Root,
+    window_space: &'a Arc<WindowSpace>,
+    env: &'a [Vec<u8>],
+    random: [u8; 16],
 }
 
 impl Shared<'_> {
@@ -573,6 +605,9 @@ impl Shared<'_> {
         let Some(process) = lock(self.processes).remove(&pid) else {
             return Ok(None);
         };
+        if let Some(index) = self.init.services.and_then(|s| s.exited(pid)) {
+            self.set_status(index, "stopped");
+        }
         self.scheduler.stop_process(self.vm, pid, caller)?;
         {
             let mut process = lock(&process);
@@ -1931,16 +1966,190 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
     }
 
     fn maybe_spawn_worker(&self) {
-        if let Some(slot_id) = self.shared.scheduler.try_claim_worker_slot() {
-            let (shared, scope) = (self.shared, self.scope);
-            let spawned = std::thread::Builder::new()
-                .name("budwood-worker".into())
-                .spawn_scoped(scope, move || run_worker(shared, scope, slot_id));
-            if spawned.is_err() {
-                // Worker 0 is already running, so the queued thread still runs.
-                self.shared.scheduler.release_worker_slot(slot_id);
-            }
+        spawn_worker(self.shared, self.scope);
+    }
+}
+
+/// Grows the worker vCPU pool by one, up to its cap, for a thread just
+/// queued.
+fn spawn_worker<'scope, 'env>(shared: &'env Shared<'env>, scope: &'scope Scope<'scope, 'env>) {
+    if let Some(slot_id) = shared.scheduler.try_claim_worker_slot() {
+        let spawned = std::thread::Builder::new()
+            .name("budwood-worker".into())
+            .spawn_scoped(scope, move || run_worker(shared, scope, slot_id));
+        if spawned.is_err() {
+            // Worker 0 is already running, so the queued thread still runs.
+            shared.scheduler.release_worker_slot(slot_id);
         }
+    }
+}
+
+/// A new address space in `ram`, with its own ASID from `kernel`'s pool,
+/// so that `TLBI ASIDE1IS` scopes invalidations to it, and the shim mapped.
+fn address_space(kernel: &Kernel, ram: &Arc<GuestRam>) -> Result<AddressSpace, RunError> {
+    let mut mm = AddressSpace::new(Arc::clone(ram))?;
+    let (asid, _) = kernel
+        .alloc_asid()
+        .ok_or_else(|| RunError::Internal("no ASID available".into()))?;
+    mm.set_asid(asid);
+    let shim_code_len = HOST_PAGE_SIZE;
+    mm.map_reserved(KERNEL_BASE, shim_code_len, KERNEL_SIZE - shim_code_len)
+        .map_err(|e| RunError::Internal(format!("cannot map the shim: {e:?}")))?;
+    Ok(mm)
+}
+
+/// How often init's thread looks whether the VM is stopping, between
+/// requests.
+const INIT_POLL: Duration = Duration::from_millis(100);
+
+/// Does what control messages ask of init's `services` until the VM stops,
+/// as init's main loop would.
+fn serve_services<'scope, 'env>(
+    shared: &'env Shared<'env>,
+    scope: &'scope Scope<'scope, 'env>,
+    services: &Services,
+) {
+    while !shared.stopping() {
+        let Some(request) = services.next(INIT_POLL) else {
+            continue;
+        };
+        let result = match request {
+            Request::Start(index) => shared.start_service(scope, services, index),
+            Request::Stop(index) => shared.stop_service(services, index),
+        };
+        match result {
+            Ok(None) => {}
+            Ok(Some(outcome)) => return shared.finish(Ok(outcome)),
+            Err(error) => return shared.finish(Err(error)),
+        }
+    }
+}
+
+impl<'env> Shared<'env> {
+    /// Sets service `index`'s `init.svc.` property to `status`.
+    fn set_status(&self, index: usize, status: &str) {
+        if let (Some(services), Some(properties)) = (self.init.services, self.init.properties) {
+            let name = crate::init::status_property(&services.get(index).name);
+            properties.set(&name, status);
+        }
+    }
+
+    /// Starts service `index` unless it runs, as init would: a new process
+    /// of its user, with init's environment and the service's, its
+    /// sockets, `/dev/null` for its standard files, a session of its own,
+    /// and budwood for its parent. A service that cannot start is said so
+    /// and stays stopped, as init leaves it.
+    fn start_service<'scope>(
+        &'env self,
+        scope: &'scope Scope<'scope, 'env>,
+        services: &Services,
+        index: usize,
+    ) -> Result<Option<Outcome>, RunError> {
+        if services.running(index).is_some() {
+            return Ok(None);
+        }
+        let service = services.get(index);
+        let pid = self.kernel.alloc_id();
+        let mm = address_space(self.kernel, self.init.ram)?;
+        let ids = Identity {
+            pid,
+            ppid: 0,
+            uid: service.uid,
+            gid: service.gid,
+        };
+        let errno = |e: Errno| format!("{e:?}");
+        let loaded = (|| {
+            let mut process =
+                Process::new(self.kernel, mm, ids, self.init.root.clone(), b"/").map_err(errno)?;
+            process.set_credentials(Credentials::service(
+                service.uid,
+                service.gid,
+                &service.groups,
+                service.capabilities,
+            ));
+            process.null_stdio().map_err(errno)?;
+            process.set_session(pid, pid);
+            let mut env = self.init.env.to_vec();
+            env.extend(
+                service
+                    .env
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}").into_bytes()),
+            );
+            for socket in &service.sockets {
+                let path = format!("/dev/socket/{}", socket.name);
+                let fd = process
+                    .bind_init_socket(path.as_bytes(), socket.kind, socket.mode)
+                    .map_err(errno)?;
+                let variable = InitSocket {
+                    name: socket.name.clone(),
+                    kind: socket.kind,
+                }
+                .variable();
+                env.push(format!("{variable}={fd}").into_bytes());
+            }
+            let exec = ExecArgs {
+                args: &service.args,
+                env: &env,
+                hwcap: HWCAP_FP_ASIMD,
+                random: self.init.random,
+            };
+            let loaded = process
+                .execve(service.program(), &exec)
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>((process, loaded))
+        })();
+        let (mut process, loaded) = match loaded {
+            Ok(started) => started,
+            Err(error) => {
+                self.warn(&format!("cannot start service {}: {error}", service.name));
+                self.set_status(index, "stopped");
+                return Ok(None);
+            }
+        };
+        // No vCPU has run in it, so nothing can hold a stale translation.
+        if let Some(flush) = process.mm.take_flush_request() {
+            process.mm.finish_flush(flush);
+        }
+        process
+            .mm
+            .set_window_space(Arc::clone(self.init.window_space));
+        let ttbr0 = process.mm.translation_table_base();
+        let process = self
+            .kernel
+            .add(process)
+            .map_err(|PidInUse(pid)| RunError::Internal(format!("process {pid} already exists")))?;
+        lock(self.processes).insert(pid, Arc::clone(&process));
+        services.started(index, pid);
+        self.set_status(index, "running");
+        self.scheduler.add_thread(Ready::Run(ThreadContext {
+            pid,
+            tid: pid,
+            process,
+            regs: Box::new(UserRegs {
+                pc: loaded.entry,
+                sp: loaded.stack_pointer,
+                pstate: sysreg::SPSR_EL0T,
+                ..UserRegs::default()
+            }),
+            tpidr_el0: 0,
+            ttbr0,
+        }));
+        spawn_worker(self, scope);
+        Ok(None)
+    }
+
+    /// Stops service `index` if it runs, as init does: `SIGKILL`.
+    fn stop_service(&self, services: &Services, index: usize) -> Result<Option<Outcome>, RunError> {
+        let Some(pid) = services.running(index) else {
+            return Ok(None);
+        };
+        self.deliver_external_signal(&ExternalSignal::from_outside(vec![pid], Signal::SIGKILL))
+    }
+
+    /// Says `message` on budwood's standard error.
+    fn warn(&self, message: &str) {
+        let _ = writeln!(io::stderr(), "budwood: {message}");
     }
 }
 

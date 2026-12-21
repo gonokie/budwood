@@ -1,0 +1,566 @@
+//! Android's init's services, as budwood starts them when they are asked
+//! for.
+//!
+//! On a device, init reads each `.rc` file's `service` sections: a program
+//! and its arguments, the user, groups and capabilities it runs with, the
+//! sockets init makes for it, and the interfaces it serves. Init starts most
+//! at boot. A `disabled` service waits to be asked: a program sets
+//! `ctl.start` to its name, or servicemanager sets `ctl.interface_start` to
+//! an interface it serves (`aidl/artd`) when someone waits for one that is
+//! not yet registered. Init sets `init.svc.<name>` to say whether it runs.
+//!
+//! budwood boots nothing: what an app's processes need runs because they
+//! ask for it. So it reads the same sections, and starts a service when
+//! asked, as init would, with its credentials, its sockets, init's
+//! environment and the service's own, `/dev/null` for its standard files,
+//! in a session of its own. budwood is its parent, and reaps it.
+//!
+//! Users and groups are Android's, by name: [`aid`] has every one the
+//! image's bionic knows.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use lx::fs::SocketType;
+
+use crate::data;
+
+/// A socket init makes for a service, as its `socket` option names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Socket {
+    /// Its name, under `/dev/socket`.
+    pub name: String,
+    /// Its type.
+    pub kind: SocketType,
+    /// Its permissions.
+    pub mode: u32,
+}
+
+/// A service, as an `.rc` file's `service` section defines it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Service {
+    /// Its name.
+    pub name: String,
+    /// Its program and arguments, the program first.
+    pub args: Vec<Vec<u8>>,
+    /// Its user.
+    pub uid: u32,
+    /// Its group.
+    pub gid: u32,
+    /// Its supplementary groups.
+    pub groups: Vec<u32>,
+    /// The capabilities it is given, as bits, if it names any.
+    pub capabilities: Option<u64>,
+    /// The sockets made for it.
+    pub sockets: Vec<Socket>,
+    /// The interfaces it serves, as `ctl.interface_start` names them:
+    /// `aidl/<name>`, or `<interface>/<instance>`.
+    pub interfaces: Vec<String>,
+    /// Its environment, besides init's.
+    pub env: Vec<(String, String)>,
+}
+
+impl Service {
+    /// The program it runs.
+    pub fn program(&self) -> &[u8] {
+        &self.args[0]
+    }
+}
+
+/// The ID of Android's user or group `name`, as the image's bionic gives
+/// it (`android_filesystem_config.h`), or a number given as one.
+pub fn aid(name: &str) -> Option<u32> {
+    data::aid(name).or_else(|| name.parse().ok())
+}
+
+/// Linux's capability `name`, without its `CAP_`, as init's
+/// `capabilities` option names them.
+fn capability(name: &str) -> Option<u64> {
+    const NAMES: [&str; 41] = [
+        "CHOWN",
+        "DAC_OVERRIDE",
+        "DAC_READ_SEARCH",
+        "FOWNER",
+        "FSETID",
+        "KILL",
+        "SETGID",
+        "SETUID",
+        "SETPCAP",
+        "LINUX_IMMUTABLE",
+        "NET_BIND_SERVICE",
+        "NET_BROADCAST",
+        "NET_ADMIN",
+        "NET_RAW",
+        "IPC_LOCK",
+        "IPC_OWNER",
+        "SYS_MODULE",
+        "SYS_RAWIO",
+        "SYS_CHROOT",
+        "SYS_PTRACE",
+        "SYS_PACCT",
+        "SYS_ADMIN",
+        "SYS_BOOT",
+        "SYS_NICE",
+        "SYS_RESOURCE",
+        "SYS_TIME",
+        "SYS_TTY_CONFIG",
+        "MKNOD",
+        "LEASE",
+        "AUDIT_WRITE",
+        "AUDIT_CONTROL",
+        "SETFCAP",
+        "MAC_OVERRIDE",
+        "MAC_ADMIN",
+        "SYSLOG",
+        "WAKE_ALARM",
+        "BLOCK_SUSPEND",
+        "AUDIT_READ",
+        "PERFMON",
+        "BPF",
+        "CHECKPOINT_RESTORE",
+    ];
+    let index = NAMES.iter().position(|&n| n == name)?;
+    Some(u64::try_from(index).expect("a small index"))
+}
+
+/// A `socket` option's type: `stream`, `dgram` or `seqpacket`, with
+/// `+passcred` or `+listen` after it, which say nothing to budwood.
+fn socket_type(kind: &str) -> Option<SocketType> {
+    match kind.split('+').next()? {
+        "stream" => Some(SocketType::Stream),
+        "dgram" => Some(SocketType::Datagram),
+        "seqpacket" => Some(SocketType::SeqPacket),
+        _ => None,
+    }
+}
+
+/// The service a `service` line starts, with no options yet: `service`,
+/// a name, a program and its arguments.
+fn service_line(words: &[&str]) -> Option<Service> {
+    let [_, name, args @ ..] = words else {
+        return None;
+    };
+    if args.is_empty() {
+        return None;
+    }
+    Some(Service {
+        name: (*name).to_owned(),
+        args: args.iter().map(|a| a.as_bytes().to_vec()).collect(),
+        uid: 0,
+        gid: 0,
+        groups: Vec::new(),
+        capabilities: None,
+        sockets: Vec::new(),
+        interfaces: Vec::new(),
+        env: Vec::new(),
+    })
+}
+
+/// Applies a service's option, as `words` gives it, to `service`. Gives
+/// whether it is `override`.
+fn option(service: &mut Service, words: &[&str]) -> bool {
+    match words {
+        ["user", user, ..] => service.uid = aid(user).unwrap_or(0),
+        ["group", group, rest @ ..] => {
+            service.gid = aid(group).unwrap_or(0);
+            service.groups = rest.iter().filter_map(|g| aid(g)).collect();
+        }
+        ["capabilities", names @ ..] => {
+            let set = names
+                .iter()
+                .filter_map(|n| capability(n))
+                .fold(0, |set, n| set | 1 << n);
+            service.capabilities = Some(set);
+        }
+        ["socket", name, kind, mode, ..] => {
+            if let (Some(kind), Ok(mode)) = (socket_type(kind), u32::from_str_radix(mode, 8)) {
+                service.sockets.push(Socket {
+                    name: (*name).to_owned(),
+                    kind,
+                    mode,
+                });
+            }
+        }
+        // `aidl <name>` is `aidl/<name>` too.
+        ["interface", interface, instance] => {
+            service.interfaces.push(format!("{interface}/{instance}"));
+        }
+        ["setenv", name, value] => service.env.push(((*name).to_owned(), (*value).to_owned())),
+        ["override"] => return true,
+        _ => {}
+    }
+    false
+}
+
+/// The services `rc`, an `.rc` file, defines, in order, each with whether
+/// it overrides one of the same name.
+pub fn parse(rc: &str) -> Vec<(Service, bool)> {
+    let mut services = Vec::new();
+    let mut current: Option<(Service, bool)> = None;
+    // A line ending in `\` goes on in the next.
+    let mut joined = String::new();
+    for line in rc.lines() {
+        if let Some(start) = line.strip_suffix('\\') {
+            joined.push_str(start);
+            joined.push(' ');
+            continue;
+        }
+        joined.push_str(line);
+        let line = std::mem::take(&mut joined);
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.first().copied() {
+            // Comments, as other words no option has, change nothing.
+            None => {}
+            Some("service") => {
+                services.extend(current.take());
+                current = service_line(&words).map(|s| (s, false));
+            }
+            Some("on" | "import") => services.extend(current.take()),
+            Some(_) => {
+                if let Some((service, overrides)) = &mut current {
+                    *overrides |= option(service, &words);
+                }
+            }
+        }
+    }
+    services.extend(current);
+    services
+}
+
+/// The `.rc` files of the image at `root` in the order init reads them:
+/// [`data::rc_files`]'s, then each APEX's, as apexd has init read them.
+pub fn rc_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = data::rc_files(root);
+    let Ok(apexes) = std::fs::read_dir(root.join("apex")) else {
+        return files;
+    };
+    let mut apexes: Vec<PathBuf> = apexes.filter_map(|e| Some(e.ok()?.path())).collect();
+    apexes.sort();
+    for apex in apexes {
+        files.extend(data::rc_in(&apex.join("etc")));
+    }
+    files
+}
+
+/// What a service is asked to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request {
+    /// Start, unless it runs.
+    Start(usize),
+    /// Stop, if it runs.
+    Stop(usize),
+}
+
+/// Init's services, and which run: what control messages ask of them,
+/// waiting to be done.
+#[derive(Debug, Default)]
+pub struct Services {
+    services: Vec<Service>,
+    state: Mutex<State>,
+    asked: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    /// The process each running service is, by its index.
+    running: HashMap<usize, u32>,
+    /// Requests not yet taken.
+    requests: VecDeque<Request>,
+}
+
+impl Services {
+    /// The services `rc_files` define, in order: the first of a name,
+    /// unless a later one says it overrides it.
+    pub fn new(rc_files: &[String]) -> Self {
+        let mut services: Vec<Service> = Vec::new();
+        for rc in rc_files {
+            for (service, overrides) in parse(rc) {
+                match services.iter().position(|s| s.name == service.name) {
+                    Some(at) if overrides => services[at] = service,
+                    Some(_) => {}
+                    None => services.push(service),
+                }
+            }
+        }
+        Self {
+            services,
+            ..Self::default()
+        }
+    }
+
+    /// The services the image at `root` defines.
+    pub fn load(root: &Path) -> Self {
+        let rcs: Vec<String> = rc_files(root)
+            .iter()
+            .filter_map(|f| std::fs::read_to_string(f).ok())
+            .collect();
+        Self::new(&rcs)
+    }
+
+    /// The service at `index`.
+    pub fn get(&self, index: usize) -> &Service {
+        &self.services[index]
+    }
+
+    /// The service named `name`.
+    pub fn named(&self, name: &str) -> Option<usize> {
+        self.services.iter().position(|s| s.name == name)
+    }
+
+    /// The service serving `interface`.
+    fn serving(&self, interface: &str) -> Option<usize> {
+        self.services
+            .iter()
+            .position(|s| s.interfaces.iter().any(|i| i == interface))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes control message `ctl.<action>` for `target`, as init does:
+    /// `start`, `stop` and `restart` a service by name, and
+    /// `interface_start`, `interface_stop` and `interface_restart` the one
+    /// serving an interface. Gives whether it was taken.
+    pub fn control(&self, action: &str, target: &str) -> bool {
+        let (verb, index) = match action.strip_prefix("interface_") {
+            Some(verb) => (verb, self.serving(target)),
+            None => (action, self.named(target)),
+        };
+        let Some(index) = index else {
+            return false;
+        };
+        let requests: &[Request] = match verb {
+            "start" => &[Request::Start(index)],
+            "stop" => &[Request::Stop(index)],
+            "restart" => &[Request::Stop(index), Request::Start(index)],
+            _ => return false,
+        };
+        self.lock().requests.extend(requests);
+        self.asked.notify_all();
+        true
+    }
+
+    /// The next request, waiting up to `timeout` for one.
+    pub fn next(&self, timeout: Duration) -> Option<Request> {
+        let state = self.lock();
+        let (mut state, _) = self
+            .asked
+            .wait_timeout_while(state, timeout, |s| s.requests.is_empty())
+            .unwrap_or_else(PoisonError::into_inner);
+        state.requests.pop_front()
+    }
+
+    /// The process service `index` runs as, if it runs.
+    pub fn running(&self, index: usize) -> Option<u32> {
+        self.lock().running.get(&index).copied()
+    }
+
+    /// Records that service `index` runs as process `pid`.
+    pub fn started(&self, index: usize, pid: u32) {
+        self.lock().running.insert(index, pid);
+    }
+
+    /// Records that process `pid` exited: gives the service it was, if any.
+    pub fn exited(&self, pid: u32) -> Option<usize> {
+        let mut state = self.lock();
+        let index = state
+            .running
+            .iter()
+            .find_map(|(&index, &p)| (p == pid).then_some(index))?;
+        state.running.remove(&index);
+        Some(index)
+    }
+}
+
+/// The property init sets to say whether service `name` runs.
+pub fn status_property(name: &str) -> String {
+    format!("init.svc.{name}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ART: &str = "\
+# The ART daemon.
+service artd /apex/com.android.art/bin/artd
+    interface aidl artd
+    disabled  # Prevents the service from automatically starting at boot.
+    oneshot
+    class core
+    user artd
+    group artd
+    capabilities DAC_OVERRIDE DAC_READ_SEARCH FOWNER CHOWN CHOWN
+
+service artd_pre_reboot /apex/com.android.art/bin/art_exec \\
+        --chroot=/mnt/pre_reboot_dexopt/chroot \\
+        -- \\
+        /apex/com.android.art/bin/artd --pre-reboot
+    interface aidl artd_pre_reboot
+    user artd
+
+on property:sys.boot_completed=1
+    start statsd
+";
+
+    const STATS: &str = "\
+service statsd /apex/com.android.os.statsd/bin/statsd
+    class main
+    socket statsdw dgram+passcred 0222 statsd statsd
+    socket bad unknown 0222
+    user statsd
+    group statsd log 99999 nosuchgroup
+    setenv STATSD_DEBUG 1
+    interface android.hardware.stats@1.0::IStats default
+";
+
+    #[test]
+    fn services_are_their_programs_users_and_interfaces() {
+        let services = parse(ART);
+        assert_eq!(services.len(), 2);
+        let (artd, overrides) = &services[0];
+        assert!(!overrides);
+        assert_eq!(artd.name, "artd");
+        assert_eq!(artd.program(), b"/apex/com.android.art/bin/artd");
+        assert_eq!(artd.args.len(), 1);
+        assert_eq!((artd.uid, artd.gid), (1082, 1082));
+        assert!(artd.groups.is_empty());
+        assert_eq!(artd.capabilities, Some(0b1111));
+        assert_eq!(artd.interfaces, ["aidl/artd"]);
+        // A line ending in `\` goes on in the next.
+        let pre_reboot = &services[1].0;
+        assert_eq!(
+            pre_reboot.args,
+            [
+                &b"/apex/com.android.art/bin/art_exec"[..],
+                b"--chroot=/mnt/pre_reboot_dexopt/chroot",
+                b"--",
+                b"/apex/com.android.art/bin/artd",
+                b"--pre-reboot",
+            ]
+        );
+        // The trigger after it is not one of its options.
+        assert_eq!(pre_reboot.capabilities, None);
+        assert_eq!(pre_reboot.gid, 0);
+    }
+
+    #[test]
+    fn sockets_groups_and_environments_are_kept() {
+        let (statsd, _) = &parse(STATS)[0];
+        assert_eq!(
+            statsd.sockets,
+            [Socket {
+                name: "statsdw".into(),
+                kind: SocketType::Datagram,
+                mode: 0o222,
+            }]
+        );
+        assert_eq!((statsd.uid, statsd.gid), (1066, 1066));
+        // Groups by name or number; a name bionic doesn't know is none.
+        assert_eq!(statsd.groups, [1007, 99999]);
+        assert_eq!(statsd.env, [("STATSD_DEBUG".into(), "1".into())]);
+        assert_eq!(
+            statsd.interfaces,
+            ["android.hardware.stats@1.0::IStats/default"]
+        );
+        for (kind, expected) in [
+            ("stream", Some(SocketType::Stream)),
+            ("seqpacket+listen", Some(SocketType::SeqPacket)),
+            ("raw", None),
+        ] {
+            assert_eq!(socket_type(kind), expected, "{kind}");
+        }
+        assert_eq!(capability("CHECKPOINT_RESTORE"), Some(40));
+        assert_eq!(capability("NO_SUCH"), None);
+        assert!(parse("service lonely\n").is_empty(), "no program");
+    }
+
+    #[test]
+    fn the_first_of_a_name_is_kept_unless_another_overrides_it() {
+        let later = "service artd /other/artd\n    user system\n";
+        let services = Services::new(&[ART.into(), later.into()]);
+        assert_eq!(services.get(0).program(), b"/apex/com.android.art/bin/artd");
+        let overriding = "service artd /other/artd\n    override\n    user system\n";
+        let services = Services::new(&[ART.into(), overriding.into()]);
+        assert_eq!(services.get(0).program(), b"/other/artd");
+        assert_eq!(services.get(0).uid, 1000);
+        assert_eq!(services.named("artd_pre_reboot"), Some(1));
+        assert_eq!(services.named("nope"), None);
+    }
+
+    #[test]
+    fn control_messages_queue_what_they_ask() {
+        let services = Services::new(&[ART.into(), STATS.into()]);
+        let wait = Duration::from_millis(1);
+        assert!(services.control("interface_start", "aidl/artd"));
+        assert!(services.control("start", "statsd"));
+        assert!(services.control("interface_restart", "aidl/artd_pre_reboot"));
+        assert!(services.control(
+            "interface_stop",
+            "android.hardware.stats@1.0::IStats/default"
+        ));
+        assert!(!services.control("interface_start", "aidl/nothing"));
+        assert!(!services.control("start", "nothing"));
+        assert!(!services.control("sigstop_on", "artd"));
+        let taken: Vec<Request> = std::iter::from_fn(|| services.next(wait)).collect();
+        assert_eq!(
+            taken,
+            [
+                Request::Start(0),
+                Request::Start(2),
+                Request::Stop(1),
+                Request::Start(1),
+                Request::Stop(2),
+            ]
+        );
+        assert_eq!(services.next(wait), None);
+    }
+
+    #[test]
+    fn running_services_are_their_processes_until_they_exit() {
+        let services = Services::new(&[ART.into()]);
+        assert_eq!(services.running(0), None);
+        services.started(0, 42);
+        assert_eq!(services.running(0), Some(42));
+        assert_eq!(services.exited(7), None);
+        assert_eq!(services.exited(42), Some(0));
+        assert_eq!(services.running(0), None);
+        assert_eq!(status_property("artd"), "init.svc.artd");
+    }
+
+    #[test]
+    fn apexes_rc_files_follow_the_systems() {
+        let dir = std::env::temp_dir().join(format!("budwood-init-{}", std::process::id()));
+        for d in ["system/etc/init", "apex/b/etc", "apex/a/etc", "apex/c"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        for f in [
+            "system/etc/init/x.rc",
+            "apex/b/etc/init.rc",
+            "apex/a/etc/z.rc",
+            "apex/a/etc/notes.txt",
+        ] {
+            std::fs::write(dir.join(f), ART).unwrap();
+        }
+        let files = rc_files(&dir);
+        let names: Vec<String> = files
+            .iter()
+            .map(|f| f.strip_prefix(&dir).unwrap().display().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "system/etc/init/hw/init.rc",
+                "system/etc/init/x.rc",
+                "apex/a/etc/z.rc",
+                "apex/b/etc/init.rc",
+            ]
+        );
+        assert_eq!(Services::load(&dir).named("artd"), Some(0));
+        assert!(rc_files(Path::new("/nonexistent")).len() == 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

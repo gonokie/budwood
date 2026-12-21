@@ -206,6 +206,15 @@ then beta.
   the Mac's, so enrolling and verifying one is refused. The biometric
   services start
   ([#234](https://github.com/gonokie/budwood/issues/234)).
+- budwood starts init's services when asked, for an Android root: it reads
+  each `.rc` file's `service` sections, the APEXes' too, and takes
+  `ctl.start`, `ctl.stop`, `ctl.restart` and their `ctl.interface_*`
+  forms. A service runs as init would run it, with its user, groups and
+  capabilities, its sockets, init's environment and its own, and
+  `/dev/null` for its standard files. `init.svc.<name>` says whether it
+  runs. servicemanager's lazy services, such as artd, start when waited
+  for, so a fresh root's first boot gets through its dexopt
+  ([#232](https://github.com/gonokie/budwood/issues/232)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

@@ -11,6 +11,7 @@ pub mod cli;
 pub mod compositor;
 pub mod data;
 pub mod dnsresolver;
+pub mod gatekeeper;
 pub mod health;
 pub mod logd;
 pub mod machine;

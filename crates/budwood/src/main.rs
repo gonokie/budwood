@@ -15,6 +15,7 @@ use budwood::bpfloader;
 use budwood::cli::{self, Command};
 use budwood::compositor::{self, Compositor, HEADLESS, Transactions};
 use budwood::data;
+use budwood::dnsresolver;
 use budwood::health;
 use budwood::logd;
 use budwood::machine::{self, Launch, Outcome};
@@ -175,6 +176,8 @@ fn run(
             binder_services.extend(vold::services());
             // And its network macOS's.
             binder_services.push(netd::service());
+            // And its names macOS's to resolve.
+            binder_services.push(dnsresolver::service());
             let declared = [
                 DeclaredHal {
                     package: health::PACKAGE,

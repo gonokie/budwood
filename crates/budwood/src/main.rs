@@ -16,6 +16,7 @@ use budwood::cli::{self, Command};
 use budwood::compositor::{self, Compositor, HEADLESS, Transactions};
 use budwood::data;
 use budwood::dnsresolver;
+use budwood::gatekeeper;
 use budwood::health;
 use budwood::logd;
 use budwood::machine::{self, Launch, Outcome};
@@ -178,6 +179,8 @@ fn run(
             binder_services.push(netd::service());
             // And its names macOS's to resolve.
             binder_services.push(dnsresolver::service());
+            // Its user is the Mac's, with no lock screen of Android's.
+            binder_services.push(gatekeeper::service());
             let declared = [
                 DeclaredHal {
                     package: health::PACKAGE,

@@ -410,21 +410,23 @@ fn servicemanager_serves_the_service_tool() {
     // budwood's own services register as soon as servicemanager runs.
     assert_eq!(
         r.stdout,
-        "Found 13 services:\n\
+        "Found 14 services:\n\
          0\tSurfaceFlinger: [android.ui.ISurfaceComposer]\n\
          1\tSurfaceFlingerAIDL: [android.gui.ISurfaceComposer]\n\
          2\tandroid.hardware.health.IHealth/default: [android.hardware.health.IHealth]\n\
          3\tandroid.hardware.power.IPower/default: [android.hardware.power.IPower]\n\
-         4\tandroid.system.suspend.ISystemSuspend/default: [android.system.suspend.ISystemSuspend]\n\
-         5\tapexservice: [android.apex.IApexService]\n\
-         6\tdnsresolver: [android.net.IDnsResolver]\n\
-         7\tmanager: [android.os.IServiceManager]\n\
-         8\tnetd: [android.net.INetd]\n\
-         9\tstoraged: [android.os.IStoraged]\n\
-         10\tsuspend_control: [android.system.suspend.ISuspendControlService]\n\
-         11\tsuspend_control_internal: \
+         4\tandroid.service.gatekeeper.IGateKeeperService: \
+         [android.service.gatekeeper.IGateKeeperService]\n\
+         5\tandroid.system.suspend.ISystemSuspend/default: [android.system.suspend.ISystemSuspend]\n\
+         6\tapexservice: [android.apex.IApexService]\n\
+         7\tdnsresolver: [android.net.IDnsResolver]\n\
+         8\tmanager: [android.os.IServiceManager]\n\
+         9\tnetd: [android.net.INetd]\n\
+         10\tstoraged: [android.os.IStoraged]\n\
+         11\tsuspend_control: [android.system.suspend.ISuspendControlService]\n\
+         12\tsuspend_control_internal: \
          [android.system.suspend.internal.ISuspendControlServiceInternal]\n\
-         12\tvold: [android.os.IVold]\n\
+         13\tvold: [android.os.IVold]\n\
          Service manager: found\ntrue\n"
     );
 }

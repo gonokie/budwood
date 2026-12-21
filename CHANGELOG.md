@@ -201,6 +201,11 @@ then beta.
   refuses what only a resolver that resolves could tell, since macOS
   resolves a Mac's names. ConnectivityService starts
   ([#231](https://github.com/gonokie/budwood/issues/231)).
+- budwood answers Gatekeeper (`android.service.gatekeeper.IGateKeeperService`)
+  for an Android root. No user has a credential, since an app's user is
+  the Mac's, so enrolling and verifying one is refused. The biometric
+  services start
+  ([#234](https://github.com/gonokie/budwood/issues/234)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

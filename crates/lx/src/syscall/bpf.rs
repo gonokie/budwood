@@ -493,7 +493,7 @@ mod tests {
                 .unwrap()
                 .host;
         let st = host_stat(&host, false).unwrap();
-        assert_eq!(u32::from(st.st_mode) & 0o7777, 0o600 & !0o027);
+        assert_eq!(st.st_mode & 0o7777, 0o600 & !0o027);
         // Not in a bpffs, or not a descriptor of BPF's, or bad flags.
         let attr = g.obj("/etc/stats", fd, 0);
         assert_eq!(g.bpf(OBJ_PIN, &attr), err(Errno::EPERM));
@@ -552,7 +552,7 @@ mod tests {
             .pin_bpf(&host, Object::Program(Arc::clone(&program)), 0o440)
             .unwrap();
         let st = host_stat(&host, false).unwrap();
-        assert_eq!(u32::from(st.st_mode) & 0o7777, 0o440);
+        assert_eq!(st.st_mode & 0o7777, 0o440);
         // Opened for reading, as libbpf_android opens programs.
         let attr = g.obj("/sys/fs/bpf/prog_clat", 0, F_RDONLY);
         let fd = g.fd(OBJ_GET, &attr);

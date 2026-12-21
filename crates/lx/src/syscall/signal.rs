@@ -627,6 +627,20 @@ mod tests {
     use crate::syscall::testing::{err, process, ret};
 
     #[test]
+    fn a_signal_from_outside_is_killed_with_as_init_sends_it() {
+        let (mut p, _) = process();
+        let pid = p.ids().pid;
+        let kill = ExternalSignal::from_outside(vec![pid], Signal::SIGKILL);
+        assert_eq!(kill.targets, [pid]);
+        assert_eq!(kill.self_outcome, SignalOutcome::Delivered);
+        // From process 0, user root, by `kill`.
+        let bytes = kill.info.bytes();
+        let word = |at: usize| i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!([word(0), word(8), word(16), word(20)], [9, 0, 0, 0]);
+        assert_eq!(kill.deliver(&mut p), SignalOutcome::Killed(Signal::SIGKILL));
+    }
+
+    #[test]
     fn a_new_thread_has_its_creators_mask_alone() {
         let creator = ThreadSignals {
             mask: 0b1010,

@@ -63,6 +63,16 @@ pub struct ExternalSignal {
 }
 
 impl ExternalSignal {
+    /// `signal`, sent to `targets` from outside every process, as by init:
+    /// a `kill` from process 0, user root.
+    pub fn from_outside(targets: Vec<u32>, signal: Signal) -> Self {
+        Self {
+            targets,
+            self_outcome: SignalOutcome::Delivered,
+            info: SigInfo::sent(signal, super::pending::SI_USER, 0, 0),
+        }
+    }
+
     /// Delivers this signal to `target` (caller must not hold the sender's lock).
     pub fn deliver(&self, target: &mut Process) -> SignalOutcome {
         target.receive_signal(self.info.clone())
@@ -615,6 +625,20 @@ mod tests {
     use crate::syscall::SyscallError;
     use crate::syscall::table::nr;
     use crate::syscall::testing::{err, process, ret};
+
+    #[test]
+    fn a_signal_from_outside_is_killed_with_as_init_sends_it() {
+        let (mut p, _) = process();
+        let pid = p.ids().pid;
+        let kill = ExternalSignal::from_outside(vec![pid], Signal::SIGKILL);
+        assert_eq!(kill.targets, [pid]);
+        assert_eq!(kill.self_outcome, SignalOutcome::Delivered);
+        // From process 0, user root, by `kill`.
+        let bytes = kill.info.bytes();
+        let word = |at: usize| i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!([word(0), word(8), word(16), word(20)], [9, 0, 0, 0]);
+        assert_eq!(kill.deliver(&mut p), SignalOutcome::Killed(Signal::SIGKILL));
+    }
 
     #[test]
     fn a_new_thread_has_its_creators_mask_alone() {

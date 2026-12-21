@@ -230,6 +230,27 @@ impl Credentials {
         creds
     }
 
+    /// A service as Android's init starts one: user `uid` and group `gid`
+    /// throughout, in the supplementary `groups`, and with the
+    /// capabilities `capabilities` names (a set of bits), or else those an
+    /// `execve` would leave it. Init gives the named set as inheritable and
+    /// ambient, so that they outlast the service's `execve`, and bounds it
+    /// by them.
+    pub fn service(uid: u32, gid: u32, groups: &[u32], capabilities: Option<u64>) -> Self {
+        let mut creds = Self::new(uid, gid);
+        let mut groups = groups.to_vec();
+        groups.sort_unstable();
+        groups.dedup();
+        creds.groups = groups;
+        if let Some(set) = capabilities {
+            let set = set & ALL_CAPS;
+            let caps = &mut creds.caps;
+            (caps.bounding, caps.inheritable, caps.ambient) = (set, set, set);
+            creds.exec();
+        }
+        creds
+    }
+
     /// Whether the effective set holds capability `n`.
     pub fn capable(&self, n: u64) -> bool {
         self.caps.effective & 1 << n != 0
@@ -418,6 +439,40 @@ impl Credentials {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_service_has_its_groups_and_only_the_capabilities_it_names() {
+        let artd = 1 << cap::DAC_OVERRIDE | 1 << cap::CHOWN;
+        let creds = Credentials::service(1082, 1082, &[3003, 1007, 3003], Some(artd));
+        assert_eq!((creds.uid, creds.gid), (Ids::all(1082), Ids::all(1082)));
+        assert_eq!(creds.groups(), [1007, 3003]);
+        let caps = creds.caps;
+        assert_eq!(
+            [
+                caps.permitted,
+                caps.effective,
+                caps.inheritable,
+                caps.ambient,
+                caps.bounding
+            ],
+            [artd; 5]
+        );
+        // A root service is held to what it names.
+        let root = Credentials::service(0, 0, &[], Some(1 << cap::SYS_ADMIN));
+        assert!(root.capable(cap::SYS_ADMIN));
+        assert!(!root.capable(cap::SETUID));
+        // Naming none leaves what an execve would.
+        assert_eq!(
+            Credentials::service(1066, 1066, &[], None),
+            Credentials::new(1066, 1066)
+        );
+        assert!(Credentials::service(0, 0, &[], None).capable(cap::SETUID));
+        // Bits past the last capability are no capability.
+        assert_eq!(
+            Credentials::service(1, 1, &[], Some(u64::MAX)).caps.ambient,
+            ALL_CAPS
+        );
+    }
 
     const N: u32 = UNCHANGED;
 

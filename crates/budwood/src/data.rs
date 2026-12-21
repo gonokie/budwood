@@ -9,8 +9,8 @@
 //! for user 0. A directory that is there already is left as it is.
 //!
 //! Owners are Android's users, by name in the `.rc` files: [`aid`] has
-//! the ones they name, as the image's bionic gives them. A name it does not
-//! know leaves the directory root's.
+//! every one the image's bionic knows. A name it does not know leaves the
+//! directory root's.
 
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
@@ -47,38 +47,128 @@ pub const USER_0: &str = "/data/user/0";
 /// The directory bound at [`USER_0`].
 pub const DATA_DATA: &str = "/data/data";
 
-/// The ID of Android's user or group `name`, among those the image's
-/// `.rc` files and vold give directories to (`android_filesystem_config.h`).
+/// Android's users and groups, by name, as the image's bionic gives them
+/// (`android_filesystem_config.h`), in order.
+const AIDS: [(&str, u32); 113] = [
+    ("root", 0),
+    ("system", 1000),
+    ("radio", 1001),
+    ("bluetooth", 1002),
+    ("graphics", 1003),
+    ("input", 1004),
+    ("audio", 1005),
+    ("camera", 1006),
+    ("log", 1007),
+    ("compass", 1008),
+    ("mount", 1009),
+    ("wifi", 1010),
+    ("adb", 1011),
+    ("install", 1012),
+    ("media", 1013),
+    ("dhcp", 1014),
+    ("sdcard_rw", 1015),
+    ("vpn", 1016),
+    ("keystore", 1017),
+    ("usb", 1018),
+    ("drm", 1019),
+    ("mdnsr", 1020),
+    ("gps", 1021),
+    ("media_rw", 1023),
+    ("mtp", 1024),
+    ("drmrpc", 1026),
+    ("nfc", 1027),
+    ("sdcard_r", 1028),
+    ("clat", 1029),
+    ("loop_radio", 1030),
+    ("mediadrm", 1031),
+    ("package_info", 1032),
+    ("sdcard_pics", 1033),
+    ("sdcard_av", 1034),
+    ("sdcard_all", 1035),
+    ("logd", 1036),
+    ("shared_relro", 1037),
+    ("dbus", 1038),
+    ("tlsdate", 1039),
+    ("mediaex", 1040),
+    ("audioserver", 1041),
+    ("metrics_coll", 1042),
+    ("metricsd", 1043),
+    ("webserv", 1044),
+    ("debuggerd", 1045),
+    ("mediacodec", 1046),
+    ("cameraserver", 1047),
+    ("firewall", 1048),
+    ("trunks", 1049),
+    ("nvram", 1050),
+    ("dns", 1051),
+    ("dns_tether", 1052),
+    ("webview_zygote", 1053),
+    ("vehicle_network", 1054),
+    ("media_audio", 1055),
+    ("media_video", 1056),
+    ("media_image", 1057),
+    ("tombstoned", 1058),
+    ("media_obb", 1059),
+    ("ese", 1060),
+    ("ota_update", 1061),
+    ("automotive_evs", 1062),
+    ("lowpan", 1063),
+    ("hsm", 1064),
+    ("reserved_disk", 1065),
+    ("statsd", 1066),
+    ("incidentd", 1067),
+    ("secure_element", 1068),
+    ("lmkd", 1069),
+    ("llkd", 1070),
+    ("iorapd", 1071),
+    ("gpu_service", 1072),
+    ("network_stack", 1073),
+    ("gsid", 1074),
+    ("fsverity_cert", 1075),
+    ("credstore", 1076),
+    ("external_storage", 1077),
+    ("ext_data_rw", 1078),
+    ("ext_obb_rw", 1079),
+    ("context_hub", 1080),
+    ("virtualizationservice", 1081),
+    ("artd", 1082),
+    ("uwb", 1083),
+    ("thread_network", 1084),
+    ("diced", 1085),
+    ("dmesgd", 1086),
+    ("jc_weaver", 1087),
+    ("jc_strongbox", 1088),
+    ("jc_identitycred", 1089),
+    ("sdk_sandbox", 1090),
+    ("security_log_writer", 1091),
+    ("prng_seeder", 1092),
+    ("uprobestats", 1093),
+    ("cros_ec", 1094),
+    ("mmd", 1095),
+    ("update_engine_log", 1096),
+    ("shell", 2000),
+    ("cache", 2001),
+    ("diag", 2002),
+    ("net_bt_admin", 3001),
+    ("net_bt", 3002),
+    ("inet", 3003),
+    ("net_raw", 3004),
+    ("net_admin", 3005),
+    ("net_bw_stats", 3006),
+    ("net_bw_acct", 3007),
+    ("readproc", 3009),
+    ("wakelock", 3010),
+    ("uhid", 3011),
+    ("readtracefs", 3012),
+    ("everybody", 9997),
+    ("misc", 9998),
+    ("nobody", 9999),
+];
+
+/// The ID of Android's user or group `name`, as the image's bionic gives
+/// it.
 pub fn aid(name: &str) -> Option<u32> {
-    Some(match name {
-        "root" => 0,
-        "system" => 1000,
-        "radio" => 1001,
-        "bluetooth" => 1002,
-        "log" => 1007,
-        "wifi" => 1010,
-        "media" => 1013,
-        "dhcp" => 1014,
-        "vpn" => 1016,
-        "keystore" => 1017,
-        "drm" => 1019,
-        "media_rw" => 1023,
-        "nfc" => 1027,
-        "mediadrm" => 1031,
-        "logd" => 1036,
-        "shared_relro" => 1037,
-        "audioserver" => 1041,
-        "cameraserver" => 1047,
-        "statsd" => 1066,
-        "incidentd" => 1067,
-        "credstore" => 1076,
-        "uprobestats" => 1093,
-        "update_engine_log" => 1096,
-        "shell" => 2000,
-        "cache" => 2001,
-        "misc" => 9998,
-        _ => return None,
-    })
+    AIDS.iter().find(|(n, _)| *n == name).map(|&(_, id)| id)
 }
 
 /// The `mkdir`s under `/data` in the `post-fs-data` sections of `rc`, an
@@ -145,17 +235,22 @@ pub fn rc_files(root: &Path) -> Vec<PathBuf> {
         "product/etc/init",
         "vendor/etc/init",
     ] {
-        let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
-            continue;
-        };
-        let mut found: Vec<PathBuf> = entries
-            .filter_map(|e| Some(e.ok()?.path()))
-            .filter(|p| p.extension().is_some_and(|e| e == "rc"))
-            .collect();
-        found.sort();
-        files.extend(found);
+        files.extend(rc_in(&root.join(dir)));
     }
     files
+}
+
+/// The `.rc` files in the directory `dir`, by name.
+pub(crate) fn rc_in(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "rc"))
+        .collect();
+    found.sort();
+    found
 }
 
 /// Makes `mkdirs` in the root at `root`, its owners kept as `owners` maps
@@ -292,6 +387,23 @@ on post-fs-data
     }
 
     #[test]
+    fn aids_are_bionics_each_once_in_order() {
+        assert!(
+            AIDS.windows(2).all(|w| w[0].1 < w[1].1),
+            "in order, each once"
+        );
+        let mut names: Vec<&str> = AIDS.iter().map(|&(n, _)| n).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), AIDS.len(), "each name once");
+        for &(name, id) in &AIDS {
+            assert_eq!(aid(name), Some(id), "{name}");
+        }
+        assert_eq!(AIDS.first(), Some(&("root", 0)));
+        assert_eq!(AIDS.last(), Some(&("nobody", 9999)));
+    }
+
+    #[test]
     fn user_0s_app_data_is_data_data() {
         let user_0 = user_0();
         let at = |path: &str| user_0.iter().position(|m| m.path == path).unwrap();
@@ -304,8 +416,13 @@ on post-fs-data
             );
         }
         assert_eq!(
-            (aid("system"), aid("misc"), aid("nobody")),
-            (Some(1000), Some(9998), None)
+            (
+                aid("system"),
+                aid("artd"),
+                aid("nobody"),
+                aid("no_such_user")
+            ),
+            (Some(1000), Some(1082), Some(9999), None)
         );
     }
 
@@ -320,7 +437,7 @@ on post-fs-data
             Mkdir::new("/data/user/0", 0o771, "system", "system"),
             Mkdir::new("/data/kept", 0o700, "system", "system"),
             Mkdir::new("/data/no/parent", 0o700, "root", "root"),
-            Mkdir::new("/data/unknown", 0o750, "nobody", "misc"),
+            Mkdir::new("/data/unknown", 0o750, "no_such_user", "misc"),
         ];
         let made = make(root, owners, &mkdirs).unwrap();
         assert_eq!(made, ["/data/user", "/data/user/0", "/data/unknown"]);

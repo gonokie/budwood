@@ -13,6 +13,7 @@ pub mod data;
 pub mod dnsresolver;
 pub mod gatekeeper;
 pub mod health;
+pub mod init;
 pub mod logd;
 pub mod machine;
 pub mod netd;

@@ -22,7 +22,7 @@ use crate::signal::Signal;
 use crate::wait::{WaitEnd, Waiter};
 
 /// `si_code` for `kill`.
-const SI_USER: i32 = 0;
+pub(super) const SI_USER: i32 = 0;
 /// `si_code` for `tkill` and `tgkill`.
 const SI_TKILL: i32 = -6;
 
@@ -42,7 +42,7 @@ impl core::fmt::Debug for SigInfo {
 impl SigInfo {
     /// What `kill` (`SI_USER`) or `tkill` and `tgkill` (`SI_TKILL`) record:
     /// the signal, and the sender's process and user IDs.
-    fn sent(signal: Signal, code: i32, pid: u32, uid: u32) -> Self {
+    pub(super) fn sent(signal: Signal, code: i32, pid: u32, uid: u32) -> Self {
         let mut bytes = [0u8; SIGINFO_SIZE];
         bytes[..4].copy_from_slice(&i32::from(signal.number()).to_le_bytes());
         bytes[8..12].copy_from_slice(&code.to_le_bytes());

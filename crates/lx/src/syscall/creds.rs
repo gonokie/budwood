@@ -288,6 +288,18 @@ mod tests {
     }
 
     #[test]
+    fn a_service_is_made_its_users_with_its_groups() {
+        let (mut p, _) = rooted();
+        let artd = 1 << cap::CHOWN;
+        p.set_credentials(Credentials::service(1082, 1082, &[3003], Some(artd)));
+        assert_eq!(p.syscall(nr::GETUID, [0; 6]), ret(1082));
+        assert_eq!(p.syscall(nr::GETEGID, [0; 6]), ret(1082));
+        assert_eq!((p.ids().uid, p.ids().gid), (1082, 1082), "as others see it");
+        assert_eq!(p.credentials().groups(), [3003]);
+        assert!(p.credentials().capable(cap::CHOWN));
+    }
+
+    #[test]
     fn system_server_keeps_the_capabilities_it_asks_for() {
         // Zygote's forkSystemServer, then the child's specialization.
         let (mut p, scratch) = rooted();

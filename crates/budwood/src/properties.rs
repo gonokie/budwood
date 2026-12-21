@@ -23,6 +23,7 @@ use crate::android::{
     AREA_SERIAL, AREA_SIZE, Change, DIRTY_BACKUP, HEADER_SIZE, PROPERTY_AREA_PATH, PropertyArea,
     RECORD_SERIAL, RECORD_VALUE, VALUE_MAX,
 };
+use crate::init::Services;
 
 /// Where init serves requests to set properties.
 pub const SOCKET_PATH: &[u8] = b"/dev/socket/property_service";
@@ -52,6 +53,8 @@ struct Shared {
     area: Mutex<Live>,
     /// The kernel whose processes map the area, to wake them.
     kernel: OnceLock<Weak<Kernel>>,
+    /// The services control messages start and stop, if any.
+    services: OnceLock<Arc<Services>>,
 }
 
 impl PropertyService {
@@ -64,6 +67,7 @@ impl PropertyService {
         Ok(Self(Arc::new(Shared {
             area: Mutex::new(Live::new(area, dir)?),
             kernel: OnceLock::new(),
+            services: OnceLock::new(),
         })))
     }
 
@@ -82,6 +86,12 @@ impl PropertyService {
         kernel.serve_streams(SOCKET_PATH, Arc::new(self.clone()));
         let _ = self.0.kernel.set(Arc::downgrade(kernel));
         Ok(())
+    }
+
+    /// Has control messages (`ctl.start`, `ctl.interface_start` and the
+    /// rest) start and stop `services`, as init's do.
+    pub fn control(&self, services: Arc<Services>) {
+        let _ = self.0.services.set(services);
     }
 
     /// Sets a property as init does for a request, and returns the result
@@ -109,10 +119,18 @@ impl Shared {
         if !legal_name(name) {
             return PROP_ERROR_INVALID_NAME;
         }
-        // Control messages ask init to start and stop services, and there
-        // is no init to.
-        if name.starts_with("ctl.") {
-            return PROP_ERROR_HANDLE_CONTROL_MESSAGE;
+        // Control messages ask init to start and stop services: they go to
+        // the services, if there are any to ask, and set nothing.
+        if let Some(action) = name.strip_prefix("ctl.") {
+            let taken = self
+                .services
+                .get()
+                .is_some_and(|services| services.control(action, value));
+            return if taken {
+                PROP_SUCCESS
+            } else {
+                PROP_ERROR_HANDLE_CONTROL_MESSAGE
+            };
         }
         let read_only = name.starts_with("ro.");
         if !read_only && value.len() >= VALUE_MAX {
@@ -434,6 +452,25 @@ mod tests {
         assert_eq!(
             service.set("ctl.start", "adbd"),
             PROP_ERROR_HANDLE_CONTROL_MESSAGE
+        );
+        // With services to ask, those they have take control messages.
+        let services = Arc::new(Services::new(&[
+            "service adbd /system/bin/adbd\n    interface aidl adb\n".into(),
+        ]));
+        service.control(Arc::clone(&services));
+        assert_eq!(service.set("ctl.start", "adbd"), PROP_SUCCESS);
+        assert_eq!(service.set("ctl.interface_stop", "aidl/adb"), PROP_SUCCESS);
+        assert_eq!(
+            service.set("ctl.start", "nothing"),
+            PROP_ERROR_HANDLE_CONTROL_MESSAGE
+        );
+        let wait = std::time::Duration::from_millis(1);
+        assert_eq!(services.next(wait), Some(crate::init::Request::Start(0)));
+        assert_eq!(services.next(wait), Some(crate::init::Request::Stop(0)));
+        assert_eq!(services.next(wait), None);
+        assert!(
+            !file(&service).windows(5).any(|w| w == b"adbd\0"),
+            "nothing set"
         );
         let long = "v".repeat(VALUE_MAX);
         assert_eq!(service.set("sys.long", &long), PROP_ERROR_INVALID_VALUE);

@@ -414,8 +414,9 @@ impl Kernel {
         lock(&self.ids).reserve(id);
     }
 
-    /// Allocates a fresh system-wide PID or TID.
-    pub(crate) fn alloc_id(&self) -> u32 {
+    /// Allocates a fresh system-wide PID or TID, as for a process started
+    /// from outside every other.
+    pub fn alloc_id(&self) -> u32 {
         lock(&self.ids).alloc()
     }
 

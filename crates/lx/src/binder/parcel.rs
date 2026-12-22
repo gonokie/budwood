@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use super::host::HostService;
-use super::objects::{BINDER_TYPE_BINDER, BINDER_TYPE_FD};
+use super::objects::{BINDER_TYPE_BINDER, BINDER_TYPE_FD, BINDER_TYPE_HANDLE};
 use crate::fs::Description;
 
 /// `STRICT_MODE_PENALTY_GATHER`, which every interface token carries.
@@ -168,6 +168,23 @@ impl Parcel {
         self.data.extend_from_slice(&ptr.to_le_bytes());
         self.data.extend_from_slice(&cookie.to_le_bytes());
         self.i32(STABILITY_SYSTEM)
+    }
+
+    /// A strong reference to the binder the sender has handle `handle` to.
+    pub fn handle(&mut self, handle: u32) -> &mut Self {
+        self.objects.push(self.data.len() as u64);
+        for word in [BINDER_TYPE_HANDLE.into(), u64::from(handle), 0] {
+            self.i64(u64::cast_signed(word));
+        }
+        self.i32(STABILITY_SYSTEM)
+    }
+
+    /// No binder, where there may be one.
+    pub fn null_binder(&mut self) -> &mut Self {
+        for word in [BINDER_TYPE_BINDER.into(), 0, 0] {
+            self.i64(u64::cast_signed(word));
+        }
+        self.i32(0)
     }
 
     /// A parcelable, as AIDL writes one: its size in bytes, counting the

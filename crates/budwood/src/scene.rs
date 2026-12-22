@@ -17,6 +17,8 @@ use std::sync::Arc;
 use lx::fs::Description;
 use lx::shared::HostMapping;
 
+use crate::windows::{Site, WindowInfo};
+
 /// `layer_state_t`'s changes to a layer's place, as bits of `what`.
 mod change {
     pub(super) const POSITION: i64 = 0x1;
@@ -187,7 +189,7 @@ impl Rect {
         !(self.right > self.left && self.bottom > self.top)
     }
 
-    fn intersect(self, other: Self) -> Self {
+    pub(crate) fn intersect(self, other: Self) -> Self {
         Self {
             left: self.left.max(other.left),
             top: self.top.max(other.top),
@@ -207,17 +209,17 @@ impl Rect {
 
 /// An affine map: `x' = a x + b y + tx` and `y' = c x + d y + ty`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Map {
-    a: f32,
-    b: f32,
-    c: f32,
-    d: f32,
-    tx: f32,
-    ty: f32,
+pub(crate) struct Map {
+    pub(crate) a: f32,
+    pub(crate) b: f32,
+    pub(crate) c: f32,
+    pub(crate) d: f32,
+    pub(crate) tx: f32,
+    pub(crate) ty: f32,
 }
 
 impl Map {
-    const IDENTITY: Self = Self {
+    pub(crate) const IDENTITY: Self = Self {
         a: 1.0,
         b: 0.0,
         c: 0.0,
@@ -247,7 +249,7 @@ impl Map {
     }
 
     /// The way back, if there is one.
-    fn inverse(self) -> Option<Self> {
+    pub(crate) fn inverse(self) -> Option<Self> {
         let det = self.a * self.d - self.b * self.c;
         if !det.is_normal() {
             return None;
@@ -269,7 +271,7 @@ impl Map {
     }
 
     /// The smallest rectangle around where `rect` goes.
-    fn bounds(self, rect: Rect) -> Rect {
+    pub(crate) fn bounds(self, rect: Rect) -> Rect {
         let corners = [
             self.apply(rect.left, rect.top),
             self.apply(rect.right, rect.top),
@@ -561,6 +563,37 @@ impl Scene {
     /// What is to be seen on a display of `width` by `height`, from the back
     /// to the front.
     pub(crate) fn flatten(&self, width: f32, height: f32) -> Vec<Item> {
+        let mut flat = self.flat(width, height);
+        for &(_, id) in &flat.children.get(&None).cloned().unwrap_or_default() {
+            flat.visit(id, false, 0);
+        }
+        flat.items
+    }
+
+    /// The windows among the layers, which `infos` describes, as they are on a
+    /// display of `width` by `height`: from the front to the back, and those
+    /// that are hidden too.
+    pub(crate) fn windows(
+        &self,
+        width: f32,
+        height: f32,
+        infos: &BTreeMap<i32, WindowInfo>,
+    ) -> Vec<WindowInfo> {
+        let mut flat = self.flat(width, height);
+        let mut order = Vec::new();
+        for &(_, id) in &flat.children.get(&None).cloned().unwrap_or_default() {
+            flat.order(id, false, 0, &mut order);
+        }
+        let front_first = order.iter().rev();
+        front_first
+            .filter_map(|&(id, hidden)| {
+                let info = infos.get(&id).filter(|info| info.takes_input())?;
+                Some(info.placed(id, &flat.site(id, hidden, info)?))
+            })
+            .collect()
+    }
+
+    fn flat(&self, width: f32, height: f32) -> Flat<'_> {
         // Those in each layer, or above or below it, in order.
         let mut children: BTreeMap<Option<i32>, Vec<(i32, i32)>> = BTreeMap::new();
         for (&id, layer) in &self.layers {
@@ -574,17 +607,13 @@ impl Scene {
         for list in children.values_mut() {
             list.sort_unstable();
         }
-        let mut flat = Flat {
+        Flat {
             scene: self,
             children,
             display: Rect::new(0.0, 0.0, width, height),
             placed: BTreeMap::new(),
             items: Vec::new(),
-        };
-        for &(_, id) in &flat.children.get(&None).cloned().unwrap_or_default() {
-            flat.visit(id, false, 0);
         }
-        flat.items
     }
 }
 
@@ -622,6 +651,80 @@ impl Flat<'_> {
         for &(_, child) in above {
             self.visit(child, hidden, depth + 1);
         }
+    }
+
+    /// Puts layer `id` and those in it in `order`, as [`Flat::visit`] visits
+    /// them, but with the hidden ones, and whether each is.
+    fn order(&mut self, id: i32, hidden: bool, depth: u32, order: &mut Vec<(i32, bool)>) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let Some(placed) = self.place(id, 0) else {
+            return;
+        };
+        let hidden = hidden || placed.hidden;
+        let children = self.children.get(&Some(id)).cloned().unwrap_or_default();
+        let (below, above) = children.split_at(children.partition_point(|&(z, _)| z < 0));
+        for &(_, child) in below {
+            self.order(child, hidden, depth + 1, order);
+        }
+        order.push((id, hidden));
+        for &(_, child) in above {
+            self.order(child, hidden, depth + 1, order);
+        }
+    }
+
+    /// Where the window that layer `id` is, which `info` describes, takes
+    /// input. One with a picture takes it in its parent's coordinates, as its
+    /// own only make the picture fit.
+    fn site(&mut self, id: i32, hidden: bool, info: &WindowInfo) -> Option<Site> {
+        let placed = self.place(id, 0)?;
+        let crop = info.crop.and_then(|crop| self.place(crop, 0));
+        let crop = crop.map(|crop| crop.map.bounds(crop.bounds));
+        let layer = &self.scene.layers[&id];
+        let place = &layer.place;
+        let cropped = |size: Rect| {
+            if place.crop.is_empty() {
+                size
+            } else {
+                size.intersect(place.crop)
+            }
+        };
+        let size = layer.size().map(cropped);
+        let size = size.or((!place.crop.is_empty()).then_some(place.crop));
+        let (mut outer, mut bounds, mut shown) = (placed.map, size, placed.bounds);
+        if layer.picture.is_some() {
+            let own = layer.map();
+            outer = placed.map.after(own.inverse()?);
+            bounds = bounds.map(|bounds| own.bounds(bounds));
+            shown = own.bounds(shown);
+        }
+        // With no size of its own, it is as large as what it is in lets it be
+        // where it is touched all over, and nothing where it says itself.
+        let mut within = bounds.unwrap_or(shown);
+        #[expect(clippy::cast_precision_loss, reason = "a small margin")]
+        let inset = info.inset as f32;
+        let across = inset.clamp(0.0, within.width().max(0.0) / 2.0);
+        let down = inset.clamp(0.0, within.height().max(0.0) / 2.0);
+        within = Rect::new(
+            within.left + across,
+            within.top + down,
+            within.right - across,
+            within.bottom - down,
+        );
+        let start = Map {
+            tx: within.left,
+            ty: within.top,
+            ..Map::IDENTITY
+        };
+        Some(Site {
+            map: outer.after(start),
+            frame: outer.bounds(shown.intersect(within)),
+            size: size.map(|size| (size.width(), size.height())),
+            alpha: placed.alpha,
+            visible: !hidden && (layer.picture.is_none() || placed.alpha > 0.0),
+            crop,
+        })
     }
 
     /// Where layer `id` is, `depth` parents down from the one asked for;

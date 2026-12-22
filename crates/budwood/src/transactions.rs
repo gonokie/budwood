@@ -22,16 +22,19 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use lx::binder::Sender;
-use lx::binder::host::{BAD_VALUE, Callbacks, HostService, Objects, UNKNOWN_TRANSACTION};
+use lx::binder::host::{
+    BAD_VALUE, Callbacks, HostService, Objects, SERVICE_MANAGER, UNKNOWN_TRANSACTION,
+};
 use lx::binder::parcel::{Parcel, Reader};
 use lx::fs::{Description, SocketType};
 
 use crate::compositor::Layers;
 use crate::scene::{Frame, Picture, Place, Rect, Scene, Screen};
 use crate::vsync::Vsync;
+use crate::windows::{self, Focus, WindowInfo};
 
 /// The older `ISurfaceComposer`'s one call.
 const SET_TRANSACTION_STATE: u32 = 8;
@@ -40,11 +43,15 @@ const LISTENER: &str = "android.gui.ITransactionComposerListener";
 const ON_TRANSACTION_COMPLETED: u32 = 1;
 const ON_RELEASE_BUFFER: u32 = 2;
 
-/// `layer_state_t`'s changes: its flags, and its buffer.
+/// `layer_state_t`'s changes: its flags, its buffer, and its window.
 const FLAGS_CHANGED: i64 = 0x40;
 const BUFFER_CHANGED: i64 = 0x20_0000;
+const INPUT_INFO_CHANGED: i64 = 0x4000_0000;
 /// The layer flag `eEnableBackpressure`.
 const ENABLE_BACKPRESSURE: i32 = 0x100;
+
+/// Who is told that the windows are as a transaction says.
+const REPORTED_LISTENER: &str = "android.gui.IWindowInfosReportedListener";
 
 /// The size of a binder in a parcel: its object, and its stability.
 const BINDER_SIZE: usize = 28;
@@ -89,6 +96,8 @@ struct Change {
     /// What changes, as `layer_state_t` has it.
     what: i64,
     place: Place,
+    /// Whether it is a window now, and which.
+    window: Option<Option<WindowInfo>>,
     listeners: Vec<Listener>,
     /// Its new buffer, or that it is to have none.
     buffer: Option<Option<Buffer>>,
@@ -101,6 +110,10 @@ struct Transaction {
     /// Transactions with the same token are applied in order.
     token: Option<u32>,
     changes: Vec<Change>,
+    /// The windows to give the keyboard.
+    focus: Vec<Focus>,
+    /// Whom to tell once the windows are as it says.
+    reported: Vec<u32>,
     /// The buffers that will not be named by their IDs again.
     forgotten: Vec<i64>,
     /// The listeners of no layer.
@@ -111,6 +124,7 @@ struct Transaction {
 struct Reading<'a> {
     data: Reader<'a>,
     objects: &'a Objects,
+    layers: &'a Layers,
 }
 
 impl Reading<'_> {
@@ -199,28 +213,12 @@ impl Reading<'_> {
         Some(Rect::new(edge()?, edge()?, edge()?, edge()?))
     }
 
-    /// Passes over a `WindowInfo`, if there is one.
-    fn skip_window(&mut self) -> Option<()> {
-        if !self.bool()? {
-            return Some(());
-        }
-        // Its token, dispatching timeout and ID.
-        self.skip(BINDER_SIZE + 8 + 4)?;
-        self.data.string()?;
-        // Its flags and type, frame, content size, inset, scale, alpha,
-        // transform, touch occlusion mode and owner.
-        self.skip(8 + 16 + 8 + 4 + 8 + 24 + 12)?;
-        self.data.string()?;
-        // Its input configuration and display.
-        self.skip(8)?;
-        self.data.skip_parcelable()?;
-        // Its touchable region, whether that is cropped, and three binders.
-        self.skip_sized()?;
-        self.skip(4 + 3 * BINDER_SIZE + 4)?;
-        if self.bool()? {
-            self.skip(24)?;
-        }
-        Some(())
+    /// A `WindowInfo`, or `None` in it if the layer is no window.
+    fn window(&mut self) -> Option<Option<WindowInfo>> {
+        let objects = self.objects;
+        let layers = self.layers;
+        let layer = |at: usize| layers.id_of(objects.service(at)?);
+        WindowInfo::read(&mut self.data, &|at| objects.binder(at), &layer)
     }
 
     /// Passes over a value with files (`Flattenable`).
@@ -299,7 +297,7 @@ impl Reading<'_> {
         }
         // Its window, transparent region, buffer transform and dataspace,
         // HDR metadata, damage and API.
-        self.skip_window()?;
+        let window = self.window()?;
         self.skip_sized()?;
         place.transform = self.i32()?;
         self.skip(8)?;
@@ -371,6 +369,7 @@ impl Reading<'_> {
             layer,
             what,
             place,
+            window: (what & INPUT_INFO_CHANGED != 0).then_some(window),
             listeners,
             buffer: buffer.filter(|_| what & BUFFER_CHANGED != 0),
             channel,
@@ -394,11 +393,17 @@ impl Reading<'_> {
             changes.push(self.change()?);
         }
         // Input commands: whom to focus, and whom to tell of windows.
+        let mut focus = Vec::new();
         for _ in 0..self.count()? {
-            self.skip_parcelable()?;
+            if self.bool()? {
+                let objects = self.objects;
+                focus.push(Focus::read(&mut self.data, &|at| objects.binder(at))?);
+            }
         }
-        let told = self.count()?;
-        self.skip(told.checked_mul(BINDER_SIZE)?)?;
+        let mut reported = Vec::new();
+        for _ in 0..self.count()? {
+            reported.extend(self.binder()?);
+        }
         // Buffers to forget, and the transactions merged into this one.
         let mut forgotten = Vec::new();
         for _ in 0..self.count()? {
@@ -411,6 +416,8 @@ impl Reading<'_> {
         Some(Transaction {
             token,
             changes,
+            focus,
+            reported,
             forgotten,
             listeners: self.listeners()?,
         })
@@ -426,10 +433,19 @@ impl Transaction {
             .filter_map(|change| change.buffer.as_ref()?.as_ref()?.listener);
         let listeners = changes.flat_map(|change| &change.listeners);
         let listeners = listeners.chain(&self.listeners).map(|l| l.handle);
+        let windows = self
+            .changes
+            .iter()
+            .filter_map(|change| change.window.as_ref()?.as_ref());
+        let windows = windows.flat_map(WindowInfo::handles);
+        let focus = self.focus.iter().filter_map(|focus| focus.token);
         self.token
             .into_iter()
             .chain(buffers)
             .chain(listeners)
+            .chain(windows)
+            .chain(focus)
+            .chain(self.reported.iter().copied())
             .collect()
     }
 }
@@ -462,6 +478,8 @@ type Stats = (Vec<CallbackId>, Vec<Surface>);
 struct News {
     calls: Vec<(u32, u32, Parcel)>,
     done: Vec<u32>,
+    /// Whom to tell that the windows are as their transaction says.
+    reported: Vec<u32>,
 }
 
 /// An empty `Fence`, one that is over: its size, no files, and that number
@@ -548,9 +566,50 @@ struct State {
     pictures: HashMap<i64, Arc<Picture>>,
     /// Whether the next refresh will apply what waits.
     due: bool,
+    /// The layers that are windows.
+    windows: BTreeMap<i32, WindowInfo>,
+    /// What those who are told of windows were told last, and how many there
+    /// were of them.
+    told: (Vec<WindowInfo>, i64),
+    /// Android's input service, once it is there, and the window last asked to
+    /// have the keyboard before it was.
+    input: Option<u32>,
+    focus: Option<Focus>,
 }
 
 impl State {
+    /// Tells those who want to know where the windows are now, on a display of
+    /// `size`, if that is not what they know; and then has the window that is
+    /// to have the keyboard get it.
+    #[expect(clippy::cast_precision_loss, reason = "sides are small")]
+    fn tell_windows(&mut self, news: &mut News, layers: &Layers, size: (i32, i32), time: i64) {
+        let windows = self
+            .scene
+            .windows(size.0 as f32, size.1 as f32, &self.windows);
+        let (listeners, count) = layers.listeners();
+        if (&windows, count) != (&self.told.0, self.told.1) {
+            for listener in listeners {
+                let call = windows::changed(&windows, size, time);
+                let code = windows::ON_WINDOW_INFOS_CHANGED;
+                news.calls.push((listener, code, call));
+            }
+            self.told = (windows, count);
+        }
+        for listener in news.reported.drain(..) {
+            let mut call = Parcel::new();
+            call.interface_token(REPORTED_LISTENER);
+            news.calls.push((listener, 1, call));
+            news.done.push(listener);
+        }
+        if let Some(input) = self.input
+            && let Some(focus) = self.focus.take()
+        {
+            let code = windows::SET_FOCUSED_WINDOW;
+            news.calls.push((input, code, focus.call()));
+            news.done.extend(focus.token);
+        }
+    }
+
     /// Applies the transactions that wait at the refresh at `time`, but
     /// those that must wait for the next.
     fn refresh(&mut self, time: i64, period: i64, layers: &Layers) -> News {
@@ -610,6 +669,13 @@ impl State {
                 layer.backpressure = place.flags & ENABLE_BACKPRESSURE != 0;
             }
             self.scene.change(change.layer, change.what, place);
+            if let Some(window) = change.window {
+                let old = match window {
+                    Some(window) => self.windows.insert(change.layer, window),
+                    None => self.windows.remove(&change.layer),
+                };
+                news.done.extend(old.iter().flat_map(WindowInfo::handles));
+            }
             // Only a socket of the right kind is a channel: writing to
             // anything else might wait.
             if let Some(channel) = change.channel
@@ -649,6 +715,13 @@ impl State {
                     None => entries.push((listener, surface.into_iter().collect())),
                 }
             }
+        }
+        for listener in transaction.reported {
+            news.reported.push(listener);
+        }
+        for focus in transaction.focus {
+            let old = self.focus.replace(focus);
+            news.done.extend(old.and_then(|old| old.token));
         }
         for buffer in transaction.forgotten {
             self.pictures.remove(&buffer);
@@ -696,8 +769,12 @@ struct Composer {
     layers: Arc<Layers>,
     vsync: Arc<Vsync>,
     callbacks: Mutex<Callbacks>,
-    /// Where the display is shown, and its size.
-    screen: Option<(Arc<dyn Screen>, (i32, i32))>,
+    /// Where the display is shown.
+    screen: Option<Arc<dyn Screen>>,
+    /// The display's size.
+    size: (i32, i32),
+    /// Whether the input service was asked for.
+    asked: AtomicBool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -728,27 +805,72 @@ impl Composer {
         let period = self.vsync.period().cast_signed();
         let (news, frame) = {
             let mut state = lock(&self.state);
-            let news = state.refresh(time.cast_signed(), period, &self.layers);
+            let mut news = state.refresh(time.cast_signed(), period, &self.layers);
+            state.tell_windows(&mut news, &self.layers, self.size, time.cast_signed());
             state.due = !state.waiting.is_empty();
             if state.due {
                 self.wait();
             }
-            let frame = self.screen.as_ref().map(|(screen, (width, height))| {
-                (
-                    screen,
-                    Frame(state.scene.flatten(*width as f32, *height as f32)),
-                )
-            });
+            let (width, height) = (self.size.0 as f32, self.size.1 as f32);
+            let frame = self.screen.as_ref();
+            let frame = frame.map(|screen| (screen, Frame(state.scene.flatten(width, height))));
             (news, frame)
         };
         // Not with the state locked: a call holds the device's lock when it
         // takes that one.
         let callbacks = lock(&self.callbacks).clone();
+        if !self.asked.swap(true, Ordering::Relaxed) {
+            // The context manager is there, as the program found this service.
+            let mut call = Parcel::new();
+            call.interface_token(SERVICE_MANAGER)
+                .string(Some(windows::INPUT_SERVICE))
+                .service(Arc::new(InputService(Arc::downgrade(self))));
+            callbacks.send(vec![(0, REGISTER_FOR_NOTIFICATIONS, call)], &[]);
+        }
         callbacks.send(news.calls, &news.done);
         // Before the next refresh, so before a buffer in it is given back.
         if let Some((screen, frame)) = frame {
             screen.show(frame);
         }
+    }
+}
+
+/// `IServiceManager.registerForNotifications`'s code, and
+/// `IServiceCallback.onRegistration`'s.
+const REGISTER_FOR_NOTIFICATIONS: u32 = 7;
+const ON_REGISTRATION: u32 = 1;
+
+/// Whom servicemanager tells once Android's input service is there.
+#[derive(Debug)]
+struct InputService(Weak<Composer>);
+
+impl HostService for InputService {
+    fn descriptor(&self) -> &str {
+        "android.os.IServiceCallback"
+    }
+
+    fn call(&self, code: u32, data: &[u8], sender: Sender) -> Result<Parcel, i32> {
+        self.call_with_binders(code, data, &[], sender)
+    }
+
+    fn call_with_binders(
+        &self,
+        code: u32,
+        _data: &[u8],
+        binders: &[u32],
+        _sender: Sender,
+    ) -> Result<Parcel, i32> {
+        if code != ON_REGISTRATION {
+            return Err(UNKNOWN_TRANSACTION);
+        }
+        let mut reply = Parcel::new();
+        if let (Some(composer), &[service]) = (self.0.upgrade(), binders) {
+            reply.keep(service);
+            lock(&composer.state).input = Some(service);
+            // What has the keyboard may have been decided before.
+            composer.queue(Transaction::default());
+        }
+        Ok(reply)
     }
 }
 
@@ -766,7 +888,8 @@ impl Transactions {
     pub(crate) fn new(
         layers: Arc<Layers>,
         vsync: Arc<Vsync>,
-        screen: Option<(Arc<dyn Screen>, (i32, i32))>,
+        screen: Option<Arc<dyn Screen>>,
+        size: (i32, i32),
     ) -> Self {
         Self {
             composer: Arc::new(Composer {
@@ -775,6 +898,8 @@ impl Transactions {
                 vsync,
                 callbacks: Mutex::default(),
                 screen,
+                size,
+                asked: AtomicBool::new(false),
             }),
             warned: AtomicBool::new(false),
         }
@@ -803,6 +928,7 @@ impl HostService for Transactions {
         let mut reading = Reading {
             data: Reader::new(data),
             objects,
+            layers: &self.composer.layers,
         };
         let Some(transaction) = reading.transaction() else {
             if !self.warned.swap(true, Ordering::Relaxed) {

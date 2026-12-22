@@ -12,6 +12,7 @@ mod creds;
 mod deliver;
 mod fs;
 mod futex;
+pub mod gralloc;
 mod info;
 mod inotify;
 mod io;
@@ -132,6 +133,7 @@ pub fn name(number: u64) -> Option<&'static str> {
         .binary_search_by_key(&number, |&(n, _)| n)
         .ok()
         .map(|i| table::NAMES[i].1)
+        .or_else(|| gralloc::Call::of(number).map(gralloc::Call::name))
 }
 
 impl Process {
@@ -321,6 +323,7 @@ impl Process {
             nr::MADVISE => self.sys_madvise(a0, a1, a2),
             nr::MEMBARRIER => return outcome(self.sys_membarrier(a0, a1)),
             nr::USERFAULTFD => self.sys_userfaultfd(a0),
+            number if gralloc::Call::of(number).is_some() => Ok(self.mapper_call(number, args)),
             _ => return Err(SyscallError::Unimplemented),
         };
         outcome(result.map(SyscallResult::Return))

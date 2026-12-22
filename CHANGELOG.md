@@ -10,6 +10,10 @@ then beta.
 
 ### Added
 
+- With an Android root, programs allocate graphics buffers and draw in them
+  with the CPU, and share them with each other. budwood answers for the
+  allocator, and makes the library that Android loads to map its buffers
+  ([#279](https://github.com/gonokie/budwood/issues/279)).
 - budwood answers for lmkd, Android's low-memory daemon. system_server
   tried to connect to it every second, and waited up to 3 seconds for it as
   it started apps ([#278](https://github.com/gonokie/budwood/issues/278)).

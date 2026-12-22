@@ -286,6 +286,7 @@ impl Process {
         }
         match path {
             b"/proc/mounts" => Some(self.root().list_mounts()),
+            b"/proc/config.gz" => Some(crate::kconfig::config_gz()),
             // One line for each controller.
             b"/proc/cgroups" => Some(b"#subsys_name\thierarchy\tnum_cgroups\tenabled\n".to_vec()),
             b"/proc/meminfo" => Some(meminfo(self.mm.ram()).into_bytes()),

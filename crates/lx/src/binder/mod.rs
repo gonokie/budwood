@@ -3276,6 +3276,8 @@ mod tests {
         let objects = [
             [kind(BINDER_TYPE_FD, 0), 5, 0],
             [kind(BINDER_TYPE_BINDER, 0), 0x77, 0x88],
+            // The service itself, as the manager has it.
+            [kind(BINDER_TYPE_HANDLE, 0), service, 0],
         ];
         manager.send_objects(10, &to, false, &objects, &|fd| {
             (fd == 5).then(|| Arc::clone(&end))
@@ -3284,6 +3286,9 @@ mod tests {
         let sent = later.sent.lock().unwrap().clone();
         assert!(Arc::ptr_eq(sent.file(0).unwrap(), &end));
         assert!(sent.file(24).is_none() && sent.binder(0).is_none());
+        let own: Arc<dyn host::HostService> = later.clone();
+        assert!(Arc::ptr_eq(sent.service(48).unwrap(), &own));
+        assert!(sent.service(24).is_none() && sent.binder(48).is_none());
         let handle = sent.binder(24).expect("the binder");
         drop(sent);
         *later.sent.lock().unwrap() = host::Objects::default();

@@ -1,0 +1,314 @@
+//! The macOS window the display is shown in.
+//!
+//! AppKit wants the process's first thread, so [`run`] takes it for the
+//! window and has the guest run on another. The compositor's thread draws
+//! each frame into an `IOSurface`, memory the Mac's GPU reads where it is,
+//! and gives it to the window's layer. macOS does the rest.
+//!
+//! AppKit is Objective-C, called here through its runtime: budwood needs
+//! little of it, and no other crate.
+
+use std::ffi::{CStr, c_char, c_void};
+use std::ptr::null_mut;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::scene::{Frame, Screen};
+
+/// An Objective-C object, class or selector, or a Core Foundation object.
+type Id = *mut c_void;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct Rect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+#[link(name = "objc")]
+unsafe extern "C" {
+    fn objc_getClass(name: *const c_char) -> Id;
+    fn sel_registerName(name: *const c_char) -> Id;
+    fn objc_msgSend();
+    fn objc_autoreleasePoolPush() -> Id;
+    fn objc_autoreleasePoolPop(pool: Id);
+}
+
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {}
+
+#[link(name = "QuartzCore", kind = "framework")]
+unsafe extern "C" {
+    static kCAGravityResizeAspect: Id;
+}
+
+#[link(name = "IOSurface", kind = "framework")]
+unsafe extern "C" {
+    static kIOSurfaceWidth: Id;
+    static kIOSurfaceHeight: Id;
+    static kIOSurfaceBytesPerElement: Id;
+    static kIOSurfacePixelFormat: Id;
+    fn IOSurfaceCreate(properties: Id) -> Id;
+    fn IOSurfaceLock(surface: Id, options: u32, seed: *mut u32) -> i32;
+    fn IOSurfaceUnlock(surface: Id, options: u32, seed: *mut u32) -> i32;
+    fn IOSurfaceGetBaseAddress(surface: Id) -> *mut c_void;
+    fn IOSurfaceGetBytesPerRow(surface: Id) -> usize;
+    fn IOSurfaceIsInUse(surface: Id) -> bool;
+}
+
+/// `kCVPixelFormatType_32RGBA`: a byte each for red, green, blue and alpha.
+const RGBA: i64 = i64::from_be_bytes(*b"\0\0\0\0RGBA");
+/// How many frames there are to draw in: one shown, one about to be, and one
+/// more.
+const FRAMES: usize = 3;
+/// `NSWindowStyleMask`: titled, closable and miniaturizable.
+const STYLE: u64 = 1 | 2 | 4;
+/// `NSBackingStoreBuffered`.
+const BUFFERED: u64 = 2;
+/// `NSApplicationActivationPolicyRegular`: with a menu bar and in the Dock.
+const REGULAR: i64 = 0;
+/// The window's title.
+const TITLE: &CStr = c"Android";
+/// How much of the screen's height a new window takes at most.
+const TALLEST: f64 = 0.85;
+
+fn class(name: &CStr) -> Id {
+    // SAFETY: `name` is a C string.
+    let class = unsafe { objc_getClass(name.as_ptr()) };
+    assert!(!class.is_null(), "macOS has {name:?}");
+    class
+}
+
+/// Sends a message: `send!(to, "selector:", argument: Type => Returned)`.
+macro_rules! send {
+    ($to:expr, $selector:literal $(, $argument:expr => $kind:ty)* ; $returned:ty) => {{
+        let to: Id = $to;
+        // SAFETY: the selector is a C string.
+        let selector = unsafe { sel_registerName($selector.as_ptr()) };
+        // SAFETY: on AArch64 every method is called as a function of its own
+        // type, which the caller gives as AppKit declares it.
+        let method = unsafe {
+            std::mem::transmute::<
+                unsafe extern "C" fn(),
+                unsafe extern "C" fn(Id, Id $(, $kind)*) -> $returned,
+            >(objc_msgSend)
+        };
+        // SAFETY: `to` is an object with this method, or null, which answers
+        // every message with 0.
+        unsafe { method(to, selector $(, $argument)*) }
+    }};
+}
+
+/// Runs `body` with a pool for the objects it makes for a moment.
+fn pooled<T>(body: impl FnOnce() -> T) -> T {
+    // SAFETY: popped below, on the same thread.
+    let pool = unsafe { objc_autoreleasePoolPush() };
+    let done = body();
+    // SAFETY: the pool pushed above.
+    unsafe { objc_autoreleasePoolPop(pool) };
+    done
+}
+
+/// A frame's memory, which the GPU reads too.
+#[derive(Debug)]
+struct Surface(Id);
+
+impl Surface {
+    fn new(width: usize, height: usize) -> Option<Self> {
+        let number =
+            |value: i64| send!(class(c"NSNumber"), c"numberWithLongLong:", value => i64; Id);
+        let side = |side: usize| i64::try_from(side).ok().map(number);
+        let values = [side(width)?, side(height)?, number(4), number(RGBA)];
+        // SAFETY: constants of the framework's, set when it is loaded.
+        let width = unsafe { kIOSurfaceWidth };
+        // SAFETY: as above.
+        let height = unsafe { kIOSurfaceHeight };
+        // SAFETY: as above.
+        let element = unsafe { kIOSurfaceBytesPerElement };
+        // SAFETY: as above.
+        let format = unsafe { kIOSurfacePixelFormat };
+        let keys = [width, height, element, format];
+        let properties = send!(
+            class(c"NSDictionary"),
+            c"dictionaryWithObjects:forKeys:count:",
+            values.as_ptr() => *const Id,
+            keys.as_ptr() => *const Id,
+            keys.len() => usize;
+            Id
+        );
+        // SAFETY: a dictionary is a `CFDictionaryRef` too.
+        let surface = unsafe { IOSurfaceCreate(properties) };
+        (!surface.is_null()).then_some(Self(surface))
+    }
+
+    /// Whether the window server still reads it.
+    fn is_in_use(&self) -> bool {
+        // SAFETY: a surface.
+        unsafe { IOSurfaceIsInUse(self.0) }
+    }
+
+    /// Draws `frame` in it, `width` by `height`.
+    fn draw(&self, frame: &Frame, width: usize, height: usize) {
+        // SAFETY: a surface; the CPU has it until it is unlocked.
+        if unsafe { IOSurfaceLock(self.0, 0, null_mut()) } != 0 {
+            return;
+        }
+        // SAFETY: as above.
+        let row = unsafe { IOSurfaceGetBytesPerRow(self.0) } / 4;
+        // SAFETY: as above.
+        let base = unsafe { IOSurfaceGetBaseAddress(self.0) }.cast::<u32>();
+        // SAFETY: the surface has `height` rows of `row` pixels, which nobody
+        // else touches while it is locked and not shown.
+        let pixels = unsafe { std::slice::from_raw_parts_mut(base, row * height) };
+        frame.draw(width, pixels.chunks_exact_mut(row));
+        // SAFETY: locked above.
+        unsafe { IOSurfaceUnlock(self.0, 0, null_mut()) };
+    }
+}
+
+/// The window's layer, and the frames it shows in turn.
+#[derive(Debug)]
+struct Shown {
+    layer: Id,
+    frames: Vec<Surface>,
+    next: usize,
+}
+
+// SAFETY: a `CALayer` may be changed from any thread within a transaction,
+// and an `IOSurface` used from any.
+unsafe impl Send for Shown {}
+
+/// The window, as the compositor shows frames on it.
+#[derive(Debug)]
+struct Window {
+    size: (usize, usize),
+    shown: Mutex<Shown>,
+}
+
+impl Screen for Window {
+    fn show(&self, frame: &Frame) {
+        // Every update leaves the frames consistent.
+        let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        pooled(|| {
+            let count = shown.frames.len();
+            let free = (0..count)
+                .map(|i| (shown.next + i) % count)
+                .find(|&i| !shown.frames[i].is_in_use());
+            let i = free.unwrap_or(shown.next);
+            let surface = &shown.frames[i];
+            surface.draw(frame, self.size.0, self.size.1);
+            let transaction = class(c"CATransaction");
+            send!(transaction, c"begin"; ());
+            // At once, not faded in.
+            send!(transaction, c"setDisableActions:", true => bool; ());
+            send!(shown.layer, c"setContents:", surface.0 => Id; ());
+            send!(transaction, c"commit"; ());
+            // No event loop runs on this thread to do it.
+            send!(transaction, c"flush"; ());
+            shown.next = (i + 1) % count;
+        });
+    }
+}
+
+/// Opens a window for a display of `width` by `height`, and runs `guest` on
+/// another thread with what shows frames in it. The process exits with the
+/// status `guest` gives, or with 0 once the window is closed. It returns only
+/// if there can be no window, with why.
+pub fn run(
+    (width, height): (u16, u16),
+    guest: impl FnOnce(Arc<dyn Screen>) -> u8 + Send + 'static,
+) -> String {
+    let app = send!(class(c"NSApplication"), c"sharedApplication"; Id);
+    let window = pooled(|| open(app, width, height));
+    let Some(window) = window else {
+        return "cannot make a window".into();
+    };
+    let window: Arc<dyn Screen> = Arc::new(window);
+    let spawned = std::thread::Builder::new()
+        .name("budwood-guest".into())
+        // As much as a process's first thread has.
+        .stack_size(8 << 20)
+        .spawn(move || {
+            let status = guest(window);
+            std::process::exit(status.into());
+        });
+    if let Err(e) = spawned {
+        return format!("cannot start a thread for the program: {e}");
+    }
+    // Ends the process itself, when the window is closed or the app quit.
+    send!(app, c"run"; ());
+    "the window's app stopped".into()
+}
+
+/// Makes the app and its window.
+fn open(app: Id, width: u16, height: u16) -> Option<Window> {
+    send!(app, c"setActivationPolicy:", REGULAR => i64; bool);
+    let size = (usize::from(width), usize::from(height));
+    let frames: Option<Vec<_>> = (0..FRAMES).map(|_| Surface::new(size.0, size.1)).collect();
+    // As large as its pixels, or as fits the screen.
+    let (width, height) = (f64::from(width), f64::from(height));
+    let screen = send!(class(c"NSScreen"), c"mainScreen"; Id);
+    let scale = send!(screen, c"backingScaleFactor"; f64).max(1.0);
+    let visible = send!(screen, c"visibleFrame"; Rect);
+    let mut points = height / scale;
+    if visible.height > 0.0 {
+        points = points.min(visible.height * TALLEST);
+    }
+    let content = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: (points * width / height).round(),
+        height: points.round(),
+    };
+    let window = send!(class(c"NSWindow"), c"alloc"; Id);
+    let window = send!(
+        window,
+        c"initWithContentRect:styleMask:backing:defer:",
+        content => Rect,
+        STYLE => u64,
+        BUFFERED => u64,
+        false => bool;
+        Id
+    );
+    if window.is_null() {
+        return None;
+    }
+    let title = send!(
+        class(c"NSString"),
+        c"stringWithUTF8String:",
+        TITLE.as_ptr() => *const c_char;
+        Id
+    );
+    send!(window, c"setTitle:", title => Id; ());
+    let view = send!(window, c"contentView"; Id);
+    send!(view, c"setWantsLayer:", true => bool; ());
+    // A layer of our own: AppKit draws in the view's.
+    let layer = send!(class(c"CALayer"), c"alloc"; Id);
+    let layer = send!(layer, c"init"; Id);
+    send!(layer, c"setFrame:", content => Rect; ());
+    // SAFETY: a constant of the framework's, set when it is loaded.
+    let gravity = unsafe { kCAGravityResizeAspect };
+    send!(layer, c"setContentsGravity:", gravity => Id; ());
+    send!(layer, c"setOpaque:", true => bool; ());
+    let backing = send!(view, c"layer"; Id);
+    send!(backing, c"addSublayer:", layer => Id; ());
+    // Closing the window ends the app, as `terminate:` does.
+    let close = send!(window, c"standardWindowButton:", 0 => u64; Id);
+    send!(close, c"setTarget:", app => Id; ());
+    // SAFETY: a C string.
+    let terminate = unsafe { sel_registerName(c"terminate:".as_ptr()) };
+    send!(close, c"setAction:", terminate => Id; ());
+    send!(window, c"center"; ());
+    send!(window, c"makeKeyAndOrderFront:", null_mut() => Id; ());
+    // Where the user is, even if another app fills the screen.
+    send!(app, c"activateIgnoringOtherApps:", true => bool; ());
+    Some(Window {
+        size,
+        shown: Mutex::new(Shown {
+            layer,
+            frames: frames?,
+            next: 0,
+        }),
+    })
+}

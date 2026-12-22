@@ -1,0 +1,1392 @@
+//! What is on the display: the layers' tree, and the picture it makes.
+//!
+//! Programs give the compositor layers in a tree. Each has a place in its
+//! parent, an order among its siblings, and a buffer or a colour to show, or
+//! nothing but children. `Scene::flatten` works out what of it is to be
+//! seen, from the back to the front, as SurfaceFlinger does
+//! (`LayerHierarchy`, `LayerSnapshotBuilder`), and `compose` draws that.
+//!
+//! What it leaves out: shadows, blur and round corners, colour spaces but
+//! sRGB, and displays but the one. A picture that is scaled is sampled at the
+//! nearest pixel.
+
+use std::collections::BTreeMap;
+use std::ptr::NonNull;
+use std::sync::Arc;
+
+use lx::fs::Description;
+use lx::shared::HostMapping;
+
+/// `layer_state_t`'s changes to a layer's place, as bits of `what`.
+mod change {
+    pub(super) const POSITION: i64 = 0x1;
+    pub(super) const LAYER: i64 = 0x2;
+    pub(super) const ALPHA: i64 = 0x8;
+    pub(super) const MATRIX: i64 = 0x10;
+    pub(super) const FLAGS: i64 = 0x40;
+    pub(super) const LAYER_STACK: i64 = 0x80;
+    pub(super) const BUFFER_CROP: i64 = 0x2000;
+    pub(super) const RELATIVE_LAYER: i64 = 0x4000;
+    pub(super) const REPARENT: i64 = 0x8000;
+    pub(super) const COLOR: i64 = 0x1_0000;
+    pub(super) const BUFFER_TRANSFORM: i64 = 0x4_0000;
+    pub(super) const CROP: i64 = 0x10_0000;
+    pub(super) const DESTINATION_FRAME: i64 = 0x1_0000_0000;
+}
+
+/// The layer flags `eLayerHidden`, `eLayerOpaque` and
+/// `eIgnoreDestinationFrame`.
+const HIDDEN: i32 = 0x1;
+const OPAQUE: i32 = 0x2;
+const IGNORE_DESTINATION_FRAME: i32 = 0x400;
+
+/// A buffer's transform: mirrored left to right, upside down, and then
+/// turned a quarter clockwise.
+const FLIP_H: i32 = 1;
+const FLIP_V: i32 = 2;
+const ROT_90: i32 = 4;
+
+/// The `PixelFormat`s shown: 8 bits a channel, with alpha last or none.
+const RGBA_8888: i32 = 1;
+const RGBX_8888: i32 = 2;
+
+/// A layer deeper than this is not shown, nor one in a loop.
+const MAX_DEPTH: u32 = 50;
+
+/// Something that shows what is on the display.
+pub trait Screen: std::fmt::Debug + Send + Sync {
+    /// Shows `frame` from now on. The memory it is in is the programs' again
+    /// once this returns.
+    fn show(&self, frame: &Frame);
+}
+
+/// What is on the display at a refresh.
+#[derive(Debug)]
+pub struct Frame(pub(crate) Vec<Item>);
+
+impl Frame {
+    /// Draws it into `rows`, from the top, each at least `width` pixels long:
+    /// red in the lowest byte, then green, blue and an alpha of 255.
+    pub fn draw<'a>(&self, width: usize, rows: impl Iterator<Item = &'a mut [u32]>) {
+        compose(&self.0, width, rows);
+    }
+}
+
+/// A rectangle: its left, top, right and bottom edges.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct Rect {
+    pub(crate) left: f32,
+    pub(crate) top: f32,
+    pub(crate) right: f32,
+    pub(crate) bottom: f32,
+}
+
+impl Rect {
+    pub(crate) fn new(left: f32, top: f32, right: f32, bottom: f32) -> Self {
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        // Nor one with an edge that is no number.
+        !(self.right > self.left && self.bottom > self.top)
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        }
+    }
+
+    fn width(self) -> f32 {
+        self.right - self.left
+    }
+
+    fn height(self) -> f32 {
+        self.bottom - self.top
+    }
+}
+
+/// An affine map: `x' = a x + b y + tx` and `y' = c x + d y + ty`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Map {
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+    tx: f32,
+    ty: f32,
+}
+
+impl Map {
+    const IDENTITY: Self = Self {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        tx: 0.0,
+        ty: 0.0,
+    };
+
+    fn apply(self, x: f32, y: f32) -> (f32, f32) {
+        (
+            self.a * x + self.b * y + self.tx,
+            self.c * x + self.d * y + self.ty,
+        )
+    }
+
+    /// `inner`, and then this.
+    fn after(self, inner: Self) -> Self {
+        let (tx, ty) = self.apply(inner.tx, inner.ty);
+        Self {
+            a: self.a * inner.a + self.b * inner.c,
+            b: self.a * inner.b + self.b * inner.d,
+            c: self.c * inner.a + self.d * inner.c,
+            d: self.c * inner.b + self.d * inner.d,
+            tx,
+            ty,
+        }
+    }
+
+    /// The way back, if there is one.
+    fn inverse(self) -> Option<Self> {
+        let det = self.a * self.d - self.b * self.c;
+        if !det.is_normal() {
+            return None;
+        }
+        let back = Self {
+            a: self.d / det,
+            b: -self.b / det,
+            c: -self.c / det,
+            d: self.a / det,
+            tx: 0.0,
+            ty: 0.0,
+        };
+        let (tx, ty) = back.apply(self.tx, self.ty);
+        Some(Self {
+            tx: -tx,
+            ty: -ty,
+            ..back
+        })
+    }
+
+    /// The smallest rectangle around where `rect` goes.
+    fn bounds(self, rect: Rect) -> Rect {
+        let corners = [
+            self.apply(rect.left, rect.top),
+            self.apply(rect.right, rect.top),
+            self.apply(rect.left, rect.bottom),
+            self.apply(rect.right, rect.bottom),
+        ];
+        let least =
+            |of: fn((f32, f32)) -> f32| corners.map(of).into_iter().fold(f32::MAX, f32::min);
+        let most = |of: fn((f32, f32)) -> f32| corners.map(of).into_iter().fold(f32::MIN, f32::max);
+        Rect::new(least(|c| c.0), least(|c| c.1), most(|c| c.0), most(|c| c.1))
+    }
+}
+
+/// A buffer's pixels, as they are in the memory its programs draw in.
+#[derive(Debug)]
+pub(crate) struct Picture {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    /// Pixels from one row to the next.
+    stride: usize,
+    /// Whether its fourth channel is its alpha.
+    alpha: bool,
+    pixels: HostMapping,
+}
+
+impl Picture {
+    /// The picture in the graphics buffer `file` holds, if budwood made the
+    /// buffer and it has a format that can be shown.
+    pub(crate) fn of(file: &Description) -> Option<Self> {
+        let (buffer, pixels) = lx::syscall::gralloc::pixels(file)?;
+        let alpha = match buffer.descriptor.format {
+            RGBA_8888 => true,
+            RGBX_8888 => false,
+            _ => return None,
+        };
+        let side = |n: i32| usize::try_from(n).ok();
+        let picture = Self {
+            width: side(buffer.descriptor.width)?,
+            height: side(buffer.descriptor.height)?,
+            stride: usize::try_from(buffer.stride()).ok()?,
+            alpha,
+            pixels,
+        };
+        // Every row is in the mapping: `row` relies on it.
+        let size = picture.stride.checked_mul(picture.height)?.checked_mul(4)?;
+        (picture.width <= picture.stride && size <= picture.pixels.len()).then_some(picture)
+    }
+
+    /// Reads row `y` into `row`, which has its width. A program that draws
+    /// meanwhile, which none should, may tear it.
+    fn row(&self, y: usize, row: &mut [u32]) {
+        assert!(y < self.height && row.len() == self.width);
+        let base: NonNull<u32> = self.pixels.base().cast();
+        // SAFETY: the row is in the mapping, as `of` checked, and that is
+        // aligned to a page.
+        let from = unsafe { base.add(y * self.stride) };
+        // SAFETY: as above, `row` is memory of the host's alone, and any
+        // bits are a `u32`.
+        unsafe { from.copy_to_nonoverlapping(NonNull::from(row).cast(), self.width) };
+    }
+}
+
+/// Where a layer is, and how it is shown: what transactions say of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Place {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) z: i32,
+    pub(crate) stack: i32,
+    pub(crate) flags: i32,
+    /// Which of the flags a change means.
+    pub(crate) mask: i32,
+    /// `dsdx`, `dtdx`, `dtdy` and `dsdy`.
+    pub(crate) matrix: [f32; 4],
+    pub(crate) crop: Rect,
+    pub(crate) relative: Option<i32>,
+    pub(crate) parent: Option<i32>,
+    /// Red, green, blue and alpha. A layer with red below 0 has no colour.
+    pub(crate) color: [f32; 4],
+    pub(crate) transform: i32,
+    pub(crate) buffer_crop: Rect,
+    pub(crate) frame: Rect,
+}
+
+impl Default for Place {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            z: 0,
+            stack: 0,
+            flags: 0,
+            mask: 0,
+            matrix: [1.0, 0.0, 0.0, 1.0],
+            crop: Rect::default(),
+            relative: None,
+            parent: None,
+            color: [-1.0, -1.0, -1.0, 1.0],
+            transform: 0,
+            buffer_crop: Rect::default(),
+            frame: Rect::default(),
+        }
+    }
+}
+
+/// A layer, as it is now.
+#[derive(Debug, Default)]
+pub(crate) struct Layer {
+    place: Place,
+    /// Whether it is on the display with no parent: only one that never had
+    /// any.
+    root: bool,
+    picture: Option<Arc<Picture>>,
+}
+
+impl Layer {
+    /// The map from the layer's own coordinates to its parent's.
+    fn map(&self) -> Map {
+        let place = &self.place;
+        let frame = place.frame;
+        if place.flags & IGNORE_DESTINATION_FRAME != 0 || frame.is_empty() {
+            let [a, c, b, d] = place.matrix;
+            let (tx, ty) = (place.x, place.y);
+            return Map { a, b, c, d, tx, ty };
+        }
+        // Its buffer is made to fit, from no further left or up than 0.
+        let (a, d) = self.size().map_or((1.0, 1.0), |size| {
+            (frame.width() / size.right, frame.height() / size.bottom)
+        });
+        Map {
+            a,
+            d,
+            tx: frame.left.max(0.0),
+            ty: frame.top.max(0.0),
+            ..Map::IDENTITY
+        }
+    }
+
+    /// The size of its buffer once turned, from 0.
+    #[expect(clippy::cast_precision_loss, reason = "sides are small")]
+    fn size(&self) -> Option<Rect> {
+        let picture = self.picture.as_ref()?;
+        let (w, h) = (picture.width as f32, picture.height as f32);
+        let (w, h) = if self.place.transform & ROT_90 == 0 {
+            (w, h)
+        } else {
+            (h, w)
+        };
+        Some(Rect::new(0.0, 0.0, w, h))
+    }
+}
+
+/// What is drawn in a layer's place.
+#[derive(Debug, Clone)]
+enum Paint {
+    /// One colour, premultiplied.
+    Color(u32),
+    /// A picture, with the map from the layer's coordinates to its pixels.
+    /// Without `alpha`, it is opaque whatever its pixels say.
+    Picture {
+        picture: Arc<Picture>,
+        map: Map,
+        alpha: bool,
+    },
+}
+
+/// Something to be seen on the display.
+#[derive(Debug, Clone)]
+pub(crate) struct Item {
+    /// The map from the display's coordinates to the layer's.
+    map: Map,
+    /// The part of the layer that shows, in its own coordinates.
+    bounds: Rect,
+    /// The part of the display it may be in.
+    on_display: Rect,
+    /// How opaque it is as a whole, of 255.
+    alpha: u32,
+    paint: Paint,
+}
+
+/// Where a layer is on the display, worked out from its parents'.
+#[derive(Debug, Clone, Copy)]
+struct Placed {
+    map: Map,
+    bounds: Rect,
+    alpha: f32,
+    hidden: bool,
+}
+
+/// Every layer, by ID.
+#[derive(Debug, Default)]
+pub(crate) struct Scene {
+    layers: BTreeMap<i32, Layer>,
+}
+
+impl Scene {
+    /// Adds layer `id`, made in `parent` if in any, hidden or with a colour
+    /// (black, until it is given another) if it is made so.
+    pub(crate) fn add(&mut self, id: i32, parent: Option<i32>, hidden: bool, color: bool) {
+        let mut place = Place {
+            parent,
+            flags: if hidden { HIDDEN } else { 0 },
+            ..Place::default()
+        };
+        if color {
+            place.color = [0.0, 0.0, 0.0, 1.0];
+        }
+        let layer = Layer {
+            place,
+            root: parent.is_none(),
+            picture: None,
+        };
+        self.layers.insert(id, layer);
+    }
+
+    /// Changes layer `id`: what of `new` the bits of `what` name.
+    pub(crate) fn change(&mut self, id: i32, what: i64, new: &Place) {
+        let Some(layer) = self.layers.get_mut(&id) else {
+            return;
+        };
+        let place = &mut layer.place;
+        let has = |bit: i64| what & bit != 0;
+        if has(change::POSITION) {
+            (place.x, place.y) = (new.x, new.y);
+        }
+        if has(change::LAYER) {
+            place.z = new.z;
+        }
+        if has(change::ALPHA) {
+            place.color[3] = new.color[3];
+        }
+        if has(change::MATRIX) {
+            place.matrix = new.matrix;
+        }
+        if has(change::FLAGS) {
+            place.flags = place.flags & !new.mask | new.flags & new.mask;
+        }
+        if has(change::LAYER_STACK) {
+            place.stack = new.stack;
+        }
+        if has(change::BUFFER_CROP) {
+            place.buffer_crop = new.buffer_crop;
+        }
+        if has(change::COLOR) {
+            place.color[..3].copy_from_slice(&new.color[..3]);
+        }
+        if has(change::BUFFER_TRANSFORM) {
+            place.transform = new.transform;
+        }
+        if has(change::CROP) {
+            place.crop = new.crop;
+        }
+        if has(change::DESTINATION_FRAME) {
+            place.frame = new.frame;
+        }
+        if has(change::REPARENT) {
+            place.parent = new.parent;
+            layer.root = false;
+        }
+        if has(change::RELATIVE_LAYER) {
+            place.relative = new.relative;
+        }
+        // An order of its own again.
+        if has(change::LAYER) || has(change::REPARENT) && place.parent.is_none() {
+            place.relative = None;
+        }
+    }
+
+    /// Has layer `id` show `picture`, or none.
+    pub(crate) fn show(&mut self, id: i32, picture: Option<Arc<Picture>>) {
+        if let Some(layer) = self.layers.get_mut(&id) {
+            layer.picture = picture;
+        }
+    }
+
+    /// What is to be seen on a display of `width` by `height`, from the back
+    /// to the front.
+    pub(crate) fn flatten(&self, width: f32, height: f32) -> Vec<Item> {
+        // Those in each layer, or above or below it, in order.
+        let mut children: BTreeMap<Option<i32>, Vec<(i32, i32)>> = BTreeMap::new();
+        for (&id, layer) in &self.layers {
+            let place = &layer.place;
+            let of = match place.relative.or(place.parent) {
+                None if !layer.root || place.stack != 0 => continue,
+                of => of,
+            };
+            children.entry(of).or_default().push((place.z, id));
+        }
+        for list in children.values_mut() {
+            list.sort_unstable();
+        }
+        let mut flat = Flat {
+            scene: self,
+            children,
+            display: Rect::new(0.0, 0.0, width, height),
+            placed: BTreeMap::new(),
+            items: Vec::new(),
+        };
+        for &(_, id) in &flat.children.get(&None).cloned().unwrap_or_default() {
+            flat.visit(id, false, 0);
+        }
+        flat.items
+    }
+}
+
+/// A scene as it is flattened.
+struct Flat<'a> {
+    scene: &'a Scene,
+    /// Those in each layer, with their orders.
+    children: BTreeMap<Option<i32>, Vec<(i32, i32)>>,
+    display: Rect,
+    /// Where the layers worked out so far are.
+    placed: BTreeMap<i32, Option<Placed>>,
+    items: Vec<Item>,
+}
+
+impl Flat<'_> {
+    /// Visits layer `id` and those in it: the ones ordered below 0, itself,
+    /// and the others.
+    fn visit(&mut self, id: i32, hidden: bool, depth: u32) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let Some(placed) = self.place(id, 0) else {
+            return;
+        };
+        let hidden = hidden || placed.hidden;
+        if hidden {
+            return;
+        }
+        let children = self.children.get(&Some(id)).cloned().unwrap_or_default();
+        let (below, above) = children.split_at(children.partition_point(|&(z, _)| z < 0));
+        for &(_, child) in below {
+            self.visit(child, hidden, depth + 1);
+        }
+        self.items.extend(self.item(id, placed));
+        for &(_, child) in above {
+            self.visit(child, hidden, depth + 1);
+        }
+    }
+
+    /// Where layer `id` is, `depth` parents down from the one asked for;
+    /// `None` if it is not on the display.
+    fn place(&mut self, id: i32, depth: u32) -> Option<Placed> {
+        if let Some(&placed) = self.placed.get(&id) {
+            return placed;
+        }
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let layer = self.scene.layers.get(&id)?;
+        let parent = match layer.place.parent {
+            Some(parent) => self.place(parent, depth + 1),
+            None => layer.root.then_some(Placed {
+                map: Map::IDENTITY,
+                bounds: self.display,
+                alpha: 1.0,
+                hidden: false,
+            }),
+        };
+        let placed = parent.and_then(|parent| {
+            let map = layer.map();
+            let mut bounds = map.inverse()?.bounds(parent.bounds);
+            if !layer.place.crop.is_empty() {
+                bounds = bounds.intersect(layer.place.crop);
+            }
+            if let Some(size) = layer.size() {
+                bounds = bounds.intersect(size);
+            }
+            Some(Placed {
+                map: parent.map.after(map),
+                bounds,
+                alpha: parent.alpha * layer.place.color[3],
+                hidden: parent.hidden || layer.place.flags & HIDDEN != 0,
+            })
+        });
+        self.placed.insert(id, placed);
+        placed
+    }
+
+    /// What is to be seen of layer `id` itself, at `placed`.
+    fn item(&self, id: i32, placed: Placed) -> Option<Item> {
+        let layer = &self.scene.layers[&id];
+        let place = &layer.place;
+        let alpha = channel(placed.alpha);
+        let on_display = placed.map.bounds(placed.bounds).intersect(self.display);
+        if alpha == 0 || placed.bounds.is_empty() || on_display.is_empty() {
+            return None;
+        }
+        let paint = match &layer.picture {
+            Some(picture) => Paint::Picture {
+                picture: Arc::clone(picture),
+                map: pixels(picture, place.transform, place.buffer_crop)?,
+                alpha: picture.alpha && place.flags & OPAQUE == 0,
+            },
+            None if place.color[..3].iter().all(|&c| c >= 0.0) => {
+                let [r, g, b, _] = place.color.map(channel);
+                Paint::Color(255 << 24 | b << 16 | g << 8 | r)
+            }
+            None => return None,
+        };
+        Some(Item {
+            map: placed.map.inverse()?,
+            bounds: placed.bounds,
+            on_display,
+            alpha,
+            paint,
+        })
+    }
+}
+
+/// A part of 1, of 255.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "from 0 to 255, and no number is 0"
+)]
+fn channel(part: f32) -> u32 {
+    (part.clamp(0.0, 1.0) * 255.0).round() as u32
+}
+
+/// The map from the coordinates of a layer with `picture`, turned by
+/// `transform`, to the picture's pixels: all of them, or those in `crop`.
+#[expect(clippy::cast_precision_loss, reason = "sides are small")]
+fn pixels(picture: &Picture, transform: i32, crop: Rect) -> Option<Map> {
+    let (w, h) = (picture.width as f32, picture.height as f32);
+    // From the picture to the layer: mirrored, and then turned.
+    let mut map = Map::IDENTITY;
+    if transform & FLIP_H != 0 {
+        (map.a, map.tx) = (-1.0, w);
+    }
+    if transform & FLIP_V != 0 {
+        (map.d, map.ty) = (-1.0, h);
+    }
+    if transform & ROT_90 != 0 {
+        let turn = Map {
+            a: 0.0,
+            b: -1.0,
+            c: 1.0,
+            d: 0.0,
+            tx: h,
+            ty: 0.0,
+        };
+        map = turn.after(map);
+    }
+    let whole = Rect::new(0.0, 0.0, w, h);
+    let crop = if crop.is_empty() {
+        whole
+    } else {
+        crop.intersect(whole)
+    };
+    let part = Map {
+        a: crop.width() / w,
+        d: crop.height() / h,
+        tx: crop.left,
+        ty: crop.top,
+        ..Map::IDENTITY
+    };
+    Some(part.after(map.inverse()?))
+}
+
+/// `color`, premultiplied, over `under`, with `alpha` of 255 of it. Both have
+/// red lowest.
+fn over(color: u32, alpha: u32, under: u32) -> u32 {
+    // Two channels at a time, each with room for a product, over 255 and
+    // rounded.
+    let scale = |pair: u32, by: u32| {
+        let product = pair * by + 0x80_0080;
+        (product + (product >> 8 & 0xff_00ff)) >> 8 & 0xff_00ff
+    };
+    let (low, high) = (color & 0xff_00ff, color >> 8 & 0xff_00ff);
+    let (low, high) = (scale(low, alpha), scale(high, alpha));
+    let rest = 255 - (high >> 16);
+    let under_low = scale(under & 0xff_00ff, rest);
+    let under_high = scale(under >> 8 & 0xff_00ff, rest);
+    // A colour brighter than its alpha allows must not spill over.
+    let add = |a: u32, b: u32| {
+        let sum = a + b;
+        let full = (sum >> 8 & 0x1_0001) * 0xff;
+        (sum | full) & 0xff_00ff
+    };
+    add(low, under_low) | add(high, under_high) << 8
+}
+
+/// Draws `items`, from the back to the front, over black: into `rows` of
+/// `width` pixels each, red lowest.
+pub(crate) fn compose<'a>(items: &[Item], width: usize, rows: impl Iterator<Item = &'a mut [u32]>) {
+    // The row of each item's picture read last: rows next to each other
+    // often want the same.
+    let mut read: Vec<(Option<usize>, Vec<u32>)> = vec![(None, Vec::new()); items.len()];
+    for (y, row) in rows.enumerate() {
+        let row = &mut row[..width];
+        row.fill(255 << 24);
+        for (item, read) in items.iter().zip(&mut read) {
+            item.draw(y, row, read);
+        }
+    }
+}
+
+/// The whole pixels whose middles are from `from` to `to`, up to `size`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "what is below 0 is 0, and what is too much the size"
+)]
+fn span(from: f32, to: f32, size: usize) -> std::ops::Range<usize> {
+    let pixel = |edge: f32| ((edge - 0.5).ceil().max(0.0) as usize).min(size);
+    pixel(from)..pixel(to)
+}
+
+impl Item {
+    /// Draws what of it is in row `y`.
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "sides are small, and what is below 0 is 0"
+    )]
+    fn draw(&self, y: usize, row: &mut [u32], read: &mut (Option<usize>, Vec<u32>)) {
+        let on = self.on_display;
+        if !span(on.top, on.bottom, usize::MAX).contains(&y) {
+            return;
+        }
+        let across = span(on.left, on.right, row.len());
+        let middle = y as f32 + 0.5;
+        // Straight on, the whole of the row that is on the display shows.
+        let straight = self.map.b == 0.0 && self.map.c == 0.0;
+        let shows = |x: f32, y: f32| {
+            let b = self.bounds;
+            straight || x >= b.left && x < b.right && y >= b.top && y < b.bottom
+        };
+        let (picture, map, alpha) = match &self.paint {
+            Paint::Color(color) => {
+                for x in across {
+                    let (lx, ly) = self.map.apply(x as f32 + 0.5, middle);
+                    if shows(lx, ly) {
+                        row[x] = over(*color, self.alpha, row[x]);
+                    }
+                }
+                return;
+            }
+            Paint::Picture {
+                picture,
+                map,
+                alpha,
+            } => (picture, map.after(self.map), *alpha),
+        };
+        let opaque = if alpha { 0 } else { 255 << 24 };
+        read.1.resize(picture.width, 0);
+        let (last_x, last_y) = (picture.width - 1, picture.height - 1);
+        for x in across {
+            let at = x as f32 + 0.5;
+            if !straight {
+                let (lx, ly) = self.map.apply(at, middle);
+                if !shows(lx, ly) {
+                    continue;
+                }
+            }
+            let (px, py) = map.apply(at, middle);
+            let (px, py) = ((px as usize).min(last_x), (py as usize).min(last_y));
+            if read.0 != Some(py) {
+                picture.row(py, &mut read.1);
+                read.0 = Some(py);
+            }
+            let color = read.1[px] | opaque;
+            row[x] = if color >> 24 == 255 && self.alpha == 255 {
+                color
+            } else {
+                over(color, self.alpha, row[x])
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lx::gralloc::{Buffer, Descriptor};
+    use lx::syscall::gralloc::buffer_file;
+
+    use super::*;
+
+    /// A graphics buffer's file, with `pixels` in it.
+    fn file(width: usize, height: usize, format: i32, pixels: &[u32]) -> Description {
+        let descriptor = Descriptor {
+            name: b"test".to_vec(),
+            width: i32::try_from(width).unwrap(),
+            height: i32::try_from(height).unwrap(),
+            layers: 1,
+            format,
+            usage: 0x33,
+            reserved: 0,
+        };
+        let buffer = Buffer::new(1, descriptor).unwrap();
+        let file = buffer_file(&buffer).unwrap();
+        let stride = usize::try_from(buffer.stride()).unwrap();
+        for (y, row) in pixels.chunks(width).enumerate() {
+            let row: Vec<u8> = row.iter().flat_map(|p| p.to_le_bytes()).collect();
+            let at = lx::gralloc::HEADER_SIZE + 4 * (y * stride) as u64;
+            assert_eq!(file.pwrite(&row, at), Ok(row.len()));
+        }
+        Description::Host(Arc::new(file))
+    }
+
+    impl Picture {
+        /// A picture of `pixels`, with alpha.
+        pub(crate) fn test(width: usize, height: usize, pixels: &[u32]) -> Self {
+            Self::of(&file(width, height, RGBA_8888, pixels)).expect("a picture")
+        }
+    }
+
+    const RED: u32 = 0xff00_00ff;
+    const GREEN: u32 = 0xff00_ff00;
+    const BLUE: u32 = 0xffff_0000;
+    const WHITE: u32 = 0xffff_ffff;
+    const BLACK: u32 = 0xff00_0000;
+    /// Every change.
+    const ALL: i64 = -1;
+
+    /// A scene with a root, layer 1, as large as the display.
+    fn scene() -> Scene {
+        let mut scene = Scene::default();
+        scene.add(1, None, false, false);
+        scene
+    }
+
+    /// Adds layer `id` in `parent`, of colour `color`, changed by `place`.
+    fn color(scene: &mut Scene, id: i32, parent: i32, rgb: [f32; 3], z: i32, crop: Rect) {
+        scene.add(id, Some(parent), false, true);
+        let place = Place {
+            color: [rgb[0], rgb[1], rgb[2], 1.0],
+            z,
+            crop,
+            ..Place::default()
+        };
+        scene.change(id, change::COLOR | change::LAYER | change::CROP, &place);
+    }
+
+    /// Adds layer `id` in the root, which shows `pixels`.
+    fn picture(scene: &mut Scene, id: i32, (w, h): (usize, usize), pixels: &[u32]) {
+        scene.add(id, Some(1), false, false);
+        scene.show(id, Some(Arc::new(Picture::test(w, h, pixels))));
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "small")]
+    fn draw(scene: &Scene, width: usize, height: usize) -> Vec<u32> {
+        let items = scene.flatten(width as f32, height as f32);
+        // Rows longer than they need to be, as a surface has them.
+        let row = width + 3;
+        let mut pixels = vec![7; row * height];
+        Frame(items).draw(width, pixels.chunks_exact_mut(row));
+        let rows = pixels.chunks_exact(row);
+        assert!(rows.clone().all(|row| row[width..] == [7; 3]), "no further");
+        rows.flat_map(|row| row[..width].to_vec()).collect()
+    }
+
+    fn set(scene: &mut Scene, id: i32, what: i64, place: Place) {
+        scene.change(id, what, &place);
+    }
+
+    #[test]
+    fn maps_go_there_and_back() {
+        let map = Map {
+            a: 2.0,
+            b: 1.0,
+            c: -1.0,
+            d: 3.0,
+            tx: 5.0,
+            ty: -7.0,
+        };
+        assert_eq!(map.apply(1.0, 2.0), (9.0, -2.0));
+        let back = map.inverse().unwrap();
+        for (x, y) in [(0.0, 0.0), (3.0, -4.0)] {
+            let (x2, y2) = map.apply(x, y);
+            let (x3, y3) = back.apply(x2, y2);
+            assert!((x3 - x).abs() < 1e-5 && (y3 - y).abs() < 1e-5);
+            // One after the other is both at once.
+            let both = map.after(back).apply(x, y);
+            assert!((both.0 - x).abs() < 1e-5 && (both.1 - y).abs() < 1e-5);
+        }
+        let flat = Map {
+            c: 2.0,
+            d: 1.0,
+            ..map
+        };
+        assert_eq!(flat.inverse(), None);
+        let bounds = map.bounds(Rect::new(0.0, 0.0, 1.0, 1.0));
+        assert_eq!(bounds, Rect::new(5.0, -8.0, 8.0, -4.0));
+    }
+
+    #[test]
+    fn colors_blend_as_premultiplied() {
+        assert_eq!(over(RED, 255, BLUE), RED);
+        assert_eq!(over(0, 255, BLUE), BLUE);
+        assert_eq!(over(RED, 0, BLUE), BLUE);
+        // Half of red over blue, either way.
+        assert_eq!(over(RED, 128, BLUE), 0xff7f_0080);
+        assert_eq!(over(0x8000_0080, 255, BLUE), 0xff7f_0080);
+        assert_eq!(over(0x8000_0080, 128, WHITE), 0xffbf_bfff);
+        // Brighter than its alpha allows, it does not spill over.
+        assert_eq!(over(0x00ff_ffff, 255, WHITE), WHITE);
+    }
+
+    #[test]
+    fn layers_are_ordered_by_z_and_then_as_made() {
+        let all = Rect::default();
+        let mut scene = scene();
+        color(&mut scene, 2, 1, [1.0, 0.0, 0.0], 0, all);
+        assert_eq!(draw(&scene, 1, 1), [RED]);
+        color(&mut scene, 3, 1, [0.0, 1.0, 0.0], 0, all);
+        assert_eq!(draw(&scene, 1, 1), [GREEN], "made later");
+        set(
+            &mut scene,
+            2,
+            change::LAYER,
+            Place {
+                z: 1,
+                ..Place::default()
+            },
+        );
+        assert_eq!(draw(&scene, 1, 1), [RED], "ordered higher");
+        // One in red is over it, unless ordered below 0.
+        color(&mut scene, 4, 2, [0.0, 0.0, 1.0], 0, all);
+        assert_eq!(draw(&scene, 1, 1), [BLUE]);
+        set(
+            &mut scene,
+            4,
+            change::LAYER,
+            Place {
+                z: -1,
+                ..Place::default()
+            },
+        );
+        assert_eq!(draw(&scene, 1, 1), [RED]);
+        // Relative to green, it is over that, and yet under red.
+        let relative = Place {
+            z: 9,
+            relative: Some(3),
+            ..Place::default()
+        };
+        set(&mut scene, 4, change::LAYER, relative);
+        set(&mut scene, 4, change::RELATIVE_LAYER, relative);
+        assert_eq!(draw(&scene, 1, 1), [RED]);
+        scene.show(2, None);
+        set(&mut scene, 2, change::COLOR, Place::default());
+        assert_eq!(draw(&scene, 1, 1), [BLUE]);
+        // An order of its own ends that.
+        set(
+            &mut scene,
+            4,
+            change::LAYER,
+            Place {
+                z: -1,
+                ..Place::default()
+            },
+        );
+        set(
+            &mut scene,
+            3,
+            change::LAYER,
+            Place {
+                z: 5,
+                ..Place::default()
+            },
+        );
+        assert_eq!(draw(&scene, 1, 1), [GREEN]);
+    }
+
+    #[test]
+    fn what_a_layer_is_in_hides_fades_and_crops_it() {
+        let mut scene = scene();
+        scene.add(2, Some(1), false, false);
+        color(
+            &mut scene,
+            3,
+            2,
+            [1.0, 1.0, 1.0],
+            0,
+            Rect::new(1.0, 0.0, 4.0, 1.0),
+        );
+        assert_eq!(draw(&scene, 4, 1), [BLACK, WHITE, WHITE, WHITE]);
+        let crop = Rect::new(0.0, 0.0, 3.0, 9.0);
+        set(
+            &mut scene,
+            2,
+            change::CROP,
+            Place {
+                crop,
+                ..Place::default()
+            },
+        );
+        assert_eq!(draw(&scene, 4, 1), [BLACK, WHITE, WHITE, BLACK]);
+        // It moves with what it is in.
+        set(
+            &mut scene,
+            2,
+            change::POSITION,
+            Place {
+                x: 1.0,
+                ..Place::default()
+            },
+        );
+        assert_eq!(draw(&scene, 4, 1), [BLACK, BLACK, WHITE, WHITE]);
+        for id in [2, 3] {
+            let color = [0.0, 0.0, 0.0, 0.5];
+            set(
+                &mut scene,
+                id,
+                change::ALPHA,
+                Place {
+                    color,
+                    ..Place::default()
+                },
+            );
+        }
+        assert_eq!(draw(&scene, 4, 1)[2], 0xff40_4040, "a quarter");
+        let flags = |flags| Place {
+            flags,
+            mask: HIDDEN,
+            ..Place::default()
+        };
+        set(&mut scene, 2, change::FLAGS, flags(-1));
+        assert_eq!(scene.layers[&2].place.flags, HIDDEN, "only what is meant");
+        assert_eq!(draw(&scene, 4, 1), [BLACK; 4]);
+        set(&mut scene, 2, change::FLAGS, flags(0));
+        assert_ne!(draw(&scene, 4, 1), [BLACK; 4]);
+        // One relative to a hidden layer is hidden with it.
+        scene.add(4, Some(1), true, false);
+        let relative = Place {
+            relative: Some(4),
+            ..Place::default()
+        };
+        set(&mut scene, 3, change::RELATIVE_LAYER, relative);
+        assert_eq!(draw(&scene, 4, 1), [BLACK; 4]);
+    }
+
+    #[test]
+    fn a_layer_taken_out_is_not_on_the_display() {
+        let mut scene = scene();
+        color(&mut scene, 2, 1, [1.0, 0.0, 0.0], 0, Rect::default());
+        // A root, on this display and on another.
+        scene.add(3, None, false, true);
+        assert_eq!(draw(&scene, 1, 1), [BLACK], "black, over red");
+        set(
+            &mut scene,
+            3,
+            change::LAYER_STACK,
+            Place {
+                stack: 1,
+                ..Place::default()
+            },
+        );
+        assert_eq!(draw(&scene, 1, 1), [RED]);
+        for id in [2, 1] {
+            // Never a root again, not even one that was.
+            set(&mut scene, id, change::REPARENT, Place::default());
+            assert_eq!(draw(&scene, 1, 1), [BLACK]);
+        }
+        let parent = |id| Place {
+            parent: Some(id),
+            ..Place::default()
+        };
+        set(&mut scene, 3, change::LAYER_STACK, Place::default());
+        set(&mut scene, 2, change::REPARENT, parent(3));
+        assert_eq!(draw(&scene, 1, 1), [RED], "in another");
+        // Loops, and parents nobody made, end.
+        set(&mut scene, 3, change::REPARENT, parent(2));
+        assert_eq!(draw(&scene, 1, 1), [BLACK]);
+        set(&mut scene, 2, change::REPARENT, parent(99));
+        assert_eq!(draw(&scene, 1, 1), [BLACK]);
+        scene.add(5, None, false, true);
+        let itself = Place {
+            relative: Some(5),
+            ..Place::default()
+        };
+        set(&mut scene, 5, change::RELATIVE_LAYER, itself);
+        assert_eq!(draw(&scene, 1, 1), [BLACK]);
+        // What is said of a layer nobody made is nothing.
+        set(&mut scene, 98, ALL, Place::default());
+        scene.show(98, None);
+        assert!(!scene.layers.contains_key(&98));
+    }
+
+    #[test]
+    fn a_picture_is_placed_and_scaled() {
+        let mut scene = scene();
+        picture(&mut scene, 2, (2, 2), &[RED, GREEN, BLUE, WHITE]);
+        let k = BLACK;
+        assert_eq!(draw(&scene, 3, 2), [RED, GREEN, k, BLUE, WHITE, k]);
+        set(
+            &mut scene,
+            2,
+            change::POSITION,
+            Place {
+                x: 1.0,
+                y: -1.0,
+                ..Place::default()
+            },
+        );
+        assert_eq!(draw(&scene, 3, 2), [k, BLUE, WHITE, k, k, k]);
+        // Twice as wide; and in a frame, which takes the place of both.
+        let matrix = Place {
+            matrix: [2.0, 0.0, 0.0, 1.0],
+            ..Place::default()
+        };
+        set(&mut scene, 2, change::POSITION | change::MATRIX, matrix);
+        assert_eq!(draw(&scene, 4, 1), [RED, RED, GREEN, GREEN]);
+        let frame = Rect::new(1.0, -5.0, 2.0, -3.0);
+        set(
+            &mut scene,
+            2,
+            change::DESTINATION_FRAME,
+            Place {
+                frame,
+                ..Place::default()
+            },
+        );
+        let narrow = draw(&scene, 3, 2);
+        assert_eq!([narrow[0], narrow[2], narrow[3], narrow[5]], [k; 4]);
+        assert_eq!(
+            [narrow[1], narrow[4]],
+            [GREEN, WHITE],
+            "from no higher than 0"
+        );
+        let ignore = Place {
+            flags: -1,
+            mask: IGNORE_DESTINATION_FRAME,
+            ..Place::default()
+        };
+        set(&mut scene, 2, change::FLAGS, ignore);
+        assert_eq!(draw(&scene, 4, 1), [RED, RED, GREEN, GREEN]);
+        // A quarter turn: down is left, and right is down.
+        let turned = Place {
+            matrix: [0.0, 1.0, -1.0, 0.0],
+            x: 2.0,
+            ..Place::default()
+        };
+        set(&mut scene, 2, change::POSITION | change::MATRIX, turned);
+        assert_eq!(draw(&scene, 3, 2), [BLUE, RED, k, WHITE, GREEN, k]);
+        // Flat, it cannot be seen.
+        let flat = Place {
+            matrix: [0.0; 4],
+            ..Place::default()
+        };
+        set(&mut scene, 2, change::MATRIX, flat);
+        assert_eq!(draw(&scene, 3, 2), [k; 6]);
+    }
+
+    #[test]
+    fn a_turned_layer_shows_no_further_than_its_edges() {
+        // An eighth of a turn, and larger: a square of 2 is a diamond.
+        let place = Place {
+            matrix: [1.0, 1.0, -1.0, 1.0],
+            x: 2.0,
+            crop: Rect::new(0.0, 0.0, 2.0, 2.0),
+            ..Place::default()
+        };
+        let what = change::MATRIX | change::POSITION | change::CROP;
+        let mut scene = scene();
+        color(&mut scene, 2, 1, [1.0, 0.0, 0.0], 0, Rect::default());
+        set(&mut scene, 2, what, place);
+        let (k, r) = (BLACK, RED);
+        let diamond = [
+            [k, r, r, k], //
+            [r, r, r, r],
+            [k, r, r, k],
+            [k, k, k, k],
+        ];
+        assert_eq!(draw(&scene, 4, 4), diamond.concat());
+        picture(&mut scene, 3, (2, 2), &[RED, GREEN, BLUE, WHITE]);
+        set(&mut scene, 3, what, place);
+        let (g, b, w) = (GREEN, BLUE, WHITE);
+        let diamond = [
+            [k, r, r, k], //
+            [b, b, g, g],
+            [k, w, w, k],
+            [k, k, k, k],
+        ];
+        assert_eq!(draw(&scene, 4, 4), diamond.concat());
+    }
+
+    #[test]
+    fn a_frame_and_a_crop_scale_down_as_well_as_across() {
+        let mut scene = scene();
+        picture(&mut scene, 2, (1, 2), &[RED, GREEN]);
+        let frame = Rect::new(0.0, 1.0, 1.0, 5.0);
+        let framed = Place {
+            frame,
+            ..Place::default()
+        };
+        set(&mut scene, 2, change::DESTINATION_FRAME, framed);
+        assert_eq!(draw(&scene, 1, 6), [BLACK, RED, RED, GREEN, GREEN, BLACK]);
+        // With no picture, the frame only moves what is in it.
+        scene.show(2, None);
+        color(
+            &mut scene,
+            3,
+            2,
+            [0.0, 0.0, 1.0],
+            0,
+            Rect::new(0.0, 0.0, 1.0, 1.0),
+        );
+        assert_eq!(draw(&scene, 1, 3), [BLACK, BLUE, BLACK]);
+        let mut scene = self::scene();
+        picture(&mut scene, 2, (1, 4), &[RED, GREEN, BLUE, WHITE]);
+        let buffer_crop = Rect::new(0.0, 1.0, 1.0, 3.0);
+        let cropped = Place {
+            buffer_crop,
+            ..Place::default()
+        };
+        set(&mut scene, 2, change::BUFFER_CROP, cropped);
+        assert_eq!(draw(&scene, 1, 4), [GREEN, GREEN, BLUE, BLUE]);
+    }
+
+    #[test]
+    fn deep_layers_show_and_bottomless_ones_do_not() {
+        for above in [true, false] {
+            let mut scene = scene();
+            for id in 2..=60 {
+                scene.add(id, Some(id - 1), false, false);
+                let z = if above { 0 } else { -1 };
+                set(
+                    &mut scene,
+                    id,
+                    change::LAYER,
+                    Place {
+                        z,
+                        ..Place::default()
+                    },
+                );
+            }
+            for (parent, shows) in [(40, RED), (59, BLACK)] {
+                color(&mut scene, 99, parent, [1.0, 0.0, 0.0], 0, Rect::default());
+                assert_eq!(draw(&scene, 1, 1), [shows], "in {parent}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_seen_is_not_drawn() {
+        let mut scene = scene();
+        let red = [1.0, 0.0, 0.0];
+        color(&mut scene, 2, 1, red, 0, Rect::new(0.0, 0.0, 1.0, 1.0));
+        let count = |scene: &Scene| scene.flatten(2.0, 2.0).len();
+        assert_eq!(count(&scene), 1);
+        // Off the display, clear, and with nothing left of it.
+        set(
+            &mut scene,
+            2,
+            change::POSITION,
+            Place {
+                x: 2.0,
+                ..Place::default()
+            },
+        );
+        assert_eq!(count(&scene), 0);
+        set(&mut scene, 2, change::POSITION, Place::default());
+        set(
+            &mut scene,
+            2,
+            change::ALPHA,
+            Place {
+                color: [0.0; 4],
+                ..Place::default()
+            },
+        );
+        assert_eq!(count(&scene), 0);
+        set(&mut scene, 2, change::ALPHA, Place::default());
+        assert_eq!(count(&scene), 1);
+        let crop = Rect::new(1.0, 0.0, 2.0, 1.0);
+        set(
+            &mut scene,
+            1,
+            change::CROP,
+            Place {
+                crop,
+                ..Place::default()
+            },
+        );
+        assert_eq!(count(&scene), 0);
+    }
+
+    #[test]
+    fn an_order_ends_with_another_or_with_leaving() {
+        let mut scene = scene();
+        scene.add(2, Some(1), false, false);
+        let relative = Place {
+            relative: Some(1),
+            ..Place::default()
+        };
+        let of = |scene: &Scene| scene.layers[&2].place.relative;
+        set(&mut scene, 2, change::RELATIVE_LAYER, relative);
+        set(&mut scene, 2, change::POSITION, Place::default());
+        assert_eq!(of(&scene), Some(1));
+        let parent = Place {
+            parent: Some(1),
+            ..Place::default()
+        };
+        set(&mut scene, 2, change::REPARENT, parent);
+        assert_eq!(of(&scene), Some(1), "in another, it is kept");
+        set(&mut scene, 2, change::REPARENT, Place::default());
+        assert_eq!(of(&scene), None);
+        set(&mut scene, 2, change::RELATIVE_LAYER, relative);
+        set(&mut scene, 2, change::LAYER, parent);
+        assert_eq!(of(&scene), None);
+    }
+
+    #[test]
+    fn a_picture_can_be_mirrored_turned_and_cropped() {
+        let mut scene = scene();
+        picture(&mut scene, 2, (3, 1), &[RED, GREEN, BLUE]);
+        let mut turn = |transform| {
+            let place = Place {
+                transform,
+                ..Place::default()
+            };
+            scene.change(2, change::BUFFER_TRANSFORM, &place);
+            (draw(&scene, 3, 1), draw(&scene, 1, 3))
+        };
+        assert_eq!(turn(0).0, [RED, GREEN, BLUE]);
+        assert_eq!(turn(FLIP_H).0, [BLUE, GREEN, RED]);
+        assert_eq!(turn(FLIP_V).0, [RED, GREEN, BLUE]);
+        assert_eq!(turn(ROT_90).1, [RED, GREEN, BLUE]);
+        assert_eq!(turn(ROT_90 | FLIP_H).1, [BLUE, GREEN, RED]);
+        picture(&mut scene, 3, (1, 3), &[RED, GREEN, BLUE]);
+        let mut turn = |transform| {
+            let place = Place {
+                transform,
+                ..Place::default()
+            };
+            scene.change(3, change::BUFFER_TRANSFORM, &place);
+            (draw(&scene, 3, 1), draw(&scene, 1, 3))
+        };
+        assert_eq!(turn(FLIP_V).1, [BLUE, GREEN, RED]);
+        // Clockwise, the top goes right.
+        assert_eq!(turn(ROT_90).0, [BLUE, GREEN, RED]);
+        assert_eq!(turn(ROT_90 | FLIP_V).0, [RED, GREEN, BLUE]);
+        // A part of it fills the layer; one too large is as much as there is.
+        let mut scene = self::scene();
+        picture(&mut scene, 2, (4, 1), &[RED, GREEN, BLUE, WHITE]);
+        let mut crop = |left, right| {
+            let buffer_crop = Rect::new(left, 0.0, right, 9.0);
+            let place = Place {
+                buffer_crop,
+                ..Place::default()
+            };
+            scene.change(2, change::BUFFER_CROP, &place);
+            draw(&scene, 4, 1)
+        };
+        assert_eq!(crop(1.0, 3.0), [GREEN, GREEN, BLUE, BLUE]);
+        assert_eq!(crop(0.0, 9.0), [RED, GREEN, BLUE, WHITE]);
+        assert_eq!(crop(0.0, 0.0), [RED, GREEN, BLUE, WHITE]);
+    }
+
+    #[test]
+    fn only_a_picture_with_alpha_is_seen_through() {
+        let mut scene = scene();
+        color(&mut scene, 2, 1, [0.0, 0.0, 1.0], 0, Rect::default());
+        picture(&mut scene, 3, (2, 1), &[0x8000_0080, 0]);
+        assert_eq!(draw(&scene, 2, 1), [0xff7f_0080, BLUE]);
+        let opaque = Place {
+            flags: OPAQUE,
+            mask: OPAQUE,
+            ..Place::default()
+        };
+        set(&mut scene, 3, change::FLAGS, opaque);
+        assert_eq!(draw(&scene, 2, 1), [0xff00_0080, BLACK]);
+        // Nor one in a format without.
+        let picture = Picture::of(&file(2, 1, RGBX_8888, &[0x8000_0080, 0])).unwrap();
+        set(
+            &mut scene,
+            3,
+            change::FLAGS,
+            Place {
+                mask: OPAQUE,
+                ..Place::default()
+            },
+        );
+        scene.show(3, Some(Arc::new(picture)));
+        assert_eq!(draw(&scene, 2, 1), [0xff00_0080, BLACK]);
+        let color = [0.0, 0.0, 0.0, 0.5];
+        set(
+            &mut scene,
+            3,
+            change::ALPHA,
+            Place {
+                color,
+                ..Place::default()
+            },
+        );
+        assert_eq!(draw(&scene, 2, 1), [0xff7f_0040, 0xff7f_0000]);
+        // No longer shown, it leaves what is behind.
+        scene.show(3, None);
+        assert_eq!(draw(&scene, 2, 1), [BLUE; 2]);
+        // Other formats, and files that are no buffers, are no pictures.
+        assert!(Picture::of(&file(2, 1, 4, &[])).is_none());
+        let (end, _) = lx::fs::UnixSocket::pair(lx::fs::SocketType::Stream, Default::default());
+        assert!(Picture::of(&Description::socket(end, 0)).is_none());
+    }
+
+    #[test]
+    fn rows_are_found_past_their_padding() {
+        // Wider than a row's alignment, and more than one row.
+        let (w, h) = (70, 3);
+        let pixels: Vec<u32> = (0..w * h)
+            .map(|i| BLACK | u32::try_from(i).unwrap())
+            .collect();
+        let mut scene = scene();
+        picture(&mut scene, 2, (w, h), &pixels);
+        assert_eq!(draw(&scene, w, h), pixels);
+    }
+}

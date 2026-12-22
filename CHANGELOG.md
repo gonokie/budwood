@@ -10,6 +10,9 @@ then beta.
 
 ### Added
 
+- `--window` shows Android's display in a macOS window: the compositor draws
+  the layers of every program together at each refresh. There is no touch or
+  keyboard yet ([#300](https://github.com/gonokie/budwood/issues/300)).
 - The compositor applies windows' transactions at each refresh, tells programs
   they are shown, and gives back the buffers no longer in use. Android's
   windows keep drawing instead of stopping after a few frames

@@ -17,7 +17,7 @@
 //!   device. Each is told of the display's refreshes when it asks
 //!   ([`crate::vsync`]). No other event is sent on it yet.
 //! - Client connections (`ISurfaceComposerClient`), which make layers:
-//!   each has a handle and its own ID, and nothing is drawn on it yet.
+//!   each has a handle and its own ID.
 //! - Transactions, which libgui sends to the older `ISurfaceComposer`
 //!   (as `SurfaceFlinger`): applied and answered ([`crate::transactions`]).
 //! - Listeners for region sampling, FPS, tunnel mode and HDR layers are
@@ -38,13 +38,14 @@
 //! their defaults, so the replies give only the fields up to the last one
 //! that matters.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lx::binder::Sender;
-use lx::binder::host::{BAD_VALUE, HostService, UNKNOWN_TRANSACTION};
+use lx::binder::host::{BAD_VALUE, HostService, Objects, UNKNOWN_TRANSACTION};
 use lx::binder::parcel::{EX_UNSUPPORTED_OPERATION, Parcel, Reader};
 use lx::fs::{Description, SocketType, Ucred, UnixSocket};
 
+use crate::scene::Screen;
 use crate::transactions::Transactions;
 use crate::vsync::{Connection, Vsync};
 
@@ -84,6 +85,12 @@ const LAST_CALL: u32 = 76;
 const CREATE_SURFACE: u32 = 1;
 /// Its last call: `getSchedulingPolicy`.
 const LAST_CLIENT_CALL: u32 = 6;
+/// The flags a layer may be made with: `eHidden`, `eNoColorFill`, and the
+/// kinds, of which only `eFXSurfaceEffect` has a colour.
+const HIDDEN: i32 = 0x4;
+const NO_COLOR_FILL: i32 = 0x4000;
+const FX_SURFACE_MASK: i32 = 0xf_0000;
+const FX_SURFACE_EFFECT: i32 = 0x2_0000;
 
 /// `IDisplayEventConnection`'s.
 const STEAL_RECEIVE_CHANNEL: u32 = 1;
@@ -279,9 +286,12 @@ impl Compositor {
         }
     }
 
-    /// Its older interface, for the same layers and display.
-    pub fn transactions(&self) -> Transactions {
-        Transactions::new(Arc::clone(&self.layers), Arc::clone(&self.vsync))
+    /// Its older interface, for the same layers and display. What is on the
+    /// display is shown on `screen`, if there is one.
+    pub fn transactions(&self, screen: Option<Arc<dyn Screen>>) -> Transactions {
+        let size = (self.display.width, self.display.height);
+        let screen = screen.map(|screen| (screen, size));
+        Transactions::new(Arc::clone(&self.layers), Arc::clone(&self.vsync), screen)
     }
 }
 
@@ -336,23 +346,68 @@ impl HostService for Compositor {
 
 /// The layers: their handles, the first of them layer 1's.
 #[derive(Debug, Default)]
-pub(crate) struct Layers(Mutex<Vec<Arc<dyn HostService>>>);
+pub(crate) struct Layers(Mutex<Made>);
+
+#[derive(Debug, Default)]
+struct Made {
+    handles: Vec<Arc<dyn HostService>>,
+    /// Those nobody asked about yet ([`Layers::take_new`]).
+    new: Vec<NewLayer>,
+}
+
+/// A layer as it was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NewLayer {
+    pub(crate) id: i32,
+    pub(crate) parent: Option<i32>,
+    pub(crate) hidden: bool,
+    /// Whether it has a colour of its own to show.
+    pub(crate) color: bool,
+}
 
 impl Layers {
-    /// A new layer: its ID, and its handle.
-    pub(crate) fn add(&self) -> (i32, Arc<dyn HostService>) {
+    fn lock(&self) -> MutexGuard<'_, Made> {
         // Every update leaves the list consistent.
-        let mut layers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A new layer, in the one with handle `parent` if in any, made with
+    /// `flags`: its ID, and its handle. A parent that is no layer is refused.
+    pub(crate) fn add(
+        &self,
+        parent: Option<&Arc<dyn HostService>>,
+        flags: i32,
+    ) -> Option<(i32, Arc<dyn HostService>)> {
+        let mut layers = self.lock();
+        let id = |index: usize| i32::try_from(index + 1).expect("few layers");
+        let parent = match parent {
+            Some(parent) => {
+                let index = layers.handles.iter().position(|h| Arc::ptr_eq(h, parent))?;
+                Some(id(index))
+            }
+            None => None,
+        };
+        let new = NewLayer {
+            id: id(layers.handles.len()),
+            parent,
+            hidden: flags & HIDDEN != 0,
+            color: flags & FX_SURFACE_MASK == FX_SURFACE_EFFECT && flags & NO_COLOR_FILL == 0,
+        };
         let handle: Arc<dyn HostService> = Arc::new(Token);
-        layers.push(Arc::clone(&handle));
-        (i32::try_from(layers.len()).expect("few layers"), handle)
+        layers.handles.push(Arc::clone(&handle));
+        layers.new.push(new);
+        Some((new.id, handle))
+    }
+
+    /// The layers made since this was last asked, in order.
+    pub(crate) fn take_new(&self) -> Vec<NewLayer> {
+        std::mem::take(&mut self.lock().new)
     }
 
     /// The handle of layer `id`, if there is one.
     pub(crate) fn handle(&self, id: i32) -> Option<Arc<dyn HostService>> {
-        let layers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let index = usize::try_from(id).ok()?.checked_sub(1)?;
-        layers.get(index).cloned()
+        self.lock().handles.get(index).cloned()
     }
 }
 
@@ -367,13 +422,25 @@ impl HostService for Client {
         "android.gui.ISurfaceComposerClient"
     }
 
-    fn call(&self, code: u32, data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
+    fn call(&self, code: u32, data: &[u8], sender: Sender) -> Result<Parcel, i32> {
+        self.call_with_objects(code, data, &Objects::default(), sender)
+    }
+
+    fn call_with_objects(
+        &self,
+        code: u32,
+        data: &[u8],
+        objects: &Objects,
+        _sender: Sender,
+    ) -> Result<Parcel, i32> {
         match code {
             CREATE_SURFACE => {
                 let mut args = Reader::new(data);
                 args.interface_token().ok_or(BAD_VALUE)?;
                 let name = args.string().ok_or(BAD_VALUE)?.unwrap_or_default();
-                let (id, handle) = self.layers.add();
+                let flags = args.i32().ok_or(BAD_VALUE)?;
+                let parent = objects.service(args.at());
+                let (id, handle) = self.layers.add(parent, flags).ok_or(BAD_VALUE)?;
                 // `CreateSurfaceResult`: the layer's handle, its ID, its
                 // name as SurfaceFlinger makes it unique, and no transform
                 // hint.
@@ -661,13 +728,46 @@ mod tests {
     #[test]
     fn transactions_reach_the_layers_clients_make() {
         let compositor = Compositor::new(HEADLESS);
-        let transactions = compositor.transactions();
+        let transactions = compositor.transactions(None);
         assert_eq!(transactions.descriptor(), "android.ui.ISurfaceComposer");
         let layers = &compositor.layers;
         assert!(layers.handle(1).is_none());
-        let (id, handle) = layers.add();
+        let (id, handle) = layers.add(None, 0).unwrap();
         assert!(Arc::ptr_eq(&layers.handle(id).unwrap(), &handle));
         assert!([-1, 0, 2].iter().all(|&id| layers.handle(id).is_none()));
+        // One in it, made through a client, with a colour and hidden.
+        let client = Client {
+            layers: Arc::clone(layers),
+        };
+        let mut args = Parcel::new();
+        args.interface_token("android.gui.ISurfaceComposerClient")
+            .string(Some("a layer"))
+            .i32(0x2_0004);
+        let at = args.data().len();
+        args.binder(0, 0);
+        let mut objects = Objects::default();
+        objects.services.push((at, handle));
+        let made = client.call_with_objects(1, args.data(), &objects, SENDER);
+        assert_eq!(made.unwrap().data()[..4], [0; 4]);
+        // One in what is no layer is refused, and no layer is made.
+        objects.services[0].1 = Arc::new(Token);
+        let refused = client.call_with_objects(1, args.data(), &objects, SENDER);
+        assert_eq!(refused.map(Parcel::into_data), Err(BAD_VALUE));
+        // An effect with no colour, and a plain layer.
+        layers.add(None, 0x2_4000);
+        let new = |id, parent, hidden, color| NewLayer {
+            id,
+            parent,
+            hidden,
+            color,
+        };
+        let made = [
+            new(1, None, false, false),
+            new(2, Some(1), true, true),
+            new(3, None, false, false),
+        ];
+        assert_eq!(layers.take_new(), made);
+        assert!(layers.take_new().is_empty(), "each once");
     }
 
     #[test]

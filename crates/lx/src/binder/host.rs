@@ -12,7 +12,7 @@
 
 use std::sync::{Arc, Weak};
 
-use super::objects::{self, BINDER_TYPE_HANDLE, u32_at};
+use super::objects::{self, BINDER_TYPE_BINDER, BINDER_TYPE_HANDLE, u32_at, u64_at};
 use super::parcel::Parcel;
 use super::{
     BR_FAILED_REPLY, BR_TRANSACTION_COMPLETE, Context, Failure, Item, Payload, RefChange, Sender,
@@ -74,8 +74,9 @@ pub struct Version {
 /// data.
 #[derive(Debug, Default, Clone)]
 pub struct Objects {
-    /// The binders of other processes, as the runtime's handles to them. The
-    /// runtime's own services are not among them.
+    /// The runtime's own services, which a caller had from the runtime.
+    pub services: Vec<(usize, Arc<dyn HostService>)>,
+    /// The binders of other processes, as the runtime's handles to them.
     pub binders: Vec<(usize, u32)>,
     /// The files.
     pub files: Vec<(usize, Arc<Description>)>,
@@ -86,6 +87,12 @@ impl Objects {
     pub fn binder(&self, at: usize) -> Option<u32> {
         let found = self.binders.iter().find(|(offset, _)| *offset == at);
         found.map(|&(_, handle)| handle)
+    }
+
+    /// The runtime's service at `at`, if there is one.
+    pub fn service(&self, at: usize) -> Option<&Arc<dyn HostService>> {
+        let found = self.services.iter().find(|(offset, _)| *offset == at);
+        found.map(|(_, service)| service)
     }
 
     /// The file at `at`, if there is one.
@@ -370,7 +377,16 @@ impl State {
             files,
             true,
         )?;
+        let nodes = &self.procs[&host].nodes;
         let sent = Objects {
+            services: found
+                .iter()
+                .filter(|&&(at, _)| u32_at(&data, at) == Some(BINDER_TYPE_BINDER))
+                .filter_map(|&(at, _)| {
+                    let node = nodes.get(&u64_at(&data, at + 8))?;
+                    Some((at, Arc::clone(&self.hosted.get(node)?.service)))
+                })
+                .collect(),
             binders: found
                 .iter()
                 .filter(|&&(at, _)| u32_at(&data, at) == Some(BINDER_TYPE_HANDLE))

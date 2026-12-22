@@ -20,6 +20,9 @@
 //! - Listeners for region sampling, FPS, tunnel mode and HDR layers are
 //!   accepted, and never called: nothing is sampled or counted, no layer
 //!   is tunnelled, and none is HDR.
+//! - The overlay properties, which say what buffers the display can show
+//!   without the GPU's help: plain sRGB ones, as nothing composes any
+//!   other yet. An app's renderer asks for them before it draws.
 //! - Boot display modes and brightness are unsupported; every other call
 //!   is an unsupported operation.
 //!
@@ -63,6 +66,7 @@ const ADD_TUNNEL_MODE_ENABLED_LISTENER: u32 = 44;
 const REMOVE_TUNNEL_MODE_ENABLED_LISTENER: u32 = 45;
 const ADD_HDR_LAYER_INFO_LISTENER: u32 = 50;
 const REMOVE_HDR_LAYER_INFO_LISTENER: u32 = 51;
+const GET_OVERLAY_SUPPORT: u32 = 68;
 /// Its last call: `removeActivePictureListener`.
 const LAST_CALL: u32 = 76;
 
@@ -92,6 +96,13 @@ const ROTATION_0: i32 = 0;
 const NATIVE: i32 = 0;
 /// The one mode's ID, and its group.
 const MODE: i32 = 0;
+/// `HAL_PIXEL_FORMAT_RGBA_8888`.
+const RGBA_8888: i32 = 1;
+/// The parts of the sRGB dataspace: `HAL_DATASPACE_STANDARD_BT709`,
+/// `HAL_DATASPACE_TRANSFER_SRGB` and `HAL_DATASPACE_RANGE_FULL`.
+const STANDARD_BT709: i32 = 1 << 16;
+const TRANSFER_SRGB: i32 = 2 << 22;
+const RANGE_FULL: i32 = 1 << 27;
 /// The density `1.0` stands for, in dots per inch.
 const DENSITY_MEDIUM: f32 = 160.0;
 /// SurfaceFlinger's user, who the event channel's sockets belong to.
@@ -191,6 +202,20 @@ impl Display {
     }
 }
 
+/// The `OverlayProperties` of every display: one combination, 8-bit sRGB,
+/// no mixing of colour spaces, and no lookup tables.
+fn write_overlay_properties(p: &mut Parcel) {
+    // One combination: its formats, standards, transfers and ranges.
+    p.i32(1).i32(1).parcelable(|p| {
+        for only in [RGBA_8888, STANDARD_BT709, TRANSFER_SRGB, RANGE_FULL] {
+            p.i32(1).i32(only);
+        }
+    });
+    p.bool(false);
+    // A null array of lookup tables' properties.
+    p.i32(-1);
+}
+
 /// A reply with no exception, and then, present, the parcelable `write`
 /// writes.
 fn present(write: impl FnOnce(&mut Parcel)) -> Result<Parcel, i32> {
@@ -260,6 +285,7 @@ impl HostService for Compositor {
                 present(|p| display.write_dynamic(p))
             }
             GET_DESIRED_DISPLAY_MODE_SPECS => present(|p| display.write_specs(p)),
+            GET_OVERLAY_SUPPORT => present(write_overlay_properties),
             ADD_REGION_SAMPLING_LISTENER
             | REMOVE_REGION_SAMPLING_LISTENER
             | ADD_FPS_LISTENER
@@ -464,6 +490,16 @@ mod tests {
     }
 
     #[test]
+    fn the_display_shows_plain_srgb_buffers() {
+        let compositor = Compositor::new(HEADLESS);
+        // One combination, of one value each; no mixed colour spaces, and
+        // no lookup tables.
+        let combination = [1, 4 * 9, 1, 1, 1, 1 << 16, 1, 2 << 22, 1, 1 << 27];
+        let properties = [&[0, 1, 4 * 14, 1][..], &combination, &[0, u32::MAX]].concat();
+        assert_eq!(call(&compositor, 68), Ok(words(&properties)));
+    }
+
+    #[test]
     fn other_calls_are_unsupported() {
         let compositor = Compositor::new(HEADLESS);
         let mut refused = Parcel::new();
@@ -471,7 +507,7 @@ mod tests {
             EX_UNSUPPORTED_OPERATION,
             "budwood's display has no such feature",
         );
-        for code in [1, 34, 68, 76] {
+        for code in [1, 34, 67, 69, 76] {
             assert_ne!(code, CREATE_CONNECTION);
             assert_eq!(
                 call(&compositor, code),

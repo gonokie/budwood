@@ -10,6 +10,9 @@ then beta.
 
 ### Added
 
+- The compositor tells apps what buffers its display can show: 8-bit sRGB
+  ones. Apps that draw crashed without an answer
+  ([#269](https://github.com/gonokie/budwood/issues/269)).
 - `/mnt/user` is also at `/mnt/installer` and `/mnt/androidwritable`, where
   init binds it. Apps that may install others, like Settings, stopped as
   they started without them

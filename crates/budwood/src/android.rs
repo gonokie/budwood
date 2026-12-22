@@ -44,6 +44,9 @@ const PROPERTY_FILES: &[&str] = &[
 /// ashmem's ioctls, as Android's kernels' do, and it has no `/dev/ashmem`,
 /// so libcutils makes shared memory regions from memfds.
 const DEVICE_PROPERTIES: &[(&str, &str)] = &[
+    // It has no buttons of its own: Android draws a navigation bar, and
+    // tells the launcher, whose taskbar is that bar, what is behind it.
+    ("qemu.hw.mainkeys", "0"),
     ("ro.dalvik.vm.enable_uffd_gc", "true"),
     ("ro.property_service.version", "2"),
     ("ro.zygote.disable_gl_preload", "true"),
@@ -1437,6 +1440,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
         let get = |name: &str| props.get(name).map(String::as_str);
         assert_eq!(get("dalvik.vm.heapgrowthlimit"), Some("256m"));
+        assert_eq!(get("qemu.hw.mainkeys"), Some("0"), "no buttons");
         assert_eq!(get("dalvik.vm.heapsize"), Some("1g"));
         for (mib, growth, utilization) in [
             (16384, "256m", "0.5"),

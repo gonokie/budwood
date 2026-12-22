@@ -503,6 +503,7 @@ mod tests {
         ram.fill(frame, PAGE_SIZE, 0xaa);
         ram.free_frame(frame);
         assert_eq!(ram.allocated_frames(), 0);
+        assert_eq!(ram.free(), ram.len());
         let again = ram.alloc_frame().unwrap();
         assert_eq!(again, frame, "freed frames are reused first");
         let mut page = vec![0xff; to_usize(PAGE_SIZE)];

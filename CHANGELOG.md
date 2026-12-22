@@ -45,6 +45,10 @@ then beta.
   init binds it. Apps that may install others, like Settings, stopped as
   they started without them
   ([#274](https://github.com/gonokie/budwood/issues/274)).
+- Programs read other processes' `stat`, `status` and `cmdline` under
+  `/proc/<pid>`. Android took every other process for dead without them, and
+  apps like Contacts waited 20 seconds for a provider that was ready
+  ([#252](https://github.com/gonokie/budwood/issues/252)).
 - budwood declares the device's features, such as widgets and a touchscreen,
   as a vendor partition would. The launcher needs them
   ([#307](https://github.com/gonokie/budwood/issues/307)).

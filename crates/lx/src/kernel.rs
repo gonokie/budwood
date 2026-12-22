@@ -24,6 +24,7 @@ use crate::fs::record_lock::RecordLocks;
 use crate::fs::{DatagramService, Name, Namespace, OpenFile, StreamService};
 use crate::fs::{FileId, Inotify};
 use crate::process::{Process, Tid};
+use crate::procfs::Zombie;
 use crate::shared::SharedFile;
 use crate::signal::Signal;
 use crate::syscall::{FutexQueue, SigInfo, SignalOutcome};
@@ -254,6 +255,8 @@ struct ProcessNode {
     pgid: u32,
     sid: u32,
     uid: u32,
+    /// The main thread's name.
+    name: [u8; 16],
     exit_signal: Option<Signal>,
     auto_reap: bool,
     no_cldstop: bool,
@@ -364,6 +367,7 @@ impl Kernel {
         let pid = ids.pid;
         let pgid = process.pgid();
         let sid = process.sid();
+        let name = process.leader().name;
         let exit_signal = process.exit_signal();
         let auto_reap = process.auto_reap();
         let no_cldstop = process.no_cldstop();
@@ -386,6 +390,7 @@ impl Kernel {
                 pgid,
                 sid,
                 uid: ids.uid,
+                name,
                 exit_signal,
                 auto_reap,
                 no_cldstop,
@@ -822,6 +827,26 @@ impl Kernel {
         if let Some(node) = lock(&self.tree).nodes.get_mut(&pid) {
             node.uid = uid;
         }
+    }
+
+    /// Records the new name of `pid`'s main thread.
+    pub(crate) fn set_name(&self, pid: u32, name: [u8; 16]) {
+        if let Some(node) = lock(&self.tree).nodes.get_mut(&pid) {
+            node.name = name;
+        }
+    }
+
+    /// What is left of process `pid`, if it ended and was not collected.
+    pub(crate) fn zombie(&self, pid: u32) -> Option<Zombie> {
+        let tree = lock(&self.tree);
+        let node = tree.nodes.get(&pid).filter(|n| n.exited.is_some())?;
+        Some(Zombie {
+            name: node.name,
+            ppid: node.ppid,
+            pgid: node.pgid,
+            sid: node.sid,
+            uid: node.uid,
+        })
     }
 
     /// Implements `setsid()` on behalf of `caller`, returning the new session ID.

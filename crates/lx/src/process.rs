@@ -128,6 +128,8 @@ pub struct Process {
     exe: Vec<u8>,
     /// `argv`, each argument NUL-terminated, as `/proc/self/cmdline` shows.
     cmdline: Vec<u8>,
+    /// What the current call reads of other processes.
+    pub(crate) others: crate::procfs::Others,
 }
 
 impl Process {
@@ -193,6 +195,7 @@ impl Process {
             start_stack: 0,
             exe: Vec::new(),
             cmdline: Vec::new(),
+            others: crate::procfs::Others::default(),
         })
     }
 
@@ -325,6 +328,15 @@ impl Process {
         self.threads
             .get_mut(&self.current)
             .expect("the current thread is alive")
+    }
+
+    /// Names the current thread. The main one's name is the process's, which
+    /// the kernel shows of it once it ended.
+    pub(crate) fn name_thread(&mut self, name: [u8; 16]) {
+        self.thread_mut().name = name;
+        if self.current == self.ids.pid {
+            self.kernel.set_name(self.ids.pid, name);
+        }
     }
 
     /// The live threads.
@@ -579,6 +591,7 @@ impl Process {
             start_stack: self.start_stack,
             exe: self.exe.clone(),
             cmdline: self.cmdline.clone(),
+            others: crate::procfs::Others::default(),
         })
     }
 
@@ -667,7 +680,7 @@ impl Process {
         let len = base.len().min(15);
         let mut name = [0; 16];
         name[..len].copy_from_slice(&base[..len]);
-        self.thread_mut().name = name;
+        self.name_thread(name);
         self.exe = resolved_guest;
         self.cmdline = cmdline;
         self.start_stack = loaded.stack_pointer;

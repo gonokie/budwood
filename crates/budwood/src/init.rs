@@ -52,7 +52,7 @@ pub const BOOT: &[&str] = &[
 
 /// The property system_server sets once Android has started.
 pub const STARTED: &str = "sys.boot_completed";
-/// The services started then, in order: those of [`DEVICE_RC`].
+/// The services started then, in order, which are budwood's own.
 pub const ONCE_STARTED: &[&str] = &["budwood-set-up-device", "budwood-set-up-user"];
 
 /// What a device's own `.rc` file would have: the device and its user are

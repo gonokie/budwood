@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::host::{Arguments, Entry, Library};
-use crate::marshal::{Call, Handles, Memory};
+use crate::marshal::{Call, Handles, HostMemory, Memory};
+use crate::memory::{self, Host, Shared, has_memory};
 use crate::registry::{EXTENSIONS, FUNCTIONS, Object};
 use crate::table::{Function, Gives, Param, To};
 
@@ -113,21 +114,35 @@ impl Handles for Objects {
 }
 
 impl Objects {
-    /// Forgets `guest`, and all that went with it.
-    fn forget(&mut self, guest: u64) {
-        self.owned.remove(&guest);
-        self.empty(guest);
+    /// Forgets `guest`, and all that went with it; those that have memory
+    /// here are added to `gone`.
+    fn forget(&mut self, guest: u64, gone: &mut Vec<u64>) {
+        if let Some(owned) = self.owned.remove(&guest)
+            && has_memory(owned.object)
+        {
+            gone.push(guest);
+        }
+        self.empty(guest, gone);
     }
 
-    /// Forgets all that goes with `parent`.
-    fn empty(&mut self, parent: u64) {
+    /// Forgets all that goes with `parent`, as [`Objects::forget`] does.
+    fn empty(&mut self, parent: u64, gone: &mut Vec<u64>) {
         let children = self
             .owned
             .iter()
             .filter(|(_, owned)| owned.parent == parent);
         let children: Vec<u64> = children.map(|(&guest, _)| guest).collect();
         for child in children {
-            self.forget(child);
+            self.forget(child, gone);
+        }
+    }
+
+    /// The host's `object`, if the program has it, or 0 if it gave none.
+    fn optional(&self, object: Object, guest: u64) -> Option<u64> {
+        if guest == 0 {
+            Some(0)
+        } else {
+            self.host(object, guest)
         }
     }
 }
@@ -147,6 +162,11 @@ pub struct Driver {
     instance: u64,
     found: HashMap<usize, Option<Entry>>,
     objects: Objects,
+    /// The memory that programs may map, by its `VkDeviceMemory`.
+    shared: HashMap<u64, Shared>,
+    /// The graphics buffers that images are of, by the image, with the
+    /// host's `VkDeviceMemory` of each.
+    buffers: HashMap<u64, (u64, Box<dyn HostMemory>)>,
 }
 
 impl Driver {
@@ -157,7 +177,24 @@ impl Driver {
             instance: 0,
             found: HashMap::new(),
             objects: Objects::default(),
+            shared: HashMap::new(),
+            buffers: HashMap::new(),
         }
+    }
+
+    fn host(&self) -> Host {
+        Host {
+            library: self.library,
+            instance: self.instance,
+        }
+    }
+
+    /// Which types of memory of `device`, by the program's name of it,
+    /// programs may map.
+    fn mappable(&self, device: u64) -> Option<u32> {
+        let physical = self.objects.owned.get(&device)?.parent;
+        let physical = self.objects.host(Object::PhysicalDevice, physical)?;
+        Some(self.host().mappable(physical))
     }
 
     /// The index of the function whose name is at `name`, if the driver
@@ -218,8 +255,30 @@ impl Driver {
                 let written = memory.write(given[3], &SWAPCHAIN_USAGE.to_le_bytes());
                 return written.then_some(result(SUCCESS));
             }
-            // The host's memory is not the program's yet.
-            "vkMapMemory" => return Some(result(MAP_FAILED)),
+            "vkMapMemory" => {
+                let [device, of, offset, size, _, to] = *given else {
+                    return None;
+                };
+                self.objects.host(Object::Device, device)?;
+                self.objects.host(Object::DeviceMemory, of)?;
+                let shared = self.shared.get(&of);
+                let Some(at) = shared.and_then(|shared| shared.part(offset, size)) else {
+                    return Some(result(MAP_FAILED));
+                };
+                return memory
+                    .write(to, &at.to_le_bytes())
+                    .then_some(result(SUCCESS));
+            }
+            // The program always has the memory, and what either writes there
+            // the other sees.
+            "vkUnmapMemory" => return Some(0),
+            "vkFlushMappedMemoryRanges" | "vkInvalidateMappedMemoryRanges" => {
+                return Some(result(SUCCESS));
+            }
+            "vkAcquireImageANDROID" => return self.acquire(&given),
+            "vkQueueSignalReleaseImageANDROID" => {
+                return self.release(memory, function, &given);
+            }
             // `ppEnabledExtensionNames`, after how many there are.
             "vkCreateInstance" if !known(memory, given[0].checked_add(48)?)? => {
                 return Some(result(EXTENSION_NOT_PRESENT));
@@ -230,11 +289,50 @@ impl Driver {
             _ => {}
         }
         let entry = self.entry(index)?;
+        let host = self.host();
+        let (types, pixels) = match function.name {
+            "vkAllocateMemory" => (self.mappable(given[0])?, None),
+            "vkCreateImage" => {
+                let pixels = memory::pixels(memory, given[1]).ok()?;
+                (self.mappable(given[0])?, pixels)
+            }
+            _ => (0, None),
+        };
         let mut call = Call::new(memory, &mut self.objects);
         let arguments = call.arguments(function, &given).ok()?;
+        let info = arguments.whole[1];
+        let mut shared = None;
+        if function.name == "vkCreateDevice" {
+            memory::enable(&mut call, info).ok()?;
+        } else if function.name == "vkAllocateMemory" {
+            shared = memory::share(&mut call, info, types).ok()?;
+        } else if let Some(pixels) = &pixels {
+            memory::lay(&mut call, info, pixels).ok()?;
+        }
         // SAFETY: the function is the host's, and its arguments are of its
         // own objects and of copies that live until `call` goes.
         let returned = unsafe { self.library.call(entry, &arguments) };
+        let returned = returned & function.gives.mask();
+        if let Some(Shared { at, host }) = &shared
+            && returned != 0
+        {
+            call.memory().unshare(*at, host.size());
+            return Some(returned);
+        }
+        let mut buffer = None;
+        if let Some(pixels) = pixels {
+            if returned != 0 {
+                return Some(returned);
+            }
+            let device = arguments.whole[0];
+            let image = call.number(arguments.whole[3], 0, true).ok()?;
+            let Some(memory) = host.bind(device, image, &pixels, types) else {
+                // SAFETY: both are live, and nothing uses the image after.
+                unsafe { host.call("vkDestroyImage", &[device, image, 0]) };
+                return None;
+            };
+            buffer = Some((memory, pixels.host));
+        }
         // The object a new one goes with: the pool it came from, or the
         // first argument.
         let pool = |(object, _): &&(Object, u64)| {
@@ -247,13 +345,53 @@ impl Driver {
         };
         let finished = call.finish(parent);
         let passed = std::mem::take(&mut call.passed);
+        if let Some(&(_, made)) = call.made.first() {
+            self.shared.extend(shared.map(|shared| (made, shared)));
+            self.buffers.extend(buffer.map(|buffer| (made, buffer)));
+        }
         self.after(memory, function, &given, &passed);
         finished.ok()?;
-        Some(match function.gives {
-            Gives::Nothing => 0,
-            Gives::Result => returned & 0xffff_ffff,
-            Gives::Value => returned,
-        })
+        Some(returned)
+    }
+
+    /// `vkAcquireImageANDROID`: a window's image is the program's to draw
+    /// in, once its fence is done. budwood makes no fences, so it is already.
+    fn acquire(&self, given: &[u64]) -> Option<u64> {
+        let [device, image, fence_file, semaphore, fence] = *given else {
+            return None;
+        };
+        self.objects.host(Object::Device, device)?;
+        self.objects.host(Object::Image, image)?;
+        let semaphore = self.objects.optional(Object::Semaphore, semaphore)?;
+        let fence = self.objects.optional(Object::Fence, fence)?;
+        if fence_file & 0xffff_ffff != 0xffff_ffff {
+            return None;
+        }
+        let mut owned = self.objects.owned.values();
+        let queue = owned.find(|o| o.object == Object::Queue && o.parent == device)?;
+        let done = self.host().signal(queue.host, semaphore, fence);
+        done.then_some(result(SUCCESS))
+    }
+
+    /// `vkQueueSignalReleaseImageANDROID`: the program has drawn in a
+    /// window's image. It is done when this returns, so there is no fence to
+    /// wait for.
+    fn release(
+        &mut self,
+        memory: &mut dyn Memory,
+        function: &Function,
+        given: &[u64],
+    ) -> Option<u64> {
+        let host = self.host();
+        let mut call = Call::new(memory, &mut self.objects);
+        let [queue, count, semaphores, ..] = call.arguments(function, given).ok()?.whole;
+        let count = u32::try_from(count).ok()?;
+        if count != 0 && semaphores == 0 {
+            return None;
+        }
+        let done = host.settle(queue, semaphores, count);
+        let written = memory.write(given[4], &(-1i32).to_le_bytes());
+        (done && written).then_some(result(SUCCESS))
     }
 
     /// What a call to `function` changes here.
@@ -271,15 +409,28 @@ impl Driver {
                 Param::Handle(object, _) | Param::In(To::Handles(object, _), _) => Some(*object),
                 _ => None,
             });
+            let mut gone = Vec::new();
             for &(object, guest) in passed {
                 if Some(object) == last {
-                    self.objects.forget(guest);
+                    self.objects.forget(guest, &mut gone);
+                }
+            }
+            // Nothing more can be freed of a device that is gone.
+            let device = self.objects.host(Object::Device, given[0]);
+            for guest in gone {
+                if let Some(shared) = self.shared.remove(&guest) {
+                    memory.unshare(shared.at, shared.host.size());
+                }
+                if let Some((buffer, _host)) = self.buffers.remove(&guest)
+                    && let Some(device) = device
+                {
+                    self.host().free(device, buffer);
                 }
             }
             return;
         }
         match name {
-            "vkResetDescriptorPool" => self.objects.empty(given[1]),
+            "vkResetDescriptorPool" => self.objects.empty(given[1], &mut Vec::new()),
             "vkCreateInstance" => {
                 let mut made = [0; 8];
                 if memory.read(given[2], &mut made)
@@ -405,7 +556,7 @@ impl Drop for Driver {
         owned.sort_by_key(|&(guest, own)| {
             (own.object == Object::Instance, std::cmp::Reverse(guest))
         });
-        for (_, own) in owned {
+        for (guest, own) in owned {
             let name = match own.object {
                 // Gone with what they came from.
                 Object::PhysicalDevice
@@ -419,20 +570,19 @@ impl Drop for Driver {
                 self.destroy(&name, &[own.host, 0]);
             } else if let Some(parent) = all.get(&own.parent) {
                 self.destroy(&name, &[parent.host, own.host, 0]);
+                if let Some((buffer, _host)) = self.buffers.remove(&guest) {
+                    self.host().free(parent.host, buffer);
+                }
             }
         }
     }
 }
 
 impl Driver {
-    fn destroy(&mut self, name: &str, whole: &[u64]) {
-        let mut arguments = Arguments::default();
-        arguments.whole[..whole.len()].copy_from_slice(whole);
-        if let Some(entry) = index(name).and_then(|index| self.entry(index)) {
-            // SAFETY: the function takes these: live objects of its kinds,
-            // which nothing uses after.
-            unsafe { self.library.call(entry, &arguments) };
-        }
+    fn destroy(&self, name: &str, whole: &[u64]) {
+        // SAFETY: the function takes these: live objects of its kinds, which
+        // nothing uses after.
+        unsafe { self.host().call(name, whole) };
     }
 }
 
@@ -515,9 +665,10 @@ fn result(value: i32) -> u64 {
 mod tests {
     use std::cell::RefCell;
     use std::ffi::{CStr, c_char, c_void};
+    use std::sync::atomic::AtomicU64;
 
     use super::*;
-    use crate::marshal::Refused;
+    use crate::marshal::{Pixels, Refused};
     use crate::registry::STRUCTS;
     use crate::table::{Len, Needs};
 
@@ -526,7 +677,37 @@ mod tests {
     struct Range {
         bytes: Vec<u8>,
         used: usize,
+        /// Whether there is no more to share.
+        full: bool,
+        buffer: Option<(u64, [u64; 3], usize)>,
     }
+
+    /// Memory for the host, which says when it goes.
+    #[derive(Debug)]
+    struct Lent(Box<[AtomicU64]>);
+
+    impl HostMemory for Lent {
+        fn address(&self) -> u64 {
+            self.0.as_ptr().expose_provenance() as u64
+        }
+
+        fn size(&self) -> u64 {
+            8 * self.0.len() as u64
+        }
+    }
+
+    impl Drop for Lent {
+        fn drop(&mut self) {
+            ask(format!("unmap {}", self.size()));
+        }
+    }
+
+    fn lend(size: usize) -> Box<dyn HostMemory> {
+        Box::new(Lent((0..size / 8).map(|_| AtomicU64::new(0)).collect()))
+    }
+
+    /// Where the program has all memory it shares.
+    const SHARED: u64 = 0x7000_0000;
 
     const BASE: u64 = 0x10_0000;
     const OBJECTS: usize = 0x1_0000;
@@ -556,6 +737,25 @@ mod tests {
             assert_eq!(size, CELLS_SIZE);
             self.bytes.resize(self.bytes.len() + 0x4000, 0);
             Some(BASE + self.bytes.len() as u64 - size)
+        }
+
+        fn share(&mut self, size: u64) -> Option<(u64, Box<dyn HostMemory>)> {
+            let size = usize::try_from(size).ok()?.next_multiple_of(0x4000);
+            (!self.full).then(|| (SHARED, lend(size)))
+        }
+
+        fn unshare(&mut self, at: u64, size: u64) {
+            ask(format!("unshare {at:x} {size}"));
+        }
+
+        fn buffer(&mut self, handle: u64) -> Option<Pixels> {
+            let (at, [width, height, row], size) = self.buffer?;
+            (at == handle).then(|| Pixels {
+                width,
+                height,
+                row,
+                host: lend(size),
+            })
         }
     }
 
@@ -675,8 +875,11 @@ mod tests {
     }
 
     extern "C" fn create_device(gpu: u64, info: u64, _: u64, to: u64) -> i32 {
-        let name = host_text(peek(peek::<u64>(info + 56)));
-        ask(format!("device of {gpu:x} with {name}"));
+        let (count, names) = (peek::<u32>(info + 48), peek::<u64>(info + 56));
+        let names: Vec<String> = (0..u64::from(count))
+            .map(|i| host_text(peek(names + 8 * i)))
+            .collect();
+        ask(format!("device of {gpu:x} with {}", names.join(", ")));
         poke(to, DEVICE);
         0
     }
@@ -745,6 +948,105 @@ mod tests {
         ));
     }
 
+    /// Two types: the GPU's own, and one that programs may map.
+    extern "C" fn memories(gpu: u64, to: u64) {
+        assert_eq!(gpu, GPU);
+        for (i, word) in (0..).zip([2u32, 1, 0, 7, 0]) {
+            poke(to + 4 * i, word);
+        }
+    }
+
+    /// Says what memory it is given, and refuses more than 1 MiB.
+    extern "C" fn allocate(_: u64, info: u64, _: u64, to: u64) -> i32 {
+        let (size, kind) = (peek::<u64>(info + 16), peek::<u32>(info + 24));
+        let next: u64 = peek(info + 8);
+        let from = if next == 0 {
+            "none".to_owned()
+        } else {
+            // What is given is there to be written.
+            let at = peek::<u64>(next + 24);
+            poke(at + size - 8, 1u64);
+            let kind = peek::<u32>(next + 16);
+            format!("{} {kind:x} {}", peek::<u32>(next), peek::<u64>(next + 8))
+        };
+        ask(format!("allocate {size} of {kind} from {from}"));
+        if size > 1 << 20 {
+            return -2;
+        }
+        poke(to, 0xa000u64);
+        0
+    }
+
+    extern "C" fn free(device: u64, memory: u64, _: u64) {
+        ask(format!("free memory {memory:x} of {device:x}"));
+    }
+
+    extern "C" fn create_image(_: u64, info: u64, _: u64, to: u64) -> i32 {
+        let next: u64 = peek(info + 8);
+        let external = if next == 0 { 0 } else { peek::<u32>(next + 16) };
+        let [width, height, tiling] = [28, 32, 52].map(|at| peek::<u32>(info + at));
+        ask(format!("image {width}x{height} {tiling} {external:x}"));
+        if width == 13 {
+            return -2;
+        }
+        poke(to, u64::from(width) << 32 | 0xb000);
+        0
+    }
+
+    /// Images are of 4-byte pixels, tightly.
+    extern "C" fn layout(_: u64, image: u64, part: u64, to: u64) {
+        assert_eq!(peek::<u32>(part), 1);
+        poke(to, 0u64);
+        poke(to + 16, 4 * (image >> 32));
+    }
+
+    extern "C" fn requirements(_: u64, image: u64, to: u64) {
+        poke(to, 4 * 40 * (image >> 32));
+        poke(to + 16, 3u32);
+    }
+
+    extern "C" fn bind(device: u64, image: u64, memory: u64, at: u64) -> i32 {
+        ask(format!("bind {memory:x} {at} of {device:x}"));
+        // One that cannot be.
+        if image >> 32 == 192 { -1 } else { 0 }
+    }
+
+    extern "C" fn destroy_image(_: u64, image: u64, _: u64) {
+        ask(format!("destroy image {:x}", image & 0xffff_ffff));
+    }
+
+    extern "C" fn queue(_: u64, _: u32, _: u32, to: u64) {
+        poke(to, 0xc000u64);
+    }
+
+    extern "C" fn semaphore(_: u64, _: u64, _: u64, to: u64) -> i32 {
+        poke(to, 0xd000u64);
+        0
+    }
+
+    extern "C" fn submit(queue: u64, count: u32, info: u64, fence: u64) -> i32 {
+        assert_eq!((peek::<u32>(info), peek::<u32>(info + 40)), (4, 0));
+        let list = |count, at| -> Vec<u64> {
+            let (count, from) = (peek::<u32>(info + count), peek::<u64>(info + at));
+            (0..count.into()).map(|i| peek(from + 8 * i)).collect()
+        };
+        let (waits, signals) = (list(16, 24), list(56, 64));
+        let stages: u64 = peek(info + 32);
+        for i in 0..waits.len() as u64 {
+            assert_eq!(peek::<u32>(stages + 4 * i), 0x1_0000);
+        }
+        ask(format!(
+            "submit {count} {queue:x} {waits:x?} {signals:x?} {fence:x}"
+        ));
+        // A fence the host does not like.
+        if fence == 0xe001 { -4 } else { 0 }
+    }
+
+    extern "C" fn idle(queue: u64) -> i32 {
+        ask(format!("idle {queue:x}"));
+        0
+    }
+
     unsafe extern "C" fn get(instance: *const c_void, name: *const c_char) -> *const c_void {
         // SAFETY: the driver gives a C string.
         let name = unsafe { CStr::from_ptr(name) }.to_bytes();
@@ -753,6 +1055,18 @@ mod tests {
             return std::ptr::null();
         }
         match name {
+            b"vkGetPhysicalDeviceMemoryProperties" => memories as *const c_void,
+            b"vkAllocateMemory" => allocate as *const c_void,
+            b"vkFreeMemory" => free as *const c_void,
+            b"vkCreateImage" => create_image as *const c_void,
+            b"vkGetImageSubresourceLayout" => layout as *const c_void,
+            b"vkGetImageMemoryRequirements" => requirements as *const c_void,
+            b"vkBindImageMemory" => bind as *const c_void,
+            b"vkDestroyImage" => destroy_image as *const c_void,
+            b"vkGetDeviceQueue" => queue as *const c_void,
+            b"vkCreateSemaphore" => semaphore as *const c_void,
+            b"vkQueueSubmit" => submit as *const c_void,
+            b"vkQueueWaitIdle" => idle as *const c_void,
             b"vkEnumerateInstanceVersion" => version as *const c_void,
             b"vkEnumeratePhysicalDeviceGroups" => groups as *const c_void,
             b"vkResetDescriptorPool" => reset as *const c_void,
@@ -791,6 +1105,8 @@ mod tests {
                 memory: Range {
                     bytes: vec![0; OBJECTS],
                     used: 0,
+                    full: false,
+                    buffer: None,
                 },
                 driver: Driver::new(Library::with(get)),
             }
@@ -1009,7 +1325,7 @@ mod tests {
         p.device();
         assert_eq!(
             asked().pop().unwrap(),
-            "device of 2000 with VK_KHR_maintenance1"
+            "device of 2000 with VK_KHR_maintenance1, VK_EXT_external_memory_host"
         );
     }
 
@@ -1030,7 +1346,7 @@ mod tests {
         // The host's lacks it; the tables cannot describe it; none is so
         // called.
         for name in [
-            "vkCreateImage",
+            "vkCreateBuffer",
             "vkUpdateDescriptorSetWithTemplate",
             "vkNothing",
             "",
@@ -1051,11 +1367,340 @@ mod tests {
         assert_eq!(p.call(usage, &[device, 37, 16, to]), 0);
         assert_eq!(p.word(to), 0x300);
         assert_eq!(p.call(usage, &[device, 37, 16, 1]), result(UNKNOWN));
-        let map = [device, 0, 0, 0, 0, to];
-        assert_eq!(p.call("vkMapMemory", &map), result(MAP_FAILED));
-        // Not yet.
-        let image = [device, 0, u64::MAX, 0, 0];
-        assert_eq!(p.call("vkAcquireImageANDROID", &image), result(UNKNOWN));
+    }
+
+    impl Program {
+        /// Memory of type `kind`, and what the call gave.
+        fn memory(&mut self, device: u64, size: u64, kind: u64) -> (u64, u64) {
+            let info = self.words(&[5, 0, size, kind]);
+            let to = self.words(&[0]);
+            let done = self.call("vkAllocateMemory", &[device, info, 0, to]);
+            (self.long(to), done)
+        }
+
+        /// Maps `size` bytes of `memory` from `offset`.
+        fn map(&mut self, device: u64, memory: u64, offset: u64, size: u64) -> Result<u64, u64> {
+            let to = self.words(&[0]);
+            let done = self.call("vkMapMemory", &[device, memory, offset, size, 0, to]);
+            if done == 0 {
+                Ok(self.long(to))
+            } else {
+                Err(done)
+            }
+        }
+
+        /// A `width` by `height` image, of the graphics buffer whose handle
+        /// is at `handle` if that is not 0, and what the call gave.
+        fn image(&mut self, device: u64, (width, height): (u64, u64), handle: u64) -> (u64, u64) {
+            let next = match handle {
+                0 => 0,
+                _ => {
+                    let native = self.words(&[1_000_010_000, 0, handle, 0, 0, 0, 0]);
+                    // After one that the tables lack.
+                    self.words(&[0x7fff_ffff, native])
+                }
+            };
+            // Two dimensions; one deep, one level, layer and sample.
+            let info = [
+                14,
+                next,
+                1 << 32,
+                37 | width << 32,
+                height | 1 << 32,
+                1 | 1 << 32,
+                1,
+                16,
+                0,
+                0,
+                0,
+            ];
+            let (info, to) = (self.words(&info), self.words(&[0]));
+            let done = self.call("vkCreateImage", &[device, info, 0, to]);
+            (self.long(to), done)
+        }
+    }
+
+    #[test]
+    fn programs_map_memory_the_host_has_too() {
+        let mut p = Program::new();
+        let device = p.device();
+        asked();
+        // The GPU's own is not for programs.
+        let (own, done) = p.memory(device, 100, 0);
+        assert_eq!(
+            (done, asked()),
+            (0, vec!["allocate 100 of 0 from none".to_owned()])
+        );
+        assert_eq!(p.map(device, own, 0, 1), Err(result(MAP_FAILED)));
+        // Whole pages of what the program sees.
+        let (memory, done) = p.memory(device, 0x4001, 1);
+        assert_eq!(done, 0);
+        assert_eq!(asked(), ["allocate 32768 of 1 from 1000178000 80 0"]);
+        assert_eq!(p.map(device, memory, 0, u64::MAX), Ok(SHARED));
+        assert_eq!(p.map(device, memory, 0x100, 0x7f00), Ok(SHARED + 0x100));
+        for (offset, size) in [(0x100, 0x7f01), (0x8000, 0), (0x8001, u64::MAX)] {
+            let mapped = p.map(device, memory, offset, size);
+            assert_eq!(mapped, Err(result(MAP_FAILED)), "{offset} {size}");
+        }
+        for (device, memory) in [(device, 1), (memory, memory)] {
+            assert_eq!(p.map(device, memory, 0, 1), Err(result(UNKNOWN)));
+        }
+        let call = p.call("vkMapMemory", &[device, memory, 0, 1, 0, 1]);
+        assert_eq!(call, result(UNKNOWN), "nowhere to say where");
+        // Nothing has to be done for either to see what the other wrote.
+        for name in [
+            "vkFlushMappedMemoryRanges",
+            "vkInvalidateMappedMemoryRanges",
+        ] {
+            assert_eq!(p.call(name, &[device, 1, 0]), 0);
+        }
+        p.call("vkUnmapMemory", &[device, memory]);
+        assert_eq!(asked(), [""; 0]);
+        // The host lets go of it before it goes.
+        p.call("vkFreeMemory", &[device, memory, 0]);
+        let gone = [
+            "free memory a000 of 3000",
+            "unshare 70000000 32768",
+            "unmap 32768",
+        ];
+        assert_eq!(asked(), gone);
+        assert_eq!(p.map(device, memory, 0, 1), Err(result(UNKNOWN)));
+    }
+
+    #[test]
+    fn memory_that_cannot_be_had_leaves_nothing() {
+        let mut p = Program::new();
+        let device = p.device();
+        asked();
+        // The host's error is the program's to see.
+        assert_eq!(p.memory(device, 2 << 20, 1), (0, result(-2)));
+        let allocate = "allocate 2097152 of 1 from 1000178000 80 0";
+        let gone = [allocate, "unshare 70000000 2097152", "unmap 2097152"];
+        assert_eq!(asked(), gone);
+        // No such type.
+        assert_eq!(p.memory(device, 8, 2).1, 0);
+        assert_eq!(p.memory(device, 8, 40).1, 0);
+        asked();
+        p.memory.full = true;
+        assert_eq!(p.memory(device, 8, 1), (0, result(UNKNOWN)));
+        assert_eq!(asked(), [""; 0]);
+    }
+
+    #[test]
+    fn images_of_windows_are_their_graphics_buffers() {
+        let mut p = Program::new();
+        let device = p.device();
+        // 100 by 50 pixels, in rows of 128.
+        p.memory.buffer = Some((0x500, [128, 50, 512], 0x8000));
+        asked();
+        let (image, done) = p.image(device, (100, 50), 0x500);
+        assert_eq!(done, 0);
+        assert_eq!(
+            p.driver.objects.host(Object::Image, image),
+            Some(128 << 32 | 0xb000)
+        );
+        let made = [
+            "image 128x50 1 80",
+            // Of the type programs may map, though the image may have both.
+            "allocate 32768 of 1 from 1000178000 80 0",
+            "bind a000 0 of 3000",
+        ];
+        assert_eq!(asked(), made);
+        p.call("vkDestroyImage", &[device, image, 0]);
+        let gone = [
+            "destroy image b000",
+            "free memory a000 of 3000",
+            "unmap 32768",
+        ];
+        assert_eq!(asked(), gone);
+        // Other images are only the host's.
+        let (image, done) = p.image(device, (100, 50), 0);
+        assert_eq!((done, asked()), (0, vec!["image 100x50 0 0".to_owned()]));
+        p.call("vkDestroyImage", &[device, image, 0]);
+        assert_eq!(asked(), ["destroy image b000"]);
+    }
+
+    #[test]
+    fn images_that_buffers_cannot_be_are_refused() {
+        let mut p = Program::new();
+        let device = p.device();
+        let mut refused = |buffer, size, handle, expected: &[&str]| {
+            p.memory.buffer = Some((0x500, buffer, 0x8000));
+            asked();
+            let (image, done) = p.image(device, size, handle);
+            assert_eq!((image, done), (0, result(UNKNOWN)), "{buffer:?}");
+            assert_eq!(asked(), expected, "{buffer:?}");
+        };
+        // No such buffer; or a smaller one.
+        refused([128, 50, 512], (100, 50), 0x501, &[]);
+        refused([128, 50, 512], (129, 50), 0x500, &["unmap 32768"]);
+        refused([128, 50, 512], (100, 51), 0x500, &["unmap 32768"]);
+        // The host would have other rows, or need more.
+        let destroy = "destroy image b000";
+        refused(
+            [128, 50, 1024],
+            (100, 50),
+            0x500,
+            &["image 128x50 1 80", destroy, "unmap 32768"],
+        );
+        refused(
+            [256, 50, 1024],
+            (100, 50),
+            0x500,
+            &["image 256x50 1 80", destroy, "unmap 32768"],
+        );
+        // It cannot bind it.
+        let tried = [
+            "image 192x40 1 80",
+            "allocate 32768 of 1 from 1000178000 80 0",
+            "bind a000 0 of 3000",
+            "free memory a000 of 3000",
+            destroy,
+            "unmap 32768",
+        ];
+        refused([192, 40, 768], (100, 40), 0x500, &tried);
+        // The host's own errors are the program's to see.
+        p.memory.buffer = Some((0x500, [13, 50, 52], 0x8000));
+        assert_eq!(p.image(device, (13, 50), 0x500), (0, result(-2)));
+        assert_eq!(asked(), ["image 13x50 1 80", "unmap 32768"]);
+        // An endless chain has no buffer.
+        let at = p.words(&[0x7fff_ffff, 0]);
+        p.memory.write(at + 8, &at.to_le_bytes());
+        let info = p.words(&[14, at, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let call = p.call("vkCreateImage", &[device, info, 0, info]);
+        assert_eq!((call, asked()), (result(UNKNOWN), vec![]));
+    }
+
+    #[test]
+    fn only_plain_images_are_of_buffers() {
+        let mut p = Program::new();
+        let device = p.device();
+        p.memory.buffer = Some((0x500, [128, 50, 512], 0x8000));
+        let native = p.words(&[1_000_010_000, 0, 0x500, 0, 0, 0, 0]);
+        let plain = [
+            14,
+            native,
+            1 << 32,
+            37 | 100 << 32,
+            50 | 1 << 32,
+            1 | 1 << 32,
+            1,
+            16,
+            0,
+            0,
+            0,
+        ];
+        let mut create = |info: [u64; 11]| {
+            let (info, to) = (p.words(&info), p.words(&[0]));
+            p.call("vkCreateImage", &[device, info, 0, to])
+        };
+        assert_eq!(create(plain), 0);
+        // Three dimensions, more depth, levels, layers or samples.
+        for (at, value) in [
+            (2, 2 << 32),
+            (4, 50 | 2 << 32),
+            (5, 2 | 1 << 32),
+            (5, 1 | 2 << 32),
+            (6, 4),
+        ] {
+            let mut other = plain;
+            other[at] = value;
+            assert_eq!(create(other), result(UNKNOWN), "{at}");
+        }
+    }
+
+    impl Program {
+        fn semaphore(&mut self, device: u64) -> u64 {
+            let (info, to) = (self.words(&[9, 0, 0]), self.words(&[0]));
+            assert_eq!(self.call("vkCreateSemaphore", &[device, info, 0, to]), 0);
+            self.long(to)
+        }
+    }
+
+    #[test]
+    fn windows_images_pass_between_the_program_and_android() {
+        let mut p = Program::new();
+        let device = p.device();
+        let (image, _) = p.image(device, (100, 50), 0);
+        let semaphore = p.semaphore(device);
+        let acquire = "vkAcquireImageANDROID";
+        let none = 0xffff_ffff;
+        let failed = result(UNKNOWN);
+        // No queue to signal with.
+        assert_eq!(
+            p.call(acquire, &[device, image, none, semaphore, 0]),
+            failed
+        );
+        let to = p.words(&[0]);
+        p.call("vkGetDeviceQueue", &[device, 0, 0, to]);
+        let queue = p.long(to);
+        let objects = &mut p.driver.objects;
+        let fence = objects.guest(&mut p.memory, Object::Fence, 0xe000, device);
+        let bad = objects.guest(&mut p.memory, Object::Fence, 0xe001, device);
+        let (fence, bad) = (fence.unwrap(), bad.unwrap());
+        asked();
+        for (semaphore, fence) in [(semaphore, fence), (semaphore, 0), (0, fence)] {
+            assert_eq!(p.call(acquire, &[device, image, none, semaphore, fence]), 0);
+        }
+        let submitted = [
+            "submit 1 c000 [] [d000] e000",
+            "submit 1 c000 [] [d000] 0",
+            "submit 1 c000 [] [] e000",
+        ];
+        assert_eq!(asked(), submitted);
+        assert_eq!(p.call(acquire, &[device, image, none, 0, bad]), failed);
+        asked();
+        // A descriptor is no fence, and all else has to be what it is.
+        for wrong in [
+            [device, image, 3, semaphore, 0],
+            [image, image, none, semaphore, 0],
+            [device, device, none, semaphore, 0],
+            [device, image, none, image, 0],
+            [device, image, none, 0, semaphore],
+        ] {
+            assert_eq!(p.call(acquire, &wrong), failed);
+        }
+        assert_eq!(asked(), [""; 0]);
+
+        let release = "vkQueueSignalReleaseImageANDROID";
+        let list = p.words(&[semaphore, semaphore]);
+        assert_eq!(p.call(release, &[queue, 2, list, image, to]), 0);
+        assert_eq!(asked(), ["submit 1 c000 [d000, d000] [] 0", "idle c000"]);
+        assert_eq!(p.word(to), u32::MAX, "no fence");
+        assert_eq!(p.call(release, &[queue, 0, 0, image, to]), 0);
+        assert_eq!(asked(), ["idle c000"]);
+        assert_eq!(p.call(release, &[queue, 1, 0, image, to]), failed);
+        assert_eq!(p.call(release, &[queue, 0, 0, image, 1]), failed);
+    }
+
+    #[test]
+    fn a_processes_memory_goes_with_it() {
+        let mut p = Program::new();
+        let device = p.device();
+        p.memory.buffer = Some((0x500, [128, 50, 512], 0x8000));
+        p.image(device, (100, 50), 0x500);
+        p.memory(device, 8, 1);
+        asked();
+        drop(p);
+        let gone = [
+            "wait 3000",
+            "free memory a000 of 3000",
+            "destroy image b000",
+            "free memory a000 of 3000",
+            "unmap 32768",
+            "destroy device 3000",
+            "destroy instance 1000",
+            "unmap 16384",
+        ];
+        assert_eq!(asked(), gone);
+        // With only its device, the memory goes, but nothing more is freed.
+        let mut p = Program::new();
+        let device = p.device();
+        p.memory.buffer = Some((0x500, [128, 50, 512], 0x8000));
+        p.image(device, (100, 50), 0x500);
+        asked();
+        p.call("vkDestroyDevice", &[device, 0]);
+        assert_eq!(asked(), ["destroy device 3000", "unmap 32768"]);
     }
 
     #[test]

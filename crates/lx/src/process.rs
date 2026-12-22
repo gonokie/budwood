@@ -17,7 +17,7 @@ use crate::loader::{self, AuxInfo, Exec, LoadError, Loaded};
 use crate::mm::AddressSpace;
 use crate::signal::Signal;
 use crate::syscall::{FutexQueue, Limits, RestartBlock, SignalState, ThreadSignals};
-use crate::vendor::VendorProcess;
+use crate::vendor::{Caller, VendorProcess};
 use crate::wait::Waiter;
 
 /// Who a process is. The runtime reports its own host IDs, so tools such as
@@ -510,7 +510,11 @@ impl Process {
             self.vendor = Some(self.kernel.vendor()?.connect());
         }
         let vendor = self.vendor.as_mut()?;
-        Some(vendor.call(&mut self.mm, number, args))
+        let caller = Caller {
+            mm: &mut self.mm,
+            fds: &self.fds,
+        };
+        Some(vendor.call(caller, number, args))
     }
 
     /// Creates a child process by copy-on-write forking this address space and

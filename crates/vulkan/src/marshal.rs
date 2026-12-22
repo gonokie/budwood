@@ -36,6 +36,37 @@ pub trait Memory {
     fn write(&mut self, at: u64, bytes: &[u8]) -> bool;
     /// Memory for objects, of `size` bytes, which starts as 0.
     fn allocate(&mut self, size: u64) -> Option<u64>;
+    /// Memory of at least `size` bytes that the host has too, which starts
+    /// as 0: where the program has it, and the host.
+    fn share(&mut self, size: u64) -> Option<(u64, Box<dyn HostMemory>)>;
+    /// Takes the `size` bytes at `at`, from [`Memory::share`], from the
+    /// program.
+    fn unshare(&mut self, at: u64, size: u64);
+    /// The pixels of the graphics buffer whose `native_handle_t` is at
+    /// `handle`.
+    fn buffer(&mut self, handle: u64) -> Option<Pixels>;
+}
+
+/// Memory of a program's, or of several, as the host has it, until dropped.
+/// It is on whole pages of the host's.
+pub trait HostMemory: Send + std::fmt::Debug {
+    /// Where it is, as an address whose provenance is exposed.
+    fn address(&self) -> u64;
+    /// Its size in bytes.
+    fn size(&self) -> u64;
+}
+
+/// A graphics buffer's pixels.
+#[derive(Debug)]
+pub struct Pixels {
+    /// The pixels in each row, with those past the buffer's width.
+    pub width: u64,
+    /// Its height.
+    pub height: u64,
+    /// The bytes in each row.
+    pub row: u64,
+    /// The memory, which starts with the first pixel.
+    pub host: Box<dyn HostMemory>,
 }
 
 /// A call the program got wrong: a pointer to nothing, an object it does not
@@ -61,10 +92,10 @@ pub trait Handles {
 
 /// Memory of the host's that a Vulkan function may write.
 #[derive(Debug)]
-struct Block(Box<[AtomicU64]>);
+pub(crate) struct Block(Box<[AtomicU64]>);
 
 impl Block {
-    fn new(bytes: &[u8]) -> Self {
+    pub(crate) fn new(bytes: &[u8]) -> Self {
         // Never empty, so that it has an address.
         let mut words: Vec<AtomicU64> = bytes
             .chunks(8)
@@ -80,12 +111,12 @@ impl Block {
         Self(words.into())
     }
 
-    fn address(&self) -> u64 {
+    pub(crate) fn address(&self) -> u64 {
         self.0.as_ptr().expose_provenance() as u64
     }
 
     /// The number at `at`, of 32 bits or 64.
-    fn number(&self, at: usize, wide: bool) -> u64 {
+    pub(crate) fn number(&self, at: usize, wide: bool) -> u64 {
         number(&self.bytes(usize::MAX), at, wide)
     }
 
@@ -118,6 +149,8 @@ pub struct Call<'a> {
     left: usize,
     /// The program's names of the objects it passed itself, in order.
     pub passed: Vec<(Object, u64)>,
+    /// And of those it was given.
+    pub made: Vec<(Object, u64)>,
 }
 
 impl std::fmt::Debug for Call<'_> {
@@ -164,7 +197,48 @@ impl<'a> Call<'a> {
             results: Vec::new(),
             left: MOST,
             passed: Vec::new(),
+            made: Vec::new(),
         }
+    }
+
+    /// The program's memory.
+    pub(crate) fn memory(&mut self) -> &mut dyn Memory {
+        self.memory
+    }
+
+    /// The copy that starts at `address`, if it has `len` bytes.
+    fn at(&self, address: u64, len: usize) -> Result<&Block, Refused> {
+        let block = self.blocks.iter().find(|b| b.address() == address);
+        block.filter(|b| len <= 8 * b.0.len()).ok_or(Refused)
+    }
+
+    /// The number at `at` in the copy that starts at `address`.
+    pub(crate) fn number(&self, address: u64, at: usize, wide: bool) -> Result<u64, Refused> {
+        let len = at + if wide { 8 } else { 4 };
+        Ok(self.at(address, len)?.number(at, wide))
+    }
+
+    /// Changes it.
+    pub(crate) fn set(
+        &mut self,
+        address: u64,
+        at: usize,
+        value: u64,
+        wide: bool,
+    ) -> Result<(), Refused> {
+        let len = if wide { 8 } else { 4 };
+        let word = &self.at(address, at + len)?.0[at / 8];
+        let mut bytes = word.load(Ordering::Relaxed).to_ne_bytes();
+        bytes[at % 8..at % 8 + len].copy_from_slice(&value.to_ne_bytes()[..len]);
+        word.store(u64::from_ne_bytes(bytes), Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Keeps `block` with the copies, and gives its address.
+    pub(crate) fn add(&mut self, block: Block) -> u64 {
+        let address = block.address();
+        self.blocks.push(block);
+        address
     }
 
     /// The host's arguments for `function`, whose parameters the program
@@ -476,7 +550,9 @@ impl<'a> Call<'a> {
         let host = number(bytes, at, true);
         if host != 0 {
             let guest = self.handles.guest(self.memory, object, host, parent);
-            put(bytes, at, guest.ok_or(Refused)?);
+            let guest = guest.ok_or(Refused)?;
+            self.made.push((object, guest));
+            put(bytes, at, guest);
         }
         Ok(())
     }

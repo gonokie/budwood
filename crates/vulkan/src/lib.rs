@@ -13,6 +13,7 @@
 pub mod driver;
 pub mod host;
 pub mod marshal;
+mod memory;
 #[rustfmt::skip]
 #[allow(clippy::unreadable_literal, reason = "Vulkan's numbers")]
 pub mod registry;

@@ -629,7 +629,7 @@ fn vulkan_library() -> Option<PathBuf> {
 }
 
 #[test]
-fn opengl_es_starts_on_the_macs_gpu() {
+fn opengl_es_draws_on_the_macs_gpu() {
     let Some(root) = android_root() else { return };
     let Some(library) = vulkan_library() else {
         eprintln!("no MoltenVK; set BUDWOOD_VULKAN to its library; skipping");
@@ -639,6 +639,9 @@ fn opengl_es_starts_on_the_macs_gpu() {
     std::fs::create_dir_all(&dir).expect("create the test directory in the root");
     let libraries = [
         "system/lib64/libEGL.so",
+        "system/lib64/libGLESv2.so",
+        "system/lib64/libmediandk.so",
+        "system/lib64/libnativewindow.so",
         "apex/com.android.runtime/lib64/bionic/libc.so",
     ];
     support::android_guest(&root, "gles", &libraries, &dir.join("gles"));
@@ -659,7 +662,7 @@ fn opengl_es_starts_on_the_macs_gpu() {
         &[],
     )
     .success();
-    assert_eq!(r.stdout, "EGL 1.5\nOpenGL_ES\n", "{}", r.stderr);
+    assert_eq!(r.stdout, "EGL 1.5\nOpenGL_ES\n6 frames\n", "{}", r.stderr);
     // ANGLE names the GPU it found.
     assert!(r.stderr.contains("Renderer (Vulkan 1."), "{}", r.stderr);
 }

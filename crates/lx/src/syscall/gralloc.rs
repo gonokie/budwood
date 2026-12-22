@@ -15,13 +15,13 @@
 use std::sync::Arc;
 
 use crate::errno::Errno;
-use crate::fs::{OpenFile, seal};
+use crate::fs::{FdTable, OpenFile, seal};
 use crate::gralloc::{
     Buffer, CPU_USAGE, HEADER_LEN, HEADER_SIZE, MAX_ENCODED, STANDARD_METADATA, Slot, decode,
     encode,
 };
 use crate::layout::PAGE_SIZE;
-use crate::mm::Placement;
+use crate::mm::{AddressSpace, Placement};
 use crate::process::Process;
 use crate::shared::SharedFile as _;
 use crate::vma::{Prot, VmaKind};
@@ -111,6 +111,27 @@ struct Imported {
     fd: i32,
 }
 
+/// The descriptor in the handle at `at`, if it is one of budwood's.
+fn handle_fd(mm: &mut AddressSpace, at: u64) -> Option<i32> {
+    let mut bytes = [0; HANDLE_SIZE];
+    mm.read_user(at, &mut bytes).ok()?;
+    let word = |i: usize| i32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().expect("4"));
+    let fd = word(3);
+    let ours = std::array::from_fn(word) == handle(fd);
+    ours.then_some(fd)
+}
+
+/// The buffer whose handle is at `at`, imported or not, with its file.
+pub(crate) fn buffer_at(
+    mm: &mut AddressSpace,
+    fds: &FdTable,
+    at: u64,
+) -> Option<(Buffer, Arc<OpenFile>)> {
+    let fd = usize::try_from(handle_fd(mm, at)?).ok()?;
+    let file = Arc::clone(fds.get(fd).ok()?.host()?);
+    Some((buffer_in(&file)?, file))
+}
+
 impl Process {
     /// Does the mapper call numbered `number`: 0 or an `AIMapper_Error`,
     /// but for the calls that give a size or an error below 0.
@@ -159,14 +180,7 @@ impl Process {
 
     /// The descriptor in the handle at `at`, if it is one of budwood's.
     fn handle_fd(&mut self, at: u64) -> Result<i32, Error> {
-        let mut bytes = [0; HANDLE_SIZE];
-        self.mm
-            .read_user(at, &mut bytes)
-            .map_err(|_| Error::BadBuffer)?;
-        let word = |i: usize| i32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().expect("4"));
-        let fd = word(3);
-        let ours = std::array::from_fn(word) == handle(fd);
-        ours.then_some(fd).ok_or(Error::BadBuffer)
+        handle_fd(&mut self.mm, at).ok_or(Error::BadBuffer)
     }
 
     /// The buffer imported as the handle at `at`.

@@ -42,6 +42,7 @@ use crate::errno::Errno;
 use crate::fs::Follow;
 use crate::loader::Loaded;
 use crate::process::Process;
+use crate::procfs::ProcessFile;
 use crate::signal::Signal;
 use crate::vendor;
 use pending::Sender;
@@ -93,6 +94,11 @@ pub enum SyscallResult {
     /// `kill` targeting other processes: the runtime delivers the signal to
     /// each target after dropping the sender's lock.
     Signal(ExternalSignal),
+    /// The call reads this file of another process. The runtime gets the
+    /// contents from [`Kernel::process_file`](crate::kernel::Kernel::process_file)
+    /// after dropping the caller's lock, passes them to [`Process::answer`],
+    /// and makes the call again.
+    ProcessFile(ProcessFile),
 }
 
 /// A system call the runtime cannot perform faithfully.
@@ -142,6 +148,21 @@ impl Process {
     /// Performs system call `number` with `args` (`x0`-`x5`) for the
     /// current thread, whose stack pointer is `sp`.
     pub fn syscall_at(
+        &mut self,
+        sp: u64,
+        number: u64,
+        args: [u64; 6],
+    ) -> Result<SyscallResult, SyscallError> {
+        let result = self.perform(sp, number, args);
+        self.others.answer = None;
+        // Without the file it found nothing at that path, and did nothing.
+        match self.others.asked.take() {
+            Some(file) => Ok(SyscallResult::ProcessFile(file)),
+            None => result,
+        }
+    }
+
+    fn perform(
         &mut self,
         sp: u64,
         number: u64,

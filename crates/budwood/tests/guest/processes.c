@@ -1203,11 +1203,65 @@ static int test_file_access(const char *self) {
     return 0;
 }
 
+/* Reads all of the file, NUL-terminated: its length, or an error. */
+static i64 read_proc(i64 pid, const char *name, char *buf, size_t size) {
+    char path[64] = "/proc/";
+    size_t len = str_len(path), digits = 0;
+    char number[20];
+    for (i64 rest = pid; rest > 0; rest /= 10) number[digits++] = (char)('0' + rest % 10);
+    while (digits > 0) path[len++] = number[--digits];
+    for (; *name; name++) path[len++] = *name;
+    path[len] = 0;
+    i64 fd = syscall4(NR_openat, AT_FDCWD, path, 0, 0);
+    if (fd < 0) return fd;
+    i64 n = syscall3(NR_read, fd, buf, size - 1);
+    CHECK(n >= 0 && syscall1(NR_close, fd) == 0);
+    buf[n] = 0;
+    return n;
+}
+
+/* The state in a stat line: after the last parenthesis and a space. */
+static char state_of(const char *stat) {
+    const char *end = 0;
+    for (; *stat; stat++)
+        if (*stat == ')') end = stat;
+    CHECK(end && end[1] == ' ');
+    return end[2];
+}
+
+/* Two processes read each other's files at once, again and again, and then
+ * one reads the other after it ended. */
+static int test_read_each_other(void) {
+    char buf[4096];
+    i64 parent = syscall0(NR_getpid);
+    i64 child = do_fork();
+    CHECK(child >= 0);
+    i64 other = child == 0 ? parent : child;
+    for (int i = 0; i < 1000; i++) {
+        CHECK(read_proc(other, "/stat", buf, sizeof buf) > 0);
+        /* The child may have ended, and nothing else. */
+        char state = state_of(buf);
+        CHECK(state == 'R' || state == 'S' || (child != 0 && state == 'Z'));
+        CHECK(read_proc(other, "/status", buf, sizeof buf) > 0 && starts_with(buf, "Name:\t"));
+        CHECK(read_proc(other, "/cmdline", buf, sizeof buf) >= 0);
+    }
+    if (child == 0) exit_group(0);
+    struct siginfo_k info;
+    CHECK(syscall6(NR_waitid, P_PID, child, (i64)&info, WEXITED | WNOWAIT, 0, 0) == 0);
+    CHECK(read_proc(child, "/stat", buf, sizeof buf) > 0 && state_of(buf) == 'Z');
+    i32 status = 0;
+    CHECK(syscall4(NR_wait4, child, &status, 0, 0) == child && status == 0);
+    CHECK(read_proc(child, "/stat", buf, sizeof buf) == -ENOENT);
+    put("read-each-other ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc >= 2);
     if (str_eq(argv[1], "fork-wait")) return test_fork_wait();
     if (str_eq(argv[1], "pipe-ipc")) return test_pipe_ipc();
+    if (str_eq(argv[1], "read-each-other")) return test_read_each_other();
     if (str_eq(argv[1], "fork-exec")) {
         CHECK(argc >= 4);
         return test_fork_exec(argv[2], argv[3]);

@@ -2,9 +2,13 @@
 //! themselves and the machine, generated from the process's state, and
 //! files the runtime provides.
 
+use std::cell::RefCell;
+use std::sync::PoisonError;
+
 use crate::creds::Ids;
 use crate::errno::Errno;
 use crate::fs::{DirEntry, Listing, OpenFile};
+use crate::kernel::Kernel;
 use crate::layout::PAGE_SIZE;
 use crate::mem::GuestRam;
 use crate::process::{Process, Tid};
@@ -142,13 +146,27 @@ fn meminfo(ram: &GuestRam) -> String {
     text
 }
 
+/// A thread's name, up to its NUL.
+fn until_nul(name: &[u8; 16]) -> &[u8] {
+    let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    &name[..len]
+}
+
 /// A thread's name as `status` shows it: up to its NUL, with newlines and
 /// backslashes escaped, so that it stays on its line.
 fn status_name(name: &[u8; 16]) -> String {
-    let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-    String::from_utf8_lossy(&name[..len])
+    String::from_utf8_lossy(until_nul(name))
         .replace('\\', "\\\\")
         .replace('\n', "\\n")
+}
+
+/// What a process's call needs of other processes, and was told.
+#[derive(Debug, Default)]
+pub(crate) struct Others {
+    /// The file the call could not go on without.
+    pub(crate) asked: RefCell<Option<ProcessFile>>,
+    /// The one it asked for, with its contents if it exists.
+    pub(crate) answer: Option<(ProcessFile, Option<Vec<u8>>)>,
 }
 
 /// A `task/<tid>/<file>` path below `/proc/<pid>/`, as the tid and file.
@@ -159,7 +177,131 @@ fn task_file(rest: &[u8]) -> Option<(Tid, &[u8])> {
     Some((tid, task[digits..].strip_prefix(b"/")?))
 }
 
+/// A file under `/proc/<pid>/` that every process may read of another.
+///
+/// A call runs with its own process locked, and locking another from there
+/// would deadlock when two read each other. The runtime asks the kernel for
+/// the contents ([`Kernel::process_file`]) with the caller unlocked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessFile {
+    pid: u32,
+    /// Its path below `/proc/<pid>/`.
+    name: Vec<u8>,
+}
+
+impl ProcessFile {
+    /// The file at canonical guest path `path`, if it is one.
+    fn at(path: &[u8]) -> Option<Self> {
+        let rest = path.strip_prefix(b"/proc/")?;
+        let slash = rest.iter().position(|&b| b == b'/')?;
+        let digits = std::str::from_utf8(&rest[..slash]).ok()?;
+        let pid: u32 = digits.parse().ok()?;
+        let name = &rest[slash + 1..];
+        let known = matches!(name, b"stat" | b"status" | b"cmdline")
+            || matches!(task_file(name), Some((_, b"stat" | b"status")));
+        // Only as the kernel would write the number.
+        (known && pid.to_string() == digits).then(|| Self {
+            pid,
+            name: name.to_vec(),
+        })
+    }
+}
+
+/// What is left of a process that ended, until its parent collects it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Zombie {
+    pub(crate) name: [u8; 16],
+    pub(crate) ppid: u32,
+    pub(crate) pgid: u32,
+    pub(crate) sid: u32,
+    pub(crate) uid: u32,
+}
+
+impl Zombie {
+    /// Its file `file`, which has only what Linux still knows of one.
+    fn file(&self, file: &ProcessFile) -> Option<Vec<u8>> {
+        let (pid, uid) = (file.pid, self.uid);
+        match file.name.as_slice() {
+            b"stat" => {
+                let mut fields = vec!["0".to_owned(); 50];
+                for (number, value) in [
+                    (3, "Z".to_owned()),
+                    (4, self.ppid.to_string()),
+                    (5, self.pgid.to_string()),
+                    (6, self.sid.to_string()),
+                    (8, "-1".into()),
+                    (18, "20".into()),
+                    (38, "17".into()),
+                ] {
+                    fields[number - 3] = value;
+                }
+                let name = String::from_utf8_lossy(until_nul(&self.name));
+                Some(format!("{pid} ({name}) {}\n", fields.join(" ")).into_bytes())
+            }
+            b"status" => {
+                let (name, ppid) = (status_name(&self.name), self.ppid);
+                let text = format!(
+                    "Name:\t{name}\nState:\tZ (zombie)\nTgid:\t{pid}\nPid:\t{pid}\n\
+                     PPid:\t{ppid}\nTracerPid:\t0\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n\
+                     Threads:\t1\n"
+                );
+                Some(text.into_bytes())
+            }
+            b"cmdline" => Some(Vec::new()),
+            _ => None,
+        }
+    }
+}
+
+impl Kernel {
+    /// The contents of another process's `file`, or `None` if there is no
+    /// such process or thread. Must not be called with any process lock held.
+    pub fn process_file(&self, file: &ProcessFile) -> Option<Vec<u8>> {
+        if let Some(process) = self.process(file.pid) {
+            let process = process.lock().unwrap_or_else(PoisonError::into_inner);
+            return process.process_file(&file.name, false);
+        }
+        self.zombie(file.pid)?.file(file)
+    }
+}
+
 impl Process {
+    /// Takes `contents`, which [`Kernel::process_file`] had for `file`, for
+    /// the call that is then made again.
+    pub fn answer(&mut self, file: ProcessFile, contents: Option<Vec<u8>>) {
+        self.others.answer = Some((file, contents));
+    }
+
+    /// The contents of `file`, another process's, if they are known. If
+    /// not, the call must ask for them.
+    fn other_file(&self, file: ProcessFile) -> Option<Vec<u8>> {
+        if let Some((known, contents)) = &self.others.answer
+            && *known == file
+        {
+            return contents.clone();
+        }
+        self.others.asked.replace(Some(file));
+        None
+    }
+
+    /// The file `name` below `/proc/<pid>/`, of those others may read, as
+    /// the process itself sees it, or as others do.
+    fn process_file(&self, name: &[u8], own: bool) -> Option<Vec<u8>> {
+        let pid = self.ids().pid;
+        Some(match name {
+            b"stat" => self.stat_line(None, own).into_bytes(),
+            b"status" => self.status(pid).into_bytes(),
+            b"cmdline" => self.cmdline().to_vec(),
+            _ => match task_file(name)? {
+                (tid, b"stat") if self.has_thread(tid) => {
+                    self.stat_line(Some(tid), own).into_bytes()
+                }
+                (tid, b"status") if self.has_thread(tid) => self.status(tid).into_bytes(),
+                _ => return None,
+            },
+        })
+    }
+
     /// The SELinux attribute file at canonical guest path `path`, if it is
     /// one: `attr/<name>` below `/proc/thread-self/`, `/proc/self/`,
     /// `/proc/<pid>/` or one of its `task/<tid>/`. `/proc/self` is the
@@ -251,21 +393,13 @@ impl Process {
         {
             return match rest {
                 b"maps" => Some(self.maps()),
-                b"stat" => Some(self.stat_line(None).into_bytes()),
-                b"status" => Some(self.status(self.ids().pid).into_bytes()),
-                b"cmdline" => Some(self.cmdline().to_vec()),
                 b"cgroup" => self.kernel().cgroups().membership(self.ids().pid),
                 b"mounts" => Some(self.root().list_mounts()),
-                _ => match task_file(rest) {
-                    Some((tid, b"stat")) if self.has_thread(tid) => {
-                        Some(self.stat_line(Some(tid)).into_bytes())
-                    }
-                    Some((tid, b"status")) if self.has_thread(tid) => {
-                        Some(self.status(tid).into_bytes())
-                    }
-                    _ => None,
-                },
+                _ => self.process_file(rest, true),
             };
+        }
+        if let Some(file) = ProcessFile::at(path) {
+            return self.other_file(file);
         }
         if let Some(contents) = crate::selinux::selinuxfs_file(path) {
             return Some(contents);
@@ -322,16 +456,16 @@ impl Process {
     /// 52 fields after the name. What the runtime does not track (CPU
     /// times, fault counts, the code and data bounds) is 0, as Linux shows
     /// fields a reader may not see. A thread's line has its own ID, name,
-    /// nice value, mask and pending signals, without the process's.
-    fn stat_line(&self, task: Option<Tid>) -> String {
+    /// nice value, mask and pending signals, without the process's. Only the
+    /// process's `own` has where its stack starts, as on Linux, which hides
+    /// addresses from whoever may not trace it.
+    fn stat_line(&self, task: Option<Tid>, own: bool) -> String {
         let ids = self.ids();
         let (id, named, signalled) = match task {
             Some(tid) => (tid, self.thread_by_tid(tid), self.thread_by_tid(tid)),
             None => (ids.pid, self.leader(), self.thread()),
         };
-        let name = named.name;
-        let comm_len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-        let comm = String::from_utf8_lossy(&name[..comm_len]);
+        let comm = String::from_utf8_lossy(until_nul(&named.name));
         let vsize = self.mm.mapped_bytes();
         let rss = self.mm.resident_bytes() / PAGE_SIZE;
         let nice = named.nice;
@@ -343,13 +477,13 @@ impl Process {
         };
         let pending = signalled.signals.pending.set() | shared;
         let fields: [String; 50] = [
-            "R".into(),           // 3 state
-            ids.ppid.to_string(), // 4 ppid
-            ids.pid.to_string(),  // 5 pgrp: leads its own group
-            ids.pid.to_string(),  // 6 session
-            "0".into(),           // 7 tty_nr
-            "-1".into(),          // 8 tpgid
-            "0".into(),           // 9 flags
+            self.state(id)[..1].into(), // 3 state
+            ids.ppid.to_string(),       // 4 ppid
+            ids.pid.to_string(),        // 5 pgrp: leads its own group
+            ids.pid.to_string(),        // 6 session
+            "0".into(),                 // 7 tty_nr
+            "-1".into(),                // 8 tpgid
+            "0".into(),                 // 9 flags
             "0".into(),
             "0".into(),
             "0".into(),
@@ -367,8 +501,8 @@ impl Process {
             rss.to_string(),                 // 24 rss
             u64::MAX.to_string(),            // 25 rsslim
             "0".into(),
-            "0".into(),                     // 26-27 startcode, endcode
-            self.start_stack().to_string(), // 28 startstack
+            "0".into(), // 26-27 startcode, endcode
+            if own { self.start_stack() } else { 0 }.to_string(), // 28 startstack
             "0".into(),
             "0".into(),                                // 29-30 kstkesp, kstkeip
             pending.to_string(),                       // 31 pending signals
@@ -397,19 +531,29 @@ impl Process {
         format!("{id} ({comm}) {}\n", fields.join(" "))
     }
 
+    /// What thread `tid` is doing, or that the main one ended.
+    fn state(&self, tid: Tid) -> &'static str {
+        if !self.has_thread(tid) {
+            "Z (zombie)"
+        } else if self.is_blocked(tid) {
+            "S (sleeping)"
+        } else {
+            "R (running)"
+        }
+    }
+
     /// `/proc/self/task/<tid>/status`, or `/proc/self/status` for the main
     /// thread: Linux's lines, in its order, leaving out those for what lx
     /// does not track.
     fn status(&self, tid: Tid) -> String {
         let ids = self.ids();
         // The main thread's outlives it, as `/proc/self` does.
-        let (thread, state) = if !self.has_thread(tid) {
-            (self.leader(), "Z (zombie)")
-        } else if self.is_blocked(tid) {
-            (self.thread_by_tid(tid), "S (sleeping)")
+        let thread = if self.has_thread(tid) {
+            self.thread_by_tid(tid)
         } else {
-            (self.thread_by_tid(tid), "R (running)")
+            self.leader()
         };
+        let state = self.state(tid);
         let creds = self.credentials();
         let four = |ids: Ids| format!("{}\t{}\t{}\t{}", ids.real, ids.effective, ids.saved, ids.fs);
         let groups: String = creds.groups().iter().map(|g| format!("{g} ")).collect();
@@ -876,5 +1020,188 @@ mod tests {
         assert_eq!(get(&after, "AnonPages"), used + 4);
         p.mm.ram().free_frame(frame);
         assert_eq!(meminfo_fields(&meminfo(p.mm.ram())), fields);
+    }
+
+    /// Two processes of one kernel: the first, with scratch memory to call
+    /// from, and the second. Their root is empty, without the host's own
+    /// `/proc`.
+    fn two() -> (Process, u64, Arc<std::sync::Mutex<Process>>) {
+        use crate::syscall::testing::{IDS, process_of};
+
+        let kernel = Kernel::new();
+        let dir = crate::fs::testing::TempDir::new();
+        let root = dir.path();
+        let (reader, scratch) = process_of(&kernel, IDS, root);
+        let ids = crate::process::Identity {
+            pid: 77,
+            ppid: 4242,
+            uid: 10056,
+            gid: 10056,
+        };
+        let (mut other, _) = process_of(&kernel, ids, root);
+        other.name_thread(*b"acore\0\0\0\0\0\0\0\0\0\0\0");
+        (reader, scratch, kernel.add(other).unwrap())
+    }
+
+    /// What `p` reads at `path`, as the runtime has it do.
+    fn read(p: &mut Process, scratch: u64, path: &str) -> Result<Vec<u8>, i64> {
+        use crate::syscall::table::nr;
+
+        const CWD: u64 = (-100_i64).cast_unsigned();
+        p.mm.write_user(scratch, path.as_bytes()).unwrap();
+        p.mm.write_user(scratch + path.len() as u64, &[0]).unwrap();
+        let args = [CWD, scratch, 0, 0, 0, 0];
+        let mut result = p.syscall(nr::OPENAT, args);
+        if let Ok(crate::syscall::SyscallResult::ProcessFile(file)) = result {
+            let contents = p.kernel().process_file(&file);
+            p.answer(file, contents);
+            result = p.syscall(nr::OPENAT, args);
+        }
+        let value = |result| match result {
+            Ok(crate::syscall::SyscallResult::Return(value)) => value.cast_signed(),
+            other => panic!("{path}: {other:?}"),
+        };
+        let fd = value(result);
+        if fd < 0 {
+            return Err(fd);
+        }
+        let to = scratch + 4096;
+        let len = value(p.syscall(nr::READ, [fd.cast_unsigned(), to, 4096, 0, 0, 0]));
+        let mut buf = vec![0; usize::try_from(len).unwrap()];
+        p.mm.read_user(to, &mut buf).unwrap();
+        Ok(buf)
+    }
+
+    const NOT_FOUND: Result<Vec<u8>, i64> = Err(-2);
+
+    #[test]
+    fn a_process_reads_anothers_files() {
+        let (mut p, scratch, other) = two();
+        let stat = read(&mut p, scratch, "/proc/77/stat").unwrap();
+        assert!(stat.starts_with(b"77 (acore) R 4242 77 77 "));
+        let own = lock(&other).generated_file(b"/proc/self/stat").unwrap();
+        assert_eq!(stat_fields(&stat)[1..25], stat_fields(&own)[1..25]);
+        assert_eq!(stat_fields(&stat)[28 - 3], "0", "an address");
+        let status = read(&mut p, scratch, "/proc/77/status").unwrap();
+        let own = lock(&other).generated_file(b"/proc/self/status").unwrap();
+        assert_eq!(status, own);
+        let status = String::from_utf8(status).unwrap();
+        assert!(status.contains("\nUid:\t10056\t10056\t10056\t10056\n"));
+        assert_eq!(read(&mut p, scratch, "/proc/77/cmdline"), Ok(vec![]));
+        // A thread's; and one that waits.
+        let tid = lock(&other).add_thread(0);
+        let path = format!("/proc/77/task/{tid}/stat");
+        let stat = read(&mut p, scratch, &path).unwrap();
+        assert!(stat.starts_with(format!("{tid} (acore) R ").as_bytes()));
+        let path = format!("/proc/77/task/{tid}/status");
+        let status = read(&mut p, scratch, &path).unwrap();
+        assert!(String::from_utf8(status).unwrap().contains("\nTgid:\t77\n"));
+        for missing in [
+            "/proc/77/maps",
+            "/proc/77/task/78/statm",
+            "/proc/77/task/9999/stat",
+            "/proc/77/task/9999/status",
+            "/proc/077/stat",
+            "/proc/+77/stat",
+            "/proc/78/stat",
+            "/proc/78/status",
+            "/proc/x/stat",
+        ] {
+            assert_eq!(read(&mut p, scratch, missing), NOT_FOUND, "{missing}");
+        }
+    }
+
+    #[test]
+    fn a_call_asks_for_what_another_process_has() {
+        use crate::syscall::{SyscallResult, table::nr};
+
+        let (mut p, scratch, _other) = two();
+        p.mm.write_user(scratch, b"/proc/77/stat\0").unwrap();
+        let open = [(-100_i64).cast_unsigned(), scratch, 0, 0, 0, 0];
+        let file = ProcessFile::at(b"/proc/77/stat").unwrap();
+        let asks = Ok(SyscallResult::ProcessFile(file.clone()));
+        assert_eq!(p.syscall(nr::OPENAT, open), asks);
+        // The answer is to one call only, and to the question asked.
+        p.answer(file.clone(), Some(b"it".to_vec()));
+        assert!(matches!(
+            p.syscall(nr::OPENAT, open),
+            Ok(SyscallResult::Return(fd)) if fd.cast_signed() >= 0
+        ));
+        assert_eq!(p.syscall(nr::OPENAT, open), asks);
+        p.answer(ProcessFile::at(b"/proc/77/status").unwrap(), None);
+        assert_eq!(p.syscall(nr::OPENAT, open), asks);
+        // It can be looked at, and not written.
+        for (mode, value) in [(4, 0), (2, -13)] {
+            let access = [open[0], scratch, mode, 0, 0, 0];
+            assert_eq!(p.syscall(nr::FACCESSAT, access), asks);
+            p.answer(file.clone(), Some(Vec::new()));
+            let value = Ok(SyscallResult::Return(i64::from(value).cast_unsigned()));
+            assert_eq!(p.syscall(nr::FACCESSAT, access), value);
+        }
+        // No other call is held up.
+        let pid = p.syscall(nr::GETPID, [0; 6]);
+        assert_eq!(pid, Ok(SyscallResult::Return(4242)));
+    }
+
+    #[test]
+    fn what_a_process_does_is_its_state() {
+        let (mut p, scratch, other) = two();
+        let waiter = Arc::new(crate::wait::Waiter::new());
+        let mut state = |change: &dyn Fn(&mut Process)| {
+            change(&mut lock(&other));
+            let stat = stat_fields(&read(&mut p, scratch, "/proc/77/stat").unwrap());
+            stat[0].clone()
+        };
+        assert_eq!(state(&|_| ()), "R");
+        assert_eq!(state(&|other| other.block_on(&waiter)), "S");
+        // The main thread ended, and another goes on.
+        let ends = |other: &mut Process| {
+            let tid = other.add_thread(0);
+            let _ = other.syscall(crate::syscall::table::nr::EXIT, [0; 6]);
+            other.switch_to(tid);
+        };
+        assert_eq!(state(&ends), "Z");
+    }
+
+    #[test]
+    fn an_ended_process_is_a_zombie_until_collected() {
+        use crate::kernel::{ExitStatus, WaitEvents, WaitTarget};
+
+        let (reader, scratch, other) = two();
+        let kernel = Arc::clone(reader.kernel());
+        // Its parent, the reader, is there to collect it.
+        let reader = kernel.add(reader).unwrap();
+        lock(&other).set_credentials(crate::creds::Credentials::new(7, 8));
+        // It has the last name its main thread took, and no other thread's.
+        lock(&other).name_thread(*b"provider\0\0\0\0\0\0\0\0");
+        let tid = lock(&other).add_thread(0);
+        lock(&other).switch_to(tid);
+        lock(&other).name_thread(*b"worker\0\0\0\0\0\0\0\0\0\0");
+        kernel.record_exit(77, ExitStatus::Exited(3));
+        drop(other);
+        let mut p = lock(&reader);
+        let stat = read(&mut p, scratch, "/proc/77/stat").unwrap();
+        assert!(stat.starts_with(b"77 (provider) Z 4242 77 77 0 -1 0 "));
+        let fields = stat_fields(&stat);
+        assert_eq!(fields.len(), 50);
+        assert_eq!(
+            (fields[18 - 3].as_str(), fields[38 - 3].as_str()),
+            ("20", "17")
+        );
+        let status = read(&mut p, scratch, "/proc/77/status").unwrap();
+        assert_eq!(
+            String::from_utf8(status).unwrap(),
+            "Name:\tprovider\nState:\tZ (zombie)\nTgid:\t77\nPid:\t77\nPPid:\t4242\n\
+             TracerPid:\t0\nUid:\t7\t7\t7\t7\nThreads:\t1\n"
+        );
+        assert_eq!(read(&mut p, scratch, "/proc/77/cmdline"), Ok(vec![]));
+        assert_eq!(read(&mut p, scratch, "/proc/77/task/77/stat"), NOT_FOUND);
+        let collected = kernel.reap_child(4242, WaitTarget::Any, WaitEvents::EXITED, true);
+        assert_eq!(collected.unwrap().unwrap().pid, 77);
+        assert_eq!(read(&mut p, scratch, "/proc/77/stat"), NOT_FOUND);
+    }
+
+    fn lock(process: &std::sync::Mutex<Process>) -> std::sync::MutexGuard<'_, Process> {
+        process.lock().unwrap()
     }
 }

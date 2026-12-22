@@ -622,6 +622,15 @@ fn fork_cow_wait4_waitid_and_cross_process_kill() {
 }
 
 #[test]
+fn processes_read_each_others_proc_files_at_once() {
+    let exe = guest("processes", Link::Static);
+    for attempt in 0..3 {
+        let r = run(&[], &exe, &["read-each-other"]).success();
+        assert_eq!(r.stdout, "read-each-other ok\n", "attempt {attempt}");
+    }
+}
+
+#[test]
 fn binder_device_buffer_context_manager_and_looper() {
     for link in [Link::Static, Link::Pie] {
         let exe = guest("binder", link);

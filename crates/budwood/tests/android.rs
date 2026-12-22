@@ -44,6 +44,9 @@ fn environment(root: &Path) -> &'static [(String, String)] {
     })
 }
 
+/// Held by a test that has zygote's socket: a root has one.
+static ZYGOTE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The `export NAME VALUE` lines of an init script or environment file.
 fn exports(file: &Path) -> Vec<(String, String)> {
     let text =
@@ -545,25 +548,27 @@ fn servicemanager_serves_the_service_tool() {
     // budwood's own services register as soon as servicemanager runs.
     assert_eq!(
         r.stdout,
-        "Found 16 services:\n\
+        "Found 17 services:\n\
          0\tSurfaceFlinger: [android.ui.ISurfaceComposer]\n\
          1\tSurfaceFlingerAIDL: [android.gui.ISurfaceComposer]\n\
-         2\tandroid.hardware.health.IHealth/default: [android.hardware.health.IHealth]\n\
-         3\tandroid.hardware.power.IPower/default: [android.hardware.power.IPower]\n\
-         4\tandroid.service.gatekeeper.IGateKeeperService: \
+         2\tandroid.hardware.graphics.allocator.IAllocator/default: \
+         [android.hardware.graphics.allocator.IAllocator]\n\
+         3\tandroid.hardware.health.IHealth/default: [android.hardware.health.IHealth]\n\
+         4\tandroid.hardware.power.IPower/default: [android.hardware.power.IPower]\n\
+         5\tandroid.service.gatekeeper.IGateKeeperService: \
          [android.service.gatekeeper.IGateKeeperService]\n\
-         5\tandroid.system.suspend.ISystemSuspend/default: [android.system.suspend.ISystemSuspend]\n\
-         6\tapexservice: [android.apex.IApexService]\n\
-         7\tdnsresolver: [android.net.IDnsResolver]\n\
-         8\tmanager: [android.os.IServiceManager]\n\
-         9\tmedia.audio_flinger: [android.media.IAudioFlingerService]\n\
-         10\tmedia.audio_policy: [android.media.IAudioPolicyService]\n\
-         11\tnetd: [android.net.INetd]\n\
-         12\tstoraged: [android.os.IStoraged]\n\
-         13\tsuspend_control: [android.system.suspend.ISuspendControlService]\n\
-         14\tsuspend_control_internal: \
+         6\tandroid.system.suspend.ISystemSuspend/default: [android.system.suspend.ISystemSuspend]\n\
+         7\tapexservice: [android.apex.IApexService]\n\
+         8\tdnsresolver: [android.net.IDnsResolver]\n\
+         9\tmanager: [android.os.IServiceManager]\n\
+         10\tmedia.audio_flinger: [android.media.IAudioFlingerService]\n\
+         11\tmedia.audio_policy: [android.media.IAudioPolicyService]\n\
+         12\tnetd: [android.net.INetd]\n\
+         13\tstoraged: [android.os.IStoraged]\n\
+         14\tsuspend_control: [android.system.suspend.ISuspendControlService]\n\
+         15\tsuspend_control_internal: \
          [android.system.suspend.internal.ISuspendControlServiceInternal]\n\
-         15\tvold: [android.os.IVold]\n\
+         16\tvold: [android.os.IVold]\n\
          Service manager: found\ntrue\n"
     );
 }
@@ -616,12 +621,44 @@ fn lmkds_own_client_gets_budwoods_answers() {
 }
 
 #[test]
+fn programs_share_graphics_buffers() {
+    let Some(root) = android_root() else { return };
+    let dir = root.join("data/local/tmp/budwood-tests");
+    std::fs::create_dir_all(&dir).expect("create the test directory in the root");
+    let libraries = [
+        "system/lib64/libnativewindow.so",
+        "apex/com.android.runtime/lib64/bionic/libc.so",
+    ];
+    support::android_guest(&root, "buffers", &libraries, &dir.join("buffers"));
+    let _held = ZYGOTE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Zygote's socket has servicemanager start, whatever then runs.
+    let r = android_with(
+        &root,
+        &["--socket", "zygote"],
+        environment(&root),
+        "/system/bin/sh",
+        &[
+            "-c",
+            "until [ \"$(getprop servicemanager.ready)\" = true ]; do sleep 0.1; done; \
+             /data/local/tmp/budwood-tests/buffers; echo $?",
+        ],
+    )
+    .success();
+    assert_eq!(r.stdout, "0\n", "{}", r.stderr);
+}
+
+#[test]
 fn keystore2_starts_with_zygote_and_makes_keys() {
     let Some(root) = android_root() else { return };
     if !root.join("vendor/bin/hw").is_dir() {
         eprintln!("the root has no KeyMint; build it again with android-rootfs.py; skipping");
         return;
     }
+    let _held = ZYGOTE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Zygote's socket has the boot services start, whatever then runs.
     let r = android_with(
         &root,

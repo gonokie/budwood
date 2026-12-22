@@ -28,6 +28,7 @@ use budwood::power;
 use budwood::properties::PropertyService;
 use budwood::suspend;
 use budwood::vold;
+use budwood::{gralloc, mapper};
 use lx::binder::host::HostService;
 use lx::fs::IdMap;
 use lx::process::Identity;
@@ -200,7 +201,14 @@ fn run(
             binder_services.push(gatekeeper::service());
             // And no sound but the Mac's.
             binder_services.extend(audio::services());
+            // And what it draws is in the Mac's memory.
+            binder_services.push(gralloc::service());
             let declared = [
+                DeclaredHal {
+                    package: gralloc::PACKAGE,
+                    version: gralloc::VERSION.number,
+                    instance: gralloc::INSTANCE,
+                },
                 DeclaredHal {
                     package: health::PACKAGE,
                     version: health::VERSION,
@@ -212,7 +220,8 @@ fn run(
                     instance: power::INSTANCE,
                 },
             ];
-            if let Some(manifest) = android::vendor_manifest(&root, &declared) {
+            if let Some(manifest) = android::vendor_manifest(&root, &declared, mapper::SUFFIX) {
+                provided.push((mapper::path().into_bytes(), Arc::from(mapper::library())));
                 provided.push((
                     android::VENDOR_MANIFEST_PATH.to_vec(),
                     Arc::from(manifest.into_bytes()),

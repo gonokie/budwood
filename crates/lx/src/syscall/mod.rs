@@ -210,6 +210,7 @@ impl Process {
             nr::LSEEK => self.sys_lseek(a0, a1, a2),
             nr::FSTAT => self.sys_fstat(a0, a1),
             nr::NEWFSTATAT => self.sys_newfstatat(a0, a1, a2, a3),
+            nr::STATX => self.sys_statx(a0, a1, a2, a3, a4),
             nr::FACCESSAT => self.sys_faccessat(a0, a1, a2, 0),
             nr::FACCESSAT2 => self.sys_faccessat(a0, a1, a2, a3),
             nr::READLINKAT => self.sys_readlinkat(a0, a1, a2, a3),

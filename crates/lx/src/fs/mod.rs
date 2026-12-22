@@ -34,6 +34,7 @@ pub(crate) fn file_id(st: &libc::stat) -> FileId {
 pub(crate) use file::seal;
 pub use file::{
     DirEntry, Listing, Lock, OpenFile, OpenFlags, STAT_SIZE, host_stat, linux_stat, stat_path,
+    statx_of,
 };
 pub use ids::{IdMap, OVERFLOW_ID};
 pub use key_socket::KeySocket;

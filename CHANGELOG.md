@@ -316,6 +316,8 @@ then beta.
 - `mount` and `umount2`: tmpfs and bind mounts, in a mount table each
   namespace keeps, with propagation types and remounts accepted
   ([#173](https://github.com/gonokie/budwood/issues/173)).
+- The `statx` system call, which Android's drawing code uses on fonts
+  ([#291](https://github.com/gonokie/budwood/issues/291)).
 
 ### Changed
 

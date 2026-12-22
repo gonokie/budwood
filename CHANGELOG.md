@@ -10,6 +10,9 @@ then beta.
 
 ### Added
 
+- `/proc/config.gz`, listing the kernel options that describe what lx
+  does. system_server stopped without it
+  ([#257](https://github.com/gonokie/budwood/issues/257)).
 - `setpriority` lowers a nice value as far as `RLIMIT_NICE` allows, and an
   Android root's programs start with the limits its `init.rc` sets, which
   let apps raise their threads' priorities

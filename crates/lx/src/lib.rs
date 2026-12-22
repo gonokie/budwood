@@ -19,6 +19,7 @@ pub mod elf;
 pub mod errno;
 pub mod exception;
 pub mod fs;
+mod kconfig;
 pub mod kernel;
 pub mod layout;
 pub mod loader;

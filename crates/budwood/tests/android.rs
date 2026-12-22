@@ -410,6 +410,25 @@ fn programs_start_with_the_limits_init_sets() {
 }
 
 #[test]
+fn the_kernels_configuration_is_there_to_read() {
+    let Some(root) = android_root() else { return };
+    let r = android(
+        &root,
+        environment(&root),
+        "/system/bin/sh",
+        &[
+            "-c",
+            "zcat /proc/config.gz | grep -E 'VMAP_STACK|BINDER_IPC'",
+        ],
+    )
+    .success();
+    assert_eq!(
+        r.stdout,
+        "CONFIG_ANDROID_BINDER_IPC=y\n# CONFIG_VMAP_STACK is not set\n"
+    );
+}
+
+#[test]
 fn cgroups_hold_the_processes_put_in_them() {
     let Some(root) = android_root() else { return };
     // As libprocessgroup makes an app's group and later finds what is in it.

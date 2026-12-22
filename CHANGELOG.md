@@ -393,6 +393,9 @@ then beta.
 - Android's programs may use as much heap as on a phone. The limit was 16 MB,
   and system_server sometimes ran out while Android started
   ([#284](https://github.com/gonokie/budwood/issues/284)).
+- Android no longer warns of an internal problem with the device: budwood says
+  which release its vendor software is for, and what it needs of the system
+  ([#321](https://github.com/gonokie/budwood/issues/321)).
 - A thread no longer reads what a page held before the kernel wrote to it,
   when another thread had just written to the same page after a fork. Apps
   could misread any system call's results this way

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::SysResult;
 use crate::errno::Errno;
-use crate::fs::{OpenFile, fd_arg, seal};
+use crate::fs::{OpenFile, access, fd_arg, seal};
 use crate::process::Process;
 use crate::shared::SharedFile as _;
 
@@ -78,6 +78,7 @@ impl Process {
             (0o777, seal::SEAL)
         };
         let file = OpenFile::memfd(&name, mode, seals)?;
+        access::own_unnamed(self.root().ids(), self.credentials(), file.host_fd())?;
         Ok(self.fds.insert(Arc::new(file.into()), cloexec)? as u64)
     }
 

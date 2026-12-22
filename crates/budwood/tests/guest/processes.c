@@ -1111,6 +1111,9 @@ static int test_record_locks(const char *path) {
 #define NR_faccessat 48
 #define NR_fchownat 54
 #define NR_fchmodat 53
+#define NR_mkdirat 34
+#define NR_unlinkat 35
+#define NR_fchownat 54
 #define NR_newfstatat 79
 #define NR_socket 198
 #define NR_bind 200
@@ -1164,6 +1167,12 @@ static int test_file_access(const char *self) {
     CHECK(try_open("/secret", O_RDWR) == 0);
     CHECK(try_connect("/private.sock", 0) == 0);
 
+    /* A directory of the app's, and one of root's. */
+    CHECK(syscall3(NR_mkdirat, AT_FDCWD, "/app", 0700) == 0);
+    CHECK(syscall5(NR_fchownat, AT_FDCWD, "/app", 10057, 10057, 0) == 0);
+    CHECK(syscall3(NR_mkdirat, AT_FDCWD, "/private", 0700) == 0);
+    CHECK(try_open("/private/f", O_CREAT | O_WRONLY) == 0);
+
     CHECK(syscall3(NR_setresgid, 10057, 10057, 10057) == 0);
     CHECK(syscall3(NR_setresuid, 10057, 10057, 10057) == 0);
     /* What ART asks before it loads code: it must not be writable. */
@@ -1179,9 +1188,17 @@ static int test_file_access(const char *self) {
     CHECK(syscall3(NR_execve, "/base.apk", argv, envp) == -EACCES);
     CHECK(syscall3(NR_faccessat, AT_FDCWD, self, 1) == 0);
     /* Its own are its own. */
-    CHECK(try_open("/own", O_CREAT | O_WRONLY) == 0);
-    CHECK(try_open("/own", O_RDWR) == 0);
-    CHECK(syscall3(NR_faccessat, AT_FDCWD, "/own", 6) == 0);
+    CHECK(try_open("/app/own", O_CREAT | O_WRONLY) == 0);
+    CHECK(try_open("/app/own", O_RDWR) == 0);
+    CHECK(syscall3(NR_faccessat, AT_FDCWD, "/app/own", 6) == 0);
+    CHECK(syscall3(NR_fchmodat, AT_FDCWD, "/app/own", 0640) == 0);
+    /* Root's folders and files are not. */
+    CHECK(try_open("/own", O_CREAT | O_WRONLY) == -EACCES);
+    CHECK(syscall3(NR_mkdirat, AT_FDCWD, "/folder", 0755) == -EACCES);
+    CHECK(syscall3(NR_unlinkat, AT_FDCWD, "/base.apk", 0) == -EACCES);
+    CHECK(try_open("/private/f", O_RDONLY) == -EACCES);
+    CHECK(syscall3(NR_fchmodat, AT_FDCWD, "/base.apk", 0666) == -EPERM);
+    CHECK(syscall5(NR_fchownat, AT_FDCWD, "/base.apk", 10057, 10057, 0) == -EPERM);
     put("file access ok\n");
     return 0;
 }

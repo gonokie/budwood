@@ -218,6 +218,7 @@ impl Process {
             return Err(Errno::EPERM.into());
         }
         let mode = PIN_MODE & !self.umask;
+        access::check_create(self.root().ids(), self.credentials(), &resolved.host)?;
         self.kernel().pin_bpf(&resolved.host, object, mode)?;
         access::own_new(self.root().ids(), self.credentials(), &resolved.host)?;
         self.notify_created(&resolved.host);

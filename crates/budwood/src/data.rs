@@ -5,15 +5,17 @@
 //! 0's storage: `/data/user/0`, where `/data/data` is bound, and the rest.
 //! installd and system_server expect all of it. budwood plays that part of
 //! init's: it makes, in a root's `/data`, what the image's own `.rc` files
-//! make there in `post-fs-data`, in their order, and then what vold makes
-//! for user 0. A directory that is there already is left as it is. And it
-//! gives what init mounts there: `/data/user/0`, and `/data_mirror`.
+//! make there in `post-fs-data`, in their order, then what vold makes for
+//! user 0, and a directory for each APEX's data. As init does, it gives a directory that is there already the
+//! mode and owner it should have, and leaves what is in it. And it gives what init mounts there: `/data/user/0`, and `/data_mirror`.
 //!
 //! Owners are Android's users, by name in the `.rc` files: [`aid`] has
 //! every one the image's bionic knows. A name it does not know leaves the
 //! directory root's.
 
+use std::collections::BTreeMap;
 use std::io;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -250,6 +252,37 @@ pub fn user_0() -> Vec<Mkdir> {
     ]
 }
 
+/// The modules' own directories, for the APEXes named `apexes`: init makes
+/// each its `/data/misc/apexdata` as it activates them, and vold's
+/// `vold_prepare_subdirs` the rest, in user 0's storage, with those of a
+/// few services.
+pub fn module_data<'a>(apexes: &(impl Iterator<Item = &'a str> + Clone)) -> Vec<Mkdir> {
+    let mut mkdirs = Vec::new();
+    for storage in ["/data/misc", "/data/misc_de/0", "/data/misc_ce/0"] {
+        let apexdata = format!("{storage}/apexdata");
+        mkdirs.push(Mkdir::new(&apexdata, 0o711, "root", "root"));
+        for apex in apexes.clone() {
+            let path = format!("{apexdata}/{apex}");
+            mkdirs.push(Mkdir::new(&path, 0o771, "root", "system"));
+        }
+        if storage == "/data/misc" {
+            continue;
+        }
+        let sandbox = format!("{storage}/sdksandbox");
+        mkdirs.push(Mkdir::new(&sandbox, 0o771, "system", "system"));
+        for name in ["vold", "storaged", "rollback", "apexrollback"] {
+            let path = format!("{storage}/{name}");
+            mkdirs.push(Mkdir::new(&path, 0o700, "root", "root"));
+        }
+    }
+    mkdirs.extend([
+        Mkdir::new("/data/misc_ce/0/checkin", 0o770, "system", "cache"),
+        Mkdir::new("/data/system_ce/0/backup", 0o700, "system", "system"),
+        Mkdir::new("/data/system_ce/0/backup_stage", 0o700, "system", "system"),
+    ]);
+    mkdirs
+}
+
 /// The `.rc` files of the image at `root` in the order init reads them:
 /// its own `init.rc`, then each init directory's files by name.
 pub fn rc_files(root: &Path) -> Vec<PathBuf> {
@@ -279,32 +312,50 @@ pub(crate) fn rc_in(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Makes `mkdirs` in the root at `root`, its owners kept as `owners` maps
-/// them: each that is absent and whose parent is there, as init's `mkdir`
-/// makes one. Modes are set once all are made, deepest first, so that a
-/// directory that takes no new entries (`/data/user`, 0511) still gets the
-/// ones made in it. Gives the directories made.
+/// them, as init's `mkdir` does: each whose parent is there is made if it is
+/// absent, and has its owner and mode corrected if not. Modes are set once
+/// all are made, deepest first, so that a directory that takes no new
+/// entries (`/data/user`, 0511) still gets the ones made in it. Of two for
+/// one path, the later has its way. Gives the directories made. Programs
+/// that do this to one root at the same time do it one after the other.
 ///
 /// # Errors
 ///
-/// A directory cannot be made, or its owner or mode set.
+/// A directory cannot be made or looked at, or its owner or mode set.
 pub fn make(root: &Path, owners: IdMap, mkdirs: &[Mkdir]) -> io::Result<Vec<String>> {
+    let from_errno = |errno: lx::errno::Errno| io::Error::from_raw_os_error(errno.get());
+    // Programs started together in one root take turns.
+    let turn = std::fs::File::open(root)?;
+    // SAFETY: flock has no memory-safety preconditions.
+    if unsafe { libc::flock(turn.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     let mut made = Vec::new();
+    let mut wanted = BTreeMap::new();
     for mkdir in mkdirs {
         let host = root.join(mkdir.path.trim_start_matches('/'));
-        if host.symlink_metadata().is_ok() || !host.parent().is_some_and(Path::exists) {
-            continue;
+        match host.symlink_metadata() {
+            Ok(there) if there.is_dir() => {}
+            Err(_) if host.parent().is_some_and(Path::exists) => {
+                std::fs::create_dir(&host)?;
+                made.push(mkdir.path.clone());
+            }
+            // init leaves what is not a directory, and complains.
+            Ok(_) | Err(_) => continue,
         }
-        std::fs::create_dir(&host)?;
-        let uid = aid(&mkdir.user).unwrap_or(0);
-        let gid = aid(&mkdir.group).unwrap_or(0);
-        lx::fs::chown_path(owners, &host, uid, gid)
-            .map_err(|errno| io::Error::from_raw_os_error(errno.get()))?;
-        made.push((host, mkdir));
+        wanted.insert(host, mkdir);
     }
-    for (host, mkdir) in made.iter().rev() {
+    // In reverse, what is in a directory comes before it.
+    for (host, mkdir) in wanted.iter().rev() {
+        let want = [&mkdir.user, &mkdir.group].map(|name| aid(name).unwrap_or(0));
+        let stat = lx::fs::stat_path(host, false, owners).map_err(from_errno)?;
+        let word = |at: usize| u32::from_le_bytes(stat[at..at + 4].try_into().expect("four"));
+        if [word(24), word(28)] != want {
+            lx::fs::chown_path(owners, host, want[0], want[1]).map_err(from_errno)?;
+        }
         std::fs::set_permissions(host, std::fs::Permissions::from_mode(mkdir.mode))?;
     }
-    Ok(made.into_iter().map(|(_, m)| m.path.clone()).collect())
+    Ok(made)
 }
 
 /// What to mount for an Android root's data, in order.
@@ -333,6 +384,8 @@ pub fn prepare(root: &Path, owners: IdMap) -> io::Result<Mounts> {
         .collect();
     let mut mkdirs = mkdirs_under(&commands, "/data");
     mkdirs.extend(user_0());
+    let apexes = crate::android::installed_apexes(root);
+    mkdirs.extend(module_data(&apexes.iter().map(|apex| apex.name.as_str())));
     make(root, owners, &mkdirs)?;
 
     // init's options: mode=0700,uid=0,gid=1000.
@@ -501,15 +554,40 @@ on post-fs-data
     }
 
     #[test]
+    fn each_module_has_a_directory_system_may_write() {
+        let mkdirs = module_data(&["com.android.a", "com.android.b"].into_iter());
+        for path in [
+            "/data/misc/apexdata/com.android.a",
+            "/data/misc/apexdata/com.android.b",
+            "/data/misc_de/0/apexdata/com.android.b",
+            "/data/misc_ce/0/apexdata/com.android.a",
+        ] {
+            let mkdir = Mkdir::new(path, 0o771, "root", "system");
+            assert!(mkdirs.contains(&mkdir), "{path}");
+        }
+        for (at, mkdir) in mkdirs.iter().enumerate() {
+            let known = aid(&mkdir.user).is_some() && aid(&mkdir.group).is_some();
+            assert!(known, "{mkdir:?}");
+            let child = |m: &Mkdir| m.path.starts_with(&format!("{}/", mkdir.path));
+            assert!(!mkdirs[..at].iter().any(child), "parents first: {mkdir:?}");
+        }
+        assert!(!mkdirs.iter().any(|m| m.path == "/data/misc/rollback"));
+    }
+
+    #[test]
     fn made_directories_have_their_modes_and_owners() {
         let scratch = Scratch::new("make");
         let root = &scratch.0;
         std::fs::create_dir(root.join("data/kept")).unwrap();
+        std::fs::write(root.join("data/kept/inside"), b"").unwrap();
+        std::fs::write(root.join("data/file"), b"").unwrap();
         let owners = IdMap::current_user_as(0, 0);
         let mkdirs = [
             Mkdir::new("/data/user", 0o511, "system", "system"),
             Mkdir::new("/data/user/0", 0o771, "system", "system"),
+            Mkdir::new("/data/kept", 0o755, "root", "root"),
             Mkdir::new("/data/kept", 0o700, "system", "system"),
+            Mkdir::new("/data/file", 0o700, "system", "system"),
             Mkdir::new("/data/no/parent", 0o700, "root", "root"),
             Mkdir::new("/data/unknown", 0o750, "no_such_user", "misc"),
         ];
@@ -518,16 +596,35 @@ on post-fs-data
         let mode = |path: &str| std::fs::metadata(root.join(path)).unwrap().mode() & 0o7777;
         assert_eq!(mode("data/user"), 0o511, "set after what is made in it");
         assert_eq!(mode("data/user/0"), 0o771);
-        assert_ne!(mode("data/kept"), 0o700, "what is there stays");
+        assert_eq!(mode("data/kept"), 0o700, "what is there is corrected");
+        assert!(root.join("data/file").is_file(), "but not made a directory");
+        assert_ne!(mode("data/file"), 0o700);
         let owner = |path: &str| {
             let stat = lx::fs::stat_path(&root.join(path), false, owners).unwrap();
             let word = |at: usize| u32::from_le_bytes(stat[at..at + 4].try_into().unwrap());
             (word(24), word(28))
         };
         assert_eq!(owner("data/user/0"), (1000, 1000));
+        assert_eq!(owner("data/kept"), (1000, 1000));
+        assert_eq!(owner("data/kept/inside"), (0, 0), "only the directory");
         assert_eq!(owner("data/unknown"), (0, 9998), "an unknown user is root");
         // Made again, nothing changes.
         assert!(make(root, owners, &mkdirs).unwrap().is_empty());
+    }
+
+    #[test]
+    fn programs_started_together_make_each_directory_once() {
+        let scratch = Scratch::new("together");
+        let owners = IdMap::current_user_as(0, 0);
+        let mkdirs: Vec<Mkdir> = (0..50)
+            .map(|n| Mkdir::new(&format!("/data/{n}"), 0o771, "system", "system"))
+            .collect();
+        let made: usize = std::thread::scope(|scope| {
+            let make = || make(&scratch.0, owners, &mkdirs).unwrap().len();
+            let programs: Vec<_> = (0..4).map(|_| scope.spawn(make)).collect();
+            programs.into_iter().map(|p| p.join().unwrap()).sum()
+        });
+        assert_eq!(made, mkdirs.len());
     }
 
     #[test]
@@ -599,6 +696,9 @@ on post-fs-data
             "data/system/users/0",
             "data/misc_ce/0",
             "data/media/0",
+            "data/misc/apexdata",
+            "data/misc_de/0/rollback",
+            "data/system_ce/0/backup",
         ] {
             assert!(root.join(path).is_dir(), "{path}");
         }

@@ -331,6 +331,10 @@ then beta.
 
 ### Fixed
 
+- A thread no longer reads what a page held before the kernel wrote to it,
+  when another thread had just written to the same page after a fork. Apps
+  could misread any system call's results this way
+  ([#270](https://github.com/gonokie/budwood/issues/270)).
 - A mount hides earlier ones under its mount point, as on Linux. An app's
   own `/data/user` no longer shows the shared `/data/user/0`
   ([#255](https://github.com/gonokie/budwood/issues/255)).

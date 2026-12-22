@@ -10,6 +10,8 @@ then beta.
 
 ### Added
 
+- `symlinkat`, which Zygote links an app's data directory with
+  ([#255](https://github.com/gonokie/budwood/issues/255)).
 - More than one guest process in one VM: `fork` (copy-on-write),
   `execve`, `wait4` and `kill`, with the processes sharing one guest RAM
   and one kernel for what they share.
@@ -306,6 +308,9 @@ then beta.
 
 ### Fixed
 
+- A mount hides earlier ones under its mount point, as on Linux. An app's
+  own `/data/user` no longer shows the shared `/data/user/0`
+  ([#255](https://github.com/gonokie/budwood/issues/255)).
 - `recvmsg` and `recvfrom` take `MSG_NOSIGNAL` and `MSG_CTRUNC`, which do
   nothing there, and `recvmsg` gives `MSG_CMSG_CLOEXEC` back in
   `msg_flags`. Android reads Zygote's replies with them

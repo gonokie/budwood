@@ -255,6 +255,23 @@ mod tests {
     }
 
     #[test]
+    fn links_are_made_in_a_tmpfs_mounted_over_a_directory() {
+        const CWD: u64 = (-100i64).cast_unsigned();
+        // As Zygote does for an app: /data/user/0 on a tmpfs.
+        let mut g = Guest::new();
+        assert_eq!(g.mount("tmpfs", "/mnt/user", "tmpfs", 0, ""), ret(0));
+        let (target, link) = (g.string("/etc"), g.string("/mnt/user/0"));
+        assert_eq!(
+            g.p.syscall(nr::SYMLINKAT, [target, CWD, link, 0, 0, 0]),
+            ret(0)
+        );
+        let beneath = g.dir.path().join("mnt/user/0");
+        assert!(beneath.symlink_metadata().is_err(), "not under the mount");
+        let file = g.string("/mnt/user/0/file");
+        assert_eq!(g.p.syscall(nr::OPENAT, [CWD, file, 0, 0, 0, 0]), ret(3));
+    }
+
+    #[test]
     fn zygote_stages_storage_on_a_tmpfs() {
         let mut g = Guest::new();
         // Android's UnmountStorageOnInit, after unshare(CLONE_NEWNS).

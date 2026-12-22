@@ -8,6 +8,8 @@
 //! - `status`, the page libselinux maps to learn of policy changes, says
 //!   the policy is permissive and allows what it does not know;
 //! - `enforce` and `deny_unknown` say the same;
+//! - `policyvers` is the version of the policies Linux 6.12 takes, which
+//!   Android asks of a kernel;
 //! - there are no classes under `class/`, so libselinux finds none it
 //!   knows, and with `deny_unknown` 0, `selinux_check_access` allows every
 //!   check without asking the kernel.
@@ -53,6 +55,7 @@ pub fn selinuxfs_file(path: &[u8]) -> Option<Vec<u8>> {
                 .collect(),
         ),
         b"/enforce" | b"/deny_unknown" => Some(b"0".to_vec()),
+        b"/policyvers" => Some(b"33".to_vec()),
         // A transaction file: what a read gives depends on the write
         // before it on the same descriptor.
         b"/context" => Some(Vec::new()),
@@ -314,6 +317,10 @@ mod tests {
         assert_eq!(
             selinuxfs_file(b"/sys/fs/selinux/deny_unknown").unwrap(),
             b"0"
+        );
+        assert_eq!(
+            selinuxfs_file(b"/sys/fs/selinux/policyvers").unwrap(),
+            b"33"
         );
         assert_eq!(selinuxfs_file(b"/sys/fs/selinux/context").unwrap(), b"");
         assert_eq!(selinuxfs_file(b"/sys/fs/selinux/class/file/index"), None);

@@ -170,6 +170,34 @@ pub(crate) fn pwrite_at(fd: RawFd, data: &[u8], offset: i64) -> libc::ssize_t {
     unsafe { libc::pwrite(fd, data.as_ptr().cast(), data.len(), offset) }
 }
 
+/// A number macOS has by `name`.
+fn system_number(name: &CStr) -> Option<u64> {
+    // Little-endian, so a 32-bit one fills the lower half.
+    let mut value = 0u64;
+    let mut len = size_of::<u64>();
+    // SAFETY: `name` is NUL-terminated, `value` has room for `len` bytes, and
+    // nothing is set.
+    let result = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&raw mut value).cast(),
+            &raw mut len,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    (result == 0).then_some(value)
+}
+
+/// How much memory the Mac can spare without compressing or swapping any:
+/// what is free, and what only caches files or may be thrown away.
+pub(crate) fn available_memory() -> Option<u64> {
+    let pages = system_number(c"vm.page_free_count")?
+        + system_number(c"vm.page_pageable_external_count")?
+        + system_number(c"vm.page_purgeable_count")?;
+    Some(pages * system_number(c"hw.pagesize")?)
+}
+
 /// Flushes a host file descriptor, preferring `F_FULLFSYNC` on macOS.
 pub(crate) fn sync_fd(fd: RawFd) -> libc::c_int {
     // SAFETY: `F_FULLFSYNC` takes no argument.

@@ -169,6 +169,12 @@ pub(crate) fn pwrite_at(fd: RawFd, data: &[u8], offset: i64) -> libc::ssize_t {
     written
 }
 
+/// How much memory the host can spare: only asked of macOS, which programs
+/// run on.
+pub(crate) fn available_memory() -> Option<u64> {
+    None
+}
+
 /// Flushes a host file descriptor with `fsync`.
 pub(crate) fn sync_fd(fd: RawFd) -> libc::c_int {
     // SAFETY: `fsync` has no memory-safety preconditions.

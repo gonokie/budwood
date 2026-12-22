@@ -9,8 +9,11 @@ use lx::fs::SocketType;
 
 use crate::machine::{Config, InitSocket};
 
-/// Default guest RAM: 4 GiB, reserved lazily on the host.
-const DEFAULT_MEMORY_MIB: u64 = 4096;
+/// The most guest RAM without asking for more. Guest RAM and windows on
+/// files share the guest's physical addresses, and Android needs many.
+const DEFAULT_MEMORY_MAX_MIB: u64 = 16 << 10;
+/// The least, for Android's home screen to start.
+const MIN_DEFAULT_MEMORY_MIB: u64 = 4 << 10;
 /// The most guest RAM the IPA layout allows.
 const MAX_MEMORY_MIB: u64 = RAM_MAX_SIZE >> 20;
 
@@ -26,7 +29,9 @@ Options:
       --root <DIR>     Use DIR as the guest's root directory [default: /]
       --trace          Print every system call to stderr
       --permissive     Return ENOSYS for unimplemented system calls instead of stopping
-      --memory <MIB>   Guest RAM in MiB [default: 4096]
+      --memory <MIB>   Guest RAM in MiB [default: half the Mac's, up to
+                       16384]. It is taken from macOS as programs use it, and
+                       given back as they free it
       --stdio <inherit|null>
                        Give the program budwood's standard streams
                        (inherit, the default) or /dev/null, as Android's
@@ -76,12 +81,36 @@ pub enum Command {
     Version,
 }
 
+/// The guest RAM to have on a Mac with `memory` bytes: half of it, in whole
+/// MiB. Only what programs use of it is taken.
+fn default_memory(memory: u64) -> u64 {
+    ((memory / 2) >> 20).clamp(MIN_DEFAULT_MEMORY_MIB, DEFAULT_MEMORY_MAX_MIB) << 20
+}
+
+/// The Mac's memory in bytes, or 0 if macOS does not say.
+fn mac_memory() -> u64 {
+    let mut memory = 0u64;
+    let mut len = size_of::<u64>();
+    // SAFETY: the name is NUL-terminated, `memory` has room for `len` bytes,
+    // and nothing is set.
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut memory).cast(),
+            &raw mut len,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    if result == 0 { memory } else { 0 }
+}
+
 /// Parses arguments (without the executable name). Options end at the first
 /// non-option argument, which is the program; everything after it belongs to
 /// the program.
 pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut config = Config {
-        ram_size: DEFAULT_MEMORY_MIB << 20,
+        ram_size: default_memory(mac_memory()),
         trace: false,
         permissive: false,
         null_stdio: false,
@@ -258,7 +287,7 @@ mod tests {
             ["./hello", "--trace", "x"],
             "options after the program belong to it"
         );
-        assert_eq!(config.ram_size, 4096 << 20);
+        assert_eq!(config.ram_size, default_memory(mac_memory()));
     }
 
     #[test]
@@ -343,5 +372,18 @@ mod tests {
                 .unwrap_err()
                 .contains("between")
         );
+    }
+
+    #[test]
+    fn guest_ram_follows_the_macs() {
+        assert!(mac_memory() >= 8 << 30, "every Apple silicon Mac has 8 GB");
+        assert_eq!(default_memory(24 << 30), 12 << 30);
+        assert_eq!(
+            default_memory((24 << 30) + (3 << 20)),
+            (12 << 30) + (1 << 20)
+        );
+        assert_eq!(default_memory(8 << 30), 4 << 30);
+        assert_eq!(default_memory(0), 4 << 30, "unknown");
+        assert_eq!(default_memory(512 << 30), 16 << 30);
     }
 }

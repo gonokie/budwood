@@ -10,8 +10,8 @@ mod imp;
 mod imp;
 
 pub(crate) use imp::{
-    CLOCK_BOOTTIME, CLOCK_MONOTONIC, chmod_nofollow, discard_host_pages, fd_name, open_host,
-    pwrite_at, rename_with_flags, reuse_host_pages, stat_fields, sync_fd,
+    CLOCK_BOOTTIME, CLOCK_MONOTONIC, available_memory, chmod_nofollow, discard_host_pages, fd_name,
+    open_host, pwrite_at, rename_with_flags, reuse_host_pages, stat_fields, sync_fd,
 };
 
 /// What an extended attribute call works on: a host path, whose last

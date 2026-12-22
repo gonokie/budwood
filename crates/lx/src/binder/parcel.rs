@@ -260,6 +260,22 @@ impl<'a> Reader<'a> {
         Some(bytes)
     }
 
+    /// How much was read: the offset of what is next.
+    pub fn at(&self) -> usize {
+        self.at
+    }
+
+    /// Passes over `len` bytes, and what pads them to whole words.
+    pub fn skip(&mut self, len: usize) -> Option<()> {
+        self.take(len.checked_next_multiple_of(4)?).map(|_| ())
+    }
+
+    /// Passes over an AIDL parcelable ([`Parcel::parcelable`]) by its size.
+    pub fn skip_parcelable(&mut self) -> Option<()> {
+        let size = usize::try_from(self.i32()?).ok()?;
+        self.skip(size.checked_sub(4)?)
+    }
+
     /// A 32-bit integer.
     pub fn i32(&mut self) -> Option<i32> {
         let bytes = self.take(4)?;
@@ -312,6 +328,25 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_not_wanted_is_passed_over() {
+        let mut p = Parcel::new();
+        p.i32(1).parcelable(|p| {
+            p.i64(2);
+        });
+        p.i32(3).i64(4).i32(0).i32(3);
+        let data = p.into_data();
+        let mut r = Reader::new(&data);
+        assert_eq!((r.at(), r.i32()), (0, Some(1)));
+        assert_eq!((r.skip_parcelable(), r.at()), (Some(()), 16));
+        assert_eq!((r.i32(), r.skip(5)), (Some(3), Some(())));
+        // Sizes that are too small, or more than there is.
+        assert_eq!(r.at(), 28);
+        assert_eq!((r.skip_parcelable(), r.i32()), (None, Some(3)));
+        assert_eq!((r.skip(1), r.skip(usize::MAX)), (None, None));
+        assert_eq!((r.skip(0), r.at()), (Some(()), 36));
+    }
 
     #[test]
     fn values_are_words() {

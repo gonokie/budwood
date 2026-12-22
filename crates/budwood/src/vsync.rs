@@ -108,15 +108,41 @@ impl Connection {
     }
 }
 
+/// What is to be done at a refresh, given its time.
+type Act = Box<dyn FnOnce(u64) + Send>;
+
+/// Who waits for refreshes.
+#[derive(Default)]
+struct Waiting {
+    /// Those that want to be told, while they live.
+    told: Vec<Weak<Connection>>,
+    /// What is to be done at the next.
+    acts: Vec<Act>,
+}
+
+impl std::fmt::Debug for Waiting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Waiting")
+            .field("told", &self.told)
+            .field("acts", &self.acts.len())
+            .finish()
+    }
+}
+
+impl Waiting {
+    fn is_empty(&self) -> bool {
+        self.told.is_empty() && self.acts.is_empty()
+    }
+}
+
 /// Tells connections of a display's refreshes.
 #[derive(Debug)]
 pub struct Vsync {
     display: i64,
     /// Nanoseconds between refreshes.
     period: u64,
-    /// Those that want to be told, while they live; `None` before the
-    /// thread runs.
-    waiting: Mutex<Option<Vec<Weak<Connection>>>>,
+    /// Who waits; `None` before the thread runs.
+    waiting: Mutex<Option<Waiting>>,
     more: Condvar,
 }
 
@@ -130,6 +156,11 @@ impl Vsync {
             waiting: Mutex::new(None),
             more: Condvar::new(),
         })
+    }
+
+    /// Nanoseconds between refreshes.
+    pub fn period(&self) -> u64 {
+        self.period
     }
 
     fn now(&self) -> Duration {
@@ -162,7 +193,23 @@ impl Vsync {
         }
     }
 
+    /// Does `act` at the next refresh, given its time in nanoseconds, before
+    /// anybody is told of it. The display waits for it to be done.
+    pub fn then(self: &Arc<Self>, act: impl FnOnce(u64) + Send + 'static) {
+        self.wait(|waiting| waiting.acts.push(Box::new(act)));
+    }
+
     fn add(self: &Arc<Self>, connection: &Arc<Connection>) {
+        let connection = Arc::downgrade(connection);
+        self.wait(|waiting| {
+            if !waiting.told.iter().any(|other| other.ptr_eq(&connection)) {
+                waiting.told.push(connection);
+            }
+        });
+    }
+
+    /// Has `add` add to who waits, and the thread see it.
+    fn wait(self: &Arc<Self>, add: impl FnOnce(&mut Waiting)) {
         let mut waiting = lock(&self.waiting);
         let list = waiting.get_or_insert_with(|| {
             let this = Arc::clone(self);
@@ -170,12 +217,9 @@ impl Vsync {
                 .name("budwood-vsync".into())
                 .spawn(move || this.run())
                 .expect("a thread for the display");
-            Vec::new()
+            Waiting::default()
         });
-        let connection = Arc::downgrade(connection);
-        if !list.iter().any(|other| other.ptr_eq(&connection)) {
-            list.push(connection);
-        }
+        add(list);
         self.more.notify_one();
     }
 
@@ -184,7 +228,7 @@ impl Vsync {
             let waiting = lock(&self.waiting);
             let waiting = self
                 .more
-                .wait_while(waiting, |w| w.as_ref().is_none_or(Vec::is_empty))
+                .wait_while(waiting, |w| w.as_ref().is_none_or(Waiting::is_empty))
                 .unwrap_or_else(PoisonError::into_inner);
             drop(waiting);
             // Whoever asks before the refresh is told of it too.
@@ -193,7 +237,14 @@ impl Vsync {
             let at = Duration::from_nanos(next.0 * self.period);
             std::thread::sleep(at.saturating_sub(now));
             // It may have slept past more than one.
-            self.tell(self.last(self.now()).max(next));
+            let refresh = self.last(self.now()).max(next);
+            let acts = lock(&self.waiting)
+                .as_mut()
+                .map(|waiting| std::mem::take(&mut waiting.acts));
+            for act in acts.into_iter().flatten() {
+                act(refresh.0 * self.period);
+            }
+            self.tell(refresh);
         }
     }
 
@@ -202,7 +253,7 @@ impl Vsync {
     fn tell(&self, refresh: Refresh) {
         let mut told = Vec::new();
         if let Some(waiting) = lock(&self.waiting).as_mut() {
-            waiting.retain(|connection| {
+            waiting.told.retain(|connection| {
                 let Some(connection) = connection.upgrade() else {
                     return false;
                 };
@@ -278,7 +329,7 @@ mod tests {
     fn nobody(vsync: &Vsync) -> bool {
         (0..1000).any(|_| {
             std::thread::sleep(Duration::from_millis(1));
-            lock(&vsync.waiting).as_ref().is_none_or(Vec::is_empty)
+            lock(&vsync.waiting).as_ref().is_none_or(Waiting::is_empty)
         })
     }
 
@@ -327,6 +378,26 @@ mod tests {
         assert!(nobody(&vsync));
         assert!(quiet(&other));
         drop(silent);
+    }
+
+    #[test]
+    fn acts_are_done_once_at_the_next_refresh() {
+        let vsync = Vsync::new(1, PERIOD);
+        assert_eq!(vsync.period(), PERIOD);
+        let (done, told) = std::sync::mpsc::channel();
+        let before = vsync.last_time();
+        let again = Arc::clone(&vsync);
+        vsync.then(move |first| {
+            let next = done.clone();
+            // One asked for at a refresh is done at the one after.
+            again.then(move |second| next.send((first, second)).unwrap());
+        });
+        assert!(format!("{vsync:?}").contains("acts: "));
+        let (first, second) = told.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(before < first && first < second);
+        assert!(first.is_multiple_of(PERIOD) && second.is_multiple_of(PERIOD));
+        assert!(told.recv().is_err(), "each once");
+        assert!(nobody(&vsync));
     }
 
     #[test]

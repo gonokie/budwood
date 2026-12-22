@@ -1098,7 +1098,8 @@ impl Context {
 
     /// Answers `service` as `name`, registered with the context manager
     /// (see [`host`]).
-    pub fn serve(&self, name: &str, service: Arc<dyn host::HostService>) {
+    pub fn serve(self: &Arc<Self>, name: &str, service: Arc<dyn host::HostService>) {
+        service.served(host::Callbacks::new(self));
         self.lock().serve(name, service);
     }
 
@@ -3219,6 +3220,97 @@ mod tests {
         );
         assert_eq!(manager.read(10), Some(vec![Ret::Plain(BR_FAILED_REPLY)]));
         assert!(manager.read(10).is_none(), "nothing more");
+    }
+
+    #[test]
+    fn a_service_takes_files_and_calls_back_later() {
+        /// Keeps what it was sent, and how it can call back.
+        #[derive(Debug, Default)]
+        struct Later {
+            sent: Mutex<host::Objects>,
+            callbacks: Mutex<host::Callbacks>,
+        }
+        impl host::HostService for Later {
+            fn descriptor(&self) -> &str {
+                "test.ILater"
+            }
+            fn call(&self, _: u32, _: &[u8], _: Sender) -> Result<parcel::Parcel, i32> {
+                unreachable!("it takes objects");
+            }
+            fn call_with_objects(
+                &self,
+                _: u32,
+                _: &[u8],
+                objects: &host::Objects,
+                _: Sender,
+            ) -> Result<parcel::Parcel, i32> {
+                *self.sent.lock().unwrap() = objects.clone();
+                let mut reply = parcel::Parcel::new();
+                for &(_, handle) in &objects.binders {
+                    reply.keep(handle);
+                }
+                Ok(reply)
+            }
+            fn served(&self, callbacks: host::Callbacks) {
+                *self.callbacks.lock().unwrap() = callbacks;
+            }
+        }
+        let (context, manager, _) = manager_with_echo(true);
+        let later = Arc::new(Later::default());
+        // Before it is served it has nobody to call.
+        later.callbacks.lock().unwrap().send(Vec::new(), &[1]);
+        context.serve("later", later.clone());
+        let tr = received(manager.read(10), &[]);
+        let [_, service, _] = manager.object(&tr, 0);
+        manager
+            .binder
+            .update_ref(u32::try_from(service).unwrap(), RefChange::IncStrong);
+        manager.binder.free_buffer(10, tr.buffer);
+        let (end, _) =
+            crate::fs::UnixSocket::pair(crate::fs::SocketType::SeqPacket, Default::default());
+        let end = Arc::new(Description::socket(end, 0));
+        let to = TransactionData {
+            target: service,
+            ..call(1, TF_ONE_WAY)
+        };
+        let objects = [
+            [kind(BINDER_TYPE_FD, 0), 5, 0],
+            [kind(BINDER_TYPE_BINDER, 0), 0x77, 0x88],
+        ];
+        manager.send_objects(10, &to, false, &objects, &|fd| {
+            (fd == 5).then(|| Arc::clone(&end))
+        });
+        while manager.read(10).is_some() {}
+        let sent = later.sent.lock().unwrap().clone();
+        assert!(Arc::ptr_eq(sent.file(0).unwrap(), &end));
+        assert!(sent.file(24).is_none() && sent.binder(0).is_none());
+        let handle = sent.binder(24).expect("the binder");
+        drop(sent);
+        *later.sent.lock().unwrap() = host::Objects::default();
+        assert_eq!(Arc::strong_count(&end), 1, "nothing else holds the file");
+        // It calls when it wants to, and lets go.
+        let node = |state: &State| {
+            let node = state.ref_node(state.host.unwrap(), handle)?;
+            Some(state.node_counts(node))
+        };
+        assert!(node(&context.lock()).is_some(), "kept");
+        let callbacks = later.callbacks.lock().unwrap().clone();
+        let mut news = parcel::Parcel::new();
+        news.i32(9);
+        callbacks.send(vec![(handle, 7, news)], &[handle]);
+        let mut told = Vec::new();
+        while let Some(returns) = manager.read(10) {
+            for ret in returns {
+                if let Ret::Transaction(BR_TRANSACTION, tr) = ret {
+                    assert_eq!((tr.target, tr.cookie, tr.code), (0x77, 0x88, 7));
+                    assert_eq!(tr.flags & TF_ONE_WAY, TF_ONE_WAY);
+                    told.push(manager.data(&tr));
+                    manager.binder.free_buffer(10, tr.buffer);
+                }
+            }
+        }
+        assert_eq!(told, [9i32.to_le_bytes()]);
+        assert!(node(&context.lock()).is_none(), "let go");
     }
 
     #[test]

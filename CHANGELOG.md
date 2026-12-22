@@ -10,6 +10,10 @@ then beta.
 
 ### Added
 
+- The compositor applies windows' transactions at each refresh, tells programs
+  they are shown, and gives back the buffers no longer in use. Android's
+  windows keep drawing instead of stopping after a few frames
+  ([#298](https://github.com/gonokie/budwood/issues/298)).
 - The compositor tells programs of the display's refreshes, 60 a second, when
   they ask. Android draws its windows in step with them
   ([#296](https://github.com/gonokie/budwood/issues/296)).

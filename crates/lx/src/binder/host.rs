@@ -5,18 +5,18 @@
 //! sent, and its reply reaches the caller as any other would. Replies
 //! carry data, the runtime's services and files; the binders a call sends
 //! become the runtime's handles, which a service may keep and call back,
-//! one way. Each service is registered with the context
+//! one way: with a reply, or later, through [`Callbacks`]. Each service is registered with the context
 //! manager under its name, as a service would register itself, once a
 //! process becomes the manager (again, if one goes and another comes), so
 //! that guest processes find it through servicemanager like any other.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use super::objects::{self, BINDER_TYPE_HANDLE, u32_at};
 use super::parcel::Parcel;
 use super::{
-    BR_FAILED_REPLY, BR_TRANSACTION_COMPLETE, Failure, Item, Payload, RefChange, Sender, State,
-    TF_ACCEPT_FDS, TF_ONE_WAY, Transaction, TransactionData, Work,
+    BR_FAILED_REPLY, BR_TRANSACTION_COMPLETE, Context, Failure, Item, Payload, RefChange, Sender,
+    State, TF_ACCEPT_FDS, TF_ONE_WAY, Transaction, TransactionData, Work,
 };
 use crate::errno::Errno;
 use crate::fs::Description;
@@ -70,6 +70,63 @@ pub struct Version {
     pub hash: &'static str,
 }
 
+/// The Binder objects a call to a service carries, by their offsets in its
+/// data.
+#[derive(Debug, Default, Clone)]
+pub struct Objects {
+    /// The binders of other processes, as the runtime's handles to them. The
+    /// runtime's own services are not among them.
+    pub binders: Vec<(usize, u32)>,
+    /// The files.
+    pub files: Vec<(usize, Arc<Description>)>,
+}
+
+impl Objects {
+    /// The handle to the binder at `at`, if there is another process's.
+    pub fn binder(&self, at: usize) -> Option<u32> {
+        let found = self.binders.iter().find(|(offset, _)| *offset == at);
+        found.map(|&(_, handle)| handle)
+    }
+
+    /// The file at `at`, if there is one.
+    pub fn file(&self, at: usize) -> Option<&Arc<Description>> {
+        let found = self.files.iter().find(|(offset, _)| *offset == at);
+        found.map(|(_, file)| file)
+    }
+}
+
+/// How a service calls the handles it keeps when nothing calls it.
+#[derive(Debug, Default, Clone)]
+pub struct Callbacks(Weak<Context>);
+
+impl Callbacks {
+    /// Calls on `context`.
+    pub(super) fn new(context: &Arc<Context>) -> Self {
+        Self(Arc::downgrade(context))
+    }
+
+    /// Sends the one-way `calls`, in order: each to which handle, with
+    /// which code and parcel. Then lets go of the handles in `done`, each
+    /// kept once ([`Parcel::keep`]) for each time it is named. It locks the
+    /// device, so a service must not use it while it answers a call, nor
+    /// hold a lock that answering one takes.
+    pub fn send(&self, calls: Vec<(u32, u32, Parcel)>, done: &[u32]) {
+        let Some(context) = self.0.upgrade() else {
+            return;
+        };
+        let mut state = context.lock();
+        let Some(host) = state.host else {
+            return;
+        };
+        for (handle, code, parcel) in calls {
+            state.send_from_host(handle, code, parcel);
+        }
+        for &handle in done {
+            state.update_ref(host, handle, RefChange::DecStrong);
+        }
+    }
+}
+
 /// A service the runtime answers, on the host.
 pub trait HostService: Send + Sync + std::fmt::Debug {
     /// Its interface descriptor, as `INTERFACE_TRANSACTION` gives it.
@@ -96,6 +153,25 @@ pub trait HostService: Send + Sync + std::fmt::Debug {
     ) -> Result<Parcel, i32> {
         let _ = binders;
         self.call(code, data, sender)
+    }
+
+    /// Answers a call as [`HostService::call`] does, where `objects` are the
+    /// binders and files it carries: a service that takes files answers
+    /// here.
+    fn call_with_objects(
+        &self,
+        code: u32,
+        data: &[u8],
+        objects: &Objects,
+        sender: Sender,
+    ) -> Result<Parcel, i32> {
+        let binders: Vec<u32> = objects.binders.iter().map(|&(_, handle)| handle).collect();
+        self.call_with_binders(code, data, &binders, sender)
+    }
+
+    /// Tells it, as it is first served by name, how it can call back later.
+    fn served(&self, callbacks: Callbacks) {
+        let _ = callbacks;
     }
 
     /// The version of its stable AIDL interface, if it has one: the
@@ -125,7 +201,7 @@ fn answer(
     service: &dyn HostService,
     code: u32,
     data: &[u8],
-    binders: &[u32],
+    objects: &Objects,
     sender: Sender,
 ) -> Result<Parcel, i32> {
     match (code, service.version()) {
@@ -141,7 +217,7 @@ fn answer(
             reply.string(Some(service.descriptor()));
             Ok(reply)
         }
-        (1..=LAST_CALL_TRANSACTION, _) => service.call_with_binders(code, data, binders, sender),
+        (1..=LAST_CALL_TRANSACTION, _) => service.call_with_objects(code, data, objects, sender),
         _ => Err(UNKNOWN_TRANSACTION),
     }
 }
@@ -261,8 +337,8 @@ impl State {
     /// along with the call's `BR_TRANSACTION_COMPLETE`. The binders the
     /// call sends become the runtime's handles, held while it is answered
     /// and after only if the service keeps them; the one-way calls the
-    /// reply asks for are sent once it is. The runtime takes no files, and
-    /// no buffer objects, which only HIDL sends (`EINVAL`).
+    /// reply asks for are sent once it is. The runtime takes no buffer
+    /// objects, which only HIDL sends (`EINVAL`).
     pub(super) fn answer_hosted(
         &mut self,
         me: u64,
@@ -294,14 +370,24 @@ impl State {
             &found,
             &mut none,
             files,
-            false,
+            true,
         )?;
-        let binders: Vec<u32> = found
-            .iter()
-            .filter(|&&(at, _)| u32_at(&data, at) == Some(BINDER_TYPE_HANDLE))
-            .filter_map(|&(at, _)| u32_at(&data, at + 8))
-            .collect();
-        let answered = answer(service, tr.code, &data, &binders, sender);
+        let sent = Objects {
+            binders: found
+                .iter()
+                .filter(|&&(at, _)| u32_at(&data, at) == Some(BINDER_TYPE_HANDLE))
+                .filter_map(|&(at, _)| Some((at, u32_at(&data, at + 8)?)))
+                .collect(),
+            files: translated
+                .files
+                .into_iter()
+                // A descriptor is 8 bytes into its object.
+                .filter_map(|(fd, file)| Some((usize::try_from(fd).ok()? - 8, file)))
+                .collect(),
+        };
+        let answered = answer(service, tr.code, &data, &sent, sender);
+        self.graveyard
+            .extend(sent.files.into_iter().map(|(_, file)| file));
         let mut calls = Vec::new();
         let result = self.reply_hosted(me, sender, tr, answered, &mut calls);
         for (handle, code, parcel) in calls {
@@ -459,7 +545,7 @@ mod tests {
     #[test]
     fn the_runtime_answers_a_stable_interfaces_version_and_hash() {
         let reply = |service: &Echo, code| {
-            answer(service, code, &[], &[], HOST_SENDER).map(Parcel::into_data)
+            answer(service, code, &[], &Objects::default(), HOST_SENDER).map(Parcel::into_data)
         };
         let ok = |write: &dyn Fn(&mut Parcel)| Parcel::ok(|r| write(r)).map(Parcel::into_data);
         let stable = Echo(Some(Version {

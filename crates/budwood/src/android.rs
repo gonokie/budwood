@@ -80,14 +80,20 @@ pub struct DeclaredHal {
 
 /// A device manifest declaring `hals`, and the graphics buffer mapper with
 /// the suffix `mapper`, for a root whose vendor partition declares nothing:
-/// budwood answers for the vendor's HALs. `None` if the root has a vendor
-/// manifest of its own, which stays.
+/// budwood answers for the vendor's HALs. It is made for the system's own
+/// release ([`vendor_level`]). `None` if the root has a vendor manifest of its
+/// own, which stays.
 pub fn vendor_manifest(root: &Path, hals: &[DeclaredHal], mapper: &str) -> Option<String> {
     let own = std::str::from_utf8(VENDOR_MANIFEST_PATH).expect("ASCII");
     if root.join(own.trim_start_matches('/')).exists() {
         return None;
     }
-    let mut xml = String::from("<manifest version=\"1.0\" type=\"device\">\n");
+    let level = vendor_level(root);
+    let mut xml = String::from("<manifest version=\"1.0\" type=\"device\"");
+    if let Some(level) = level {
+        let _ = write!(xml, " target-level=\"{level}\"");
+    }
+    xml.push_str(">\n");
     for hal in hals {
         let _ = write!(
             xml,
@@ -103,10 +109,39 @@ pub fn vendor_manifest(root: &Path, hals: &[DeclaredHal], mapper: &str) -> Optio
          <version>5.0</version>\n        <interface>\n            \
          <instance>{mapper}</instance>\n        </interface>\n    </hal>\n"
     );
+    if let Some(level) = level {
+        // The release's SELinux policy has the same number.
+        let _ = write!(
+            xml,
+            "    <sepolicy>\n        <version>{level}</version>\n    </sepolicy>\n"
+        );
+    }
     xml.push_str("</manifest>\n");
     Some(xml)
 }
 
+<<<<<<< HEAD
+=======
+/// Where a device's vendor partition says what it needs of the system.
+pub const VENDOR_MATRIX_PATH: &[u8] = b"/vendor/etc/vintf/compatibility_matrix.xml";
+/// The matrix of a device that needs nothing in particular. Without one Android
+/// cannot tell that the device and the system fit, and warns the user.
+pub const VENDOR_MATRIX: &str = "<compatibility-matrix version=\"1.0\" type=\"device\" />\n";
+
+/// The vendor interface of the system in `root`, by the year and month of its
+/// release, such as 202504: the latest it has a compatibility matrix for.
+/// `None` for one from before 2024, which are numbered otherwise.
+fn vendor_level(root: &Path) -> Option<u32> {
+    let matrices = std::fs::read_dir(root.join("system/etc/vintf")).ok()?;
+    let level = |entry: std::io::Result<std::fs::DirEntry>| {
+        let name = entry.ok()?.file_name().into_string().ok()?;
+        let number = name.strip_prefix("compatibility_matrix.")?;
+        number.strip_suffix(".xml")?.parse::<u32>().ok()
+    };
+    matrices.filter_map(level).filter(|&n| n > 200_000).max()
+}
+
+>>>>>>> device-matrix
 /// Where a device's vendor partition declares its features, for programs to
 /// ask for.
 pub const FEATURES_PATH: &[u8] = b"/vendor/etc/permissions";
@@ -930,6 +965,23 @@ mod tests {
                  </manifest>\n"
             )
         );
+        // It is for the latest release the system knows.
+        let matrices = root.join("system/etc/vintf");
+        std::fs::create_dir_all(&matrices).unwrap();
+        let add = |name: &str| std::fs::write(matrices.join(name), []).unwrap();
+        add("compatibility_matrix.8.xml");
+        add("compatibility_matrix.device.xml");
+        add("manifest.xml");
+        assert_eq!(vendor_level(&root), None);
+        add("compatibility_matrix.202504.xml");
+        add("compatibility_matrix.202404.xml");
+        assert_eq!(vendor_level(&root), Some(202_504));
+        let made = vendor_manifest(&root, &hals, "own").unwrap();
+        let start = "<manifest version=\"1.0\" type=\"device\" target-level=\"202504\">\n";
+        assert!(made.starts_with(start), "{made}");
+        let policy =
+            "<sepolicy>\n        <version>202504</version>\n    </sepolicy>\n</manifest>\n";
+        assert!(made.ends_with(policy), "{made}");
         let own = root.join("vendor/etc/vintf");
         std::fs::create_dir_all(&own).unwrap();
         std::fs::write(own.join("manifest.xml"), "<manifest/>").unwrap();

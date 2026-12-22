@@ -293,6 +293,10 @@ fn run(
                     android::VENDOR_MANIFEST_PATH.to_vec(),
                     Arc::from(manifest.into_bytes()),
                 ));
+                provided.push((
+                    android::VENDOR_MATRIX_PATH.to_vec(),
+                    Arc::from(android::VENDOR_MATRIX.as_bytes()),
+                ));
             }
             // Nor is anything composed but by macOS.
             let (screen, inputs) = window.unzip();

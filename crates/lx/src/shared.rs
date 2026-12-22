@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::errno::Errno;
-use crate::layout::{WINDOW_IPA_BASE, WINDOW_IPA_END};
+use crate::layout::{
+    HOST_PAGE_SIZE, KERNEL_BASE, RAM_IPA_BASE, WINDOW_IPA_BASE, WINDOW_IPA_END, align_up,
+};
 
 /// Tracks a live writable shared VMA backed by a file (such as a memfd),
 /// decrementing the file's shared counter when the VMA is unmapped or dropped.
@@ -260,6 +262,16 @@ impl WindowSpace {
         })
     }
 
+    /// Has windows go above guest RAM of `ram_size` bytes too, up to the
+    /// runtime's own region, once there is no room below. Every process of a
+    /// VM has its windows here: Android's take more than there is below.
+    pub fn use_above_ram(&self, ram_size: u64) {
+        let start = align_up(RAM_IPA_BASE + ram_size, HOST_PAGE_SIZE);
+        if let Some(start) = start.filter(|&start| start < KERNEL_BASE) {
+            self.state().free.insert(start, KERNEL_BASE);
+        }
+    }
+
     fn state(&self) -> MutexGuard<'_, SpaceState> {
         // Each operation leaves the state consistent.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -403,6 +415,7 @@ mod tests {
     use super::testing::{Recorder, Refuser};
     use super::*;
     use crate::layout::HOST_PAGE_SIZE;
+    use crate::layout::RAM_MAX_SIZE;
 
     fn memfd() -> Arc<dyn SharedFile> {
         let file = Arc::new(crate::fs::OpenFile::memfd(b"m", 0o600, 0).unwrap());
@@ -462,6 +475,33 @@ mod tests {
             space.open(memfd(), 0, HOST_PAGE_SIZE, true).unwrap_err(),
             Errno::ENODEV
         );
+    }
+
+    #[test]
+    fn windows_go_above_ram_once_it_is_full_below() {
+        let space = WindowSpace::new(Box::new(Recorder::default()));
+        let below = WINDOW_IPA_END - WINDOW_IPA_BASE;
+        space.use_above_ram(RAM_MAX_SIZE - 1);
+        let above = RAM_IPA_BASE + RAM_MAX_SIZE;
+        let mut windows = space.state();
+        assert_eq!(
+            windows.allocate(below),
+            Some(WINDOW_IPA_BASE),
+            "below first"
+        );
+        assert_eq!(windows.allocate(HOST_PAGE_SIZE), Some(above));
+        let rest = KERNEL_BASE - above - HOST_PAGE_SIZE;
+        assert_eq!(windows.allocate(rest + 1), None, "not over the runtime's");
+        assert_eq!(windows.allocate(rest), Some(above + HOST_PAGE_SIZE));
+        // Given back, it does not join what is on RAM's other side.
+        windows.release(above, KERNEL_BASE - above);
+        windows.release(WINDOW_IPA_BASE, below);
+        assert_eq!(windows.free.len(), 2);
+        drop(windows);
+        // RAM up to the runtime's region leaves nothing above.
+        let space = WindowSpace::new(Box::new(Recorder::default()));
+        space.use_above_ram(KERNEL_BASE - RAM_IPA_BASE);
+        assert_eq!(space.state().free, whole());
     }
 
     #[test]

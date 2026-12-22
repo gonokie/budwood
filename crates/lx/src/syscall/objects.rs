@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::SysResult;
 use crate::clock::host_clock;
+use crate::creds::cap;
 use crate::errno::Errno;
 use crate::fs::{Description, EventFd, Object, OpenFlags, TimerFd, TimerSetting, fd_arg, pipe};
 use crate::process::Process;
@@ -85,8 +86,19 @@ impl Process {
             linux @ (CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME) => {
                 host_clock(linux).expect("a clock budwood has")
             }
-            // Alarm timers need CAP_WAKE_ALARM, which apps lack.
-            CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM => return Err(Errno::EPERM.into()),
+            // Alarm timers wake a sleeping device. Nothing here wakes a Mac:
+            // one due while it sleeps expires once it is awake.
+            alarm @ (CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM) => {
+                if !self.credentials().capable(cap::WAKE_ALARM) {
+                    return Err(Errno::EPERM.into());
+                }
+                let same = if alarm == CLOCK_REALTIME_ALARM {
+                    CLOCK_REALTIME
+                } else {
+                    CLOCK_BOOTTIME
+                };
+                host_clock(same).expect("a clock budwood has")
+            }
             _ => return Err(Errno::EINVAL.into()),
         };
         let allowed = OpenFlags::CLOEXEC | OpenFlags::NONBLOCK;
@@ -487,5 +499,45 @@ mod tests {
             p.syscall(nr::FCHDIR, [5, 0, 0, 0, 0, 0]),
             err(Errno::ENOTDIR)
         );
+    }
+
+    #[test]
+    fn alarm_timers_are_for_those_who_may_wake_the_system() {
+        use crate::clock::{host_clock, now};
+        use crate::creds::{Credentials, cap};
+        let (mut p, scratch) = process();
+        let user = |caps: u64| Credentials::service(1000, 1000, &[], Some(caps));
+        let others = !(1 << cap::WAKE_ALARM);
+        p.set_credentials(user(others));
+        for clock in [8, 9] {
+            let refused = p.syscall(nr::TIMERFD_CREATE, [clock, 0, 0, 0, 0, 0]);
+            assert_eq!(refused, err(Errno::EPERM));
+        }
+        p.set_credentials(user(1 << cap::WAKE_ALARM));
+        // Each counts on the clock it is named for: one set for 100 seconds
+        // from now on that clock has as long left.
+        for (alarm, clock) in [(8, 0), (9, 7)] {
+            let made = p.syscall(nr::TIMERFD_CREATE, [alarm, NONBLOCK, 0, 0, 0, 0]);
+            let Ok(SyscallResult::Return(fd)) = made else {
+                panic!("{made:?}");
+            };
+            let at = now(host_clock(clock).unwrap()).as_secs() + 100;
+            let spec: Vec<u8> = [0, 0, at, 0]
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect();
+            p.mm.write_user(scratch, &spec).unwrap();
+            // Absolute, and to be cancelled if the clock is set.
+            let set = p.syscall(nr::TIMERFD_SETTIME, [fd, 3, scratch, 0, 0, 0]);
+            assert_eq!(set, ret(0));
+            assert_eq!(
+                p.syscall(nr::TIMERFD_GETTIME, [fd, scratch, 0, 0, 0, 0]),
+                ret(0)
+            );
+            let mut left = [0; 8];
+            p.mm.read_user(scratch + 16, &mut left).unwrap();
+            let left = u64::from_le_bytes(left);
+            assert!((98..=100).contains(&left), "{alarm}: {left}");
+        }
     }
 }

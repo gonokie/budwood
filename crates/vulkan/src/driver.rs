@@ -316,7 +316,7 @@ impl Driver {
         if let Some(Shared { at, host }) = &shared
             && returned != 0
         {
-            call.memory().unshare(*at, host.len());
+            call.memory().unshare(*at, host.size());
             return Some(returned);
         }
         let mut buffer = None;
@@ -419,7 +419,7 @@ impl Driver {
             let device = self.objects.host(Object::Device, given[0]);
             for guest in gone {
                 if let Some(shared) = self.shared.remove(&guest) {
-                    memory.unshare(shared.at, shared.host.len());
+                    memory.unshare(shared.at, shared.host.size());
                 }
                 if let Some((buffer, _host)) = self.buffers.remove(&guest)
                     && let Some(device) = device
@@ -691,14 +691,14 @@ mod tests {
             self.0.as_ptr().expose_provenance() as u64
         }
 
-        fn len(&self) -> u64 {
+        fn size(&self) -> u64 {
             8 * self.0.len() as u64
         }
     }
 
     impl Drop for Lent {
         fn drop(&mut self) {
-            ask(format!("unmap {}", self.len()));
+            ask(format!("unmap {}", self.size()));
         }
     }
 

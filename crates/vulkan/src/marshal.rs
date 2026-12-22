@@ -53,11 +53,7 @@ pub trait HostMemory: Send + std::fmt::Debug {
     /// Where it is, as an address whose provenance is exposed.
     fn address(&self) -> u64;
     /// Its size in bytes.
-    fn len(&self) -> u64;
-    /// Whether it is empty, which it never is.
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
+    fn size(&self) -> u64;
 }
 
 /// A graphics buffer's pixels.

@@ -244,7 +244,7 @@ impl HostMemory for Mapped {
         self.0.base().as_ptr().expose_provenance() as u64
     }
 
-    fn len(&self) -> u64 {
+    fn size(&self) -> u64 {
         self.0.len() as u64
     }
 }

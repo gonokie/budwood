@@ -151,14 +151,14 @@ impl Host {
         let size = requirements.number(0, true);
         let types = u32::try_from(requirements.number(16, false)).ok()? & types;
         // The host must have the pixels where every other user does.
-        if offset != 0 || row != pixels.row || size > pixels.host.len() || types == 0 {
+        if offset != 0 || row != pixels.row || size > pixels.host.size() || types == 0 {
             return None;
         }
         let import = import(0, pixels.host.as_ref());
         let info = Record::default()
             .int(MEMORY_ALLOCATE_INFO)
             .long(import.address())
-            .long(pixels.host.len())
+            .long(pixels.host.size())
             .int(types.trailing_zeros())
             .block();
         let made = Block::new(&[0; 8]);
@@ -219,7 +219,7 @@ impl Shared {
     pub(crate) fn part(&self, offset: u64, size: u64) -> Option<u64> {
         let rest = self
             .host
-            .len()
+            .size()
             .checked_sub(offset)
             .filter(|&rest| rest > 0)?;
         (size == u64::MAX || size <= rest).then_some(self.at + offset)
@@ -254,7 +254,7 @@ pub(crate) fn share(call: &mut Call<'_>, info: u64, types: u32) -> Result<Option
     let import = import(next, host.as_ref());
     let import = call.add(import);
     call.set(info, 8, import, true)?;
-    call.set(info, 16, host.len(), true)?;
+    call.set(info, 16, host.size(), true)?;
     Ok(Some(Shared { at, host }))
 }
 

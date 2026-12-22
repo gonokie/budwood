@@ -80,6 +80,10 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
+    use crate::fs::Description;
+    use crate::gralloc::{Descriptor, format};
+    use crate::process::Process;
+    use crate::syscall::gralloc::{HANDLE_INTS, buffer_file};
     use crate::syscall::testing::process;
     use crate::syscall::{SyscallError, SyscallResult, name};
 
@@ -151,6 +155,81 @@ mod tests {
         assert_eq!(vendor.connected.load(Ordering::Relaxed), 2);
         drop(child);
         assert_eq!(vendor.gone.load(Ordering::Relaxed), 1);
+    }
+
+    fn caller(p: &mut Process) -> Caller<'_> {
+        Caller {
+            mm: &mut p.mm,
+            fds: &p.fds,
+        }
+    }
+
+    /// The number at `at` in the host's mapping.
+    fn cell(host: &HostMapping, at: usize) -> &AtomicU32 {
+        assert!(at + 4 <= host.len());
+        // SAFETY: it is in the mapping.
+        let at = unsafe { host.base().as_ptr().add(at) };
+        // SAFETY: it is aligned, and in the mapping, which outlives the
+        // reference; every use of it here is atomic or the guest's.
+        unsafe { AtomicU32::from_ptr(at.cast()) }
+    }
+
+    #[test]
+    fn memory_is_shared_with_the_host() {
+        let (mut p, _) = process();
+        let (at, host) = caller(&mut p).share(HOST_PAGE_SIZE + 1).unwrap();
+        assert_eq!(host.len() as u64, 2 * HOST_PAGE_SIZE);
+        p.mm.write_user(at + 20, &7u32.to_le_bytes()).unwrap();
+        assert_eq!(cell(&host, 20).load(Ordering::Relaxed), 7);
+        cell(&host, 24).store(8, Ordering::Relaxed);
+        let mut seen = [0; 8];
+        p.mm.read_user(at + 24, &mut seen).unwrap();
+        assert_eq!(seen, [8, 0, 0, 0, 0, 0, 0, 0]);
+        // The host's stays when the program's goes.
+        p.mm.unmap(at, 2 * HOST_PAGE_SIZE).unwrap();
+        assert_eq!(cell(&host, 20).load(Ordering::Relaxed), 7);
+        for none in [0, u64::MAX] {
+            assert!(caller(&mut p).share(none).is_err());
+        }
+    }
+
+    #[test]
+    fn the_host_has_a_buffers_pixels() {
+        let (mut p, scratch) = process();
+        let descriptor = Descriptor {
+            name: b"window".to_vec(),
+            width: 100,
+            height: 50,
+            layers: 1,
+            format: format::RGBA_8888,
+            usage: 0x303,
+            reserved: 10,
+        };
+        let buffer = Buffer::new(1, descriptor).unwrap();
+        assert_eq!(buffer.row_size(), 512);
+        let file = Arc::new(buffer_file(&buffer).unwrap());
+        file.pwrite(&9u32.to_le_bytes(), HEADER_SIZE + 4).unwrap();
+        let fd = p
+            .fds
+            .insert(Arc::new(Description::Host(Arc::clone(&file))), true);
+        let fd = i32::try_from(fd.unwrap()).unwrap();
+        let handle: Vec<u8> = [12, 1, 1, fd, HANDLE_INTS[0]]
+            .iter()
+            .flat_map(|word: &i32| word.to_le_bytes())
+            .collect();
+        p.mm.write_user(scratch, &handle).unwrap();
+        let (found, host) = caller(&mut p).buffer(scratch).unwrap();
+        assert_eq!(found, buffer);
+        // Its rows, in whole pages, but not what the client reserved.
+        assert_eq!(host.len() as u64, 2 * HOST_PAGE_SIZE);
+        assert_eq!(cell(&host, 4).load(Ordering::Relaxed), 9);
+        assert!(caller(&mut p).buffer(scratch + 4).is_none());
+        // Another file is no buffer.
+        let other = Arc::new(OpenFile::memfd(b"x", 0o600, 0).unwrap());
+        let other = p.fds.insert(Arc::new(Description::Host(other)), true);
+        let other = i32::try_from(other.unwrap()).unwrap();
+        p.mm.write_user(scratch + 12, &other.to_le_bytes()).unwrap();
+        assert!(caller(&mut p).buffer(scratch).is_none());
     }
 
     #[test]

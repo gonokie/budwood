@@ -365,10 +365,12 @@ impl Process {
             self.leader_status = Some(status);
         }
         let clear = self.thread().clear_child_tid;
-        self.remove_current_thread();
-        if self.thread_count() == 0 {
+        // The last thread stays until the process goes, as other processes
+        // may still look at it.
+        if self.thread_count() == 1 {
             return SyscallResult::Exit(self.leader_status.unwrap_or(status));
         }
+        self.remove_current_thread();
         // What `pthread_join` waits for. Linux does it only while other
         // threads share the address space, and ignores a bad address.
         if clear != 0 && self.mm.write_user(clear, &0u32.to_le_bytes()).is_ok() {

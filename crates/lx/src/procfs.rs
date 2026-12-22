@@ -467,21 +467,21 @@ impl Process {
     /// addresses from whoever may not trace it.
     fn stat_line(&self, task: Option<Tid>, own: bool) -> String {
         let ids = self.ids();
-        let (id, named, signalled) = match task {
-            Some(tid) => (tid, self.thread_by_tid(tid), self.thread_by_tid(tid)),
-            None => (ids.pid, self.leader(), self.thread()),
+        let (id, thread) = match task {
+            Some(tid) => (tid, self.thread_by_tid(tid)),
+            None => (ids.pid, self.leader()),
         };
-        let comm = String::from_utf8_lossy(until_nul(&named.name));
+        let comm = String::from_utf8_lossy(until_nul(&thread.name));
         let vsize = self.mm.mapped_bytes();
         let rss = self.mm.resident_bytes() / PAGE_SIZE;
-        let nice = named.nice;
+        let nice = thread.nice;
         let signals = &self.signals;
         let shared = if task.is_some() {
             0
         } else {
             signals.pending.set()
         };
-        let pending = signalled.signals.pending.set() | shared;
+        let pending = thread.signals.pending.set() | shared;
         let fields: [String; 50] = [
             self.state(id)[..1].into(), // 3 state
             ids.ppid.to_string(),       // 4 ppid
@@ -512,7 +512,7 @@ impl Process {
             "0".into(),
             "0".into(),                                // 29-30 kstkesp, kstkeip
             pending.to_string(),                       // 31 pending signals
-            signalled.signals.mask.to_string(),        // 32 blocked
+            thread.signals.mask.to_string(),           // 32 blocked
             signals.with_handler(Some(1)).to_string(), // 33 sigignore
             signals.with_handler(None).to_string(),    // 34 sigcatch
             "0".into(),
@@ -1091,6 +1091,39 @@ mod tests {
     }
 
     const NOT_FOUND: Result<Vec<u8>, i64> = Err(-2);
+
+    #[test]
+    fn a_process_whose_thread_just_exited_can_be_read() {
+        use crate::syscall::SyscallResult;
+        use crate::syscall::table::nr;
+
+        let (mut p, scratch, other) = two();
+        let exit = |tid| {
+            let mut other = lock(&other);
+            other.switch_to(tid);
+            other.syscall(nr::EXIT, [0; 6]).unwrap()
+        };
+        let mut check = |state: &str, threads: &str| {
+            let stat = read(&mut p, scratch, "/proc/77/stat").unwrap();
+            let start = format!("77 (acore) {state} ");
+            assert!(stat.starts_with(start.as_bytes()), "{threads} left");
+            assert_eq!(stat_fields(&stat)[20 - 3], threads);
+            let status = read(&mut p, scratch, "/proc/77/status").unwrap();
+            let threads = format!("\nThreads:\t{threads}\n");
+            assert!(String::from_utf8(status).unwrap().contains(&threads));
+        };
+        let tids = [0; 3].map(|_| lock(&other).add_thread(0));
+        // Nothing has run in it since: one that is not the main one, the
+        // main one, and all but the last.
+        assert!(matches!(exit(tids[0]), SyscallResult::ThreadExit));
+        check("R", "3");
+        assert!(matches!(exit(77), SyscallResult::ThreadExit));
+        check("Z", "2");
+        assert!(matches!(exit(tids[1]), SyscallResult::ThreadExit));
+        check("Z", "1");
+        assert!(matches!(exit(tids[2]), SyscallResult::Exit(0)));
+        check("Z", "1");
+    }
 
     #[test]
     fn a_process_reads_anothers_files() {

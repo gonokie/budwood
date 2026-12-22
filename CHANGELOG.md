@@ -404,6 +404,9 @@ then beta.
 - The memory Android's graphics use is no longer in files on the Mac's disk.
   macOS could deadlock when it wrote one back while the GPU used it, and only
   a restart helped ([#313](https://github.com/gonokie/budwood/issues/313)).
+- budwood no longer crashes when a program reads `/proc/PID/stat` or `status`
+  of a process one of whose threads has just exited
+  ([#252](https://github.com/gonokie/budwood/issues/252)).
 - A Binder call keeps its place in the receiver's buffer when the receiver
   replies to the call that had the place before. The next one overwrote it,
   so services crashed or misread what they were sent

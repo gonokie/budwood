@@ -662,7 +662,11 @@ fn opengl_es_draws_on_the_macs_gpu() {
         &[],
     )
     .success();
-    assert_eq!(r.stdout, "EGL 1.5\nOpenGL_ES\n6 frames\n", "{}", r.stderr);
+    assert_eq!(
+        r.stdout, "EGL 1.5\nOpenGL_ES\n6 frames\na texture\n",
+        "{}",
+        r.stderr
+    );
     // ANGLE names the GPU it found.
     assert!(r.stderr.contains("Renderer (Vulkan 1."), "{}", r.stderr);
 }

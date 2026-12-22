@@ -1872,6 +1872,56 @@ mod tests {
     }
 
     #[test]
+    fn descriptors_have_only_what_their_type_does() {
+        let mut p = Program::new();
+        let objects = &mut p.driver.objects;
+        let mut make = |object, host| objects.guest(&mut p.memory, object, host, 0).unwrap();
+        let sampler = make(Object::Sampler, 0x51);
+        let view = make(Object::ImageView, 0x52);
+        let buffer = make(Object::Buffer, 0x53);
+        let texels = make(Object::BufferView, 0x54);
+        let image = p.words(&[sampler, view, 1]);
+        let range = p.words(&[buffer, 0, 1]);
+        let list = p.words(&[texels]);
+        // One of `kind`, with pointers to nothing where Vulkan does not look.
+        let mut write = |kind: u64, pointers: [u64; 3]| {
+            let [images, buffers, texels] = pointers;
+            let words = [35, 0, 0, 0, kind << 32 | 1, images, buffers, texels];
+            copied(&mut p, "VkWriteDescriptorSet", &words).map(|host| host[5..].to_vec())
+        };
+        for kind in [6, 7, 8, 9] {
+            let host = write(kind, [1, range, 1]).unwrap();
+            assert_eq!((host[0], peek(host[1]), host[2]), (0, 0x53u64, 0), "{kind}");
+        }
+        for kind in [4, 5] {
+            let host = write(kind, [1, 1, list]).unwrap();
+            assert_eq!((host[0], host[1], peek(host[2])), (0, 0, 0x54u64), "{kind}");
+        }
+        assert_eq!(write(1_000_138_000, [1, 1, 1]), Ok(vec![0, 0, 0]));
+        for (kind, expected) in [
+            (0, [0x51, 0]),
+            (1, [0x51, 0x52]),
+            (2, [0, 0x52]),
+            (3, [0, 0x52]),
+            (10, [0, 0x52]),
+        ] {
+            let host = write(kind, [image, 1, 1]).unwrap();
+            let of: [u64; 2] = peek(host[0]);
+            assert_eq!((of, &host[1..]), (expected, &[0, 0][..]), "{kind}");
+        }
+        // What it does look at still has to be there.
+        for (kind, pointers) in [(6, [image, 1, list]), (1, [1, range, list])] {
+            assert_eq!(write(kind, pointers), Err(Refused), "{kind}");
+        }
+        // Junk in the half of an image that is not used.
+        let image = p.words(&[1, view, 1]);
+        let words = [35, 0, 0, 0, 2 << 32 | 1, image, 0, 0];
+        assert!(copied(&mut p, "VkWriteDescriptorSet", &words).is_ok());
+        let words = [35, 0, 0, 0, 1 << 32 | 1, image, 0, 0];
+        assert_eq!(copied(&mut p, "VkWriteDescriptorSet", &words), Err(Refused));
+    }
+
+    #[test]
     fn structures_within_what_the_host_writes_are_the_programs() {
         let mut p = Program::new();
         let index = STRUCTS
@@ -1950,7 +2000,7 @@ mod tests {
         let host = copied(&mut p, "VkComputePipelineCreateInfo", &info).unwrap();
         assert_eq!((host[6], host_text(host[7])), (0x9000, "main".to_owned()));
         // Handles in a list of structures, null where they may be.
-        let write = |list| [35, 0, 0, 0, 2, list, 0, 0];
+        let write = |list| [35, 0, 0, 0, 1 << 32 | 2, list, 0, 0];
         let list = p.words(&[0, 0, 7, 0, 0, 8]);
         let host = copied(&mut p, "VkWriteDescriptorSet", &write(list)).unwrap();
         assert_eq!(

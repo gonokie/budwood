@@ -28,6 +28,29 @@ const LONGEST: usize = 4096;
 const NATIVE_BUFFER: &[u8] = b"VK_ANDROID_native_buffer\0";
 const HARMLESS: &[u8] = b"VK_KHR_maintenance1\0";
 
+/// `VkWriteDescriptorSet`'s `sType`, and where its descriptors' type is.
+const WRITE_DESCRIPTOR_SET: u32 = 35;
+const DESCRIPTOR_TYPE: usize = 36;
+/// Its pointers to images, buffers and texel buffers.
+const DESCRIPTORS: [usize; 3] = [40, 48, 56];
+/// Where a `VkDescriptorImageInfo` has its sampler, and its view.
+const SAMPLER: usize = 0;
+const VIEW: usize = 8;
+
+/// Which of [`DESCRIPTORS`] a descriptor of type `kind` uses, if any, and
+/// which part of a `VkDescriptorImageInfo` it does not.
+const fn descriptor(kind: u64) -> (Option<usize>, Option<usize>) {
+    match kind {
+        // Samplers; images with one; images alone.
+        0 => (Some(40), Some(VIEW)),
+        1 => (Some(40), None),
+        2 | 3 | 10 => (Some(40), Some(SAMPLER)),
+        4 | 5 => (Some(56), None),
+        6..=9 => (Some(48), None),
+        _ => (None, None),
+    }
+}
+
 /// A program's memory, with its own rights.
 pub trait Memory {
     /// Reads `to.len()` bytes at `at`; whether it could.
@@ -147,6 +170,9 @@ pub struct Call<'a> {
     blocks: Vec<Block>,
     results: Vec<Result_>,
     left: usize,
+    /// Where the images of the descriptors being copied have what Vulkan
+    /// does not look at.
+    unused: Option<usize>,
     /// The program's names of the objects it passed itself, in order.
     pub passed: Vec<(Object, u64)>,
     /// And of those it was given.
@@ -196,6 +222,7 @@ impl<'a> Call<'a> {
             blocks: Vec::new(),
             results: Vec::new(),
             left: MOST,
+            unused: None,
             passed: Vec::new(),
             made: Vec::new(),
         }
@@ -422,6 +449,20 @@ impl<'a> Call<'a> {
         written: bool,
         depth: usize,
     ) -> Result<(), Refused> {
+        // What a descriptor of another type would have may be anything.
+        if structure.kind == Some(WRITE_DESCRIPTOR_SET) {
+            let (used, unused) = descriptor(number(bytes, DESCRIPTOR_TYPE, false));
+            for at in DESCRIPTORS {
+                if used != Some(at) {
+                    put(bytes, at, 0);
+                }
+            }
+            self.unused = unused;
+        } else if structure.name == "VkDescriptorImageInfo"
+            && let Some(at) = self.unused
+        {
+            put(bytes, at, 0);
+        }
         for &(at, kind) in structure.fields {
             let value = match kind {
                 Kind::Handles(object, null, count) => {

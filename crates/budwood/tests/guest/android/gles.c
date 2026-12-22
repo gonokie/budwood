@@ -4,7 +4,7 @@
 // Linked to the image's libraries, as the NDK links a program. Prints what
 // EGL is, then clears a window's buffers to colours and reads them back:
 // through OpenGL ES, and then in the graphics buffer itself, as the CPU finds
-// it. Exits with the number of the first check that fails, or 0.
+// it. Then draws a texture with shaders. Exits with the number of the first check that fails, or 0.
 
 typedef void *Display;
 Display eglGetDisplay(void *);
@@ -26,6 +26,24 @@ void glEnable(unsigned);
 void glScissor(int, int, int, int);
 void glReadPixels(int, int, int, int, unsigned, unsigned, void *);
 unsigned glGetError(void);
+unsigned glCreateShader(unsigned);
+void glShaderSource(unsigned, int, const char *const *, const int *);
+void glCompileShader(unsigned);
+unsigned glCreateProgram(void);
+void glAttachShader(unsigned, unsigned);
+void glBindAttribLocation(unsigned, unsigned, const char *);
+void glLinkProgram(unsigned);
+void glGetProgramiv(unsigned, unsigned, int *);
+void glUseProgram(unsigned);
+int glGetUniformLocation(unsigned, const char *);
+void glUniform4f(int, float, float, float, float);
+void glGenTextures(int, unsigned *);
+void glBindTexture(unsigned, unsigned);
+void glTexParameteri(unsigned, unsigned, int);
+void glTexImage2D(unsigned, int, int, int, int, int, unsigned, unsigned, const void *);
+void glVertexAttribPointer(unsigned, int, unsigned, unsigned char, int, const void *);
+void glEnableVertexAttribArray(unsigned);
+void glDrawArrays(unsigned, int, int);
 
 // A window whose images this program takes itself.
 int AImageReader_newWithUsage(int, int, int, unsigned long, int, void **);
@@ -63,6 +81,65 @@ enum { WIDTH = 100, HEIGHT = 50 };
 // Red, with a green corner at the bottom left, as OpenGL ES counts.
 static unsigned expected(unsigned x, unsigned from_bottom) {
     return x < 30 && from_bottom < 20 ? 0xff00ff00 : 0xff0000ff;
+}
+
+static unsigned shader(unsigned kind, const char *source) {
+    unsigned made = glCreateShader(kind);
+    glShaderSource(made, 1, &source, 0);
+    glCompileShader(made);
+    return made;
+}
+
+// Draws two triangles over the whole window with shaders of its own: a
+// texture of four pixels, whose colours a uniform changes.
+static int texture(void) {
+    unsigned program = glCreateProgram();
+    glAttachShader(program, shader(0x8b31, "attribute vec2 at;\n"
+                                           "varying vec2 from;\n"
+                                           "void main() {\n"
+                                           "    from = at * 0.5 + 0.5;\n"
+                                           "    gl_Position = vec4(at, 0, 1);\n"
+                                           "}\n"));
+    glAttachShader(program, shader(0x8b30, "precision mediump float;\n"
+                                           "varying vec2 from;\n"
+                                           "uniform sampler2D colours;\n"
+                                           "uniform vec4 only;\n"
+                                           "void main() {\n"
+                                           "    gl_FragColor = texture2D(colours, from) * only;\n"
+                                           "}\n"));
+    glBindAttribLocation(program, 0, "at");
+    glLinkProgram(program);
+    int linked = 0;
+    glGetProgramiv(program, 0x8b82, &linked);
+    CHECK(30, linked);
+    glUseProgram(program);
+    // No red.
+    glUniform4f(glGetUniformLocation(program, "only"), 0, 1, 1, 1);
+
+    static const unsigned colours[4] = {0xff000000, 0xff00ffff, 0xffff00ff, 0xff336699};
+    static const unsigned without[4] = {0xff000000, 0xff00ff00, 0xffff0000, 0xff336600};
+    unsigned name = 0;
+    glGenTextures(1, &name);
+    glBindTexture(0x0de1, name);
+    glTexImage2D(0x0de1, 0, 0x1908, 2, 2, 0, 0x1908, 0x1401, colours);
+    // The nearest pixel's colour.
+    glTexParameteri(0x0de1, 0x2801, 0x2600);
+    glTexParameteri(0x0de1, 0x2800, 0x2600);
+    static const float corners[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+    glVertexAttribPointer(0, 2, 0x1406, 0, 0, corners);
+    glEnableVertexAttribArray(0);
+    glDrawArrays(5, 0, 4);
+
+    static unsigned pixels[WIDTH * HEIGHT];
+    glReadPixels(0, 0, WIDTH, HEIGHT, 0x1908, 0x1401, pixels);
+    CHECK(31, !glGetError());
+    for (int y = 0; y < HEIGHT; y++)
+        for (int x = 0; x < WIDTH; x++) {
+            int part = (y >= HEIGHT / 2) * 2 + (x >= WIDTH / 2);
+            CHECK(32, pixels[y * WIDTH + x] == without[part]);
+        }
+    puts("a texture");
+    return 0;
 }
 
 static int draw(Display display) {
@@ -113,6 +190,9 @@ static int draw(Display display) {
         glScissor(0, 0, WIDTH, HEIGHT);
     }
     puts("6 frames");
+    int drawn = texture();
+    if (drawn)
+        return drawn;
     CHECK(25, eglMakeCurrent(display, 0, 0, 0));
     CHECK(26, eglDestroySurface(display, surface));
     CHECK(27, eglDestroyContext(display, context));

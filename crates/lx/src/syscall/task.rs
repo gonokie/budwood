@@ -198,14 +198,15 @@ impl Process {
     pub(super) fn sys_setpriority(&mut self, which: u64, who: u64, nice: u64) -> SysResult {
         let targets = self.priority_targets(which, who)?;
         let nice = ((nice & 0xffff_ffff) as u32).cast_signed().clamp(-20, 19);
-        let privileged = self.credentials().capable(crate::creds::cap::SYS_NICE);
+        let may_lower =
+            self.limits.allow_nice(nice) || self.credentials().capable(crate::creds::cap::SYS_NICE);
         // Each thread is set on its own, as Linux does: lowering a thread's
-        // nice value takes CAP_SYS_NICE (RLIMIT_NICE is 0), and a refusal
-        // leaves the others set.
+        // nice value takes RLIMIT_NICE or CAP_SYS_NICE, and a refusal leaves
+        // the others set.
         let mut result = Ok(0);
         for tid in targets {
             let thread = self.thread_by_tid_mut(tid);
-            if nice < thread.nice && !privileged {
+            if nice < thread.nice && !may_lower {
                 result = Err(Errno::EACCES.into());
             } else {
                 thread.nice = nice;
@@ -439,6 +440,27 @@ mod tests {
             p.syscall(nr::GETPRIORITY, [3, 0, 0, 0, 0, 0]),
             err(Errno::EINVAL)
         );
+    }
+
+    #[test]
+    fn the_nice_limit_says_how_far_a_value_goes_down() {
+        const RLIMIT_NICE: usize = 13;
+        let (mut p, _) = process();
+        for (soft, nice, result) in [
+            (40, -20, ret(0)),
+            (39, -20, err(Errno::EACCES)),
+            (30, -10, ret(0)),
+            (29, -10, err(Errno::EACCES)),
+            (0, 18, err(Errno::EACCES)),
+        ] {
+            p.set_limit(RLIMIT_NICE, soft, 40).unwrap();
+            let mut set = |nice: i32| {
+                let nice = nice.cast_unsigned().into();
+                p.syscall(nr::SETPRIORITY, [PRIO_PROCESS, 0, nice, 0, 0, 0])
+            };
+            assert_eq!(set(19), ret(0), "anyone may raise it");
+            assert_eq!(set(nice), result, "{nice} within {soft}");
+        }
     }
 
     #[test]

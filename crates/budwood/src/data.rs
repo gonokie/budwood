@@ -173,16 +173,16 @@ pub fn aid(name: &str) -> Option<u32> {
     AIDS.iter().find(|(n, _)| *n == name).map(|&(_, id)| id)
 }
 
-/// The commands of a `.rc` file's plain `post-fs-data` triggers, in order,
-/// each as its words. A trigger that also waits on a property is left out:
+/// The commands of a `.rc` file's plain `trigger` sections, in order, each
+/// as its words. A trigger that also waits on a property is left out:
 /// it runs only when the property says so.
-fn post_fs_data(rc: &str) -> Vec<Vec<&str>> {
+pub fn commands<'a>(rc: &'a str, trigger: &str) -> Vec<Vec<&'a str>> {
     let mut in_section = false;
     let mut commands = Vec::new();
     for line in rc.lines() {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.first().copied() {
-            Some("on") => in_section = words[1..] == ["post-fs-data"],
+            Some("on") => in_section = words[1..] == [trigger],
             Some("service" | "import") => in_section = false,
             Some(_) if in_section => commands.push(words),
             _ => {}
@@ -327,7 +327,10 @@ pub fn prepare(root: &Path, owners: IdMap) -> io::Result<Mounts> {
         .into_iter()
         .filter_map(|rc| std::fs::read_to_string(rc).ok())
         .collect();
-    let commands: Vec<Vec<&str>> = rcs.iter().flat_map(|rc| post_fs_data(rc)).collect();
+    let commands: Vec<Vec<&str>> = rcs
+        .iter()
+        .flat_map(|rc| commands(rc, "post-fs-data"))
+        .collect();
     let mut mkdirs = mkdirs_under(&commands, "/data");
     mkdirs.extend(user_0());
     make(root, owners, &mkdirs)?;
@@ -422,7 +425,7 @@ on post-fs-data
     mount none /mnt/user/0 /storage bind rec
     mount none /data/x /data_mirrored/x bind rec
 ";
-        let commands = post_fs_data(rc);
+        let commands = commands(rc, "post-fs-data");
         assert_eq!(
             mkdirs_under(&commands, MIRROR),
             [Mkdir::new("/data_mirror/data_ce", 0o700, "root", "root")]

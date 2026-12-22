@@ -90,6 +90,12 @@ impl Limits {
         self.0[RLIMIT_NOFILE].soft
     }
 
+    /// Whether the soft `RLIMIT_NICE` lets a nice value be lowered to
+    /// `nice`: it holds 20 less the lowest (`can_nice`).
+    pub(crate) fn allow_nice(&self, nice: i32) -> bool {
+        u64::try_from(20 - nice).is_ok_and(|least| least <= self.0[RLIMIT_NICE].soft)
+    }
+
     /// The soft `RLIMIT_MEMLOCK`: how many bytes may be locked.
     pub(crate) fn locked_memory(&self) -> u64 {
         self.0[RLIMIT_MEMLOCK].soft

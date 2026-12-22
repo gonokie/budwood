@@ -116,11 +116,11 @@ pub fn guest(name: &str, link: Link) -> PathBuf {
     exe
 }
 
-/// Compiles `tests/guest/<name>.c` and links it to the Android libraries
+/// Compiles `tests/guest/android/<name>.c` and links it to the libraries
 /// at `libraries` in `root`, as the NDK would, into the file `exe`.
 pub fn android_guest(root: &Path, name: &str, libraries: &[&str], exe: &Path) {
     let object = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.android.o"));
-    let source = Path::new(GUEST_DIR).join(format!("{name}.c"));
+    let source = Path::new(GUEST_DIR).join(format!("android/{name}.c"));
     let compile = Command::new(tool("BUDWOOD_GUEST_CC", DEFAULT_CC))
         .args(["--target=aarch64-linux-android36", "-std=c11", "-O2"])
         .args(["-Wall", "-Wextra", "-Werror", "-ffreestanding", "-nostdlib"])

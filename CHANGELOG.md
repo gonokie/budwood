@@ -13,6 +13,10 @@ then beta.
 - The compositor tells apps what buffers its display can show: 8-bit sRGB
   ones. Apps that draw crashed without an answer
   ([#269](https://github.com/gonokie/budwood/issues/269)).
+- `/mnt/user` is also at `/mnt/installer` and `/mnt/androidwritable`, where
+  init binds it. Apps that may install others, like Settings, stopped as
+  they started without them
+  ([#274](https://github.com/gonokie/budwood/issues/274)).
 - An Android root's bpffs also has the maps and programs that the
   platform's `bpfloader` pins from `/system/etc/bpf`. system_server
   stopped without the one for GPU memory
@@ -334,6 +338,10 @@ then beta.
 
 ### Fixed
 
+- A thread no longer reads what a page held before the kernel wrote to it,
+  when another thread had just written to the same page after a fork. Apps
+  could misread any system call's results this way
+  ([#270](https://github.com/gonokie/budwood/issues/270)).
 - A mount hides earlier ones under its mount point, as on Linux. An app's
   own `/data/user` no longer shows the shared `/data/user/0`
   ([#255](https://github.com/gonokie/budwood/issues/255)).

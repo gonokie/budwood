@@ -206,6 +206,12 @@ pub struct AddressSpace {
     resident: u64,
     peak_resident: u64,
     pending_flush: PendingFlush,
+    /// The last flush taken, the last known to have been performed, and
+    /// the last taken that covers the I-cache, counting from 1. Each covers
+    /// every change before it was taken.
+    last_flush: u64,
+    performed_flush: u64,
+    last_icache_flush: u64,
     /// Frames unmapped since the last flush request, not yet reusable.
     retired: Vec<u64>,
     /// Where windows on shared files go, once the runtime says how: the
@@ -241,6 +247,8 @@ impl Drop for AddressSpace {
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "the frames return to the allocator only through finish_flush"]
 pub struct Flush {
+    /// Which of the address space's flushes it is.
+    number: u64,
     frames: Vec<u64>,
     windows: Vec<Arc<Window>>,
     icache: bool,
@@ -254,10 +262,17 @@ impl Flush {
         self.icache
     }
 
+    /// Which of its address space's flushes it is, for
+    /// [`AddressSpace::take_flush_request`].
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
     /// Combines another unperformed flush into this one so neither set of
     /// frames or windows (nor any required I-cache invalidation) is lost if a
     /// second flush is scheduled before the first runs.
     pub fn extend(&mut self, other: Self) {
+        self.number = self.number.max(other.number);
         self.frames.extend(other.frames);
         self.windows.extend(other.windows);
         self.icache |= other.icache;
@@ -279,6 +294,9 @@ impl AddressSpace {
             resident: 0,
             peak_resident: 0,
             pending_flush: PendingFlush::None,
+            last_flush: 0,
+            performed_flush: 0,
+            last_icache_flush: 0,
             retired: Vec::new(),
             windows: None,
             open_windows: Vec::new(),
@@ -343,26 +361,44 @@ impl AddressSpace {
         self.pending_flush = PendingFlush::TlbAndIcache;
     }
 
-    /// Returns the invalidation the guest must perform before it resumes,
-    /// if any, and clears the request. Once the guest has performed it (the
-    /// vCPU that ran the flush exits again), pass it to
+    /// Returns the invalidation the guest must perform before a thread
+    /// resumes, if any, and clears the request. Once the guest has performed
+    /// it (the vCPU that ran the flush exits again), pass it to
     /// [`AddressSpace::finish_flush`].
-    pub fn take_flush_request(&mut self) -> Option<Flush> {
+    ///
+    /// `seen` is the [`Flush::number`] of the last flush this thread took,
+    /// or 0. A flush another thread took since may not have been performed
+    /// yet, and until it is, this thread could read a page where it was
+    /// before: the thread flushes for itself then.
+    pub fn take_flush_request(&mut self, seen: u64) -> Option<Flush> {
         let pending = core::mem::replace(&mut self.pending_flush, PendingFlush::None);
         debug_assert!(
             pending != PendingFlush::None
                 || (self.retired.is_empty() && self.retired_windows.is_empty())
         );
-        (pending != PendingFlush::None).then(|| Flush {
+        if pending != PendingFlush::None {
+            self.last_flush += 1;
+        } else if self.last_flush <= self.performed_flush.max(seen) {
+            return None;
+        }
+        if pending == PendingFlush::TlbAndIcache {
+            self.last_icache_flush = self.last_flush;
+        }
+        // Once performed, it stands for every flush up to it, so it covers
+        // the I-cache if one yet to be performed does.
+        let icache = self.last_icache_flush > self.performed_flush;
+        Some(Flush {
+            number: self.last_flush,
             frames: core::mem::take(&mut self.retired),
             windows: core::mem::take(&mut self.retired_windows),
-            icache: pending == PendingFlush::TlbAndIcache,
+            icache,
         })
     }
 
     /// Frees the frames, and closes the windows, of a flush the guest has
     /// performed.
     pub fn finish_flush(&mut self, flush: Flush) {
+        self.performed_flush = self.performed_flush.max(flush.number);
         for frame in flush.frames {
             self.ram.free_frame(frame);
         }
@@ -1730,7 +1766,7 @@ mod tests {
 
     /// Whether a flush was requested, completing it as the guest would.
     fn flushed(mm: &mut AddressSpace) -> bool {
-        let flush = mm.take_flush_request();
+        let flush = mm.take_flush_request(0);
         let requested = flush.is_some();
         if let Some(flush) = flush {
             mm.finish_flush(flush);
@@ -3067,7 +3103,7 @@ mod tests {
             assert!(flushed(&mut mm));
             assert_eq!(mapped(&recorder).len(), 1);
             mm.unmap(at + 2 * PAGE_SIZE, 2 * PAGE_SIZE).unwrap();
-            let flush = mm.take_flush_request().expect("a flush");
+            let flush = mm.take_flush_request(0).expect("a flush");
             assert_eq!(mapped(&recorder).len(), 1, "until the guest flushes");
             mm.finish_flush(flush);
             assert_eq!(mapped(&recorder), []);
@@ -3674,14 +3710,14 @@ mod tests {
 
             mm.unmap(a, PAGE_SIZE).unwrap();
             mm.unmap(shared_a, PAGE_SIZE).unwrap();
-            let mut first = mm.take_flush_request().expect("first flush");
+            let mut first = mm.take_flush_request(0).expect("first flush");
             mm.unmap(b, PAGE_SIZE).unwrap();
             mm.unmap(shared_b, PAGE_SIZE).unwrap();
-            let second = mm.take_flush_request().expect("second flush");
+            let second = mm.take_flush_request(0).expect("second flush");
 
             first.extend(second);
             mm.return_flush(first);
-            let combined = mm.take_flush_request().expect("returned flush");
+            let combined = mm.take_flush_request(0).expect("returned flush");
             assert_eq!(combined.frames.len(), 2);
             assert_eq!(combined.windows.len(), 2);
             assert_eq!(ram.allocated_frames(), allocated);
@@ -3728,7 +3764,7 @@ mod tests {
                 mm.handle_fault(rw, Access::Write),
                 Ok(FaultOutcome::Resolved)
             );
-            assert!(mm.take_flush_request().is_none());
+            assert!(mm.take_flush_request(0).is_none());
 
             // Populating an executable page needs an I-cache flush.
             let rx = mm
@@ -3738,7 +3774,7 @@ mod tests {
                 mm.handle_fault(rx, Access::Exec),
                 Ok(FaultOutcome::Resolved)
             );
-            let flush = mm.take_flush_request().expect("exec populate");
+            let flush = mm.take_flush_request(0).expect("exec populate");
             assert!(flush.needs_icache());
             mm.finish_flush(flush);
 
@@ -3760,7 +3796,7 @@ mod tests {
                 mm.handle_fault(shared_rw, Access::Read),
                 Ok(FaultOutcome::Resolved)
             );
-            assert!(mm.take_flush_request().is_none());
+            assert!(mm.take_flush_request(0).is_none());
             let shared_rx = mm
                 .map_shared(Placement::Hint(0), PAGE_SIZE, Prot::RX, file, 0, false)
                 .unwrap();
@@ -3768,7 +3804,7 @@ mod tests {
                 mm.handle_fault(shared_rx, Access::Exec),
                 Ok(FaultOutcome::Resolved)
             );
-            let flush = mm.take_flush_request().expect("shared exec populate");
+            let flush = mm.take_flush_request(0).expect("shared exec populate");
             assert!(flush.needs_icache());
             mm.finish_flush(flush);
 
@@ -3780,24 +3816,24 @@ mod tests {
 
             // mprotect gaining PROT_EXEC needs an I-cache flush.
             mm.protect(rw, PAGE_SIZE, prot_rwx).unwrap();
-            let flush = mm.take_flush_request().expect("gain exec");
+            let flush = mm.take_flush_request(0).expect("gain exec");
             assert!(flush.needs_icache());
             mm.finish_flush(flush);
 
             // mprotect downgrading RWX -> RX is TLB-only (already executable).
             mm.protect(rw, PAGE_SIZE, Prot::RX).unwrap();
-            let flush = mm.take_flush_request().expect("drop write");
+            let flush = mm.take_flush_request(0).expect("drop write");
             assert!(!flush.needs_icache());
             mm.finish_flush(flush);
 
             // A subsequent TLB-only op does not downgrade a pending I-cache flush.
             mm.protect(rw, PAGE_SIZE, Prot::RW).unwrap();
-            let flush = mm.take_flush_request().expect("drop exec");
+            let flush = mm.take_flush_request(0).expect("drop exec");
             assert!(!flush.needs_icache());
             mm.finish_flush(flush);
             mm.protect(rw, PAGE_SIZE, Prot::RX).unwrap();
             mm.unmap(rx, PAGE_SIZE).unwrap();
-            let flush = mm.take_flush_request().expect("icache + unmap");
+            let flush = mm.take_flush_request(0).expect("icache + unmap");
             assert!(flush.needs_icache());
             mm.finish_flush(flush);
 
@@ -3813,7 +3849,7 @@ mod tests {
                 mm.handle_fault(rwx, Access::Write),
                 Ok(FaultOutcome::Resolved)
             );
-            let flush = mm.take_flush_request().expect("rwx populate");
+            let flush = mm.take_flush_request(0).expect("rwx populate");
             assert!(flush.needs_icache());
             mm.finish_flush(flush);
             assert_eq!(
@@ -3821,7 +3857,7 @@ mod tests {
                 Ok(FaultOutcome::Resolved)
             );
             let _child = mm.fork().unwrap();
-            let flush = mm.take_flush_request().expect("fork downgrade");
+            let flush = mm.take_flush_request(0).expect("fork downgrade");
             assert!(!flush.needs_icache());
             mm.finish_flush(flush);
 
@@ -3829,7 +3865,7 @@ mod tests {
                 mm.handle_fault(rw2, Access::Write),
                 Ok(FaultOutcome::Resolved)
             );
-            let flush = mm.take_flush_request().expect("rw cow");
+            let flush = mm.take_flush_request(0).expect("rw cow");
             assert!(!flush.needs_icache());
             mm.finish_flush(flush);
 
@@ -3837,7 +3873,7 @@ mod tests {
                 mm.handle_fault(rwx, Access::Write),
                 Ok(FaultOutcome::Resolved)
             );
-            let flush = mm.take_flush_request().expect("rwx cow");
+            let flush = mm.take_flush_request(0).expect("rwx cow");
             assert!(flush.needs_icache());
             mm.finish_flush(flush);
         }
@@ -3853,26 +3889,67 @@ mod tests {
                 .unwrap();
             mm.write_user(a, &[1]).unwrap();
             mm.unmap(a, PAGE_SIZE).unwrap();
-            let mut tlb_only = mm.take_flush_request().expect("tlb");
+            let mut tlb_only = mm.take_flush_request(0).expect("tlb");
             assert!(!tlb_only.needs_icache());
 
             assert_eq!(mm.handle_fault(b, Access::Exec), Ok(FaultOutcome::Resolved));
-            let icache = mm.take_flush_request().expect("icache");
+            let icache = mm.take_flush_request(0).expect("icache");
             assert!(icache.needs_icache());
 
-            // Returning a TLB-only flush keeps needs_icache false.
-            mm.return_flush(tlb_only);
-            let returned_tlb = mm.take_flush_request().expect("returned tlb");
-            assert!(!returned_tlb.needs_icache());
-
             // Combining TLB-only with I-cache upgrades to I-cache, and returning preserves it.
-            tlb_only = returned_tlb;
             tlb_only.extend(icache);
             assert!(tlb_only.needs_icache());
             mm.return_flush(tlb_only);
-            let returned_icache = mm.take_flush_request().expect("returned icache");
+            let returned_icache = mm.take_flush_request(0).expect("returned icache");
             assert!(returned_icache.needs_icache());
             mm.finish_flush(returned_icache);
+
+            // Returning a TLB-only flush keeps needs_icache false.
+            mm.mark_tlb_flush();
+            let tlb_only = mm.take_flush_request(0).expect("tlb");
+            mm.return_flush(tlb_only);
+            let returned_tlb = mm.take_flush_request(0).expect("returned tlb");
+            assert!(!returned_tlb.needs_icache());
+        }
+
+        #[test]
+        fn a_thread_flushes_for_itself_until_anothers_flush_is_performed() {
+            let mut mm = space();
+            assert_eq!(mm.take_flush_request(0), None, "nothing changed yet");
+            mm.mark_tlb_flush();
+            let first = mm.take_flush_request(0).expect("requested");
+            // Another thread cannot tell whether it ran yet. The one that
+            // took it runs on only after it.
+            assert_eq!(mm.take_flush_request(first.number()), None);
+            let other = mm.take_flush_request(0).expect("not performed yet");
+            assert_eq!(other.number(), first.number(), "they cover the same");
+            assert!(!other.needs_icache());
+            // Either having run is enough for every thread.
+            mm.finish_flush(other);
+            assert_eq!(mm.take_flush_request(0), None);
+            // A later one is news to a thread that took the first.
+            mm.request_icache_flush();
+            let second = mm.take_flush_request(0).expect("requested");
+            assert!(second.number() > first.number());
+            let other = mm.take_flush_request(first.number()).expect("a later one");
+            assert!(other.needs_icache(), "as the one it stands in for");
+            // So does one for a new change, which covers those before it.
+            mm.mark_tlb_flush();
+            let third = mm.take_flush_request(0).expect("requested");
+            assert!(third.needs_icache());
+            // The first finishing late changes nothing.
+            mm.finish_flush(first);
+            assert!(mm.take_flush_request(second.number()).is_some());
+            let mut combined = second;
+            combined.extend(other);
+            let number = third.number();
+            combined.extend(third);
+            assert_eq!(combined.number(), number);
+            mm.finish_flush(combined);
+            assert_eq!(mm.take_flush_request(0), None);
+            mm.mark_tlb_flush();
+            let last = mm.take_flush_request(0).expect("requested");
+            assert!(!last.needs_icache(), "the I-cache was flushed");
         }
 
         #[test]
@@ -3891,10 +3968,10 @@ mod tests {
             assert_eq!(vmas[0].kind, VmaKind::Reserved);
             assert_eq!(vmas[0].start, 0x0000_0000_2000_0000);
             assert_eq!(vmas[0].end, 0x0000_0000_2000_0000 + 2 * PAGE_SIZE);
-            assert!(fresh.take_flush_request().is_none());
+            assert!(fresh.take_flush_request(0).is_none());
 
             fresh.mark_tlb_flush();
-            let flush = fresh.take_flush_request().expect("tlb flush");
+            let flush = fresh.take_flush_request(0).expect("tlb flush");
             assert!(!flush.needs_icache());
             fresh.finish_flush(flush);
         }

@@ -309,7 +309,7 @@ impl Process {
         // Any program with the buffer may write there.
         Ok(value
             .get(..len)
-            .filter(|value| !value.is_empty() && slot.takes(value))
+            .filter(|value| slot.takes(value))
             .map(<[u8]>::to_vec))
     }
 
@@ -354,7 +354,7 @@ pub fn buffer_file(buffer: &Buffer) -> Result<OpenFile, Errno> {
     let file = OpenFile::memfd(&buffer.descriptor.name, 0o600, 0)?;
     file.truncate(buffer.file_size())?;
     file.pwrite(&buffer.header(), 0)?;
-    file.add_seals(seal::SHRINK | seal::GROW | seal::SEAL)?;
+    file.add_seals(seal::SHRINK + seal::GROW + seal::SEAL)?;
     Ok(file)
 }
 
@@ -485,7 +485,7 @@ mod tests {
             let args = [at, 0x33, 0, 0, u64::from(u32::MAX), g.scratch];
             assert_eq!(g.call(Call::Lock, &args), OK);
             *pixels = g.long(g.scratch);
-            assert_eq!(*pixels % PAGE_SIZE, 0);
+            assert_eq!(*pixels, at + PAGE_SIZE + HEADER_SIZE);
         }
         let last = buffer(0).reserved_offset() - HEADER_SIZE - 4;
         g.words(pixels[0] + last, &[77]);
@@ -500,6 +500,7 @@ mod tests {
     #[test]
     fn freeing_a_buffer_leaves_nothing() {
         let mut g = Guest::new();
+        let maps = g.p.mm.vmas().count();
         let one = g.import(&buffer(0));
         let two = g.import_again();
         let open = g.p.fds.open_fds().count();
@@ -512,6 +513,8 @@ mod tests {
         }
         assert_eq!(g.call(Call::FreeBuffer, &[two]), BAD_BUFFER);
         assert_eq!(g.metadata(one, metadata::STRIDE), 128i32.to_le_bytes());
+        assert_eq!(g.call(Call::FreeBuffer, &[one]), OK);
+        assert_eq!(g.p.mm.vmas().count(), maps);
     }
 
     #[test]
@@ -543,6 +546,18 @@ mod tests {
         g.raw(sealed);
         assert_eq!(g.call(Call::ImportBuffer, &import), BAD_BUFFER);
         g.raw(OpenFile::from_contents(b"/file", &header).unwrap());
+        assert_eq!(g.call(Call::ImportBuffer, &import), BAD_BUFFER);
+        // Nor a file on disk, which others could cut short.
+        let dir = crate::fs::testing::TempDir::new();
+        let resolved = crate::fs::Resolved {
+            guest: b"/disk".to_vec(),
+            host: dir.path().join("disk"),
+        };
+        let flags = crate::fs::OpenFlags::RDWR | crate::fs::OpenFlags::CREAT;
+        let disk = OpenFile::open(&resolved, crate::fs::OpenFlags(flags), 0o600).unwrap();
+        disk.truncate(buffer(0).file_size()).unwrap();
+        disk.pwrite(&header, 0).unwrap();
+        g.raw(disk);
         assert_eq!(g.call(Call::ImportBuffer, &import), BAD_BUFFER);
         let (_, end) = crate::fs::pipe();
         let fd = g.p.fds.insert(Arc::new(Description::pipe(end, 0)), true);
@@ -658,8 +673,10 @@ mod tests {
         assert_eq!(g.set(one, metadata::WIDTH, &[0; 8]), UNSUPPORTED);
         // A length no value has, as another program could write.
         let slot = Slot::of(metadata::DATASPACE).unwrap();
-        g.words(one + PAGE_SIZE + slot.offset, &[5]);
-        assert_eq!(g.metadata(two, metadata::DATASPACE), [0; 4]);
+        for len in [5, 3, 0] {
+            g.words(one + PAGE_SIZE + slot.offset, &[len]);
+            assert_eq!(g.metadata(two, metadata::DATASPACE), [0; 4]);
+        }
     }
 
     #[test]

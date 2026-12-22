@@ -57,10 +57,18 @@ impl From<Refusal> for Error {
 }
 
 /// `IAllocator`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Allocator {
-    /// How many buffers it made: each one's number.
-    made: AtomicU64,
+    /// The next buffer's number.
+    next: AtomicU64,
+}
+
+impl Default for Allocator {
+    fn default() -> Self {
+        Self {
+            next: AtomicU64::new(1),
+        }
+    }
 }
 
 /// The `BufferDescriptorInfo` a call carries, and whether it asks for
@@ -113,7 +121,7 @@ impl Allocator {
         let mut stride = 0;
         let mut files = Vec::new();
         for _ in 0..count {
-            let id = self.made.fetch_add(1, Ordering::Relaxed) + 1;
+            let id = self.next.fetch_add(1, Ordering::Relaxed);
             let buffer = Buffer::new(id, asked.clone())?;
             stride = buffer.stride();
             let file = buffer_file(&buffer).map_err(|_| Error::NoResources)?;
@@ -239,11 +247,11 @@ mod tests {
     #[test]
     fn each_buffer_has_a_number_of_its_own() {
         let allocator = Allocator::default();
-        for made in [2, 4] {
+        for next in [3, 5] {
             allocator
                 .call(ALLOCATE2, &request(1, 0, 2), SENDER)
                 .unwrap();
-            assert_eq!(allocator.made.load(Ordering::Relaxed), made);
+            assert_eq!(allocator.next.load(Ordering::Relaxed), next);
         }
     }
 
@@ -262,12 +270,34 @@ mod tests {
     }
 
     #[test]
+    fn it_is_the_interface_libui_knows() {
+        let (name, allocator) = service();
+        assert_eq!(name, [allocator.descriptor(), "/default"].concat());
+        assert_eq!(name, [PACKAGE, ".", INSTANCE].concat());
+        assert_eq!(allocator.version(), Some(VERSION));
+    }
+
+    #[test]
     fn it_says_what_it_supports() {
         let supported = |data: &[u8]| call(IS_SUPPORTED, data).into_data()[4];
         assert_eq!(supported(&request(100, 0, 0)), 1);
         assert_eq!(supported(&request(20000, 0, 0)), 0);
         assert_eq!(supported(&request(100, 1, 0)), 0);
         assert_eq!(supported(&[]), 0);
+        // No descriptor at all, whatever follows.
+        let mut null = request(100, 0, 0);
+        let token = Reader::new(&null);
+        let present = null.len() - {
+            let mut r = token;
+            r.interface_token().unwrap();
+            let mut left = 0;
+            while r.i32().is_some() {
+                left += 4;
+            }
+            left
+        };
+        null[present] = 0;
+        assert_eq!(supported(&null), 0);
     }
 
     #[test]

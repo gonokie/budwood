@@ -80,25 +80,25 @@ mod asm {
     /// `mov w<rd>, #<imm>`.
     pub(super) fn mov(rd: u32, imm: u32) -> u32 {
         assert!(imm < 1 << 16);
-        0x5280_0000 | imm << 5 | rd
+        0x5280_0000 + (imm << 5) + rd
     }
 
     /// `movk w<rd>, #<imm>, lsl #16`.
     pub(super) fn movk_high(rd: u32, imm: u32) -> u32 {
         assert!(imm < 1 << 16);
-        0x72a0_0000 | imm << 5 | rd
+        0x72a0_0000 + (imm << 5) + rd
     }
 
     /// `str x<rt>, [x<rn>]`.
     pub(super) fn str(rt: u32, rn: u32) -> u32 {
-        0xf900_0000 | rn << 5 | rt
+        0xf900_0000 + (rn << 5) + rt
     }
 
     /// `adr x<rd>, <target>` at address `pc`.
     pub(super) fn adr(rd: u32, pc: usize, target: usize) -> u32 {
         let ahead = u32::try_from(target - pc).expect("data follows code");
         assert!(ahead < 1 << 20);
-        0x1000_0000 | (ahead & 3) << 29 | (ahead >> 2) << 5 | rd
+        0x1000_0000 + ((ahead & 3) << 29) + ((ahead >> 2) << 5) + rd
     }
 }
 
@@ -353,9 +353,8 @@ fn put_sections(image: &mut Image, sections: &[Section<'_>]) -> usize {
 /// The ELF header, and the program headers for the two segments and the
 /// dynamic section.
 fn headers(sections: usize, first: Span, second: Span, dynamic: Span) -> Vec<u8> {
-    const READ: usize = 4;
-    const WRITE: usize = 2;
-    const EXECUTE: usize = 1;
+    const READ_WRITE: usize = 6;
+    const READ_EXECUTE: usize = 5;
     let mut image = Image::default();
     // 64-bit, little-endian, version 1.
     image.0.extend(b"\x7fELF\x02\x01\x01");
@@ -378,11 +377,11 @@ fn headers(sections: usize, first: Span, second: Span, dynamic: Span) -> Vec<u8>
         image.half(half);
     }
     for (kind, flags, span, align) in [
-        (1, READ | EXECUTE, first, DATA),
-        (1, READ | WRITE, second, DATA),
-        (2, READ | WRITE, dynamic, 8),
+        (1, READ_EXECUTE, first, DATA),
+        (1, READ_WRITE, second, DATA),
+        (2, READ_WRITE, dynamic, 8),
         // PT_GNU_STACK: not executable.
-        (0x6474_e551, READ | WRITE, Span::default(), 16),
+        (0x6474_e551, READ_WRITE, Span::default(), 16),
     ] {
         image.word(kind);
         image.word(flags);
@@ -458,6 +457,120 @@ mod tests {
                 Function::Unsupported => assert_eq!(word(&file, code), asm::mov(0, 7)),
             }
         }
+    }
+
+    #[test]
+    fn it_is_where_the_linker_looks_for_it() {
+        assert_eq!(path(), "/vendor/lib64/mapper.budwood.so");
+    }
+
+    /// The text at `at`, up to its NUL.
+    fn text(file: &[u8], at: usize) -> &str {
+        let end = at + file[at..].iter().position(|&b| b == 0).unwrap();
+        std::str::from_utf8(&file[at..end]).unwrap()
+    }
+
+    #[test]
+    fn its_headers_say_where_everything_is() {
+        let file = library();
+        assert_eq!(file[..16], *b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
+        // A shared object for AArch64, with no entry point.
+        assert_eq!([word(&file, 16), word(&file, 20)], [183 << 16 | 3, 1]);
+        assert_eq!([long(&file, 24), long(&file, 32)], [0, 64]);
+        let sections = long(&file, 40);
+        assert_eq!(sections + 8 * 64, file.len());
+        assert_eq!([word(&file, 48), word(&file, 52)], [0, 56 << 16 | 64]);
+        assert_eq!(
+            [word(&file, 56), word(&file, 60)],
+            [64 << 16 | 4, 7 << 16 | 8]
+        );
+
+        let section = |i: usize| sections + 64 * i;
+        assert!(file[section(0)..section(1)].iter().all(|&b| b == 0));
+        let names = long(&file, section(7) + 24);
+        let found: Vec<_> = (1..8)
+            .map(|i| {
+                let at = section(i);
+                let (address, offset) = (long(&file, at + 16), long(&file, at + 24));
+                assert_eq!(address, if i == 7 { 0 } else { offset });
+                let name = text(&file, names + word(&file, at) as usize);
+                let ints = [4, 40, 44].map(|field| word(&file, at + field));
+                (name, ints, [8, 48, 56].map(|field| long(&file, at + field)))
+            })
+            .collect();
+        // Its type, link and info; its flags, alignment and entries' size.
+        assert_eq!(
+            found,
+            [
+                (".dynsym", [11, 2, 1], [2, 8, 24]),
+                (".dynstr", [3, 0, 0], [2, 1, 0]),
+                (".hash", [5, 1, 0], [2, 8, 4]),
+                (".rela.dyn", [4, 1, 0], [2, 8, 24]),
+                (".text", [1, 0, 0], [6, 8, 0]),
+                (".dynamic", [6, 2, 0], [3, 8, 16]),
+                (".shstrtab", [3, 0, 0], [0, 1, 0]),
+            ]
+        );
+        let span = |i| [24, 32].map(|field| long(&file, section(i) + field));
+        let end = |i| span(i).iter().sum::<usize>();
+        assert_eq!(end(7).next_multiple_of(8), sections);
+
+        // The tables and code in the first segment, up to the relocations;
+        // then the structures and the dynamic section, up to the names.
+        let segments = [0, 1, 2, 3].map(|i| {
+            let at = 64 + 56 * i;
+            let place = [8, 16, 24, 32, 40, 48].map(|field| long(&file, at + field));
+            ([word(&file, at), word(&file, at + 4)], place)
+        });
+        let [dynamic, size] = span(6);
+        let second = end(6) - DATA;
+        assert_eq!(
+            segments,
+            [
+                ([1, 5], [0, 0, 0, end(4), end(4), DATA]),
+                ([1, 6], [DATA, DATA, DATA, second, second, DATA]),
+                ([2, 6], [dynamic, dynamic, dynamic, size, size, 8]),
+                ([0x6474_e551, 6], [0, 0, 0, 0, 0, 16]),
+            ]
+        );
+        assert_eq!([span(7)[0], DESCRIPTIONS], [end(6), 0x4080]);
+
+        // The symbol, and what the linker finds through the dynamic section.
+        let ([strings, strings_size], [symbols, symbols_size]) = (span(2), span(1));
+        assert_eq!(symbols_size, 48);
+        assert!(file[symbols..symbols + 24].iter().all(|&b| b == 0));
+        let symbol = symbols + 24;
+        assert_eq!(text(&file, strings + word(&file, symbol) as usize), LOAD);
+        assert_eq!(word(&file, symbol + 4), 5 << 16 | 0x12);
+        assert_eq!(
+            [long(&file, symbol + 8), long(&file, symbol + 16)],
+            [span(5)[0], 16]
+        );
+        let entries: Vec<_> = (dynamic..dynamic + size)
+            .step_by(16)
+            .map(|at| (long(&file, at), long(&file, at + 8)))
+            .collect();
+        let own = entries[0].1;
+        assert_eq!(text(&file, strings + own), "mapper.budwood.so");
+        let [relocations, relocations_size] = span(4);
+        assert_eq!(
+            entries,
+            [
+                (14, own),
+                (4, span(3)[0]),
+                (5, strings),
+                (10, strings_size),
+                (6, symbols),
+                (11, 24),
+                (7, relocations),
+                (8, relocations_size),
+                (9, 24),
+                (0, 0),
+            ]
+        );
+        assert_eq!(relocations_size, 24 * (15 + 23));
+        let hash: Vec<u32> = (0..5).map(|i| word(&file, span(3)[0] + 4 * i)).collect();
+        assert_eq!(hash, [1, 2, 1, 0, 0]);
     }
 
     #[test]

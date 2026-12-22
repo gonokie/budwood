@@ -74,14 +74,14 @@ pub mod format {
 
 /// `PlaneLayoutComponentType`s.
 mod component {
-    pub(super) const Y: i64 = 1 << 0;
-    pub(super) const CB: i64 = 1 << 1;
-    pub(super) const CR: i64 = 1 << 2;
-    pub(super) const R: i64 = 1 << 10;
-    pub(super) const G: i64 = 1 << 11;
-    pub(super) const B: i64 = 1 << 12;
-    pub(super) const RAW: i64 = 1 << 20;
-    pub(super) const A: i64 = 1 << 30;
+    pub(super) const Y: i64 = 0x1;
+    pub(super) const CB: i64 = 0x2;
+    pub(super) const CR: i64 = 0x4;
+    pub(super) const R: i64 = 0x400;
+    pub(super) const G: i64 = 0x800;
+    pub(super) const B: i64 = 0x1000;
+    pub(super) const RAW: i64 = 0x10_0000;
+    pub(super) const A: i64 = 0x4000_0000;
 }
 
 /// `StandardMetadataType`s.
@@ -819,6 +819,14 @@ mod tests {
         plane(&[[2, 0, 8], [4, 8, 8]], [6400, 16, 128, 50, 25, 3200, 2, 2]);
         assert_eq!(value[..8], 2u64.to_le_bytes());
         assert_eq!(value[8..], expected);
+        // Red, green, blue, alpha and raw bytes, by Android's numbers.
+        let kinds = |format| {
+            let planes = buffer(format, 1, 1).planes();
+            let kinds = planes[0].plane.components.iter().map(|c| c.0);
+            kinds.collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(format::RGBA_8888), [1024, 2048, 4096, 1_073_741_824]);
+        assert_eq!(kinds(format::BLOB), [1_048_576]);
     }
 
     #[test]

@@ -368,7 +368,7 @@ mod tests {
     fn an_interfaces_own_error_follows_the_message() {
         let data = Parcel::service_specific(2, "").unwrap().into_data();
         let mut r = Reader::new(&data);
-        assert_eq!(r.i32(), Some(EX_SERVICE_SPECIFIC));
+        assert_eq!(r.i32(), Some(-8));
         assert_eq!(r.string(), Some(Some(String::new())));
         assert_eq!((r.i32(), r.i32()), (Some(0), Some(2)));
         assert_eq!(r.i32(), None);

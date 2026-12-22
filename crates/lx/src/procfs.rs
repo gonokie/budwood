@@ -1170,11 +1170,16 @@ mod tests {
         // Its parent, the reader, is there to collect it.
         let reader = kernel.add(reader).unwrap();
         lock(&other).set_credentials(crate::creds::Credentials::new(7, 8));
+        // It has the last name its main thread took, and no other thread's.
+        lock(&other).name_thread(*b"provider\0\0\0\0\0\0\0\0");
+        let tid = lock(&other).add_thread(0);
+        lock(&other).switch_to(tid);
+        lock(&other).name_thread(*b"worker\0\0\0\0\0\0\0\0\0\0");
         kernel.record_exit(77, ExitStatus::Exited(3));
         drop(other);
         let mut p = lock(&reader);
         let stat = read(&mut p, scratch, "/proc/77/stat").unwrap();
-        assert!(stat.starts_with(b"77 (acore) Z 4242 77 77 0 -1 0 "));
+        assert!(stat.starts_with(b"77 (provider) Z 4242 77 77 0 -1 0 "));
         let fields = stat_fields(&stat);
         assert_eq!(fields.len(), 50);
         assert_eq!(
@@ -1184,7 +1189,7 @@ mod tests {
         let status = read(&mut p, scratch, "/proc/77/status").unwrap();
         assert_eq!(
             String::from_utf8(status).unwrap(),
-            "Name:\tacore\nState:\tZ (zombie)\nTgid:\t77\nPid:\t77\nPPid:\t4242\n\
+            "Name:\tprovider\nState:\tZ (zombie)\nTgid:\t77\nPid:\t77\nPPid:\t4242\n\
              TracerPid:\t0\nUid:\t7\t7\t7\t7\nThreads:\t1\n"
         );
         assert_eq!(read(&mut p, scratch, "/proc/77/cmdline"), Ok(vec![]));

@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -325,7 +326,10 @@ pub fn make(root: &Path, owners: IdMap, mkdirs: &[Mkdir]) -> io::Result<Vec<Stri
     let from_errno = |errno: lx::errno::Errno| io::Error::from_raw_os_error(errno.get());
     // Programs started together in one root take turns.
     let turn = std::fs::File::open(root)?;
-    turn.lock()?;
+    // SAFETY: flock has no memory-safety preconditions.
+    if unsafe { libc::flock(turn.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     let mut made = Vec::new();
     let mut wanted = BTreeMap::new();
     for mkdir in mkdirs {

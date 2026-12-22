@@ -134,14 +134,12 @@ impl Drop for Tmpfs {
     }
 }
 
-/// The deepest of `mounts` that covers the guest path made of
-/// `components`, the latest of those at one path.
+/// The one of `mounts` that the guest path made of `components` is in: the
+/// latest that covers it. A mount hides what was at its path before, with
+/// the mounts under it, so one covering the path that came earlier is
+/// either hidden or shallower.
 fn covering<'a>(mounts: &'a [Mount], components: &[Vec<u8>]) -> Option<&'a Mount> {
-    // Of equally deep mounts, `max_by_key` takes the last: the latest.
-    mounts
-        .iter()
-        .filter(|m| components.starts_with(&m.at))
-        .max_by_key(|m| m.at.len())
+    mounts.iter().rfind(|m| components.starts_with(&m.at))
 }
 
 /// The components of a canonical guest path.
@@ -180,8 +178,7 @@ impl Root {
     }
 
     /// The host location of a canonical guest path made of `components`:
-    /// under the deepest mount that covers it, the latest of those at one
-    /// path, else under the root.
+    /// under the mount it is in, else under the root.
     fn host_path(&self, components: &[Vec<u8>]) -> PathBuf {
         let mut guest = Vec::new();
         for c in components {
@@ -224,6 +221,8 @@ impl Root {
             let mounts = self.mounts.read().unwrap_or_else(PoisonError::into_inner);
             mounts
                 .iter()
+                // Not those a later mount hides.
+                .filter(|m| covering(&mounts, &m.at).is_some_and(|top| std::ptr::eq(top, *m)))
                 .filter_map(|m| {
                     let rest = m.at.strip_prefix(from.as_slice())?;
                     (!rest.is_empty()).then(|| Mount {
@@ -254,13 +253,8 @@ impl Root {
     /// is `/`.
     pub fn is_mount_point(&self, at: &[u8]) -> bool {
         let at = components(at);
-        at.is_empty()
-            || self
-                .mounts
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .iter()
-                .any(|m| m.at == at)
+        let mounts = self.mounts.read().unwrap_or_else(PoisonError::into_inner);
+        at.is_empty() || covering(&mounts, &at).is_some_and(|m| m.at == at)
     }
 
     /// Takes away the latest mount at the canonical guest path `at`, and
@@ -270,7 +264,8 @@ impl Root {
         let mut mounts = self.mounts.write().unwrap_or_else(PoisonError::into_inner);
         let top = mounts
             .iter()
-            .rposition(|m| m.at == at)
+            .rposition(|m| at.starts_with(&m.at))
+            .filter(|&top| mounts[top].at == at)
             .ok_or(Errno::EINVAL)?;
         let mut index = 0;
         mounts.retain(|m| {
@@ -427,6 +422,46 @@ mod tests {
     }
 
     #[test]
+    fn a_mount_hides_earlier_ones_under_it() {
+        // As Android does: /data/user/0 is bound, then an app's own empty
+        // /data/user is mounted over it.
+        let dir = TempDir::new();
+        for d in ["user/0", "data", "copy/0"] {
+            std::fs::create_dir_all(dir.path().join(d)).unwrap();
+        }
+        let root = Root::new(dir.path());
+        let host = |path: &str| {
+            root.resolve(b"/", path.as_bytes(), Follow::No)
+                .unwrap()
+                .host
+        };
+        let data = root.resolve(b"/", b"/data", Follow::Yes).unwrap();
+        root.bind(&data, b"/user/0", false);
+        assert_eq!(host("/user/0"), dir.path().join("data"));
+
+        let tmpfs = Tmpfs::new(0o755).unwrap();
+        root.mount(b"/user", tmpfs.host().into(), Some(Arc::clone(&tmpfs)));
+        assert_eq!(host("/user/0"), tmpfs.host().join("0"));
+        assert!(!root.is_mount_point(b"/user/0"));
+        assert_eq!(root.unmount(b"/user/0"), Err(Errno::EINVAL));
+        // A recursive bind leaves the hidden mount behind.
+        let user = root.resolve(b"/", b"/user", Follow::Yes).unwrap();
+        root.bind(&user, b"/copy", true);
+        assert_eq!(host("/copy/0"), tmpfs.host().join("0"));
+        root.unmount(b"/copy").unwrap();
+
+        // One made later, on top, shows; without the two, the first does.
+        std::fs::create_dir(tmpfs.host().join("0")).unwrap();
+        root.bind(&data, b"/user/0", false);
+        assert_eq!(host("/user/0"), dir.path().join("data"));
+        root.unmount(b"/user/0").unwrap();
+        assert_eq!(host("/user/0"), tmpfs.host().join("0"));
+        root.unmount(b"/user").unwrap();
+        assert!(root.is_mount_point(b"/user/0"));
+        assert_eq!(host("/user/0"), dir.path().join("data"));
+    }
+
+    #[test]
     fn numbered_directories_pass_over_names_taken() {
         let dir = TempDir::new();
         let next = AtomicU64::new(3);
@@ -495,12 +530,16 @@ mod tests {
         root.mount(b"/bin/rt", p.join("dev"), None);
         root.mount(b"/bin", p.join("apex/rt"), None);
         assert_eq!(host(&root, "/bin/lib"), p.join("apex/rt/lib"));
-        assert_eq!(host(&root, "/bin/rt"), p.join("dev"), "deeper wins");
+        assert_eq!(
+            host(&root, "/bin/rt"),
+            p.join("apex/rt/rt"),
+            "the lower one's mount is hidden"
+        );
         root.unmount(b"/bin").unwrap();
         assert_eq!(
             host(&root, "/bin/rt/lib"),
             p.join("dev/lib"),
-            "the lower one's mount stays"
+            "and shows again"
         );
         root.unmount(b"/bin").unwrap();
         assert_eq!(host(&root, "/bin/rt"), p.join("bin/rt"), "and goes with it");

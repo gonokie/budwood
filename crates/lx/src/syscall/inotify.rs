@@ -305,6 +305,19 @@ mod tests {
     }
 
     #[test]
+    fn a_watched_directory_hears_of_links() {
+        let mut g = Guest::new();
+        assert_eq!(g.watch("/d", IN_CREATE), ret(1));
+        let (target, link) = (g.string("/d"), g.string("/d/l"));
+        assert_eq!(
+            g.p.syscall(nr::SYMLINKAT, [target, CWD, link, 0, 0, 0]),
+            ret(0)
+        );
+        // Not a directory, though it leads to one.
+        assert_eq!(g.events(), [(1, IN_CREATE, 0, "l".into())]);
+    }
+
+    #[test]
     fn a_watched_directory_hears_names_made_and_removed() {
         let mut g = Guest::new();
         assert_eq!(g.watch("/d", IN_CREATE | IN_DELETE), ret(1));

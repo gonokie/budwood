@@ -461,6 +461,29 @@ impl Process {
         Ok(0)
     }
 
+    /// The target is kept as the guest gave it, and resolved in the root
+    /// whenever the link is followed.
+    pub(super) fn sys_symlinkat(&mut self, target: u64, dirfd: u64, path: u64) -> SysResult {
+        let target = self.read_path(target)?;
+        if target.is_empty() {
+            return Err(Errno::ENOENT.into());
+        }
+        let path = self.read_path(path)?;
+        // A trailing slash asks for a directory, which a new link is not. It
+        // must not lead through a link already there, either.
+        let end = path.iter().rposition(|&b| b != b'/').map_or(1, |i| i + 1);
+        let name = &path[..end.min(path.len())];
+        let resolved = self.resolve_at(dirfd, name, Follow::No)?;
+        if name.len() < path.len() && resolved.host.symlink_metadata().is_err() {
+            return Err(Errno::ENOENT.into());
+        }
+        let target = CString::new(target).expect("read up to a NUL");
+        // SAFETY: both paths are NUL-terminated.
+        host_ok(unsafe { libc::symlink(target.as_ptr(), c_path(&resolved.host)?.as_ptr()) })?;
+        self.notify_created(&resolved.host);
+        Ok(0)
+    }
+
     pub(super) fn sys_unlinkat(&mut self, dirfd: u64, path: u64, flags: u64) -> SysResult {
         if flags & !AT_REMOVEDIR != 0 {
             return Err(Errno::EINVAL.into());
@@ -1035,6 +1058,54 @@ mod tests {
             std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777,
             0o750
         );
+    }
+
+    #[test]
+    fn symlinks_are_made_and_followed_in_the_root() {
+        let mut g = Guest::new();
+        let link = |g: &mut Guest, target: &str, dirfd: u64, path: &str| {
+            let (target, path) = (g.string(0, target), g.string(1, path));
+            g.call(nr::SYMLINKAT, [target, dirfd, path, 0, 0, 0])
+        };
+        // An absolute target is the guest's, kept as given.
+        assert_eq!(link(&mut g, "/etc", CWD, "/usr/0"), ret(0));
+        let host = g._dir.path().to_path_buf();
+        let target = |path: &str| std::fs::read_link(host.join(path)).unwrap();
+        assert_eq!(target("usr/0").as_os_str(), "/etc");
+        g.open("/usr/0/hosts", 0);
+        // Relative to a directory, whose own links are followed.
+        let usr = g.open("/usr", u64::from(OpenFlags::DIRECTORY));
+        assert_eq!(link(&mut g, "../etc/hosts", usr, "h"), ret(0));
+        assert_eq!(target("usr/h").as_os_str(), "../etc/hosts");
+        assert_eq!(link(&mut g, "libc.so", CWD, "/lib/libm.so"), ret(0));
+        assert_eq!(target("usr/lib/libm.so").as_os_str(), "libc.so");
+        // A target need not exist; a dangling link is there all the same.
+        assert_eq!(link(&mut g, "/etc/gone", CWD, "/etc/dangling"), ret(0));
+        for (path, errno) in [
+            ("/etc/dangling", Errno::EEXIST),
+            ("/etc/dangling/", Errno::EEXIST),
+            ("/etc/hosts", Errno::EEXIST),
+            ("/etc", Errno::EEXIST),
+            ("/etc//", Errno::EEXIST),
+            ("/", Errno::EEXIST),
+            ("//", Errno::EEXIST),
+            ("/etc/new/", Errno::ENOENT),
+            ("/none/new", Errno::ENOENT),
+            ("/etc/hosts/new", Errno::ENOTDIR),
+            ("", Errno::ENOENT),
+        ] {
+            assert_eq!(link(&mut g, "/etc", CWD, path), err(errno), "{path}");
+        }
+        assert!(!host.join("etc/gone").exists() && !host.join("etc/new").exists());
+        assert_eq!(link(&mut g, "", CWD, "/etc/new"), err(Errno::ENOENT));
+        // The target is read first.
+        let taken = g.string(1, "/etc");
+        for (target, path) in [(0x10, taken), (taken, 0x10)] {
+            assert_eq!(
+                g.call(nr::SYMLINKAT, [target, CWD, path, 0, 0, 0]),
+                err(Errno::EFAULT)
+            );
+        }
     }
 
     #[test]

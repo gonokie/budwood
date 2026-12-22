@@ -9,7 +9,7 @@ use crate::creds::Credentials;
 use crate::errno::Errno;
 use crate::fs::{
     Description, Follow, Name, Node, Object, OpenFile, OpenFlags, PATH_MAX, Resolved, STAT_SIZE,
-    access, fd_arg, host_stat, stat_path,
+    access, fd_arg, host_stat, stat_path, statx_of,
 };
 use crate::layout::{PAGE_SIZE, align_down, to_usize};
 use crate::platform::XattrTarget;
@@ -23,6 +23,11 @@ pub(super) const CWD: u64 = (AT_FDCWD as i64).cast_unsigned();
 pub(super) const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_EACCESS: u64 = 0x200;
 const AT_NO_AUTOMOUNT: u64 = 0x800;
+/// How fresh `statx`'s answers from a file server are to be: as `stat`'s,
+/// or one of these bits. The host's are always as `stat`'s.
+const AT_STATX_SYNC_TYPE: u64 = 0x6000;
+/// The one bit of `statx`'s mask that is refused.
+const STATX_RESERVED: u64 = 0x8000_0000;
 pub(super) const AT_EMPTY_PATH: u64 = 0x1000;
 const AT_REMOVEDIR: u64 = 0x200;
 
@@ -71,6 +76,8 @@ fn host_ok(result: libc::c_int) -> Result<(), Errno> {
     }
 }
 
+/// The flags `newfstatat` takes, and `statx` with its own.
+const STAT_FLAGS: u64 = AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH;
 /// The flags `fchownat` takes.
 const PATH_FLAGS: u64 = AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH;
 
@@ -684,11 +691,40 @@ impl Process {
         buf: u64,
         flags: u64,
     ) -> SysResult {
-        if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH) != 0 {
+        if flags & !STAT_FLAGS != 0 {
             return Err(Errno::EINVAL.into());
         }
+        let stat = self.stat_at(dirfd, path, flags)?;
+        self.mm.write_user(buf, &stat)?;
+        Ok(0)
+    }
+
+    pub(super) fn sys_statx(
+        &mut self,
+        dirfd: u64,
+        path: u64,
+        flags: u64,
+        mask: u64,
+        buf: u64,
+    ) -> SysResult {
+        // Both are 32 bits wide.
+        let flags = flags & 0xffff_ffff;
+        if flags & !(STAT_FLAGS + AT_STATX_SYNC_TYPE) != 0
+            || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE
+            || mask & STATX_RESERVED != 0
+        {
+            return Err(Errno::EINVAL.into());
+        }
+        let stat = self.stat_at(dirfd, path, flags)?;
+        self.mm.write_user(buf, &statx_of(&stat))?;
+        Ok(0)
+    }
+
+    /// The `struct stat` of the file at `path` from `dirfd`, or with
+    /// `AT_EMPTY_PATH` of `dirfd` itself.
+    fn stat_at(&mut self, dirfd: u64, path: u64, flags: u64) -> Result<[u8; STAT_SIZE], SysError> {
         let path = self.read_path(path)?;
-        let stat: [u8; STAT_SIZE] = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+        Ok(if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
             if dirfd_arg(dirfd) == AT_FDCWD {
                 let cwd = self.root().resolve(b"/", self.cwd(), Follow::Yes)?;
                 stat_path(&cwd.host, true, self.root().ids())?
@@ -704,9 +740,7 @@ impl Process {
             let resolved =
                 self.resolve_at(dirfd, &path, if follow { Follow::Yes } else { Follow::No })?;
             stat_path(&resolved.host, follow, self.root().ids())?
-        };
-        self.mm.write_user(buf, &stat)?;
-        Ok(0)
+        })
     }
 
     pub(super) fn sys_faccessat(
@@ -1297,6 +1331,53 @@ mod tests {
         );
         let meta = g._dir.path().join("lib2").symlink_metadata().unwrap();
         assert!(meta.file_type().is_symlink());
+    }
+
+    #[test]
+    fn statx_says_what_stat_does() {
+        let mut g = Guest::new();
+        let (buf, buf2) = (g.scratch + 4096, g.scratch + 5120);
+        let lib = g.string(0, "/lib");
+        let empty = g.string(1, "");
+        let generated = g.string(2, "/proc/self/stat");
+        let missing = g.string(3, "/etc/missing");
+        let hosts = g.open("/etc/hosts", 0);
+        for (dirfd, path, flags) in [
+            (CWD, lib, 0),
+            (CWD, lib, AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT),
+            (hosts, empty, AT_EMPTY_PATH),
+            (CWD, empty, AT_EMPTY_PATH),
+        ] {
+            assert_eq!(
+                g.call(nr::NEWFSTATAT, [dirfd, path, buf, flags, 0, 0]),
+                ret(0)
+            );
+            // Any mask, junk above 32 bits, and either kind of freshness.
+            for (more, mask) in [(0, 0x7ff), (0x2000, 0), (1 << 32 | 0x4000, 0x7fff_ffff)] {
+                assert_eq!(
+                    g.call(nr::STATX, [dirfd, path, flags | more, mask, buf2, 0]),
+                    ret(0)
+                );
+                let stat = g.read_bytes(buf, STAT_SIZE).try_into().unwrap();
+                assert_eq!(g.read_bytes(buf2, 256), statx_of(&stat));
+            }
+        }
+        // A generated file is a new one each time.
+        assert_eq!(g.call(nr::STATX, [CWD, generated, 0, 0, buf2, 0]), ret(0));
+        assert_eq!(g.read_bytes(buf2 + 28, 2), 0o100_444u16.to_le_bytes());
+        for (flags, mask) in [(4, 0), (0x6000, 0), (0, 0x8000_0000)] {
+            assert_eq!(
+                g.call(nr::STATX, [CWD, lib, flags, mask, buf, 0]),
+                err(Errno::EINVAL)
+            );
+        }
+        for (path, to, error) in [
+            (missing, buf, Errno::ENOENT),
+            (empty, buf, Errno::ENOENT),
+            (lib, 0x10, Errno::EFAULT),
+        ] {
+            assert_eq!(g.call(nr::STATX, [CWD, path, 0, 0, to, 0]), err(error));
+        }
     }
 
     #[test]

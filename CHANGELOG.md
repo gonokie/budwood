@@ -26,9 +26,6 @@ then beta.
   with the CPU, and share them with each other. budwood answers for the
   allocator, and makes the library that Android loads to map its buffers
   ([#279](https://github.com/gonokie/budwood/issues/279)).
-- The compositor says which colours and format it prefers, and how often the
-  display refreshes. Android's drawing code needs both before it draws
-  ([#290](https://github.com/gonokie/budwood/issues/290)).
 - budwood answers for lmkd, Android's low-memory daemon. system_server
   tried to connect to it every second, and waited up to 3 seconds for it as
   it started apps ([#278](https://github.com/gonokie/budwood/issues/278)).
@@ -149,6 +146,9 @@ then beta.
   Binder node of the runtime's own, registered with servicemanager once it
   runs, which answers on the host. system_server no longer waits for apexd
   ([#194](https://github.com/gonokie/budwood/issues/194)).
+- The compositor says which colours and format it prefers, and how often the
+  display refreshes. Android's drawing code needs both before it draws
+  ([#290](https://github.com/gonokie/budwood/issues/290)).
 - `/proc/meminfo`, in Linux's layout, from the guest's RAM: its size, what
   is free, and what programs use
   ([#196](https://github.com/gonokie/budwood/issues/196)).
@@ -331,6 +331,8 @@ then beta.
 - `mount` and `umount2`: tmpfs and bind mounts, in a mount table each
   namespace keeps, with propagation types and remounts accepted
   ([#173](https://github.com/gonokie/budwood/issues/173)).
+- The `statx` system call, which Android's drawing code uses on fonts
+  ([#291](https://github.com/gonokie/budwood/issues/291)).
 
 ### Changed
 

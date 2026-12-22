@@ -54,6 +54,9 @@ const DEVICE_PROPERTIES: &[(&str, &str)] = &[
     ("dalvik.vm.heapsize", "512m"),
     ("dalvik.vm.heapstartsize", "16m"),
     ("dalvik.vm.heaptargetutilization", "0.5"),
+    // It has no buttons of its own: Android draws a navigation bar, and
+    // tells the launcher, whose taskbar is that bar, what is behind it.
+    ("qemu.hw.mainkeys", "0"),
     ("ro.dalvik.vm.enable_uffd_gc", "true"),
     ("ro.property_service.version", "2"),
     ("ro.zygote.disable_gl_preload", "true"),
@@ -1418,6 +1421,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
         let get = |name: &str| props.get(name).map(String::as_str);
         assert_eq!(get("dalvik.vm.heapgrowthlimit"), Some("256m"));
+        assert_eq!(get("qemu.hw.mainkeys"), Some("0"), "no buttons");
         assert_eq!(get("dalvik.vm.heapsize"), Some("1g"));
     }
 

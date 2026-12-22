@@ -1,10 +1,15 @@
 # Checks every pull request, every push to main, and main once a week. The job
 # names are the required status checks of main's ruleset: rename them there too.
 #
-# Hosted runners allow five macOS jobs at a time per account, so only the
-# single `Test` job runs on macOS (for `hvf`, `budwood`, and `experiments/`);
-# `Lint`, `lx` coverage, and `Mutation testing` run on Linux where runners do
-# not queue.
+# Only the single `Test` job runs on macOS (for `hvf`, `budwood`, and
+# `experiments/`); `Lint`, `lx` coverage, and `Mutation testing` run on Linux
+# where runners do not queue. `Test` runs on the maintainer's Apple silicon
+# Mac, a self-hosted runner labelled `budwood`, where Hypervisor.framework
+# lets the VM tests run, and the runner's environment names the Android root
+# (`BUDWOOD_ANDROID_ROOT`) for the Android tests. A pull request from a fork
+# runs it on a hosted runner instead, which skips the VM tests: a
+# self-hosted runner runs whatever code it is given, and the Mac is not a
+# place for outside code.
 name: CI
 
 on:
@@ -68,7 +73,11 @@ jobs:
 
   test:
     name: Test
-    runs-on: macos-15
+    runs-on: >-
+      ${{ github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name != github.repository
+      && 'macos-15'
+      || fromJSON('["self-hosted", "macOS", "ARM64", "budwood"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -107,7 +116,8 @@ jobs:
           fi
       - name: Install the guest toolchain
         if: steps.hv.outputs.support == '1'
-        run: brew install llvm lld
+        # The self-hosted runner has them already.
+        run: brew list llvm lld >/dev/null 2>&1 || brew install llvm lld
       - name: VM tests
         if: steps.hv.outputs.support == '1'
         run: cargo test --workspace --locked

@@ -309,6 +309,40 @@ pub fn linux_stat(st: &libc::stat, ids: IdMap) -> [u8; STAT_SIZE] {
     stat_with_owner(st, (ids.uid(st.st_uid), ids.gid(st.st_gid)))
 }
 
+/// Size of Linux's `struct statx`.
+pub(super) const STATX_SIZE: usize = 256;
+
+/// The `struct statx` with what the arm64 `struct stat` `stat` says: Linux's
+/// `STATX_BASIC_STATS`, whatever a caller asks for.
+pub fn statx_of(stat: &[u8; STAT_SIZE]) -> [u8; STATX_SIZE] {
+    const BASIC_STATS: u32 = 0x7ff;
+    let mut out = [0; STATX_SIZE];
+    out[..4].copy_from_slice(&BASIC_STATS.to_le_bytes());
+    for (from, len, to) in [
+        (56, 4, 4),    // block size
+        (20, 4, 16),   // links
+        (24, 8, 20),   // user and group
+        (16, 2, 28),   // mode
+        (8, 8, 32),    // inode
+        (48, 8, 40),   // size
+        (64, 8, 48),   // blocks
+        (72, 12, 64),  // access time
+        (104, 12, 96), // change time
+        (88, 12, 112), // modification time
+    ] {
+        out[to..to + len].copy_from_slice(&stat[from..from + len]);
+    }
+    // Devices are in two parts, as C libraries split `stat`'s.
+    for (from, to) in [(32, 128), (0, 136)] {
+        let device = u64::from_le_bytes(stat[from..from + 8].try_into().expect("8 bytes"));
+        let major = (device >> 8 & 0xfff) + (device >> 32 & 0xffff_f000);
+        let minor = (device & 0xff) + (device >> 12 & 0xffff_ff00);
+        let both = major + (minor << 32);
+        out[to..to + 8].copy_from_slice(&both.to_le_bytes());
+    }
+    out
+}
+
 /// `linux_stat` of host path `host` (following a final host link if
 /// `follow`), with the guest owner the file keeps, if any.
 pub fn stat_path(host: &Path, follow: bool, ids: IdMap) -> Result<[u8; STAT_SIZE], Errno> {
@@ -1110,6 +1144,42 @@ mod tests {
             guest: format!("/{name}").into_bytes(),
             host: dir.path().join(name),
         }
+    }
+
+    #[test]
+    fn statx_has_stats_fields_in_its_own_places() {
+        // Each byte its own offset, but for the devices.
+        let mut stat: [u8; STAT_SIZE] = std::array::from_fn(|i| u8::try_from(i).unwrap());
+        stat[..8].copy_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes());
+        stat[32..40].copy_from_slice(&0x0000_0000_0010_3a07u64.to_le_bytes());
+        let statx = statx_of(&stat);
+        let word = |at: usize| u32::from_le_bytes(statx[at..at + 4].try_into().unwrap());
+        assert_eq!(word(0), 0x7ff);
+        let mut expected = [0; STATX_SIZE];
+        for (to, from) in [
+            (4..8, 56),
+            (16..20, 20),
+            (20..28, 24),
+            (28..30, 16),
+            (32..40, 8),
+            (40..48, 48),
+            (48..56, 64),
+            (64..76, 72),
+            (96..108, 104),
+            (112..124, 88),
+        ] {
+            for (i, at) in to.enumerate() {
+                expected[at] = from + u8::try_from(i).unwrap();
+            }
+        }
+        assert_eq!(statx[4..128], expected[4..128]);
+        // The special file's device, then the file's: major, minor.
+        assert_eq!([word(128), word(132)], [0x3a, 0x107]);
+        assert_eq!(
+            [word(136), word(140)],
+            [0x1234_5cde, 0x6789_abf0 & 0xffff_ff00 | 0xf0]
+        );
+        assert_eq!(statx[144..], [0; 112]);
     }
 
     #[test]

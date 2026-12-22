@@ -358,6 +358,9 @@ then beta.
 
 ### Changed
 
+- While macOS says the Mac is short of memory, budwood ends Android apps that
+  are not in use, the least important first, and gives back their memory
+  ([#317](https://github.com/gonokie/budwood/issues/317)).
 - Programs may use half the Mac's memory, up to 16 GiB, instead of 4 GiB.
   budwood still takes it only as they use it, and `/proc/meminfo` says no more
   is available than the Mac has to spare

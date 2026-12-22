@@ -20,6 +20,7 @@ pub mod init;
 pub mod input;
 pub mod lmkd;
 pub mod logd;
+mod mac;
 pub mod machine;
 pub mod mapper;
 pub mod netd;

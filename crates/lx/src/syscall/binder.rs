@@ -1236,8 +1236,9 @@ mod tests {
         let own = p.kernel().open_input(b"/dev/input/event0").unwrap();
         assert_eq!(own.path(), device.path());
         assert!(p.kernel().open_input(b"/dev/input/event1").is_none());
-        // No other name there is one.
-        p.mm.write_user(scratch, b"/dev/input/event1\0").unwrap();
+        // Any other name is a file's, and not one in the host's own
+        // `/dev/input`, which it may not let the test look into.
+        p.mm.write_user(scratch, b"/no-input/event1\0").unwrap();
         let other = p.syscall(nr::OPENAT, [AT_FDCWD, scratch, O_RDWR, 0, 0, 0]);
         assert_eq!(other, err(Errno::ENOENT));
     }

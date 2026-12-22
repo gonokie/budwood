@@ -852,6 +852,10 @@ mod tests {
         assert_eq!(g.unlink("/root/f"), EACCES);
         assert_eq!(g.unlink("/root/nothing"), enoent);
         assert_eq!(g.at(nr::UNLINKAT, "/own", 0x200, 0), EACCES);
+        // Which looking up its path says already.
+        let unsearched = g.dir.path().join("unsearched/d");
+        let app = user(APP, APP, &[]);
+        assert_eq!(check_create(g.ids, &app, &unsearched), Err(Errno::EACCES));
         assert_eq!(g.mkdir("/own/d"), OK);
         assert_eq!(g.open("/own/f", CREAT, 0o600), OK);
         assert_eq!(g.unlink("/own/f"), OK);
@@ -923,7 +927,12 @@ mod tests {
         assert_eq!(g.rename("/own/in/open", "/own/fixed", EXCHANGE), EACCES);
         assert_eq!(g.rename("/own/fixed", "/own/still", 0), OK);
         assert_eq!(g.rename("/own/in/open", "/own/open", 0), OK);
+        // The guest's rule, though the host has it too.
         let own = g.dir.path().join("own");
+        let app = user(APP, APP, &[]);
+        let (still, moved) = (own.join("still"), own.join("in/still"));
+        let kept = check_rename(g.ids, &app, &still, &moved, false);
+        assert_eq!(kept, Err(Errno::EACCES));
         let same = check_rename(
             IdMap::Identity,
             &user(1, 1, &[]),

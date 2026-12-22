@@ -170,9 +170,7 @@ pub trait HostService: Send + Sync + std::fmt::Debug {
     }
 
     /// Tells it, as it is first served by name, how it can call back later.
-    fn served(&self, callbacks: Callbacks) {
-        let _ = callbacks;
-    }
+    fn served(&self, _callbacks: Callbacks) {}
 
     /// The version of its stable AIDL interface, if it has one: the
     /// runtime answers `getInterfaceVersion` and `getInterfaceHash` with

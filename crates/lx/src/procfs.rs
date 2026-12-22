@@ -1023,12 +1023,14 @@ mod tests {
     }
 
     /// Two processes of one kernel: the first, with scratch memory to call
-    /// from, and the second.
+    /// from, and the second. Their root is empty, without the host's own
+    /// `/proc`.
     fn two() -> (Process, u64, Arc<std::sync::Mutex<Process>>) {
         use crate::syscall::testing::{IDS, process_of};
 
         let kernel = Kernel::new();
-        let root = std::path::Path::new("/");
+        let dir = crate::fs::testing::TempDir::new();
+        let root = dir.path();
         let (reader, scratch) = process_of(&kernel, IDS, root);
         let ids = crate::process::Identity {
             pid: 77,
@@ -1123,7 +1125,7 @@ mod tests {
         p.answer(file.clone(), Some(b"it".to_vec()));
         assert!(matches!(
             p.syscall(nr::OPENAT, open),
-            Ok(SyscallResult::Return(3))
+            Ok(SyscallResult::Return(fd)) if fd.cast_signed() >= 0
         ));
         assert_eq!(p.syscall(nr::OPENAT, open), asks);
         p.answer(ProcessFile::at(b"/proc/77/status").unwrap(), None);

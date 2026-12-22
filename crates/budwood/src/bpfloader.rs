@@ -26,8 +26,8 @@
 //!
 //! netbpfload then runs the platform's `bpfloader`, which does the same for
 //! the objects in `/system/etc/bpf` and `/vendor/etc/bpf`. budwood does
-//! too, but for `timeInState.bpf`: its maps hold the CPU time each app has used, which
-//! budwood does not count, and empty ones would say it is none.
+//! too, but for `timeInState.bpf`: its maps hold the CPU time each app has
+//! used, which budwood does not count, and empty ones would say it is none.
 //!
 //! Maps are kept as [`lx::bpf`] keeps them. Programs are pinned, so that
 //! those who check for them find them, but their code is not loaded: no

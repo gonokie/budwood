@@ -409,9 +409,10 @@ pub(crate) fn own_new(ids: IdMap, who: &Credentials, host: &Path) -> Result<(), 
             }
         }
     }
-    // A Linux host keeps no attributes on links; only a sticky directory
-    // looks at a link's owner.
-    if cfg!(target_os = "macos") || made.st_mode & libc::S_IFMT != libc::S_IFLNK {
+    // A Linux host keeps attributes on files and directories alone, so there
+    // links and sockets' files stay its user's.
+    let kind = made.st_mode & libc::S_IFMT;
+    if cfg!(target_os = "macos") || kind == libc::S_IFREG || kind == libc::S_IFDIR {
         chown_path(ids, host, who.uid.fs, gid)?;
     }
     Ok(())
@@ -874,6 +875,8 @@ mod tests {
             let bind = [socket, g.scratch, address.len() as u64, 0, 0, 0];
             assert_eq!(g.p.syscall(nr::BIND, bind).unwrap(), result, "{path}");
         }
+        let kept = if cfg!(target_os = "macos") { APP } else { 0 };
+        assert_eq!(g.owned("own/s").0, kept);
     }
 
     #[test]

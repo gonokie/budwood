@@ -16,9 +16,11 @@ use crate::scene::{Map, Rect};
 pub(crate) const LISTENER: &str = "android.gui.IWindowInfosListener";
 pub(crate) const ON_WINDOW_INFOS_CHANGED: u32 = 1;
 
-/// `InputConfig`'s bits: a window with no channel, and one that is not seen.
+/// `InputConfig`'s bits: a window with no channel, one that is not seen, and
+/// one that may be over what is touched.
 const NO_INPUT_CHANNEL: i32 = 1 << 0;
 const NOT_VISIBLE: i32 = 1 << 1;
+const TRUSTED_OVERLAY: i32 = 1 << 8;
 
 /// The size of a binder in a parcel.
 const BINDER_SIZE: usize = 28;
@@ -78,6 +80,8 @@ pub(crate) struct Site {
     pub(crate) size: Option<(f32, f32)>,
     pub(crate) alpha: f32,
     pub(crate) visible: bool,
+    /// Whether it may be over what is touched.
+    pub(crate) trusted: bool,
     /// The part of the display the layer its touches are cropped to takes.
     pub(crate) crop: Option<Rect>,
 }
@@ -238,6 +242,9 @@ impl WindowInfo {
         } else {
             self.config | NOT_VISIBLE
         };
+        if site.trusted {
+            placed.config |= TRUSTED_OVERLAY;
+        }
         let (width, height) = site.size.unwrap_or_default();
         // Its height first, as SurfaceFlinger has it.
         placed.content = [height as i32, width as i32];

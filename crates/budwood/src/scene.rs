@@ -34,6 +34,7 @@ mod change {
     pub(super) const BUFFER_TRANSFORM: i64 = 0x4_0000;
     pub(super) const CROP: i64 = 0x10_0000;
     pub(super) const DESTINATION_FRAME: i64 = 0x1_0000_0000;
+    pub(super) const TRUSTED_OVERLAY: i64 = 0x4000_0000_0000;
 }
 
 /// The layer flags `eLayerHidden`, `eLayerOpaque` and
@@ -354,7 +355,13 @@ pub(crate) struct Place {
     pub(crate) transform: i32,
     pub(crate) buffer_crop: Rect,
     pub(crate) frame: Rect,
+    /// Whether it may be over what is touched: as its parent (0), not (1), or
+    /// so (2). Android drops touches through windows that may not.
+    pub(crate) trusted: i32,
 }
+
+/// `TrustedOverlay.ENABLED`.
+const TRUSTED: i32 = 2;
 
 impl Default for Place {
     fn default() -> Self {
@@ -373,6 +380,7 @@ impl Default for Place {
             transform: 0,
             buffer_crop: Rect::default(),
             frame: Rect::default(),
+            trusted: 0,
         }
     }
 }
@@ -471,6 +479,7 @@ struct Placed {
     bounds: Rect,
     alpha: f32,
     hidden: bool,
+    trusted: bool,
 }
 
 /// Every layer, by ID.
@@ -538,6 +547,9 @@ impl Scene {
         }
         if has(change::DESTINATION_FRAME) {
             place.frame = new.frame;
+        }
+        if has(change::TRUSTED_OVERLAY) {
+            place.trusted = new.trusted;
         }
         if has(change::REPARENT) {
             place.parent = new.parent;
@@ -722,6 +734,7 @@ impl Flat<'_> {
             frame: outer.bounds(shown.intersect(within)),
             size: size.map(|size| (size.width(), size.height())),
             alpha: placed.alpha,
+            trusted: placed.trusted,
             visible: !hidden && (layer.picture.is_none() || placed.alpha > 0.0),
             crop,
         })
@@ -744,6 +757,7 @@ impl Flat<'_> {
                 bounds: self.display,
                 alpha: 1.0,
                 hidden: false,
+                trusted: false,
             }),
         };
         let placed = parent.and_then(|parent| {
@@ -760,6 +774,10 @@ impl Flat<'_> {
                 bounds,
                 alpha: parent.alpha * layer.place.color[3],
                 hidden: parent.hidden || layer.place.flags & HIDDEN != 0,
+                trusted: match layer.place.trusted {
+                    0 => parent.trusted,
+                    own => own == TRUSTED,
+                },
             })
         });
         self.placed.insert(id, placed);

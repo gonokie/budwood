@@ -334,7 +334,8 @@ impl Reading<'_> {
         self.skip_parcelable()?;
         place.buffer_crop = self.rect()?;
         place.frame = self.rect()?;
-        self.skip(8)?;
+        place.trusted = self.i32()?;
+        self.skip(4)?;
         let mut buffer = None;
         if self.bool()? {
             buffer = Some(self.buffer()?);

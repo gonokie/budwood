@@ -10,6 +10,9 @@ then beta.
 
 ### Added
 
+- `/data_mirror`, mounted as the image's `init.rc` mounts it, which Zygote
+  binds each app's own data from
+  ([#259](https://github.com/gonokie/budwood/issues/259)).
 - `symlinkat`, which Zygote links an app's data directory with
   ([#255](https://github.com/gonokie/budwood/issues/255)).
 - More than one guest process in one VM: `fork` (copy-on-write),

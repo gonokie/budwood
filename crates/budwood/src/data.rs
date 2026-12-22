@@ -6,7 +6,8 @@
 //! installd and system_server expect all of it. budwood plays that part of
 //! init's: it makes, in a root's `/data`, what the image's own `.rc` files
 //! make there in `post-fs-data`, in their order, and then what vold makes
-//! for user 0. A directory that is there already is left as it is.
+//! for user 0. A directory that is there already is left as it is. And it
+//! gives what init mounts there: `/data/user/0`, and `/data_mirror`.
 //!
 //! Owners are Android's users, by name in the `.rc` files: [`aid`] has
 //! every one the image's bionic knows. A name it does not know leaves the
@@ -15,8 +16,9 @@
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use lx::fs::IdMap;
+use lx::fs::{IdMap, Tmpfs};
 
 /// A directory to make, as a `.rc` file's `mkdir` makes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,37 +173,60 @@ pub fn aid(name: &str) -> Option<u32> {
     AIDS.iter().find(|(n, _)| *n == name).map(|&(_, id)| id)
 }
 
-/// The `mkdir`s under `/data` in the `post-fs-data` sections of `rc`, an
-/// `.rc` file, in order, outside triggers that also wait on properties. A
-/// `mkdir` gives a path, then optionally a mode
-/// (octal), a user and a group (`root`, as init takes them, if left out),
-/// and then options (`encryption=`), which say nothing to budwood.
-pub fn post_fs_data(rc: &str) -> Vec<Mkdir> {
+/// The commands of a `.rc` file's plain `post-fs-data` triggers, in order,
+/// each as its words. A trigger that also waits on a property is left out:
+/// it runs only when the property says so.
+fn post_fs_data(rc: &str) -> Vec<Vec<&str>> {
     let mut in_section = false;
-    let mut mkdirs = Vec::new();
+    let mut commands = Vec::new();
     for line in rc.lines() {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.first().copied() {
-            // Only the plain trigger: one that waits on a property as well
-            // runs only when the property says so.
             Some("on") => in_section = words[1..] == ["post-fs-data"],
             Some("service" | "import") => in_section = false,
-            Some("mkdir") if in_section => {
-                let Some(path) = words.get(1).filter(|p| p.starts_with("/data/")) else {
-                    continue;
-                };
-                let mode = words
-                    .get(2)
-                    .and_then(|m| u32::from_str_radix(m, 8).ok())
-                    .unwrap_or(0o755);
-                let user = words.get(3).copied().unwrap_or("root");
-                let group = words.get(4).copied().unwrap_or(user);
-                mkdirs.push(Mkdir::new(path.trim_end_matches('/'), mode, user, group));
-            }
+            Some(_) if in_section => commands.push(words),
             _ => {}
         }
     }
-    mkdirs
+    commands
+}
+
+/// The directories `commands` make under `top`. A `mkdir` gives a path,
+/// then optionally a mode (octal), a user and a group (`root`, as init
+/// takes them, if left out), and then options (`encryption=`), which say
+/// nothing to budwood.
+fn mkdirs_under(commands: &[Vec<&str>], top: &str) -> Vec<Mkdir> {
+    let mkdir = |words: &Vec<&str>| {
+        let (&"mkdir", path) = (words.first()?, words.get(1)?) else {
+            return None;
+        };
+        path.strip_prefix(top)?.strip_prefix('/')?;
+        let mode = words
+            .get(2)
+            .and_then(|m| u32::from_str_radix(m, 8).ok())
+            .unwrap_or(0o755);
+        let user = words.get(3).copied().unwrap_or("root");
+        let group = words.get(4).copied().unwrap_or(user);
+        Some(Mkdir::new(path.trim_end_matches('/'), mode, user, group))
+    };
+    commands.iter().filter_map(mkdir).collect()
+}
+
+/// Where init mounts a second view of the apps' data. Zygote hides
+/// `/data/user` and the like from each app, and binds back the app's own
+/// directories from here.
+pub const MIRROR: &str = "/data_mirror";
+
+/// What `commands` bind under [`MIRROR`], as (source, mount point).
+fn mirrored<'a>(commands: &[Vec<&'a str>]) -> Vec<(&'a str, &'a str)> {
+    let bind = |words: &Vec<&'a str>| match words[..] {
+        ["mount", _, source, at, "bind", ..] => {
+            at.strip_prefix(MIRROR)?.strip_prefix('/')?;
+            Some((source, at))
+        }
+        _ => None,
+    };
+    commands.iter().filter_map(bind).collect()
 }
 
 /// What vold makes for user 0 as init runs `init_user0`: its device- and
@@ -282,23 +307,55 @@ pub fn make(root: &Path, owners: IdMap, mkdirs: &[Mkdir]) -> io::Result<Vec<Stri
     Ok(made.into_iter().map(|(_, m)| m.path.clone()).collect())
 }
 
+/// What to mount for an Android root's data, in order.
+#[derive(Debug)]
+pub struct Mounts {
+    /// The file system for [`MIRROR`].
+    pub mirror: Arc<Tmpfs>,
+    /// Host directories, by the guest path to bind each at.
+    pub binds: Vec<(Vec<u8>, PathBuf)>,
+}
+
 /// Lays out the `/data` of the Android root at `root`, as init and vold
-/// would at boot: see the module's documentation. Gives the host
-/// directory to bind at [`USER_0`].
+/// would at boot: see the module's documentation. Gives what they mount.
 ///
 /// # Errors
 ///
 /// A directory cannot be made.
-pub fn prepare(root: &Path, owners: IdMap) -> io::Result<PathBuf> {
-    let mut mkdirs = Vec::new();
-    for rc in rc_files(root) {
-        if let Ok(text) = std::fs::read_to_string(rc) {
-            mkdirs.extend(post_fs_data(&text));
-        }
-    }
+pub fn prepare(root: &Path, owners: IdMap) -> io::Result<Mounts> {
+    let rcs: Vec<String> = rc_files(root)
+        .into_iter()
+        .filter_map(|rc| std::fs::read_to_string(rc).ok())
+        .collect();
+    let commands: Vec<Vec<&str>> = rcs.iter().flat_map(|rc| post_fs_data(rc)).collect();
+    let mut mkdirs = mkdirs_under(&commands, "/data");
     mkdirs.extend(user_0());
     make(root, owners, &mkdirs)?;
-    Ok(root.join(DATA_DATA.trim_start_matches('/')))
+
+    // init's options: mode=0700,uid=0,gid=1000.
+    let mirror = Tmpfs::new(0o700).map_err(|e| io::Error::from_raw_os_error(e.get()))?;
+    lx::fs::chown_path(owners, mirror.host(), 0, 1000)
+        .map_err(|e| io::Error::from_raw_os_error(e.get()))?;
+    let mut mkdirs = mkdirs_under(&commands, MIRROR);
+    for mkdir in &mut mkdirs {
+        mkdir.path.drain(..MIRROR.len());
+    }
+    make(mirror.host(), owners, &mkdirs)?;
+
+    let host = |guest: &str| root.join(guest.trim_start_matches('/'));
+    let mut binds = vec![(USER_0.as_bytes().to_vec(), host(DATA_DATA))];
+    for (source, at) in mirrored(&commands) {
+        if !host(source).is_dir() {
+            continue;
+        }
+        binds.push((at.as_bytes().to_vec(), host(source)));
+        // On a device `/data` is a shared mount, so what is bound in it
+        // shows in its mirror too.
+        if let Some(below) = USER_0.strip_prefix(source) {
+            binds.push((format!("{at}{below}").into_bytes(), host(DATA_DATA)));
+        }
+    }
+    Ok(Mounts { mirror, binds })
 }
 
 #[cfg(test)]
@@ -359,9 +416,23 @@ on post-fs-data && property:x=1
     mkdir /data/conditional 0700 root root
 on post-fs-data
     mkdir /data/again 0750 shell shell
+    mkdir /data_mirror/data_ce 0700 root root
+    mount tmpfs tmpfs /data_mirror nodev noexec nosuid mode=0700,uid=0,gid=1000
+    mount none /data/user /data_mirror/data_ce/null bind rec
+    mount none /mnt/user/0 /storage bind rec
+    mount none /data/x /data_mirrored/x bind rec
 ";
+        let commands = post_fs_data(rc);
         assert_eq!(
-            post_fs_data(rc),
+            mkdirs_under(&commands, MIRROR),
+            [Mkdir::new("/data_mirror/data_ce", 0o700, "root", "root")]
+        );
+        assert_eq!(
+            mirrored(&commands),
+            [("/data/user", "/data_mirror/data_ce/null")]
+        );
+        assert_eq!(
+            mkdirs_under(&commands, "/data"),
             [
                 Mkdir::new("/data/misc", 0o1771, "system", "misc"),
                 Mkdir::new("/data/misc/keystore", 0o700, "keystore", "keystore"),
@@ -467,7 +538,12 @@ on post-fs-data
              mkdir /data/user 0511 system system\n    mkdir /data/user_de 0511 system system\n    \
              mkdir /data/system 0775 system system\n    mkdir /data/system_de 0550 system system\n    \
              mkdir /data/system_ce 0550 system system\n    mkdir /data/misc_de 0551 system misc\n    \
-             mkdir /data/misc_ce 0551 system misc\n",
+             mkdir /data/misc_ce 0551 system misc\n    \
+             mkdir /data_mirror/data_ce 0700 root root\n    \
+             mkdir /data_mirror/data_ce/null 0711 root root\n    \
+             mount none /data/user /data_mirror/data_ce/null bind rec\n    \
+             mount none /data/user_de /data_mirror/data_de/null bind rec\n    \
+             mount none /data/absent /data_mirror/absent bind rec\n",
         )
         .unwrap();
         std::fs::write(
@@ -488,8 +564,30 @@ on post-fs-data
             ],
             "init.rc first, then by name"
         );
-        let bound = prepare(root, IdMap::current_user_as(0, 0)).unwrap();
-        assert_eq!(bound, root.join("data/data"));
+        let mounts = prepare(root, IdMap::current_user_as(0, 0)).unwrap();
+        let binds: Vec<(&str, &Path)> = mounts
+            .binds
+            .iter()
+            .map(|(at, host)| (std::str::from_utf8(at).unwrap(), host.as_path()))
+            .collect();
+        let (data_data, user) = (root.join("data/data"), root.join("data/user"));
+        assert_eq!(
+            binds,
+            [
+                ("/data/user/0", data_data.as_path()),
+                ("/data_mirror/data_ce/null", &user),
+                ("/data_mirror/data_ce/null/0", &data_data),
+                ("/data_mirror/data_de/null", &root.join("data/user_de")),
+            ],
+            "user 0's data shows in the mirror; what is not there is left out"
+        );
+        let mirror = mounts.mirror.host();
+        let mode = |path: &str| {
+            let meta = std::fs::metadata(mirror.join(path)).unwrap();
+            meta.permissions().mode() & 0o7777
+        };
+        assert_eq!((mode(""), mode("data_ce/null")), (0o700, 0o711));
+        assert!(!root.join("data_mirror").exists(), "not in the image");
         for path in [
             "data/misc/a",
             "data/misc/b",

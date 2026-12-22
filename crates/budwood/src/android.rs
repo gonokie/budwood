@@ -78,10 +78,11 @@ pub struct DeclaredHal {
     pub instance: &'static str,
 }
 
-/// A device manifest declaring `hals`, for a root whose vendor partition
-/// declares nothing: budwood answers for the vendor's HALs. `None` if the
-/// root has a vendor manifest of its own, which stays.
-pub fn vendor_manifest(root: &Path, hals: &[DeclaredHal]) -> Option<String> {
+/// A device manifest declaring `hals`, and the graphics buffer mapper with
+/// the suffix `mapper`, for a root whose vendor partition declares nothing:
+/// budwood answers for the vendor's HALs. `None` if the root has a vendor
+/// manifest of its own, which stays.
+pub fn vendor_manifest(root: &Path, hals: &[DeclaredHal], mapper: &str) -> Option<String> {
     let own = std::str::from_utf8(VENDOR_MANIFEST_PATH).expect("ASCII");
     if root.join(own.trim_start_matches('/')).exists() {
         return None;
@@ -95,6 +96,13 @@ pub fn vendor_manifest(root: &Path, hals: &[DeclaredHal]) -> Option<String> {
             hal.package, hal.version, hal.instance
         );
     }
+    // A library, not a service: programs load it.
+    let _ = write!(
+        xml,
+        "    <hal format=\"native\">\n        <name>mapper</name>\n        \
+         <version>5.0</version>\n        <interface>\n            \
+         <instance>{mapper}</instance>\n        </interface>\n    </hal>\n"
+    );
     xml.push_str("</manifest>\n");
     Some(xml)
 }
@@ -830,7 +838,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            vendor_manifest(&root, &hals).as_deref(),
+            vendor_manifest(&root, &hals, "own").as_deref(),
             Some(
                 "<manifest version=\"1.0\" type=\"device\">\n\
                  \x20   <hal format=\"aidl\">\n\
@@ -843,13 +851,21 @@ mod tests {
                  \x20       <version>1</version>\n\
                  \x20       <fqname>IThing/other</fqname>\n\
                  \x20   </hal>\n\
+                 \x20   <hal format=\"native\">\n\
+                 \x20       <name>mapper</name>\n\
+                 \x20       <version>5.0</version>\n\
+                 \x20       <interface>\n\
+                 \x20           <instance>own</instance>\n\
+                 \x20       </interface>\n\
+                 \x20   </hal>\n\
                  </manifest>\n"
             )
         );
         let own = root.join("vendor/etc/vintf");
         std::fs::create_dir_all(&own).unwrap();
         std::fs::write(own.join("manifest.xml"), "<manifest/>").unwrap();
-        assert_eq!(vendor_manifest(&root, &hals), None, "the root's own stays");
+        let kept = vendor_manifest(&root, &hals, "own");
+        assert_eq!(kept, None, "the root's own stays");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

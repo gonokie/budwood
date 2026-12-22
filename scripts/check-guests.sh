@@ -1,5 +1,6 @@
 #!/bin/sh
-# Builds every guest test program as the tests do (static and PIE), and runs
+# Builds every guest test program as the tests do (static and PIE, or for
+# Android, whose libraries are only in an image, without them), and runs
 # clang's static analyzer over them with warnings as errors. Needs a clang
 # and ld.lld that target aarch64 Linux: brew install llvm lld, or set
 # BUDWOOD_GUEST_CC and BUDWOOD_GUEST_LD as for the tests.
@@ -14,6 +15,10 @@ trap 'rm -rf "$out"' EXIT
 flags="--target=aarch64-linux-gnu -std=c11 -O2 -g -Wall -Wextra -Werror
        -ffreestanding -nostdlib -fno-stack-protector
        -fno-asynchronous-unwind-tables -ffixed-x18"
+
+# Keep in step with `android_guest` there.
+android_flags="--target=aarch64-linux-android36 -std=c11 -O2 -Wall -Wextra
+               -Werror -ffreestanding -nostdlib -fno-stack-protector -fPIE"
 
 analyze_flags=""
 if "$cc" -cc1 -analyzer-checker-help 2>/dev/null | grep -Eq '^[[:space:]]+core\.FixedAddressDereference([[:space:]]|$)'; then
@@ -34,6 +39,20 @@ for source in crates/budwood/tests/guest/*.c; do
         # shellcheck disable=SC2086
         "$cc" $flags $analyze_flags -fno-pic --analyze -Xclang -analyzer-werror -o /dev/null "$source"
         echo "ok $name"
+    ) &
+    set -- "$@" "$!"
+done
+for source in crates/budwood/tests/guest/android/*.c; do
+    (
+        name=$(basename "$source" .c)
+        # shellcheck disable=SC2086 # $android_flags is a list of words
+        "$cc" $android_flags -c -o "$out/$name.android.o" "$source"
+        "$ld" -pie --dynamic-linker /system/bin/linker64 \
+            --unresolved-symbols=ignore-all -e _start \
+            -o "$out/$name.android" "$out/$name.android.o"
+        # shellcheck disable=SC2086
+        "$cc" $android_flags $analyze_flags --analyze -Xclang -analyzer-werror -o /dev/null "$source"
+        echo "ok android/$name"
     ) &
     set -- "$@" "$!"
 done

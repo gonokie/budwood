@@ -298,6 +298,11 @@ impl GuestRam {
         self.frames().allocated()
     }
 
+    /// How many bytes programs may still take.
+    pub fn free(&self) -> u64 {
+        self.len - self.allocated_frames() * PAGE_SIZE
+    }
+
     /// Number of host pages currently handed back to the host.
     #[cfg(test)]
     fn released_pages(&self) -> usize {
@@ -488,6 +493,7 @@ mod tests {
         );
         assert_eq!(ram.alloc_frame(), Err(OutOfMemory));
         assert_eq!(ram.allocated_frames(), 4);
+        assert_eq!(ram.free(), ram.len() - 4 * PAGE_SIZE);
     }
 
     #[test]
@@ -497,6 +503,7 @@ mod tests {
         ram.fill(frame, PAGE_SIZE, 0xaa);
         ram.free_frame(frame);
         assert_eq!(ram.allocated_frames(), 0);
+        assert_eq!(ram.free(), ram.len());
         let again = ram.alloc_frame().unwrap();
         assert_eq!(again, frame, "freed frames are reused first");
         let mut page = vec![0xff; to_usize(PAGE_SIZE)];

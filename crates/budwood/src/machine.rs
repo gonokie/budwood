@@ -2106,19 +2106,20 @@ fn address_space(kernel: &Kernel, ram: &Arc<GuestRam>) -> Result<AddressSpace, R
 /// requests.
 const INIT_POLL: Duration = Duration::from_millis(100);
 
-/// How often init's thread looks whether the Mac is short of memory, and so
-/// how long an app that ends has to give back its own before the next must.
+/// How often init's thread looks whether the Mac is short of memory, and how
+/// long an app that ends has to give back its own before the next must.
 const MEMORY_POLL: Duration = Duration::from_millis(500);
 
 /// Does what control messages ask of init's `services` until the VM stops,
 /// as init's main loop would, and ends apps while the Mac is short of memory,
-/// as `lmkd` would.
+/// or little is left of what programs may use, as `lmkd` would.
 fn serve_services<'scope, 'env>(
     shared: &'env Shared<'env>,
     scope: &'scope Scope<'scope, 'env>,
     services: &Services,
 ) {
     let mut looked = Instant::now();
+    let mut ending = None;
     while !shared.stopping() {
         let request = services.next(INIT_POLL);
         let result = if let Some(request) = request {
@@ -2126,15 +2127,28 @@ fn serve_services<'scope, 'env>(
                 Request::Start(index) => shared.start_service(scope, services, index),
                 Request::Stop(index) => shared.stop_service(services, index),
             }
-        } else if looked.elapsed() >= MEMORY_POLL
-            && let Some(victim) = {
-                looked = Instant::now();
-                shared.init.apps.choose(Pressure::now())
-            }
-        {
-            shared.end_app(victim)
         } else {
-            continue;
+            let apps = shared.init.apps;
+            let rested = looked.elapsed() >= MEMORY_POLL;
+            // Programs can take what is left faster than macOS runs short,
+            // so for that the next ends as soon as the last has.
+            let full = (rested || ending.is_none_or(|pid| shared.kernel.process(pid).is_none()))
+                .then(|| apps.expendable(shared.init.ram.free()))
+                .flatten();
+            let (who, least) = if full.is_some() {
+                ("Android", full)
+            } else if rested {
+                looked = Instant::now();
+                ("the Mac", Pressure::now().expendable())
+            } else {
+                continue;
+            };
+            let Some(victim) = least.and_then(|least| apps.choose(least)) else {
+                continue;
+            };
+            looked = Instant::now();
+            ending = Some(victim.pid);
+            shared.end_app(victim, who)
         };
         match result {
             Ok(None) => {}
@@ -2277,9 +2291,9 @@ impl<'env> Shared<'env> {
         self.deliver_external_signal(&ExternalSignal::from_outside(vec![pid], Signal::SIGKILL))
     }
 
-    /// Ends the app `victim`, if it is still the same one. Android starts it
-    /// again if it is opened.
-    fn end_app(&self, victim: Victim) -> Result<Option<Outcome>, RunError> {
+    /// Ends the app `victim`, if it is still the same one, as `who` is short
+    /// of memory. Android starts it again if it is opened.
+    fn end_app(&self, victim: Victim, who: &str) -> Result<Option<Outcome>, RunError> {
         let Some(process) = self.kernel.process(victim.pid) else {
             return Ok(None);
         };
@@ -2291,9 +2305,7 @@ impl<'env> Shared<'env> {
             process.name()
         };
         let pid = victim.pid;
-        self.warn(&format!(
-            "the Mac is short of memory: ending {name} ({pid}), which is not in use"
-        ));
+        self.warn(&format!("{who} is short of memory: ending {name} ({pid})"));
         let kill = ExternalSignal::from_outside(vec![pid], Signal::SIGKILL);
         self.deliver_external_signal(&kill)
     }

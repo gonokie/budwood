@@ -11,6 +11,7 @@ use std::sync::Arc;
 use budwood::android::DeclaredHal;
 use budwood::android::{self, AreaFull, PropertyArea};
 use budwood::apexservice::{self, ApexService};
+use budwood::audio;
 use budwood::bpfloader;
 use budwood::cli::{self, Command};
 use budwood::compositor::{self, Compositor, HEADLESS, Transactions};
@@ -186,6 +187,8 @@ fn run(
             binder_services.push(dnsresolver::service());
             // Its user is the Mac's, with no lock screen of Android's.
             binder_services.push(gatekeeper::service());
+            // And no sound but the Mac's.
+            binder_services.extend(audio::services());
             let declared = [
                 DeclaredHal {
                     package: health::PACKAGE,

@@ -59,7 +59,7 @@ pub enum Pressure {
 impl Pressure {
     /// What macOS says it is now.
     pub fn now() -> Self {
-        Self::from_level(crate::mac::number(c"kern.memorystatus_vm_pressure_level"))
+        Self::from_level(lx::system_number(c"kern.memorystatus_vm_pressure_level"))
     }
 
     fn from_level(level: Option<u64>) -> Self {
@@ -298,7 +298,7 @@ mod tests {
         ] {
             assert_eq!(Pressure::from_level(level), pressure);
         }
-        let level = crate::mac::number(c"kern.memorystatus_vm_pressure_level");
+        let level = lx::system_number(c"kern.memorystatus_vm_pressure_level");
         assert!(matches!(level, Some(1 | 2 | 4)), "{level:?}");
     }
 }

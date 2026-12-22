@@ -20,6 +20,8 @@ pub mod errno;
 pub mod exception;
 pub mod fs;
 pub mod gralloc;
+#[cfg(target_os = "macos")]
+pub use platform::system_number;
 pub mod input;
 mod kconfig;
 pub mod kernel;

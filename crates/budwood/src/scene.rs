@@ -73,9 +73,9 @@ const ROWS_A_CORE: usize = 200;
 const MAX_CORES: usize = 4;
 
 impl Frame {
-    /// The rows of a display `height` high that look different in this frame
-    /// than in `before`.
-    pub fn changes(&self, before: &Self, height: usize) -> Rows {
+    /// The rows of a display `width` by `height` that look different in this
+    /// frame than in `before`.
+    pub fn changes(&self, before: &Self, (width, height): (usize, usize)) -> Rows {
         let (new, old) = (&self.0, &before.0);
         // What is the same at the back and at the front, in the same order,
         // looks the same. The rest may not.
@@ -86,8 +86,19 @@ impl Frame {
         let front = same(&mut new[back..].iter().rev().zip(old[back..].iter().rev()));
         let mut rows = Rows::none(height);
         for items in [new, old] {
-            for item in &items[back..items.len() - front] {
-                rows.add(span(item.on_display.top, item.on_display.bottom, height));
+            for (i, item) in items[..items.len() - front].iter().enumerate().skip(back) {
+                let mut seen = span(item.on_display.top, item.on_display.bottom, height);
+                // Not where something opaque is in front, as an app is of the
+                // launcher.
+                for hidden in items[i + 1..].iter().filter_map(|item| item.covered(width)) {
+                    if hidden.start <= seen.start {
+                        seen.start = seen.start.max(hidden.end);
+                    }
+                    if hidden.end >= seen.end {
+                        seen.end = seen.end.min(hidden.start);
+                    }
+                }
+                rows.add(seen);
             }
         }
         rows
@@ -900,10 +911,14 @@ fn compose(items: &[Item], width: usize, rows: &mut [(usize, &mut [u32])]) {
     // The row of each item's picture read last: rows next to each other
     // often want the same.
     let mut read: Vec<(Option<usize>, Vec<u32>)> = vec![(None, Vec::new()); items.len()];
-    for (y, row) in rows {
-        let row = &mut row[..width];
+    // Each row is drawn aside, so that wherever it goes only ever has it
+    // finished: never an app without the bar in front of it.
+    let mut drawn = vec![0; width];
+    for (y, to) in rows {
+        let row = &mut drawn[..];
         // What an opaque item covers from side to side is not seen.
-        let seen = items.iter().rposition(|item| item.covers(*y, width));
+        let covers = |item: &Item| item.covered(width).is_some_and(|rows| rows.contains(y));
+        let seen = items.iter().rposition(covers);
         if seen.is_none() {
             row.fill(255 << 24);
         }
@@ -911,6 +926,7 @@ fn compose(items: &[Item], width: usize, rows: &mut [(usize, &mut [u32])]) {
         for (item, read) in items[seen..].iter().zip(&mut read[seen..]) {
             item.draw(*y, row, read);
         }
+        to[..width].copy_from_slice(row);
     }
 }
 
@@ -926,18 +942,19 @@ fn span(from: f32, to: f32, size: usize) -> std::ops::Range<usize> {
 }
 
 impl Item {
-    /// Whether nothing behind it is seen in row `y` of a display of `width`.
-    fn covers(&self, y: usize, width: usize) -> bool {
+    /// The rows of a display of `width` in which nothing behind it is seen,
+    /// if there may be any.
+    fn covered(&self, width: usize) -> Option<std::ops::Range<usize>> {
         let opaque = match self.paint {
             Paint::Color(_) => true,
             Paint::Picture { alpha, .. } => !alpha,
         };
         let on = self.on_display;
-        opaque
+        let whole = opaque
             && self.alpha == 255
             && self.is_straight()
-            && span(on.left, on.right, width) == (0..width)
-            && span(on.top, on.bottom, usize::MAX).contains(&y)
+            && span(on.left, on.right, width) == (0..width);
+        whole.then(|| span(on.top, on.bottom, usize::MAX))
     }
 
     /// Whether its sides are along the display's, so that all of the part of
@@ -1688,8 +1705,8 @@ mod tests {
         let mut last = frame(&scene);
         let mut changed = |scene: &Scene, expected: &[(usize, usize)]| {
             let new = frame(scene);
-            assert_eq!(new.changes(&last, 40), rows(40, expected));
-            assert_eq!(last.changes(&new, 40), rows(40, expected), "nor back");
+            assert_eq!(new.changes(&last, (4, 40)), rows(40, expected));
+            assert_eq!(last.changes(&new, (4, 40)), rows(40, expected), "nor back");
             last = new;
         };
         changed(&scene, &[]);
@@ -1722,7 +1739,7 @@ mod tests {
         changed(&scene, &[(20, 21), (30, 31)]);
         assert_eq!(
             frame(&scene)
-                .changes(&Frame::default(), 40)
+                .changes(&Frame::default(), (4, 40))
                 .bands
                 .count_ones(),
             4
@@ -1757,7 +1774,11 @@ mod tests {
         let mut scene = scene();
         let covers = |scene: &Scene| {
             let items = scene.flatten(4.0, 2.0);
-            items.last().unwrap().covers(0, 4)
+            items
+                .last()
+                .unwrap()
+                .covered(4)
+                .is_some_and(|rows| rows.contains(&0))
         };
         color(
             &mut scene,
@@ -1770,7 +1791,11 @@ mod tests {
         assert!(covers(&scene));
         let row = |scene: &Scene| draw(scene, 4, 2);
         assert_eq!(row(&scene)[..5], [RED, RED, RED, RED, BLACK]);
-        assert!(!scene.flatten(4.0, 2.0)[0].covers(1, 4), "not below it");
+        assert_eq!(
+            scene.flatten(4.0, 2.0)[0].covered(4),
+            Some(0..1),
+            "not below it"
+        );
         let half = Place {
             color: [0.0, 0.0, 0.0, 0.5],
             ..Place::default()
@@ -1977,5 +2002,40 @@ mod tests {
         let deep: BTreeMap<i32, WindowInfo> = [(120, window.clone()), (159, window)].into();
         let windows = scene.windows(100.0, 100.0, &deep);
         assert_eq!(windows.iter().map(|w| w.id).collect::<Vec<_>>(), [120]);
+    }
+
+    #[test]
+    fn what_changes_behind_something_opaque_is_no_change() {
+        let red = [1.0, 0.0, 0.0];
+        // A colour behind, and one from side to side in front of rows 10-29.
+        let frame = |behind: [f32; 3], back: Rect, front: Rect| {
+            let mut scene = scene();
+            color(&mut scene, 2, 1, behind, 0, back);
+            color(&mut scene, 3, 1, [0.0; 3], 1, front);
+            Frame(scene.flatten(4.0, 40.0))
+        };
+        let app = Rect::new(0.0, 10.0, 4.0, 30.0);
+        let changes = |back, front| {
+            let (new, old) = (frame(red, back, front), frame([0.0, 1.0, 0.0], back, front));
+            let changes = new.changes(&old, (4, 40));
+            (0..40).filter(|&y| changes.has(y)).collect::<Vec<_>>()
+        };
+        let rows = |top: f32, bottom: f32| Rect::new(0.0, top, 4.0, bottom);
+        let expected = |rows: std::ops::Range<usize>| rows.collect::<Vec<_>>();
+        assert_eq!(changes(rows(10.0, 30.0), app), expected(0..0));
+        assert_eq!(changes(rows(12.0, 20.0), app), expected(0..0));
+        assert_eq!(changes(rows(5.0, 20.0), app), expected(5..10));
+        assert_eq!(changes(rows(20.0, 35.0), app), expected(30..35));
+        // On both sides of it, all of them are drawn.
+        assert_eq!(changes(rows(5.0, 35.0), app), expected(5..35));
+        assert_eq!(changes(rows(0.0, 5.0), app), expected(0..5));
+        assert_eq!(changes(rows(32.0, 40.0), app), expected(32..40));
+        // Not from side to side, it hides nothing.
+        let narrow = Rect::new(1.0, 10.0, 4.0, 30.0);
+        assert_eq!(changes(rows(10.0, 30.0), narrow), expected(10..30));
+        // What goes away in front shows what is behind.
+        let bare = Frame(frame(red, app, app).0[..1].to_vec());
+        let gone = bare.changes(&frame(red, app, app), (4, 40));
+        assert!((0..40).all(|y| gone.has(y) == (10..30).contains(&y)));
     }
 }

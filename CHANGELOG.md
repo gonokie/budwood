@@ -401,6 +401,9 @@ then beta.
 
 ### Fixed
 
+- The window never shows a half-drawn row, such as an app without the
+  navigation bar in front of it, and leaves alone what only changes behind an
+  app ([#327](https://github.com/gonokie/budwood/issues/327)).
 - The memory Android's graphics use is no longer in files on the Mac's disk.
   macOS could deadlock when it wrote one back while the GPU used it, and only
   a restart helped ([#313](https://github.com/gonokie/budwood/issues/313)).

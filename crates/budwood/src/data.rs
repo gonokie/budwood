@@ -5,8 +5,8 @@
 //! 0's storage: `/data/user/0`, where `/data/data` is bound, and the rest.
 //! installd and system_server expect all of it. budwood plays that part of
 //! init's: it makes, in a root's `/data`, what the image's own `.rc` files
-//! make there in `post-fs-data`, in their order, and then what vold makes
-//! for user 0. As init does, it gives a directory that is there already the
+//! make there in `post-fs-data`, in their order, then what vold makes for
+//! user 0, and a directory for each APEX's data. As init does, it gives a directory that is there already the
 //! mode and owner it should have, and leaves what is in it. And it gives what init mounts there: `/data/user/0`, and `/data_mirror`.
 //!
 //! Owners are Android's users, by name in the `.rc` files: [`aid`] has
@@ -251,6 +251,37 @@ pub fn user_0() -> Vec<Mkdir> {
     ]
 }
 
+/// The modules' own directories, for the APEXes named `apexes`: init makes
+/// each its `/data/misc/apexdata` as it activates them, and vold's
+/// `vold_prepare_subdirs` the rest, in user 0's storage, with those of a
+/// few services.
+pub fn module_data<'a>(apexes: &(impl Iterator<Item = &'a str> + Clone)) -> Vec<Mkdir> {
+    let mut mkdirs = Vec::new();
+    for storage in ["/data/misc", "/data/misc_de/0", "/data/misc_ce/0"] {
+        let apexdata = format!("{storage}/apexdata");
+        mkdirs.push(Mkdir::new(&apexdata, 0o711, "root", "root"));
+        for apex in apexes.clone() {
+            let path = format!("{apexdata}/{apex}");
+            mkdirs.push(Mkdir::new(&path, 0o771, "root", "system"));
+        }
+        if storage == "/data/misc" {
+            continue;
+        }
+        let sandbox = format!("{storage}/sdksandbox");
+        mkdirs.push(Mkdir::new(&sandbox, 0o771, "system", "system"));
+        for name in ["vold", "storaged", "rollback", "apexrollback"] {
+            let path = format!("{storage}/{name}");
+            mkdirs.push(Mkdir::new(&path, 0o700, "root", "root"));
+        }
+    }
+    mkdirs.extend([
+        Mkdir::new("/data/misc_ce/0/checkin", 0o770, "system", "cache"),
+        Mkdir::new("/data/system_ce/0/backup", 0o700, "system", "system"),
+        Mkdir::new("/data/system_ce/0/backup_stage", 0o700, "system", "system"),
+    ]);
+    mkdirs
+}
+
 /// The `.rc` files of the image at `root` in the order init reads them:
 /// its own `init.rc`, then each init directory's files by name.
 pub fn rc_files(root: &Path) -> Vec<PathBuf> {
@@ -297,13 +328,12 @@ pub fn make(root: &Path, owners: IdMap, mkdirs: &[Mkdir]) -> io::Result<Vec<Stri
         let host = root.join(mkdir.path.trim_start_matches('/'));
         match host.symlink_metadata() {
             Ok(there) if there.is_dir() => {}
-            // init leaves what is not a directory, and complains.
-            Ok(_) => continue,
             Err(_) if host.parent().is_some_and(Path::exists) => {
                 std::fs::create_dir(&host)?;
                 made.push(mkdir.path.clone());
             }
-            Err(_) => continue,
+            // init leaves what is not a directory, and complains.
+            Ok(_) | Err(_) => continue,
         }
         wanted.insert(host, mkdir);
     }
@@ -348,6 +378,8 @@ pub fn prepare(root: &Path, owners: IdMap) -> io::Result<Mounts> {
         .collect();
     let mut mkdirs = mkdirs_under(&commands, "/data");
     mkdirs.extend(user_0());
+    let apexes = crate::android::installed_apexes(root);
+    mkdirs.extend(module_data(&apexes.iter().map(|apex| apex.name.as_str())));
     make(root, owners, &mkdirs)?;
 
     // init's options: mode=0700,uid=0,gid=1000.
@@ -516,6 +548,27 @@ on post-fs-data
     }
 
     #[test]
+    fn each_module_has_a_directory_system_may_write() {
+        let mkdirs = module_data(&["com.android.a", "com.android.b"].into_iter());
+        for path in [
+            "/data/misc/apexdata/com.android.a",
+            "/data/misc/apexdata/com.android.b",
+            "/data/misc_de/0/apexdata/com.android.b",
+            "/data/misc_ce/0/apexdata/com.android.a",
+        ] {
+            let mkdir = Mkdir::new(path, 0o771, "root", "system");
+            assert!(mkdirs.contains(&mkdir), "{path}");
+        }
+        for (at, mkdir) in mkdirs.iter().enumerate() {
+            let known = aid(&mkdir.user).is_some() && aid(&mkdir.group).is_some();
+            assert!(known, "{mkdir:?}");
+            let child = |m: &Mkdir| m.path.starts_with(&format!("{}/", mkdir.path));
+            assert!(!mkdirs[..at].iter().any(child), "parents first: {mkdir:?}");
+        }
+        assert!(!mkdirs.iter().any(|m| m.path == "/data/misc/rollback"));
+    }
+
+    #[test]
     fn made_directories_have_their_modes_and_owners() {
         let scratch = Scratch::new("make");
         let root = &scratch.0;
@@ -621,6 +674,9 @@ on post-fs-data
             "data/system/users/0",
             "data/misc_ce/0",
             "data/media/0",
+            "data/misc/apexdata",
+            "data/misc_de/0/rollback",
+            "data/system_ce/0/backup",
         ] {
             assert!(root.join(path).is_dir(), "{path}");
         }

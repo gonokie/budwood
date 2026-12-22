@@ -82,7 +82,16 @@ const MSG_MORE: u32 = 0x8000;
 const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
 /// The flags sends and receives understand.
 const SEND_FLAGS: u32 = MSG_DONTWAIT | MSG_EOR | MSG_CONFIRM | MSG_NOSIGNAL | MSG_MORE;
-const RECV_FLAGS: u32 = MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT | MSG_WAITALL | MSG_CMSG_CLOEXEC;
+/// `MSG_NOSIGNAL` is about sending and `MSG_CTRUNC` about what came back:
+/// like Linux, a receive takes them and does nothing with them. Android's
+/// `LocalSocket` gives both.
+const RECV_FLAGS: u32 = MSG_PEEK
+    | MSG_CTRUNC
+    | MSG_TRUNC
+    | MSG_DONTWAIT
+    | MSG_WAITALL
+    | MSG_NOSIGNAL
+    | MSG_CMSG_CLOEXEC;
 /// The size of a `struct msghdr`, and its fields' offsets.
 const MSGHDR_SIZE: usize = 56;
 /// The size of a `struct cmsghdr`.
@@ -929,7 +938,11 @@ impl Process {
                 control,
                 controllen,
             } => {
-                let mut flags = if truncated { MSG_TRUNC } else { 0 };
+                // Linux gives this one back as it was.
+                let mut flags = recv.flags & MSG_CMSG_CLOEXEC;
+                if truncated {
+                    flags |= MSG_TRUNC;
+                }
                 if name != 0 {
                     let mut room = [0u8; 4];
                     self.mm.read_user(msg + 8, &mut room)?;
@@ -2411,6 +2424,65 @@ mod tests {
         assert_eq!(p.syscall(nr::READ, [other, buf, 64, 0, 0, 0]), ret(6));
         p.mm.read_user(buf, &mut got[..6]).unwrap();
         assert_eq!(got[..6], [&pid[..], &[1], b"x"].concat()[..]);
+    }
+
+    #[test]
+    fn sends_take_each_flag_that_changes_nothing_here() {
+        let (mut p, scratch) = process();
+        let (a, b) = pair(&mut p, DGRAM, scratch);
+        p.mm.write_user(scratch + 64, b"x").unwrap();
+        for flag in [MSG_DONTWAIT, MSG_EOR, MSG_CONFIRM, MSG_NOSIGNAL, MSG_MORE] {
+            let sent = p.syscall(nr::SENDTO, [a, scratch + 64, 1, flag.into(), 0, 0]);
+            assert_eq!(sent, ret(1), "{flag:#x}");
+            assert_eq!(recv(&mut p, b, scratch + 128, 8), b"x");
+        }
+    }
+
+    #[test]
+    fn receives_take_the_flags_androids_local_sockets_give() {
+        const FLAGS: u32 = MSG_CMSG_CLOEXEC | MSG_NOSIGNAL | MSG_TRUNC | MSG_CTRUNC;
+        // A stream gives what fits and keeps the rest; a datagram's length
+        // is all of it, for MSG_TRUNC, and the rest is lost.
+        for (kind, result, returned) in [
+            (STREAM, 4, MSG_CMSG_CLOEXEC),
+            (DGRAM, 6, MSG_CMSG_CLOEXEC | MSG_TRUNC),
+        ] {
+            let (mut p, scratch) = process();
+            let (a, b) = pair(&mut p, kind, scratch);
+            p.mm.write_user(scratch + 64, b"zygote").unwrap();
+            assert_eq!(p.syscall(nr::SENDTO, [a, scratch + 64, 6, 0, 0, 0]), ret(6));
+            msghdr(&mut p, scratch + 128, (scratch + 256, 4), (0, 0), (0, 0));
+            assert_eq!(
+                p.syscall(nr::RECVMSG, [b, scratch + 128, u64::from(FLAGS), 0, 0, 0]),
+                ret(result),
+                "{kind}"
+            );
+            let mut got = [0; 4];
+            p.mm.read_user(scratch + 256, &mut got).unwrap();
+            assert_eq!(&got, b"zygo");
+            // The flags that came back: none of those that do nothing.
+            p.mm.read_user(scratch + 128 + 48, &mut got).unwrap();
+            assert_eq!(u32::from_le_bytes(got), returned, "{kind}");
+            let left = p.syscall(
+                nr::RECVFROM,
+                [
+                    b,
+                    scratch + 256,
+                    4,
+                    u64::from(MSG_DONTWAIT | MSG_NOSIGNAL),
+                    0,
+                    0,
+                ],
+            );
+            assert_eq!(
+                left,
+                if kind == 1 {
+                    ret(2)
+                } else {
+                    err(Errno::EAGAIN)
+                }
+            );
+        }
     }
 
     #[test]

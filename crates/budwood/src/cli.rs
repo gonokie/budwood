@@ -35,7 +35,9 @@ Options:
       --socket <NAME[:TYPE]>
                        Bind a socket at /dev/socket/NAME and pass it in
                        ANDROID_SOCKET_NAME, as Android's init does; TYPE is
-                       stream (default), dgram or seqpacket. Needs --root
+                       stream (default), dgram or seqpacket. Needs --root.
+                       With an Android root, zygote also starts the
+                       services system_server needs, such as keystore2
   -h, --help           Print help
   -V, --version        Print version
 

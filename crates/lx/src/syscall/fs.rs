@@ -134,6 +134,9 @@ fn linux_statfs(host: &libc::statfs) -> [u8; STATFS_SIZE] {
 
 const TCGETS: u64 = 0x5401;
 const TIOCGWINSZ: u64 = 0x5413;
+/// F2FS's `F2FS_IOC_GET_FEATURES`, which SQLite asks of its database to see
+/// whether the file system writes atomically.
+const F2FS_IOC_GET_FEATURES: u64 = 0x8004_f50c;
 const FIONCLEX: u64 = 0x5450;
 const FIOCLEX: u64 = 0x5451;
 
@@ -825,7 +828,8 @@ impl Process {
         let result = match request {
             // Terminals are not emulated yet: report "not a terminal", which
             // every program must handle.
-            TCGETS | TIOCGWINSZ => Err(Errno::ENOTTY.into()),
+            // And no file system here is F2FS.
+            TCGETS | TIOCGWINSZ | F2FS_IOC_GET_FEATURES => Err(Errno::ENOTTY.into()),
             FIOCLEX | FIONCLEX => {
                 self.fds.set_cloexec(fd, request == FIOCLEX)?;
                 Ok(0)
@@ -2075,6 +2079,10 @@ mod tests {
         );
         assert_eq!(
             g.call(nr::IOCTL, [fd, TCGETS, 0, 0, 0, 0]),
+            err(Errno::ENOTTY)
+        );
+        assert_eq!(
+            g.call(nr::IOCTL, [fd, F2FS_IOC_GET_FEATURES, 0, 0, 0, 0]),
             err(Errno::ENOTTY)
         );
         assert_eq!(g.call(nr::IOCTL, [fd, FIOCLEX, 0, 0, 0, 0]), ret(0));

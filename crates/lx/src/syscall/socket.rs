@@ -378,13 +378,15 @@ impl Process {
     /// Makes a `kind` socket bound at the guest path `path` with
     /// permissions `mode`, open as a descriptor without close-on-exec, as
     /// Android's init makes a service's sockets before starting it, and
-    /// returns the descriptor. A socket file at the path goes first, as
-    /// init unlinks it.
+    /// returns the descriptor. With `pass_credentials`, what it receives
+    /// comes with the sender's (`SO_PASSCRED`). A socket file at the path
+    /// goes first, as init unlinks it.
     pub fn bind_init_socket(
         &mut self,
         path: &[u8],
         kind: SocketType,
         mode: u32,
+        pass_credentials: bool,
     ) -> Result<u64, Errno> {
         let resolved = self.root().resolve(b"/", path, Follow::No)?;
         if resolved
@@ -395,6 +397,8 @@ impl Process {
             std::fs::remove_file(&resolved.host).map_err(|e| Errno::from_io(&e))?;
         }
         let socket = UnixSocket::new(kind, self.ucred());
+        // Before anything can send to it.
+        socket.set_pass_credentials(pass_credentials);
         self.bind_path(&socket, path.to_vec(), mode)?;
         self.install_socket(socket, 0)
     }
@@ -1425,7 +1429,7 @@ mod tests {
         assert_eq!(p.syscall(nr::BIND, [stale, scratch, len, 0, 0, 0]), ret(0));
         assert_eq!(p.syscall(nr::CLOSE, [stale, 0, 0, 0, 0, 0]), ret(0));
         let zygote = p
-            .bind_init_socket(b"/dev/socket/zygote", SocketType::Stream, 0o660)
+            .bind_init_socket(b"/dev/socket/zygote", SocketType::Stream, 0o660, false)
             .unwrap();
         assert_eq!(p.fds.cloexec(to_usize(zygote)), Ok(false));
         let file = dir.path().join("dev/socket/zygote");
@@ -1443,18 +1447,30 @@ mod tests {
                 b"/dev/socket/usap_pool_primary",
                 SocketType::SeqPacket,
                 0o660,
+                true,
             )
             .unwrap();
         assert_ne!(pool, zygote);
+        // SOL_SOCKET, SO_PASSCRED.
+        for (fd, passes) in [(zygote, 0), (pool, 1)] {
+            p.mm.write_user(scratch + 256, &4u32.to_le_bytes()).unwrap();
+            assert_eq!(
+                p.syscall(nr::GETSOCKOPT, [fd, 1, 16, scratch + 260, scratch + 256, 0]),
+                ret(0)
+            );
+            let mut value = [0; 4];
+            p.mm.read_user(scratch + 260, &mut value).unwrap();
+            assert_eq!(u32::from_le_bytes(value), passes);
+        }
         // A path that can't be made is the program's to know of.
         assert_eq!(
-            p.bind_init_socket(b"/missing/sock", SocketType::Stream, 0o660),
+            p.bind_init_socket(b"/missing/sock", SocketType::Stream, 0o660, false),
             Err(Errno::ENOENT)
         );
         // A file that isn't a socket is not taken away.
         std::fs::write(dir.path().join("dev/socket/file"), b"x").unwrap();
         assert_eq!(
-            p.bind_init_socket(b"/dev/socket/file", SocketType::Stream, 0o660),
+            p.bind_init_socket(b"/dev/socket/file", SocketType::Stream, 0o660, false),
             Err(Errno::EADDRINUSE)
         );
         assert!(dir.path().join("dev/socket/file").exists());

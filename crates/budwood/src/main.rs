@@ -138,8 +138,12 @@ fn run(
                 Err(e) => return fail(format!("cannot make the property area: {e}")),
             }
             // The services init starts when asked, as its .rc files have
-            // them.
-            init_services = Some(Arc::new(init::Services::load(&root)));
+            // them, and those that start with Zygote.
+            let services = init::Services::load(&root);
+            if sockets.iter().any(|s| s.name == init::ZYGOTE) {
+                services.boot();
+            }
+            init_services = Some(Arc::new(services));
             // What init and vold make in /data at boot, installd and
             // system_server expect.
             match data::prepare(&root, owners) {

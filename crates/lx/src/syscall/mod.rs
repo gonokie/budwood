@@ -315,6 +315,8 @@ impl Process {
             nr::MPROTECT => self.sys_mprotect(a0, a1, a2),
             nr::MREMAP => self.sys_mremap(a0, a1, a2, a3, a4),
             nr::FUTEX => return outcome(self.sys_futex(a0, a1, a2, a3, a4, a5)),
+            nr::MLOCK => self.sys_mlock(a0, a1),
+            nr::MUNLOCK => self.sys_munlock(a0, a1),
             nr::MADVISE => self.sys_madvise(a0, a1, a2),
             nr::MEMBARRIER => return outcome(self.sys_membarrier(a0, a1)),
             nr::USERFAULTFD => self.sys_userfaultfd(a0),

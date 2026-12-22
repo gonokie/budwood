@@ -409,6 +409,7 @@ mod tests {
             name: None,
             uffd: Registration::default(),
             fork: crate::vma::ForkAdvice::default(),
+            locked: false,
         }
     }
 

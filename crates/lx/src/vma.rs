@@ -271,6 +271,8 @@ pub struct Vma {
     pub uffd: Registration,
     /// What `fork` does with it.
     pub fork: ForkAdvice,
+    /// Whether `mlock` locked it.
+    pub locked: bool,
 }
 
 /// The range overlaps an existing VMA.
@@ -371,6 +373,7 @@ impl VmaSet {
             && lower.name == upper.name
             && lower.uffd == upper.uffd
             && lower.fork == upper.fork
+            && lower.locked == upper.locked
     }
 
     /// Merges what can be merged among the VMAs in `start..end` and the
@@ -489,6 +492,17 @@ impl VmaSet {
         self.merge(start, end);
     }
 
+    /// Locks or unlocks the VMAs in `start..end` (holes are skipped),
+    /// splitting those that straddle the edges.
+    pub fn set_locked(&mut self, start: u64, end: u64, locked: bool) {
+        self.split_at(start);
+        self.split_at(end);
+        for (_, vma) in self.vmas.range_mut(start..end) {
+            vma.locked = locked;
+        }
+        self.merge(start, end);
+    }
+
     /// Registers the VMAs in `start..end` with `uffd` (holes are skipped),
     /// splitting those that straddle the edges.
     pub fn set_registration(&mut self, start: u64, end: u64, uffd: &Registration) {
@@ -567,6 +581,7 @@ mod tests {
             name: None,
             uffd: Registration::default(),
             fork: ForkAdvice::default(),
+            locked: false,
         }
     }
 

@@ -166,9 +166,13 @@ pub fn load_properties(root: &Path) -> BTreeMap<String, String> {
     properties
 }
 
+/// The security patch level of the vendor partition.
+const VENDOR_SECURITY_PATCH: &str = "ro.vendor.build.security_patch";
+
 /// Sets the properties init derives at boot from the partitions' own, in
 /// its order, where the image leaves them unset: the product's names, the
-/// build fingerprint, and the ABI lists.
+/// build fingerprint, and the ABI lists. And the vendor's patch level,
+/// which a device's vendor partition sets.
 fn derive_properties(properties: &mut BTreeMap<String, String>) {
     let get = |properties: &BTreeMap<String, String>, name: &str| {
         properties
@@ -190,6 +194,13 @@ fn derive_properties(properties: &mut BTreeMap<String, String>) {
         if let Some(value) = found {
             properties.insert(name, value);
         }
+    }
+    // With no vendor partition's build.prop, its patch level is the
+    // system's: the vendor's KeyMint waits until there is one.
+    if get(properties, VENDOR_SECURITY_PATCH).is_none()
+        && let Some(level) = get(properties, "ro.build.version.security_patch")
+    {
+        properties.insert(VENDOR_SECURITY_PATCH.to_owned(), level);
     }
     // `property_derive_build_fingerprint`.
     if get(properties, "ro.build.fingerprint").is_none() {
@@ -883,6 +894,21 @@ mod tests {
             ("ro.product.system_ext.model", "SDK"),
         ]);
         assert_eq!(p["ro.product.model"], "mainline");
+    }
+
+    #[test]
+    fn the_vendors_patch_level_is_the_systems_unless_it_has_one() {
+        let level = |text: &str| {
+            let mut properties = BTreeMap::new();
+            parse_properties(text, &mut properties);
+            derive_properties(&mut properties);
+            properties.get(VENDOR_SECURITY_PATCH).cloned()
+        };
+        let system = "ro.build.version.security_patch=2025-07-05\n";
+        assert_eq!(level(system).as_deref(), Some("2025-07-05"));
+        let both = format!("{system}{VENDOR_SECURITY_PATCH}=2024-01-01\n");
+        assert_eq!(level(&both).as_deref(), Some("2024-01-01"));
+        assert_eq!(level(""), None);
     }
 
     #[test]

@@ -1,12 +1,13 @@
-//! `mmap`, `mprotect`, `mremap`, `madvise` and `membarrier`. (`brk` and `munmap` map directly onto the
+//! `mmap`, `mprotect`, `mremap`, `mlock`, `madvise` and `membarrier`. (`brk` and `munmap` map directly onto the
 //! address space.)
 
 use std::sync::Arc;
 
 use super::{SysError, SysResult};
+use crate::creds::cap;
 use crate::errno::Errno;
 use crate::fs::{Object, OpenFile, fd_arg};
-use crate::layout::{PAGE_SIZE, align_up};
+use crate::layout::{PAGE_SIZE, align_down, align_up};
 use crate::mm::{Placement, Remap};
 use crate::process::Process;
 use crate::vma::{Backing, ForkChange, Prot, VmaKind};
@@ -42,8 +43,11 @@ const MADV_SEQUENTIAL: u64 = 2;
 const MADV_WILLNEED: u64 = 3;
 const MADV_DONTNEED: u64 = 4;
 const MADV_FREE: u64 = 8;
+const MADV_REMOVE: u64 = 9;
 const MADV_DONTFORK: u64 = 10;
 const MADV_DOFORK: u64 = 11;
+const MADV_MERGEABLE: u64 = 12;
+const MADV_UNMERGEABLE: u64 = 13;
 const MADV_HUGEPAGE: u64 = 14;
 const MADV_NOHUGEPAGE: u64 = 15;
 const MADV_DONTDUMP: u64 = 16;
@@ -52,7 +56,14 @@ const MADV_WIPEONFORK: u64 = 18;
 const MADV_KEEPONFORK: u64 = 19;
 const MADV_COLD: u64 = 20;
 const MADV_PAGEOUT: u64 = 21;
+const MADV_POPULATE_READ: u64 = 22;
+const MADV_POPULATE_WRITE: u64 = 23;
 const MADV_DONTNEED_LOCKED: u64 = 24;
+const MADV_COLLAPSE: u64 = 25;
+/// The first and last of `MADV_HWPOISON`, `MADV_SOFT_OFFLINE`,
+/// `MADV_GUARD_INSTALL` and `MADV_GUARD_REMOVE`.
+const MADV_HWPOISON: u64 = 100;
+const MADV_GUARD_REMOVE: u64 = 103;
 
 const MEMBARRIER_CMD_QUERY: u64 = 0;
 const MEMBARRIER_CMD_GLOBAL: u64 = 1;
@@ -69,6 +80,16 @@ const MEMBARRIER_SUPPORTED: u64 = MEMBARRIER_CMD_GLOBAL
 
 const PROT_GROWSDOWN: u64 = 0x0100_0000;
 const PROT_GROWSUP: u64 = 0x0200_0000;
+
+/// The start and length of the pages `addr..addr + len` touches.
+fn touched_pages(addr: u64, len: u64) -> Result<(u64, u64), Errno> {
+    let start = align_down(addr, PAGE_SIZE);
+    let len = len
+        .checked_add(addr - start)
+        .and_then(|len| align_up(len, PAGE_SIZE))
+        .ok_or(Errno::EINVAL)?;
+    Ok((start, len))
+}
 
 fn parse_prot(bits: u64) -> Result<Prot, SysError> {
     if bits & (PROT_GROWSDOWN | PROT_GROWSUP) != 0 {
@@ -165,12 +186,54 @@ impl Process {
             // `MADV_FREE` lets the kernel drop private anonymous pages
             // whenever it likes; dropping them now is allowed, while file
             // and shared mappings fail with EINVAL.
+            // Locked pages stay, unless the advice names them.
+            MADV_DONTNEED | MADV_FREE if self.mm.locked_bytes(addr, len)? > 0 => {
+                return Err(Errno::EINVAL.into());
+            }
             MADV_DONTNEED | MADV_DONTNEED_LOCKED => self.mm.discard(addr, len)?,
             MADV_FREE => self.mm.discard_anonymous(addr, len)?,
-            // Pass the rest (such as `MADV_REMOVE`, `MADV_MERGEABLE`, guard
-            // pages) on as missing rather than silently ignore them.
-            _ => return Err(SysError::Unsupported(format!("madvise advice {advice}"))),
+            // Pass the rest of Linux's on as missing rather than silently
+            // ignore them.
+            MADV_REMOVE
+            | MADV_MERGEABLE
+            | MADV_UNMERGEABLE
+            | MADV_POPULATE_READ
+            | MADV_POPULATE_WRITE
+            | MADV_COLLAPSE
+            | MADV_HWPOISON..=MADV_GUARD_REMOVE => {
+                return Err(SysError::Unsupported(format!("madvise advice {advice}")));
+            }
+            // BoringSSL gives advice there is none of, to see it refused.
+            _ => return Err(Errno::EINVAL.into()),
         }
+        Ok(0)
+    }
+
+    /// `mlock(addr, len)`, for the pages the range touches. As on Linux,
+    /// locked memory counts against `RLIMIT_MEMLOCK` and `MADV_DONTNEED`
+    /// refuses it. Its pages are still macOS's to page out, but macOS
+    /// encrypts its swap, so a secret a program locks in memory reaches no
+    /// disk in the clear.
+    pub(super) fn sys_mlock(&mut self, addr: u64, len: u64) -> SysResult {
+        let limit = self.limits.locked_memory();
+        let unlimited = self.credentials().capable(cap::IPC_LOCK);
+        if limit == 0 && !unlimited {
+            return Err(Errno::EPERM.into());
+        }
+        let (start, len) = touched_pages(addr, len)?;
+        // What is locked already counts once.
+        let others = self.mm.total_locked() - self.mm.locked_bytes(start, len)?;
+        if others.saturating_add(len) > limit && !unlimited {
+            return Err(Errno::ENOMEM.into());
+        }
+        self.mm.set_locked(start, len, true)?;
+        Ok(0)
+    }
+
+    /// `munlock(addr, len)`, for the pages the range touches.
+    pub(super) fn sys_munlock(&mut self, addr: u64, len: u64) -> SysResult {
+        let (start, len) = touched_pages(addr, len)?;
+        self.mm.set_locked(start, len, false)?;
         Ok(0)
     }
 
@@ -262,6 +325,81 @@ mod tests {
             Ok(SyscallResult::Return(addr)) if addr.cast_signed() > 0 => addr,
             other => panic!("mmap failed: {other:?}"),
         }
+    }
+
+    #[test]
+    fn madvise_refuses_advice_there_is_none_of() {
+        let (mut p, _) = process();
+        let addr = mapped(p.syscall(nr::MMAP, [0, PAGE_SIZE, RW, ANON_PRIVATE, u64::MAX, 0]));
+        let mut madvise = |advice| p.syscall(nr::MADVISE, [addr, PAGE_SIZE, advice, 0, 0, 0]);
+        for advice in [5, 7, 26, 99, 104, u64::from(u32::MAX)] {
+            assert_eq!(madvise(advice), err(Errno::EINVAL), "{advice}");
+        }
+        // What Linux has and lx lacks is reported as missing.
+        for advice in [9, 12, 13, 22, 23, 25, 100, 101, 102, 103] {
+            assert_eq!(
+                madvise(advice),
+                Err(SyscallError::Unsupported(format!(
+                    "madvise advice {advice}"
+                )))
+            );
+        }
+    }
+
+    #[test]
+    fn mlock_counts_against_its_limit() {
+        let (mut p, _) = process();
+        let page = PAGE_SIZE;
+        let addr = mapped(p.syscall(nr::MMAP, [0, 32 * page, RW, ANON_PRIVATE, u64::MAX, 0]));
+        p.mm.write_user(addr, &[7]).unwrap();
+        let mlock = |p: &mut Process, at, len| p.syscall(nr::MLOCK, [at, len, 0, 0, 0, 0]);
+        // Two bytes across a boundary lock both pages, once each.
+        assert_eq!(mlock(&mut p, addr + page - 1, 2), ret(0));
+        assert_eq!(mlock(&mut p, addr, 2 * page), ret(0));
+        assert_eq!(p.mm.total_locked(), 2 * page);
+        // Locked pages are dropped only by the advice that names them.
+        for advice in [MADV_DONTNEED, MADV_FREE] {
+            assert_eq!(
+                p.syscall(nr::MADVISE, [addr, 3 * page, advice, 0, 0, 0]),
+                err(Errno::EINVAL)
+            );
+        }
+        let mut byte = [0];
+        p.mm.read_user(addr, &mut byte).unwrap();
+        assert_eq!(byte, [7]);
+        assert_eq!(
+            p.syscall(nr::MADVISE, [addr, page, MADV_DONTNEED_LOCKED, 0, 0, 0]),
+            ret(0)
+        );
+        p.mm.read_user(addr, &mut byte).unwrap();
+        assert_eq!(byte, [0]);
+        // The limit is 64 KiB: 16 pages, however they are asked for.
+        assert_eq!(
+            mlock(&mut p, addr + 2 * page, 15 * page),
+            err(Errno::ENOMEM)
+        );
+        assert_eq!(p.mm.total_locked(), 2 * page);
+        assert_eq!(mlock(&mut p, addr, 16 * page), ret(0));
+        assert_eq!(p.syscall(nr::MUNLOCK, [addr + 1, page, 0, 0, 0, 0]), ret(0));
+        assert_eq!(p.mm.total_locked(), 14 * page);
+        assert_eq!(
+            p.syscall(nr::MADVISE, [addr, page, MADV_DONTNEED, 0, 0, 0]),
+            ret(0)
+        );
+        // A range that is partly unmapped locks what is there.
+        p.mm.unmap(addr + 31 * page, page).unwrap();
+        assert_eq!(
+            mlock(&mut p, addr + 30 * page, 2 * page),
+            err(Errno::ENOMEM)
+        );
+        assert_eq!(p.mm.total_locked(), 15 * page);
+        assert_eq!(mlock(&mut p, addr, u64::MAX), err(Errno::EINVAL));
+        // With no allowance it takes a capability, which no limit holds.
+        p.set_limit(8, 0, 0).unwrap();
+        assert_eq!(mlock(&mut p, addr, page), err(Errno::EPERM));
+        p.set_credentials(crate::creds::Credentials::new(0, 0));
+        assert_eq!(mlock(&mut p, addr, 31 * page), ret(0));
+        assert_eq!(p.mm.total_locked(), 31 * page);
     }
 
     #[test]

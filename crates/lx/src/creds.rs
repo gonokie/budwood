@@ -46,6 +46,8 @@ pub mod cap {
     pub const SYS_ADMIN: u64 = 21;
     /// Administer the network: interfaces, routes and IPsec.
     pub const NET_ADMIN: u64 = 12;
+    /// Lock memory past the limit.
+    pub const IPC_LOCK: u64 = 14;
     /// Raise priorities.
     pub const SYS_NICE: u64 = 23;
     /// Raise resource limits.

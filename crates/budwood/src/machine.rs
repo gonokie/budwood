@@ -302,7 +302,7 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     let mut env = launch.env.to_vec();
     for socket in &launch.sockets {
         let fd = process
-            .bind_init_socket(&socket.path(), socket.kind, InitSocket::MODE)
+            .bind_init_socket(&socket.path(), socket.kind, InitSocket::MODE, false)
             .map_err(|errno| {
                 RunError::Internal(format!("cannot make socket {}: {errno:?}", socket.name))
             })?;
@@ -2035,8 +2035,8 @@ impl<'env> Shared<'env> {
     }
 
     /// Starts service `index` unless it runs, as init would: a new process
-    /// of its user, with init's environment and the service's, its
-    /// sockets, `/dev/null` for its standard files, a session of its own,
+    /// of its user, with its limits, init's environment and the service's,
+    /// its sockets, `/dev/null` for its standard files, a session of its own,
     /// and budwood for its parent. A service that cannot start is said so
     /// and stays stopped, as init leaves it.
     fn start_service<'scope>(
@@ -2067,6 +2067,11 @@ impl<'env> Shared<'env> {
                 &service.groups,
                 service.capabilities,
             ));
+            for limit in &service.rlimits {
+                process
+                    .set_limit(limit.resource, limit.soft, limit.hard)
+                    .map_err(errno)?;
+            }
             process.null_stdio().map_err(errno)?;
             process.set_session(pid, pid);
             let mut env = self.init.env.to_vec();
@@ -2079,7 +2084,12 @@ impl<'env> Shared<'env> {
             for socket in &service.sockets {
                 let path = format!("/dev/socket/{}", socket.name);
                 let fd = process
-                    .bind_init_socket(path.as_bytes(), socket.kind, socket.mode)
+                    .bind_init_socket(
+                        path.as_bytes(),
+                        socket.kind,
+                        socket.mode,
+                        socket.pass_credentials,
+                    )
                     .map_err(errno)?;
                 let variable = InitSocket {
                     name: socket.name.clone(),

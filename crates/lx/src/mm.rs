@@ -500,6 +500,7 @@ impl AddressSpace {
                 name: None,
                 uffd: Registration::default(),
                 fork: ForkAdvice::default(),
+                locked: false,
             })
             .map_err(|_| MapError::AlreadyMapped)?;
         for page in (base..end).step_by(to_usize(PAGE_SIZE)) {
@@ -571,6 +572,7 @@ impl AddressSpace {
                 name: None,
                 uffd: Registration::default(),
                 fork: ForkAdvice::default(),
+                locked: false,
             })
             .expect("range checked free");
         Ok(start)
@@ -679,6 +681,28 @@ impl AddressSpace {
         checked
     }
 
+    /// How much of `addr..addr + len` is locked, in bytes.
+    pub fn locked_bytes(&self, addr: u64, len: u64) -> Result<u64, Errno> {
+        let (pieces, _) = self.advised_pieces(addr, len)?;
+        Ok(locked_in(&pieces))
+    }
+
+    /// How much memory is locked in all, in bytes.
+    pub fn total_locked(&self) -> u64 {
+        locked_in(self.vmas.iter())
+    }
+
+    /// Locks or unlocks `addr..addr + len`, as `mlock(2)` and `munlock(2)`
+    /// do. Like Linux, it changes what is mapped even when part of the
+    /// range is not, and then reports `ENOMEM`.
+    pub fn set_locked(&mut self, addr: u64, len: u64, locked: bool) -> Result<(), Errno> {
+        let (pieces, checked) = self.advised_pieces(addr, len)?;
+        for vma in pieces {
+            self.vmas.set_locked(vma.start, vma.end, locked);
+        }
+        checked
+    }
+
     /// The program's VMAs in `addr..addr + len`, cut to the range, for
     /// advice that acts on what is mapped even when part of the range is
     /// not, as Linux's does; and then the range's check, `ENOMEM` if part of
@@ -723,8 +747,8 @@ impl AddressSpace {
     /// bytes, as `mremap(2)` does for private mappings. Pages move with
     /// their contents; nothing is copied. With `keep_old`
     /// (`MREMAP_DONTUNMAP`), the mapping always moves and the old range
-    /// stays mapped, empty. A moved mapping is registered with no
-    /// userfaultfd.
+    /// stays mapped, empty and unlocked. A moved mapping stays locked if it
+    /// was, and is registered with no userfaultfd.
     pub fn remap(
         &mut self,
         old: u64,
@@ -849,12 +873,14 @@ impl AddressSpace {
         };
         let (file, writable) = (Arc::clone(window.file()), window.writable());
         let offset = offset + (old - vma.start);
-        let (prot, kind, fork) = (vma.prot, vma.kind, vma.fork);
+        let (prot, kind, fork, locked) = (vma.prot, vma.kind, vma.fork, vma.locked);
         // The old window can close once its VMAs go.
         drop(vma);
         let window = self.open_window(file, offset, new_len, writable)?;
         let backing = Backing::shared(Arc::clone(&window), offset);
-        if !keep_old {
+        if keep_old {
+            self.vmas.set_locked(old, old + old_len, false);
+        } else {
             self.release(old, old + old_len);
         }
         self.release(new, new + new_len);
@@ -868,6 +894,7 @@ impl AddressSpace {
                 name: None,
                 uffd: Registration::default(),
                 fork,
+                locked,
             })
             .expect("the range was released");
         self.open_windows.push(window);
@@ -903,7 +930,9 @@ impl AddressSpace {
             }
             cursor = page + PAGE_SIZE;
         }
-        if !keep_old {
+        if keep_old {
+            self.vmas.set_locked(old, old + len, false);
+        } else {
             self.vmas.remove(old, old + len);
         }
         self.vmas
@@ -1135,7 +1164,7 @@ impl AddressSpace {
     /// copied: their frames are shared, read-only in both, until one side
     /// writes. Shared mappings keep their file's pages. `MADV_DONTFORK`
     /// ranges are left out, `MADV_WIPEONFORK` ones start empty, and no
-    /// userfaultfd registration is inherited.
+    /// userfaultfd registration or lock is inherited.
     ///
     /// Entries here lose write access, so the guest must flush before this
     /// address space's threads run on, and the child must not run until it
@@ -1151,6 +1180,7 @@ impl AddressSpace {
             .filter(|vma| !vma.fork.dont_copy)
             .map(|vma| Vma {
                 uffd: Registration::default(),
+                locked: false,
                 ..vma.clone()
             })
             .collect();
@@ -1270,6 +1300,7 @@ impl AddressSpace {
                 name: None,
                 uffd: Registration::default(),
                 fork: ForkAdvice::default(),
+                locked: false,
             };
             self.vmas.insert(heap).expect("range checked free");
         } else if new_end < old_end {
@@ -1593,6 +1624,14 @@ impl AddressSpace {
             }
         })
     }
+}
+
+/// How many bytes the locked ones of `vmas` cover.
+fn locked_in<'a>(vmas: impl IntoIterator<Item = &'a Vma>) -> u64 {
+    vmas.into_iter()
+        .filter(|v| v.locked)
+        .map(|v| v.end - v.start)
+        .sum()
 }
 
 #[cfg(test)]
@@ -2998,6 +3037,19 @@ mod tests {
         }
 
         #[test]
+        fn a_moved_window_keeps_its_lock_and_what_it_leaves_loses_it() {
+            let (mut mm, _recorder, file) = setup(2);
+            let at = map(&mut mm, &file, 2 * PAGE_SIZE, 0);
+            mm.set_locked(at, 2 * PAGE_SIZE, true).unwrap();
+            let moved = mm
+                .remap(at, PAGE_SIZE, PAGE_SIZE, Remap::MayMove, true)
+                .unwrap();
+            assert_eq!(mm.locked_bytes(moved, PAGE_SIZE), Ok(PAGE_SIZE));
+            assert_eq!(mm.locked_bytes(at, PAGE_SIZE), Ok(0));
+            assert_eq!(mm.locked_bytes(at + PAGE_SIZE, PAGE_SIZE), Ok(PAGE_SIZE));
+        }
+
+        #[test]
         fn read_only_windows_stay_read_only() {
             let (mut mm, recorder, file) = setup(1);
             let at = mm
@@ -3129,6 +3181,31 @@ mod tests {
             assert!(flushed(&mut child));
             assert_eq!(mapped(&recorder), []);
         }
+    }
+
+    #[test]
+    fn locks_follow_what_they_lock() {
+        let mut mm = space();
+        let at = anon(&mut mm, Placement::Hint(0), 4);
+        mm.set_locked(at, 2 * PAGE_SIZE, true).unwrap();
+        assert_eq!(
+            mm.locked_bytes(at + PAGE_SIZE, 3 * PAGE_SIZE),
+            Ok(PAGE_SIZE)
+        );
+        assert_eq!(mm.vmas().count(), 2, "locked pages are apart");
+        // A child inherits none.
+        assert_eq!(mm.fork().unwrap().total_locked(), 0);
+        assert_eq!(mm.total_locked(), 2 * PAGE_SIZE);
+        // Moved, they stay locked; what MREMAP_DONTUNMAP leaves does not.
+        let moved = mm
+            .remap(at, PAGE_SIZE, PAGE_SIZE, Remap::MayMove, true)
+            .unwrap();
+        assert_eq!(mm.locked_bytes(at, PAGE_SIZE), Ok(0));
+        assert_eq!(mm.locked_bytes(moved, PAGE_SIZE), Ok(PAGE_SIZE));
+        mm.set_locked(at, 4 * PAGE_SIZE, false).unwrap();
+        assert_eq!(mm.total_locked(), PAGE_SIZE);
+        mm.unmap(moved, PAGE_SIZE).unwrap();
+        assert_eq!(mm.total_locked(), 0);
     }
 
     mod fork {

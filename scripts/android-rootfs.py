@@ -3,10 +3,11 @@
 
 The result is what an Android device's init and apexd would present to
 processes: /system, /system_ext and /product from the image's dynamic
-partitions, every APEX in /system/apex unpacked at /apex/<name>, each file
-with the owner, mode and label the image gives it, and what init sets up
-at boot before any app runs (the /data directories, the dynamic linker's
-configuration from linkerconfig, and the classpaths from derive_classpath;
+partitions, the software KeyMint from its /vendor, every APEX in
+/system/apex unpacked at /apex/<name>, each file with the owner, mode and
+label the image gives it, and what init sets up at boot before any app
+runs (the /data directories, the dynamic linker's configuration from
+linkerconfig, and the classpaths from derive_classpath;
 the last two run under budwood). Run programs in it with
 `budwood --root DIR`.
 
@@ -223,6 +224,55 @@ def keep_metadata(metadata):
 PARTITIONS = ("system_ext.img", "product.img")
 
 
+# What budwood runs of the vendor partition: its software KeyMint, which
+# keystore2 keeps its keys with, and the libraries that takes. The rest is
+# for the emulator's hardware (a radio, sensors, cameras), which budwood
+# doesn't have, and declaring it would have system_server wait for it.
+VENDOR_FILES = (
+    "bin/hw/android.hardware.security.keymint-service",
+    "etc/init/android.hardware.security.keymint-service.rc",
+    "etc/vintf/manifest/android.hardware.security.keymint-service.xml",
+    "etc/vintf/manifest/android.hardware.security.secureclock-service.xml",
+    "etc/vintf/manifest/android.hardware.security.sharedsecret-service.xml",
+    "lib64/android.hardware.security.keymint-V4-ndk.so",
+    "lib64/android.hardware.security.rkp-V3-ndk.so",
+    "lib64/android.hardware.security.secureclock-V1-ndk.so",
+    "lib64/android.hardware.security.sharedsecret-V1-ndk.so",
+    "lib64/lib_android_keymaster_keymint_utils.so",
+    "lib64/libbase.so",
+    "lib64/libc++.so",
+    "lib64/libcppbor.so",
+    "lib64/libcppcose_rkp.so",
+    "lib64/libcrypto.so",
+    "lib64/libcutils.so",
+    "lib64/libhardware.so",
+    "lib64/libhidlbase.so",
+    "lib64/libkeymaster_messages.so",
+    "lib64/libkeymaster_portable.so",
+    "lib64/libkeymint.so",
+    "lib64/libpuresoftkeymasterdevice.so",
+    "lib64/libsoft_attestation_cert.so",
+    "lib64/libutils.so",
+)
+
+
+def extract_files(image, dest, files, tools):
+    """Extracts only `files` of the ext4 `image`, and the directories they
+    are in."""
+    for name in files:
+        path = dest / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [tools["debugfs"], "-R", f"dump /{name} {path}", image],
+            capture_output=True,
+            check=False,
+        )
+        # debugfs makes the file, empty, even when the image has none.
+        if not path.exists() or path.stat().st_size == 0:
+            raise fail(f"{image} has no {name}")
+    keep_metadata(image_metadata(image, dest, tools["debugfs"]))
+
+
 def extract_filesystem(image, dest, tools):
     dest.mkdir(parents=True, exist_ok=True)
     if filesystem_kind(image) == "ext4":
@@ -296,6 +346,7 @@ def main():
             scratch / "1.super.img",
             "system.img",
             *PARTITIONS,
+            "vendor.img",
         )
         (scratch / "1.super.img").unlink()
 
@@ -305,6 +356,8 @@ def main():
             name = partition.removesuffix(".img")
             print(f"extracting {name}")
             extract_filesystem(scratch / partition, args.out / name, tools)
+        print("extracting vendor's KeyMint")
+        extract_files(scratch / "vendor.img", args.out / "vendor", VENDOR_FILES, tools)
 
         apex_root = args.out / "apex"
         for apex in sorted((args.out / "system" / "apex").iterdir()):

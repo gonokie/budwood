@@ -89,6 +89,11 @@ impl Limits {
     pub(crate) fn open_files(&self) -> u64 {
         self.0[RLIMIT_NOFILE].soft
     }
+
+    /// The soft `RLIMIT_MEMLOCK`: how many bytes may be locked.
+    pub(crate) fn locked_memory(&self) -> u64 {
+        self.0[RLIMIT_MEMLOCK].soft
+    }
 }
 
 impl Process {
@@ -105,6 +110,26 @@ impl Process {
         };
         self.mm.write_user(usage, &encode_rusage(used))?;
         Ok(0)
+    }
+
+    /// Sets limit `resource` (an `RLIMIT_*`) whatever it was, as Android's
+    /// init sets a service's before starting it. Fails with `EINVAL` if
+    /// there is no such limit or `soft` is above `hard`. Descriptors stay
+    /// within what the runtime can hold.
+    pub fn set_limit(&mut self, resource: usize, soft: u64, hard: u64) -> Result<(), Errno> {
+        if resource >= COUNT || soft > hard {
+            return Err(Errno::EINVAL);
+        }
+        let most = if resource == RLIMIT_NOFILE {
+            u64::try_from(MAX_FDS).expect("small")
+        } else {
+            INFINITY
+        };
+        self.limits.0[resource] = Limit {
+            soft: soft.min(most),
+            hard: hard.min(most),
+        };
+        Ok(())
     }
 
     pub(super) fn sys_prlimit64(
@@ -266,6 +291,19 @@ mod tests {
             p.syscall(nr::GETRLIMIT, [3, 0x10, 0, 0, 0, 0]),
             err(Errno::EFAULT)
         );
+    }
+
+    #[test]
+    fn init_sets_limits_whatever_they_were() {
+        let (mut p, _) = process();
+        assert_eq!(p.set_limit(RLIMIT_MEMLOCK, 1 << 20, INFINITY), Ok(()));
+        assert_eq!(p.limits.locked_memory(), 1 << 20);
+        assert_eq!(p.limits.0[RLIMIT_MEMLOCK].hard, INFINITY);
+        assert_eq!(p.set_limit(RLIMIT_NOFILE, INFINITY, INFINITY), Ok(()));
+        assert_eq!(p.limits.open_files(), MAX_FDS as u64);
+        assert_eq!(p.set_limit(RLIMIT_MEMLOCK, 2, 1), Err(Errno::EINVAL));
+        assert_eq!(p.set_limit(COUNT, 1, 1), Err(Errno::EINVAL));
+        assert_eq!(p.set_limit(COUNT - 1, 1, 1), Ok(()));
     }
 
     #[test]

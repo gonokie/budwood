@@ -222,6 +222,22 @@ then beta.
   muted, and what needs a device is refused. system_server's audio
   services start, and it reaches `systemReady`
   ([#237](https://github.com/gonokie/budwood/issues/237)).
+- The services system_server takes to run since boot start with Zygote,
+  when budwood makes its socket (`--socket zygote`) for an Android root:
+  servicemanager, hwservicemanager, installd, keystore2 with the vendor's
+  software KeyMint, and statsd. Apps' keys are made and kept by the
+  image's own keystore2. The rest of what a device boots stays off. Init's
+  `rlimit` option and `+passcred` sockets are supported. A root with no
+  vendor `build.prop` has the system's patch level for its vendor's.
+  system_server finishes starting its services
+  ([#245](https://github.com/gonokie/budwood/issues/245)).
+- `mlock` and `munlock`, counted against `RLIMIT_MEMLOCK`; `MADV_DONTNEED`
+  and `MADV_FREE` refuse locked memory
+  ([#245](https://github.com/gonokie/budwood/issues/245)).
+- `scripts/android-rootfs.py` adds the vendor partition's software KeyMint
+  at `/vendor`, and nothing else of the vendor's. Roots built before need
+  building again
+  ([#245](https://github.com/gonokie/budwood/issues/245)).
 - `PF_KEY` sockets: `socket(AF_KEY, SOCK_RAW, PF_KEY_V2)` makes one for a
   network administrator, and closing it is all it does, since lx's BPF
   maps have no RCU grace period to wait for. Its key management messages
@@ -284,6 +300,10 @@ then beta.
 
 ### Fixed
 
+- `madvise` refuses advice Linux doesn't define with `EINVAL`, as
+  BoringSSL checks it does, and F2FS's `F2FS_IOC_GET_FEATURES`, which
+  SQLite asks for, gives `ENOTTY`, as on any other file system
+  ([#245](https://github.com/gonokie/budwood/issues/245)).
 - Argument and environment strings are laid out as `execve` lays them
   out, one block in order, so programs that rename themselves in place
   (as Android's Zygote does) size it right

@@ -120,8 +120,6 @@ pub fn vendor_manifest(root: &Path, hals: &[DeclaredHal], mapper: &str) -> Optio
     Some(xml)
 }
 
-<<<<<<< HEAD
-=======
 /// Where a device's vendor partition says what it needs of the system.
 pub const VENDOR_MATRIX_PATH: &[u8] = b"/vendor/etc/vintf/compatibility_matrix.xml";
 /// The matrix of a device that needs nothing in particular. Without one Android
@@ -141,7 +139,6 @@ fn vendor_level(root: &Path) -> Option<u32> {
     matrices.filter_map(level).filter(|&n| n > 200_000).max()
 }
 
->>>>>>> device-matrix
 /// Where a device's vendor partition declares its features, for programs to
 /// ask for.
 pub const FEATURES_PATH: &[u8] = b"/vendor/etc/permissions";

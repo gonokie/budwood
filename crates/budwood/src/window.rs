@@ -78,6 +78,8 @@ const RGBA: i64 = i64::from_be_bytes(*b"\0\0\0\0RGBA");
 /// How many frames there are to draw in: one shown, one about to be, and one
 /// more.
 const FRAMES: usize = 3;
+/// The most there may be, if the Mac is slow to let go of them.
+const MOST_FRAMES: usize = 6;
 /// `NSWindowStyleMask`: titled, closable and miniaturizable.
 const STYLE: u64 = 1 | 2 | 4;
 /// `NSBackingStoreBuffered`.
@@ -135,6 +137,16 @@ struct Surface(Id);
 struct Buffer {
     surface: Surface,
     stale: Rows,
+}
+
+impl Buffer {
+    /// One for a display of `width` by `height`, with nothing drawn yet.
+    fn new((width, height): (usize, usize)) -> Option<Self> {
+        Some(Self {
+            surface: Surface::new(width, height)?,
+            stale: Rows::all(height),
+        })
+    }
 }
 
 impl Surface {
@@ -217,7 +229,7 @@ impl Screen for Window {
     fn show(&self, frame: Frame) {
         // Every update leaves the frames consistent.
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
-        let changes = frame.changes(&shown.last, self.size.1);
+        let changes = frame.changes(&shown.last, self.size);
         if changes.is_empty() {
             return;
         }
@@ -231,6 +243,14 @@ impl Screen for Window {
             let free = (0..count)
                 .map(|i| (shown.next + i) % count)
                 .find(|&i| !shown.frames[i].surface.is_in_use());
+            // One on the display is left alone while another can be had.
+            if free.is_none()
+                && count < MOST_FRAMES
+                && let Some(new) = Buffer::new(self.size)
+            {
+                shown.frames.insert(shown.next, new);
+            }
+            let count = shown.frames.len();
             let i = free.unwrap_or(shown.next);
             let buffer = &mut shown.frames[i];
             if !buffer.surface.draw(&shown.last, self.size, &buffer.stale) {
@@ -400,13 +420,7 @@ fn on_display(at: Point, bounds: Rect, size: (u16, u16)) -> (i32, i32) {
 fn open(app: Id, width: u16, height: u16) -> Option<(Window, Id)> {
     send!(app, c"setActivationPolicy:", REGULAR => i64; bool);
     let size = (usize::from(width), usize::from(height));
-    let buffer = |_| {
-        Some(Buffer {
-            surface: Surface::new(size.0, size.1)?,
-            stale: Rows::all(size.1),
-        })
-    };
-    let frames: Option<Vec<_>> = (0..FRAMES).map(buffer).collect();
+    let frames: Option<Vec<_>> = (0..FRAMES).map(|_| Buffer::new(size)).collect();
     // As large as its pixels, or as fits the screen.
     let (width, height) = (f64::from(width), f64::from(height));
     let screen = send!(class(c"NSScreen"), c"mainScreen"; Id);

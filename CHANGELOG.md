@@ -339,6 +339,9 @@ then beta.
 
 ### Changed
 
+- The window draws only the parts of Android's display that changed, on several
+  cores when much of it did, and nothing when nothing did
+  ([#312](https://github.com/gonokie/budwood/issues/312)).
 - With an image root, folders go by the guest's user too: looking inside
   one needs search permission, and making, removing or renaming what is in
   one needs write permission, or the file's owner in a sticky one

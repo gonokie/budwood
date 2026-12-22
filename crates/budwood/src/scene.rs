@@ -57,18 +57,109 @@ const MAX_DEPTH: u32 = 50;
 pub trait Screen: std::fmt::Debug + Send + Sync {
     /// Shows `frame` from now on. The memory it is in is the programs' again
     /// once this returns.
-    fn show(&self, frame: &Frame);
+    fn show(&self, frame: Frame);
 }
 
 /// What is on the display at a refresh.
-#[derive(Debug)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Frame(pub(crate) Vec<Item>);
 
+/// The fewest rows that are worth drawing on another core as well, and the
+/// most cores to draw on.
+const ROWS_A_CORE: usize = 200;
+const MAX_CORES: usize = 4;
+
 impl Frame {
-    /// Draws it into `rows`, from the top, each at least `width` pixels long:
-    /// red in the lowest byte, then green, blue and an alpha of 255.
-    pub fn draw<'a>(&self, width: usize, rows: impl Iterator<Item = &'a mut [u32]>) {
-        compose(&self.0, width, rows);
+    /// The rows of a display `height` high that look different in this frame
+    /// than in `before`.
+    pub fn changes(&self, before: &Self, height: usize) -> Rows {
+        let (new, old) = (&self.0, &before.0);
+        // What is the same at the back and at the front, in the same order,
+        // looks the same. The rest may not.
+        let same = |pairs: &mut dyn Iterator<Item = (&Item, &Item)>| {
+            pairs.take_while(|(new, old)| new == old).count()
+        };
+        let back = same(&mut new.iter().zip(old));
+        let front = same(&mut new[back..].iter().rev().zip(old[back..].iter().rev()));
+        let mut rows = Rows::none(height);
+        for items in [new, old] {
+            for item in &items[back..items.len() - front] {
+                rows.add(span(item.on_display.top, item.on_display.bottom, height));
+            }
+        }
+        rows
+    }
+
+    /// Draws the rows of it in `which` into `pixels`, whose rows are `stride`
+    /// pixels apart and `width` long: red in the lowest byte, then green, blue
+    /// and an alpha of 255. Many rows are drawn on several cores.
+    pub fn draw(&self, width: usize, pixels: &mut [u32], stride: usize, which: &Rows) {
+        let rows = pixels.chunks_exact_mut(stride).enumerate();
+        let mut rows: Vec<_> = rows.filter(|&(y, _)| which.has(y)).collect();
+        let cores = rows.len().div_ceil(ROWS_A_CORE).clamp(1, MAX_CORES);
+        let each = rows.len().div_ceil(cores).max(1);
+        let mut parts = rows.chunks_mut(each);
+        let first = parts.next();
+        std::thread::scope(|scope| {
+            for part in parts {
+                scope.spawn(|| compose(&self.0, width, part));
+            }
+            if let Some(part) = first {
+                compose(&self.0, width, part);
+            }
+        });
+    }
+}
+
+/// Some rows of a display, in 128 bands: a band is in it or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rows {
+    bands: u128,
+    /// How many rows a band has.
+    band: usize,
+}
+
+const BANDS: usize = 128;
+
+impl Rows {
+    /// None of the `height` rows of a display.
+    pub fn none(height: usize) -> Self {
+        Self {
+            bands: 0,
+            band: height.div_ceil(BANDS).max(1),
+        }
+    }
+
+    /// All of them.
+    pub fn all(height: usize) -> Self {
+        Self {
+            bands: u128::MAX,
+            ..Self::none(height)
+        }
+    }
+
+    /// Whether it has none.
+    pub fn is_empty(&self) -> bool {
+        self.bands == 0
+    }
+
+    /// Whether row `y` is in it.
+    fn has(&self, y: usize) -> bool {
+        self.bands >> (y / self.band) & 1 == 1
+    }
+
+    fn add(&mut self, rows: std::ops::Range<usize>) {
+        if rows.is_empty() {
+            return;
+        }
+        for band in rows.start / self.band..=(rows.end - 1) / self.band {
+            self.bands |= 1 << band;
+        }
+    }
+
+    /// Those of `other`, of the same display, too.
+    pub fn join(&mut self, other: &Self) {
+        self.bands |= other.bands;
     }
 }
 
@@ -292,6 +383,8 @@ pub(crate) struct Layer {
     /// any.
     root: bool,
     picture: Option<Arc<Picture>>,
+    /// How many times it was given one.
+    showings: u64,
 }
 
 impl Layer {
@@ -332,7 +425,7 @@ impl Layer {
 }
 
 /// What is drawn in a layer's place.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum Paint {
     /// One colour, premultiplied.
     Color(u32),
@@ -340,13 +433,23 @@ enum Paint {
     /// Without `alpha`, it is opaque whatever its pixels say.
     Picture {
         picture: Arc<Picture>,
+        /// Which of the layer's showings it is: a buffer comes again with
+        /// something else in it.
+        showing: u64,
         map: Map,
         alpha: bool,
     },
 }
 
+/// A picture is the same if it is the same memory.
+impl PartialEq for Picture {
+    fn eq(&self, other: &Self) -> bool {
+        self.pixels.base() == other.pixels.base()
+    }
+}
+
 /// Something to be seen on the display.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Item {
     /// The map from the display's coordinates to the layer's.
     map: Map,
@@ -389,7 +492,7 @@ impl Scene {
         let layer = Layer {
             place,
             root: parent.is_none(),
-            picture: None,
+            ..Layer::default()
         };
         self.layers.insert(id, layer);
     }
@@ -451,6 +554,7 @@ impl Scene {
     pub(crate) fn show(&mut self, id: i32, picture: Option<Arc<Picture>>) {
         if let Some(layer) = self.layers.get_mut(&id) {
             layer.picture = picture;
+            layer.showings += 1;
         }
     }
 
@@ -571,6 +675,7 @@ impl Flat<'_> {
         let paint = match &layer.picture {
             Some(picture) => Paint::Picture {
                 picture: Arc::clone(picture),
+                showing: layer.showings,
                 map: pixels(picture, place.transform, place.buffer_crop)?,
                 alpha: picture.alpha && place.flags & OPAQUE == 0,
             },
@@ -663,17 +768,22 @@ fn over(color: u32, alpha: u32, under: u32) -> u32 {
     add(low, under_low) | add(high, under_high) << 8
 }
 
-/// Draws `items`, from the back to the front, over black: into `rows` of
-/// `width` pixels each, red lowest.
-pub(crate) fn compose<'a>(items: &[Item], width: usize, rows: impl Iterator<Item = &'a mut [u32]>) {
+/// Draws `items`, from the back to the front, over black: into `rows`, each
+/// with where it is on the display, of `width` pixels, red lowest.
+fn compose(items: &[Item], width: usize, rows: &mut [(usize, &mut [u32])]) {
     // The row of each item's picture read last: rows next to each other
     // often want the same.
     let mut read: Vec<(Option<usize>, Vec<u32>)> = vec![(None, Vec::new()); items.len()];
-    for (y, row) in rows.enumerate() {
+    for (y, row) in rows {
         let row = &mut row[..width];
-        row.fill(255 << 24);
-        for (item, read) in items.iter().zip(&mut read) {
-            item.draw(y, row, read);
+        // What an opaque item covers from side to side is not seen.
+        let seen = items.iter().rposition(|item| item.covers(*y, width));
+        if seen.is_none() {
+            row.fill(255 << 24);
+        }
+        let seen = seen.unwrap_or(0);
+        for (item, read) in items[seen..].iter().zip(&mut read[seen..]) {
+            item.draw(*y, row, read);
         }
     }
 }
@@ -690,6 +800,26 @@ fn span(from: f32, to: f32, size: usize) -> std::ops::Range<usize> {
 }
 
 impl Item {
+    /// Whether nothing behind it is seen in row `y` of a display of `width`.
+    fn covers(&self, y: usize, width: usize) -> bool {
+        let opaque = match self.paint {
+            Paint::Color(_) => true,
+            Paint::Picture { alpha, .. } => !alpha,
+        };
+        let on = self.on_display;
+        opaque
+            && self.alpha == 255
+            && self.is_straight()
+            && span(on.left, on.right, width) == (0..width)
+            && span(on.top, on.bottom, usize::MAX).contains(&y)
+    }
+
+    /// Whether its sides are along the display's, so that all of the part of
+    /// the display it may be in is its.
+    fn is_straight(&self) -> bool {
+        self.map.b == 0.0 && self.map.c == 0.0
+    }
+
     /// Draws what of it is in row `y`.
     #[expect(
         clippy::cast_precision_loss,
@@ -705,7 +835,7 @@ impl Item {
         let across = span(on.left, on.right, row.len());
         let middle = y as f32 + 0.5;
         // Straight on, the whole of the row that is on the display shows.
-        let straight = self.map.b == 0.0 && self.map.c == 0.0;
+        let straight = self.is_straight();
         let shows = |x: f32, y: f32| {
             let b = self.bounds;
             straight || x >= b.left && x < b.right && y >= b.top && y < b.bottom
@@ -724,6 +854,7 @@ impl Item {
                 picture,
                 map,
                 alpha,
+                ..
             } => (picture, map.after(self.map), *alpha),
         };
         let opaque = if alpha { 0 } else { 255 << 24 };
@@ -828,7 +959,7 @@ mod tests {
         // Rows longer than they need to be, as a surface has them.
         let row = width + 3;
         let mut pixels = vec![7; row * height];
-        Frame(items).draw(width, pixels.chunks_exact_mut(row));
+        Frame(items).draw(width, &mut pixels, row, &Rows::all(height));
         let rows = pixels.chunks_exact(row);
         assert!(rows.clone().all(|row| row[width..] == [7; 3]), "no further");
         rows.flat_map(|row| row[..width].to_vec()).collect()
@@ -1388,5 +1519,165 @@ mod tests {
         let mut scene = scene();
         picture(&mut scene, 2, (w, h), &pixels);
         assert_eq!(draw(&scene, w, h), pixels);
+    }
+
+    fn rows(height: usize, ranges: &[(usize, usize)]) -> Rows {
+        let mut rows = Rows::none(height);
+        for &(from, to) in ranges {
+            rows.add(from..to);
+        }
+        rows
+    }
+
+    #[test]
+    fn rows_are_kept_in_bands() {
+        // 256 rows are bands of 2.
+        let some = rows(256, &[(3, 5), (9, 9), (255, 256)]);
+        let has: Vec<usize> = (0..256).filter(|&y| some.has(y)).collect();
+        assert_eq!(has, [2, 3, 4, 5, 254, 255]);
+        assert!(!some.is_empty() && rows(256, &[]).is_empty());
+        assert!((0..256).all(|y| Rows::all(256).has(y)));
+        let mut both = rows(256, &[(0, 1)]);
+        both.join(&some);
+        assert_eq!(both, rows(256, &[(0, 6), (254, 256)]));
+        // One more row needs bands of 3; a few rows have a band each.
+        assert!(rows(257, &[(0, 1)]).has(2) && !rows(257, &[(0, 1)]).has(3));
+        assert!(!rows(5, &[(0, 1)]).has(1));
+    }
+
+    #[test]
+    fn only_what_looks_different_has_changed() {
+        let mut scene = scene();
+        let strip = |top: u8| Rect::new(0.0, top.into(), 4.0, f32::from(top) + 1.0);
+        for (id, top) in [(2, 0), (3, 10), (4, 20)] {
+            color(&mut scene, id, 1, [1.0, 0.0, 0.0], 0, strip(top));
+        }
+        picture(&mut scene, 5, (4, 1), &[RED; 4]);
+        let at = Place {
+            y: 30.0,
+            ..Place::default()
+        };
+        set(&mut scene, 5, change::POSITION, at);
+        let frame = |scene: &Scene| Frame(scene.flatten(4.0, 40.0));
+        let mut last = frame(&scene);
+        let mut changed = |scene: &Scene, expected: &[(usize, usize)]| {
+            let new = frame(scene);
+            assert_eq!(new.changes(&last, 40), rows(40, expected));
+            assert_eq!(last.changes(&new, 40), rows(40, expected), "nor back");
+            last = new;
+        };
+        changed(&scene, &[]);
+        // What moves changes where it was and where it is.
+        let to = Place {
+            y: 5.0,
+            ..Place::default()
+        };
+        set(&mut scene, 3, change::POSITION, to);
+        changed(&scene, &[(10, 11), (15, 16)]);
+        // A picture shown anew may have something else in it.
+        let same = scene.layers[&5].picture.clone();
+        scene.show(5, same);
+        changed(&scene, &[(30, 31)]);
+        // One that goes, and one that comes at the front.
+        set(&mut scene, 2, change::REPARENT, Place::default());
+        changed(&scene, &[(0, 1)]);
+        color(&mut scene, 6, 1, [0.0, 0.0, 1.0], 9, strip(35));
+        changed(&scene, &[(35, 36)]);
+        // An order that changes may change all that are in between.
+        set(
+            &mut scene,
+            4,
+            change::LAYER,
+            Place {
+                z: 5,
+                ..Place::default()
+            },
+        );
+        changed(&scene, &[(20, 21), (30, 31)]);
+        assert_eq!(
+            frame(&scene)
+                .changes(&Frame::default(), 40)
+                .bands
+                .count_ones(),
+            4
+        );
+    }
+
+    #[test]
+    fn rows_that_did_not_change_are_left_alone() {
+        let mut scene = scene();
+        color(&mut scene, 2, 1, [1.0, 0.0, 0.0], 0, Rect::default());
+        let frame = Frame(scene.flatten(2.0, 4.0));
+        let mut pixels = vec![7; 12];
+        frame.draw(2, &mut pixels, 3, &rows(4, &[(1, 2), (3, 4)]));
+        assert_eq!(pixels, [7, 7, 7, RED, RED, 7, 7, 7, 7, RED, RED, 7]);
+        frame.draw(2, &mut pixels, 3, &Rows::none(4));
+        assert_eq!(pixels[..3], [7; 3]);
+    }
+
+    #[test]
+    fn a_large_display_is_drawn_whole_on_several_cores() {
+        let (w, h) = (3, MAX_CORES * ROWS_A_CORE + 7);
+        let pixels: Vec<u32> = (0..w * h)
+            .map(|i| BLACK | u32::try_from(i).unwrap())
+            .collect();
+        let mut scene = scene();
+        picture(&mut scene, 2, (w, h), &pixels);
+        assert_eq!(draw(&scene, w, h), pixels);
+    }
+
+    #[test]
+    fn what_is_covered_is_not_drawn() {
+        let mut scene = scene();
+        let covers = |scene: &Scene| {
+            let items = scene.flatten(4.0, 2.0);
+            items.last().unwrap().covers(0, 4)
+        };
+        color(
+            &mut scene,
+            2,
+            1,
+            [1.0, 0.0, 0.0],
+            0,
+            Rect::new(0.0, 0.0, 4.0, 1.0),
+        );
+        assert!(covers(&scene));
+        let row = |scene: &Scene| draw(scene, 4, 2);
+        assert_eq!(row(&scene)[..5], [RED, RED, RED, RED, BLACK]);
+        assert!(!scene.flatten(4.0, 2.0)[0].covers(1, 4), "not below it");
+        let half = Place {
+            color: [0.0, 0.0, 0.0, 0.5],
+            ..Place::default()
+        };
+        set(&mut scene, 2, change::ALPHA, half);
+        assert!(!covers(&scene), "seen through");
+        set(&mut scene, 2, change::ALPHA, Place::default());
+        for crop in [Rect::new(1.0, 0.0, 4.0, 1.0), Rect::new(0.0, 0.0, 3.0, 1.0)] {
+            set(
+                &mut scene,
+                2,
+                change::CROP,
+                Place {
+                    crop,
+                    ..Place::default()
+                },
+            );
+            assert!(!covers(&scene), "beside it");
+        }
+        picture(&mut scene, 3, (4, 2), &[GREEN; 8]);
+        assert!(!covers(&scene), "a picture may have holes");
+        let opaque = Place {
+            flags: OPAQUE,
+            mask: OPAQUE,
+            ..Place::default()
+        };
+        set(&mut scene, 3, change::FLAGS, opaque);
+        assert!(covers(&scene));
+        let turned = Place {
+            matrix: [1.0, 0.001, -0.001, 1.0],
+            ..Place::default()
+        };
+        set(&mut scene, 3, change::MATRIX, turned);
+        assert!(!covers(&scene), "nor straight");
     }
 }

@@ -306,6 +306,10 @@ then beta.
 
 ### Fixed
 
+- `recvmsg` and `recvfrom` take `MSG_NOSIGNAL` and `MSG_CTRUNC`, which do
+  nothing there, and `recvmsg` gives `MSG_CMSG_CLOEXEC` back in
+  `msg_flags`. Android reads Zygote's replies with them
+  ([#250](https://github.com/gonokie/budwood/issues/250)).
 - Starting budwood on a root no longer removes the sockets in its
   `/dev/socket` while another budwood uses that root
   ([#249](https://github.com/gonokie/budwood/issues/249)).

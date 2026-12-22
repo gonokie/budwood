@@ -174,6 +174,12 @@ fn broken_pipes_fail_or_raise_sigpipe() {
 }
 
 #[test]
+fn threads_see_what_the_kernel_writes_to_pages_another_copies() {
+    let r = run(&[], &guest("threads", Link::Static), &["copied-pages"]).success();
+    assert_eq!(r.stdout, "copied pages\n");
+}
+
+#[test]
 fn unix_sockets_carry_streams_packets_and_descriptors() {
     let r = run(&[], &guest("threads", Link::Static), &["sockets"]).success();
     assert_eq!(r.stdout, "sockets\n");

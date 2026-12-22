@@ -364,7 +364,7 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
             error,
         })?;
     // No vCPU has run, so nothing can hold a stale translation.
-    if let Some(flush) = process.mm.take_flush_request() {
+    if let Some(flush) = process.mm.take_flush_request(0) {
         process.mm.finish_flush(flush);
     }
     let root_pid = process.ids().pid;
@@ -1144,6 +1144,9 @@ struct ExitLoop<'a, 'scope, 'env, 'vm> {
     /// A flush this vCPU was sent to perform; its frames are freed once the
     /// vCPU exits again, which proves the flush ran.
     flush: Option<Flush>,
+    /// The number of the last flush this vCPU was sent to perform for the
+    /// thread, or 0: later ones by other threads may not have run yet.
+    last_flush: u64,
     /// Whether `self.tid` is currently registered in `scheduler.running`.
     registered_running: bool,
 }
@@ -1192,6 +1195,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             slot,
             x0_in_slot: false,
             flush: None,
+            last_flush: 0,
             registered_running: false,
         }
     }
@@ -1696,7 +1700,8 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
     /// translations (and the I-cache when new code became executable) if the
     /// call or fault asked for that.
     fn resume(&mut self, process: &mut Process) -> Result<Next, RunError> {
-        if let Some(flush) = process.mm.take_flush_request() {
+        if let Some(flush) = process.mm.take_flush_request(self.last_flush) {
+            self.last_flush = flush.number();
             let needs_icache = match &mut self.flush {
                 Some(existing) => {
                     existing.extend(flush);
@@ -1791,7 +1796,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                     .take_forked_child()
                     .ok_or_else(|| RunError::Internal("fork produced no child process".into()))?;
                 let multi_threaded = process.thread_count() > 1;
-                let flush = process.mm.take_flush_request();
+                let flush = process.mm.take_flush_request(self.last_flush);
                 drop(process);
                 self.start_forked_child(child, child_info, multi_threaded, flush)?;
                 let Some(relocked) = self.relock_live() else {
@@ -1828,7 +1833,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                 self.vcpu
                     .set_reg(Reg::PC, KERNEL_BASE + shim::RETURN_OFFSET)?;
                 self.vcpu.set_reg(Reg::CPSR, sysreg::CPSR_EL1H_MASKED)?;
-                self.flush = None;
+                (self.flush, self.last_flush) = (None, 0);
                 let mut process = lock(self.process);
                 process.switch_to(self.tid);
                 return self.resume(&mut process);
@@ -1970,7 +1975,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                     .scheduler
                     .membarrier(self.shared.vm, self.pid, self.tid)?;
             }
-            self.run_sync_tlb_flush()?;
+            self.run_sync_flush()?;
             self.mark_running();
             let mut parent = lock(self.process);
             if let Some(f) = flush {
@@ -1999,13 +2004,13 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
         Ok(())
     }
 
-    /// Runs `shim::FLUSH_TLB_SYNC` synchronously on this vCPU (while unmarked
+    /// Runs `shim::FLUSH_SYNC` synchronously on this vCPU (while unmarked
     /// from `running`) so `TLBI ASIDE1IS; DSB ISH; ISB` completes before
     /// returning to EL2.
-    fn run_sync_tlb_flush(&mut self) -> Result<(), RunError> {
+    fn run_sync_flush(&mut self) -> Result<(), RunError> {
         self.sync_x0_to_vcpu()?;
         self.vcpu
-            .set_reg(Reg::PC, KERNEL_BASE + shim::FLUSH_TLB_SYNC_OFFSET)?;
+            .set_reg(Reg::PC, KERNEL_BASE + shim::FLUSH_SYNC_OFFSET)?;
         self.vcpu.set_reg(Reg::CPSR, sysreg::CPSR_EL1H_MASKED)?;
         loop {
             match self.vcpu.run()? {
@@ -2182,7 +2187,7 @@ impl<'env> Shared<'env> {
             }
         };
         // No vCPU has run in it, so nothing can hold a stale translation.
-        if let Some(flush) = process.mm.take_flush_request() {
+        if let Some(flush) = process.mm.take_flush_request(0) {
             process.mm.finish_flush(flush);
         }
         process

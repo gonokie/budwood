@@ -1289,6 +1289,73 @@ static int init_sockets(char **envp) {
     return 0;
 }
 
+/* A thread writes to pages it shares with its parent process since a fork,
+ * which gives it copies, while others have the kernel write to the same
+ * pages. None of them may go on reading the page it had before. */
+
+#define NR_wait4 260
+#define FORK_SIGCHLD 17
+#define COPIED_PAGES 256
+#define COPIED_ROUNDS 20
+#define COPIED_READERS 3
+
+static u8 *copied;
+static volatile u32 copied_at[COPIED_READERS + 1];
+
+/* Waits until every thread is at page `page`. */
+static void meet(u64 who, u32 page) {
+    __atomic_store_n(&copied_at[who], page + 1, __ATOMIC_RELEASE);
+    for (int i = 0; i <= COPIED_READERS; i++) {
+        while (__atomic_load_n(&copied_at[i], __ATOMIC_ACQUIRE) < page + 1) {
+            __asm__ volatile("yield");
+        }
+    }
+}
+
+static int copy_pages(void *arg) {
+    u64 who = (u64)arg;
+    int fds[2];
+    CHECK(syscall2(NR_pipe2, fds, 0) == 0);
+    for (u32 page = 0; page < COPIED_PAGES; page++) {
+        volatile u64 *word = (volatile u64 *)(copied + page * PAGE) + 8 * who;
+        u64 value = 1 + page + ((u64)who << 32);
+        if (who != 0) CHECK(syscall3(NR_write, fds[1], &value, 8) == 8);
+        CHECK(*word == 0);
+        meet(who, page);
+        if (who == 0) {
+            *word = value;
+        } else {
+            CHECK(syscall3(NR_read, fds[0], word, 8) == 8);
+        }
+        CHECK(*word == value);
+    }
+    CHECK(syscall1(NR_close, fds[0]) == 0 && syscall1(NR_close, fds[1]) == 0);
+    return 0;
+}
+
+static int copied_pages(void) {
+    i64 memory = sys_mmap(0, COPIED_PAGES * PAGE, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS);
+    CHECK(memory > 0);
+    copied = (u8 *)memory;
+    for (u32 page = 0; page < COPIED_PAGES; page++) copied[page * PAGE + PAGE - 1] = 1;
+    for (int round = 0; round < COPIED_ROUNDS; round++) {
+        i64 pid = syscall5(NR_clone, FORK_SIGCHLD, 0, 0, 0, 0);
+        CHECK(pid >= 0);
+        if (pid == 0) {
+            struct thread threads[COPIED_READERS + 1] = {0};
+            for (u64 i = 0; i <= COPIED_READERS; i++) spawn(&threads[i], copy_pages, (void *)i);
+            for (int i = 0; i <= COPIED_READERS; i++) join(&threads[i]);
+            exit_group(0);
+        }
+        int status = -1;
+        CHECK(syscall4(NR_wait4, pid, &status, 0, 0) == pid);
+        CHECK(status == 0);
+    }
+    put("copied pages\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     CHECK(argc == 2);
     const char *what = argv[1];
@@ -1314,6 +1381,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "many-threads")) return many_threads();
     if (str_eq(what, "membarrier")) return membarrier_test();
     if (str_eq(what, "bind-dev-socket")) return bind_dev_socket();
+    if (str_eq(what, "copied-pages")) return copied_pages();
     if (str_eq(what, "init-sockets")) return init_sockets(envp);
     put_fd(2, "unknown scenario\n");
     return 2;

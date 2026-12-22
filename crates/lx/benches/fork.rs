@@ -42,7 +42,7 @@ fn populated(pages: u64) -> (AddressSpace, u64) {
 
 /// Completes the flush the address space asks for, as the guest would.
 fn flush(mm: &mut AddressSpace) {
-    if let Some(request) = mm.take_flush_request() {
+    if let Some(request) = mm.take_flush_request(0) {
         mm.finish_flush(request);
     }
 }

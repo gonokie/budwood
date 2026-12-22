@@ -58,9 +58,20 @@ fn exports(file: &Path) -> Vec<(String, String)> {
 /// Runs `program` from the root with `environment`, checking that it needed
 /// nothing budwood lacks.
 fn android(root: &Path, environment: &[(String, String)], program: &str, args: &[&str]) -> Run {
+    android_with(root, &[], environment, program, args)
+}
+
+/// [`android`], with `options` for budwood besides.
+fn android_with(
+    root: &Path,
+    options: &[&str],
+    environment: &[(String, String)],
+    program: &str,
+    args: &[&str],
+) -> Run {
     let root = root.to_str().expect("a UTF-8 root path");
     let r = run_with(
-        &["--root", root, "--permissive"],
+        &[&["--root", root, "--permissive"], options].concat(),
         Path::new(program),
         args,
         |command| {
@@ -448,7 +459,7 @@ fn control_messages_start_inits_services_when_asked() {
              until [ \"$(getprop servicemanager.ready)\" = true ]; do sleep 0.1; done; \
              getprop init.svc.artd; \
              setprop ctl.interface_start aidl/artd && \
-             until service check artd | grep -q found; do sleep 0.1; done; \
+             until service check artd | grep -q ': found'; do sleep 0.1; done; \
              getprop init.svc.artd; \
              setprop ctl.start no_such_service; echo $?; \
              kill $!; wait",
@@ -456,6 +467,41 @@ fn control_messages_start_inits_services_when_asked() {
     )
     .success();
     assert_eq!(r.stdout, "\nrunning\n1\n");
+}
+
+#[test]
+fn keystore2_starts_with_zygote_and_makes_keys() {
+    let Some(root) = android_root() else { return };
+    if !root.join("vendor/bin/hw").is_dir() {
+        eprintln!("the root has no KeyMint; build it again with android-rootfs.py; skipping");
+        return;
+    }
+    // Zygote's socket has the boot services start, whatever then runs.
+    let r = android_with(
+        &root,
+        &["--socket", "zygote"],
+        environment(&root),
+        "/system/bin/sh",
+        &[
+            "-c",
+            "until [ \"$(getprop servicemanager.ready)\" = true ]; do sleep 0.1; done; \
+             keystore=android.system.keystore2.IKeystoreService/default; \
+             until service check $keystore | grep -q ': found'; do sleep 0.1; done; \
+             getprop init.svc.keystore2; \
+             getprop init.svc.vendor.keymint-default; \
+             keystore_cli_v2 generate --name=budwood_test --seclevel=tee && \
+             keystore_cli_v2 exists --name=budwood_test; \
+             keystore_cli_v2 delete --name=budwood_test",
+        ],
+    )
+    .success();
+    for expected in [
+        "running\nrunning\nGenerateKey: success\n",
+        "DoesKeyExists: yes\n",
+        "Successfully deleted key.\n",
+    ] {
+        assert!(r.stdout.contains(expected), "{expected}: {}", r.stdout);
+    }
 }
 
 #[test]

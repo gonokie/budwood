@@ -9,11 +9,16 @@
 //! an interface it serves (`aidl/artd`) when someone waits for one that is
 //! not yet registered. Init sets `init.svc.<name>` to say whether it runs.
 //!
-//! budwood boots nothing: what an app's processes need runs because they
+//! budwood boots no device: what an app's processes need runs because they
 //! ask for it. So it reads the same sections, and starts a service when
-//! asked, as init would, with its credentials, its sockets, init's
-//! environment and the service's own, `/dev/null` for its standard files,
-//! in a session of its own. budwood is its parent, and reaps it.
+//! asked, as init would, with its credentials, its limits, its sockets,
+//! init's environment and the service's own, `/dev/null` for its standard
+//! files, in a session of its own. budwood is its parent, and reaps it.
+//!
+//! A few services nothing asks for: their clients take them to run since
+//! boot, and fail if they don't. [`BOOT`] names those system_server needs,
+//! and they start with Zygote, whose socket ([`ZYGOTE`]) says it is being
+//! started. The rest of what a device boots stays off.
 //!
 //! Users and groups are Android's, by name: [`aid`] has every one the
 //! image's bionic knows.
@@ -27,6 +32,35 @@ use lx::fs::SocketType;
 
 use crate::data;
 
+/// The socket init makes for Zygote.
+pub const ZYGOTE: &str = "zygote";
+
+/// The services started with Zygote, in order, if the image has them.
+/// They are named one by one, not by init's classes, which also hold the
+/// radio's, the sensors' and more that no app on a Mac has a use for.
+pub const BOOT: &[&str] = &[
+    // Everything else is found through these two.
+    "servicemanager",
+    "hwservicemanager",
+    // Keeps each package's files.
+    "installd",
+    // The vendor's software KeyMint, which keystore2 keeps its keys with.
+    "vendor.keymint-default",
+    "keystore2",
+    "statsd",
+];
+
+/// A resource limit a service is given, as its `rlimit` option names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rlimit {
+    /// Which, as Linux numbers them (`RLIMIT_*`).
+    pub resource: usize,
+    /// The soft limit.
+    pub soft: u64,
+    /// The hard limit.
+    pub hard: u64,
+}
+
 /// A socket init makes for a service, as its `socket` option names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Socket {
@@ -36,6 +70,9 @@ pub struct Socket {
     pub kind: SocketType,
     /// Its permissions.
     pub mode: u32,
+    /// Whether what it receives comes with the sender's credentials
+    /// (`+passcred`).
+    pub pass_credentials: bool,
 }
 
 /// A service, as an `.rc` file's `service` section defines it.
@@ -53,6 +90,8 @@ pub struct Service {
     pub groups: Vec<u32>,
     /// The capabilities it is given, as bits, if it names any.
     pub capabilities: Option<u64>,
+    /// The resource limits it is given, in place of init's.
+    pub rlimits: Vec<Rlimit>,
     /// The sockets made for it.
     pub sockets: Vec<Socket>,
     /// The interfaces it serves, as `ctl.interface_start` names them:
@@ -126,7 +165,8 @@ fn capability(name: &str) -> Option<u64> {
 }
 
 /// A `socket` option's type: `stream`, `dgram` or `seqpacket`, with
-/// `+passcred` or `+listen` after it, which say nothing to budwood.
+/// `+passcred` or `+listen` after it. (`+listen` says nothing to budwood:
+/// the service listens on it again itself.)
 fn socket_type(kind: &str) -> Option<SocketType> {
     match kind.split('+').next()? {
         "stream" => Some(SocketType::Stream),
@@ -134,6 +174,47 @@ fn socket_type(kind: &str) -> Option<SocketType> {
         "seqpacket" => Some(SocketType::SeqPacket),
         _ => None,
     }
+}
+
+/// The `rlimit` option's limit: a resource, by Linux's name in either case,
+/// with or without its `RLIMIT_`, or by number, and its soft and hard
+/// limits, each a number or `unlimited`.
+fn rlimit(resource: &str, soft: &str, hard: &str) -> Option<Rlimit> {
+    const NAMES: [&str; 16] = [
+        "cpu",
+        "fsize",
+        "data",
+        "stack",
+        "core",
+        "rss",
+        "nproc",
+        "nofile",
+        "memlock",
+        "as",
+        "locks",
+        "sigpending",
+        "msgqueue",
+        "nice",
+        "rtprio",
+        "rttime",
+    ];
+    let name = resource.to_ascii_lowercase();
+    let name = name
+        .strip_prefix("rlimit_")
+        .or_else(|| name.strip_prefix("rlim_"))
+        .unwrap_or(&name);
+    let limit = |value: &str| match value {
+        "unlimited" | "-1" => Some(u64::MAX),
+        _ => value.parse().ok(),
+    };
+    Some(Rlimit {
+        resource: NAMES
+            .iter()
+            .position(|&n| n == name)
+            .or_else(|| name.parse().ok())?,
+        soft: limit(soft)?,
+        hard: limit(hard)?,
+    })
 }
 
 /// The service a `service` line starts, with no options yet: `service`,
@@ -152,6 +233,7 @@ fn service_line(words: &[&str]) -> Option<Service> {
         gid: 0,
         groups: Vec::new(),
         capabilities: None,
+        rlimits: Vec::new(),
         sockets: Vec::new(),
         interfaces: Vec::new(),
         env: Vec::new(),
@@ -174,12 +256,14 @@ fn option(service: &mut Service, words: &[&str]) -> bool {
                 .fold(0, |set, n| set | 1 << n);
             service.capabilities = Some(set);
         }
-        ["socket", name, kind, mode, ..] => {
-            if let (Some(kind), Ok(mode)) = (socket_type(kind), u32::from_str_radix(mode, 8)) {
+        ["rlimit", resource, soft, hard] => service.rlimits.extend(rlimit(resource, soft, hard)),
+        ["socket", name, options, mode, ..] => {
+            if let (Some(kind), Ok(mode)) = (socket_type(options), u32::from_str_radix(mode, 8)) {
                 service.sockets.push(Socket {
                     name: (*name).to_owned(),
                     kind,
                     mode,
+                    pass_credentials: options.split('+').any(|o| o == "passcred"),
                 });
             }
         }
@@ -343,6 +427,14 @@ impl Services {
         true
     }
 
+    /// Asks for the services that start with Zygote ([`BOOT`]). Those the
+    /// image lacks are left out, as init leaves out what it cannot find.
+    pub fn boot(&self) {
+        for name in BOOT {
+            self.control("start", name);
+        }
+    }
+
     /// The next request, waiting up to `timeout` for one.
     pub fn next(&self, timeout: Duration) -> Option<Request> {
         let state = self.lock();
@@ -411,6 +503,10 @@ service statsd /apex/com.android.os.statsd/bin/statsd
     class main
     socket statsdw dgram+passcred 0222 statsd statsd
     socket bad unknown 0222
+    socket plain stream+listen 0660
+    rlimit memlock unlimited 65536
+    rlimit nosuch 1 1
+    rlimit nofile many 1
     user statsd
     group statsd log 99999 nosuchgroup
     setenv STATSD_DEBUG 1
@@ -452,12 +548,33 @@ service statsd /apex/com.android.os.statsd/bin/statsd
         let (statsd, _) = &parse(STATS)[0];
         assert_eq!(
             statsd.sockets,
-            [Socket {
-                name: "statsdw".into(),
-                kind: SocketType::Datagram,
-                mode: 0o222,
-            }]
+            [
+                Socket {
+                    name: "statsdw".into(),
+                    kind: SocketType::Datagram,
+                    mode: 0o222,
+                    pass_credentials: true,
+                },
+                Socket {
+                    name: "plain".into(),
+                    kind: SocketType::Stream,
+                    mode: 0o660,
+                    pass_credentials: false,
+                },
+            ]
         );
+        let limit = |resource, soft, hard| Rlimit {
+            resource,
+            soft,
+            hard,
+        };
+        assert_eq!(statsd.rlimits, [limit(8, u64::MAX, 65536)]);
+        assert_eq!(
+            rlimit("RLIMIT_CPU", "-1", "-1"),
+            Some(limit(0, u64::MAX, u64::MAX))
+        );
+        assert_eq!(rlimit("RLIM_RTTIME", "1", "2"), Some(limit(15, 1, 2)));
+        assert_eq!(rlimit("14", "10", "10"), Some(limit(14, 10, 10)));
         assert_eq!((statsd.uid, statsd.gid), (1066, 1066));
         // Groups by name or number; a name bionic doesn't know is none.
         assert_eq!(statsd.groups, [1007, 99999]);
@@ -516,6 +633,20 @@ service statsd /apex/com.android.os.statsd/bin/statsd
                 Request::Stop(2),
             ]
         );
+        assert_eq!(services.next(wait), None);
+    }
+
+    #[test]
+    fn the_boot_services_the_image_has_are_asked_for_in_order() {
+        let services = Services::new(&[
+            STATS.into(),
+            "service keystore2 /system/bin/keystore2\n".into(),
+            "service bootanim /system/bin/bootanimation\n".into(),
+        ]);
+        services.boot();
+        let wait = Duration::from_millis(1);
+        assert_eq!(services.next(wait), Some(Request::Start(1)));
+        assert_eq!(services.next(wait), Some(Request::Start(0)));
         assert_eq!(services.next(wait), None);
     }
 

@@ -355,6 +355,9 @@ then beta.
   replies to the call that had the place before. The next one overwrote it,
   so services crashed or misread what they were sent
   ([#270](https://github.com/gonokie/budwood/issues/270)).
+- Android's programs may use as much heap as on a phone. The limit was 16 MB,
+  and system_server sometimes ran out while Android started
+  ([#284](https://github.com/gonokie/budwood/issues/284)).
 - A thread no longer reads what a page held before the kernel wrote to it,
   when another thread had just written to the same page after a fork. Apps
   could misread any system call's results this way

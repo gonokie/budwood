@@ -41,8 +41,9 @@ Options:
       --vulkan <LIBRARY>
                        Draw with the Vulkan library at LIBRARY on the Mac,
                        such as libMoltenVK.dylib. Needs an Android root.
-                       Experimental: OpenGL ES and Vulkan start, but do
-                       not draw yet
+                       Experimental
+      --window         Show Android's display in a macOS window. Needs an
+                       Android root. There is no touch or keyboard yet
   -h, --help           Print help
   -V, --version        Print version
 
@@ -62,6 +63,8 @@ pub enum Command {
         sockets: Vec<InitSocket>,
         /// The host's Vulkan library to draw with.
         vulkan: Option<PathBuf>,
+        /// Whether to show Android's display in a macOS window.
+        window: bool,
         /// The program's guest path.
         program: OsString,
         /// Its arguments, including `argv[0]`.
@@ -86,11 +89,13 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
     let mut root = None;
     let mut sockets = Vec::new();
     let mut vulkan = None;
+    let mut window = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(Command::Help),
             Some("-V" | "--version") => return Ok(Command::Version),
             Some("--trace") => config.trace = true,
+            Some("--window") => window = true,
             Some("--permissive") => config.permissive = true,
             Some("--memory") => {
                 let value = args.next().ok_or("--memory needs a value")?;
@@ -116,12 +121,12 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
             }
             Some("--") => {
                 let program = args.next().ok_or("missing program")?;
-                return Ok(run(config, (root, sockets, vulkan), program, args));
+                return Ok(run(config, (root, sockets, vulkan, window), program, args));
             }
             Some(option) if option.starts_with('-') => {
                 return Err(format!("unknown option {option}"));
             }
-            _ => return Ok(run(config, (root, sockets, vulkan), arg, args)),
+            _ => return Ok(run(config, (root, sockets, vulkan, window), arg, args)),
         }
     }
     Err("missing program".into())
@@ -129,7 +134,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
 
 fn run(
     config: Config,
-    (root, sockets, vulkan): (Option<PathBuf>, Vec<InitSocket>, Option<PathBuf>),
+    (root, sockets, vulkan, window): (Option<PathBuf>, Vec<InitSocket>, Option<PathBuf>, bool),
     program: OsString,
     rest: impl Iterator<Item = OsString>,
 ) -> Command {
@@ -139,6 +144,7 @@ fn run(
         root,
         sockets,
         vulkan,
+        window,
         program,
         args,
     }
@@ -236,6 +242,7 @@ mod tests {
             root,
             sockets,
             vulkan,
+            window,
             program,
             args,
         } = parse_strs(&["--trace", "./hello", "--trace", "x"]).unwrap()
@@ -244,7 +251,7 @@ mod tests {
         };
         assert!(config.trace && !config.permissive);
         assert_eq!(root, None);
-        assert!(sockets.is_empty() && vulkan.is_none());
+        assert!(sockets.is_empty() && vulkan.is_none() && !window);
         assert_eq!(program, "./hello");
         assert_eq!(
             args,
@@ -252,6 +259,12 @@ mod tests {
             "options after the program belong to it"
         );
         assert_eq!(config.ram_size, 4096 << 20);
+    }
+
+    #[test]
+    fn the_display_is_shown_if_asked() {
+        let shown = parse_strs(&["--window", "p"]);
+        assert!(matches!(shown, Ok(Command::Run { window: true, .. })));
     }
 
     #[test]

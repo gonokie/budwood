@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use crate::errno::Errno;
-use crate::fs::{FdTable, OpenFile, seal};
+use crate::fs::{Description, FdTable, OpenFile, seal};
 use crate::gralloc::{
     Buffer, CPU_USAGE, HEADER_LEN, HEADER_SIZE, MAX_ENCODED, STANDARD_METADATA, Slot, decode,
     encode,
@@ -23,7 +23,7 @@ use crate::gralloc::{
 use crate::layout::PAGE_SIZE;
 use crate::mm::{AddressSpace, Placement};
 use crate::process::Process;
-use crate::shared::SharedFile as _;
+use crate::shared::{HostMapping, SharedFile as _};
 use crate::vma::{Prot, VmaKind};
 
 /// The first call's number: past every one of Linux's.
@@ -362,6 +362,16 @@ fn buffer_in(file: &OpenFile) -> Option<Buffer> {
     Buffer::parse(&header).filter(|buffer| file.size() == Ok(buffer.file_size()))
 }
 
+/// The graphics buffer `file` holds, if budwood made it, and the host's own
+/// mapping of it from its first pixel on.
+pub fn pixels(file: &Description) -> Option<(Buffer, HostMapping)> {
+    let file = file.host()?;
+    let buffer = buffer_in(file)?;
+    let size = buffer.reserved_offset() - HEADER_SIZE;
+    let host = file.map_host(HEADER_SIZE, size, false).ok()?;
+    Some((buffer, host))
+}
+
 /// The file of a new buffer: what `buffer` describes, its pixels 0. Its
 /// size is sealed, so no program can take pages from under another.
 pub fn buffer_file(buffer: &Buffer) -> Result<OpenFile, Errno> {
@@ -375,8 +385,8 @@ pub fn buffer_file(buffer: &Buffer) -> Result<OpenFile, Errno> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::Description;
     use crate::gralloc::{Descriptor, format, metadata};
+    use crate::layout::HOST_PAGE_SIZE;
     use crate::syscall::SyscallResult;
     use crate::syscall::testing::process;
 
@@ -402,6 +412,22 @@ mod tests {
             reserved,
         };
         Buffer::new(7, descriptor).unwrap()
+    }
+
+    #[test]
+    fn a_files_pixels_are_the_hosts_to_read() {
+        let made = buffer(10);
+        let file = buffer_file(&made).unwrap();
+        file.pwrite(b"pixel", HEADER_SIZE).unwrap();
+        let (found, host) = pixels(&Description::Host(Arc::new(file))).unwrap();
+        assert_eq!(found, made);
+        // Its rows, in whole pages, but not what the client reserved.
+        assert_eq!(host.len() as u64, 2 * HOST_PAGE_SIZE);
+        // SAFETY: the mapping is that long, and nobody writes to it.
+        let read = unsafe { std::slice::from_raw_parts(host.base().as_ptr(), 5) };
+        assert_eq!(read, b"pixel");
+        let other = OpenFile::memfd(b"x", 0o600, 0).unwrap();
+        assert!(pixels(&Description::Host(Arc::new(other))).is_none());
     }
 
     impl Guest {

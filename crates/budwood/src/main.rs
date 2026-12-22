@@ -26,6 +26,7 @@ use budwood::machine::{self, Launch, Outcome};
 use budwood::netd;
 use budwood::power;
 use budwood::properties::PropertyService;
+use budwood::scene::Screen;
 use budwood::suspend;
 use budwood::vold;
 use budwood::{gralloc, mapper};
@@ -45,16 +46,37 @@ fn main() -> ExitCode {
             root,
             sockets,
             vulkan,
+            window,
             program,
             args,
-        }) => run(
-            &config,
-            root.as_deref(),
-            sockets,
-            vulkan.as_deref(),
-            &program,
-            &args,
-        ),
+        }) => {
+            if vulkan.is_some() && std::env::var_os("MVK_CONFIG_LOG_LEVEL").is_none() {
+                // MoltenVK describes the GPU at each start; its errors are
+                // enough.
+                // SAFETY: budwood has no other threads yet.
+                unsafe { std::env::set_var("MVK_CONFIG_LOG_LEVEL", "1") };
+            }
+            let run = move |screen| {
+                run(
+                    &config,
+                    root.as_deref(),
+                    sockets,
+                    vulkan.as_deref(),
+                    screen,
+                    &program,
+                    &args,
+                )
+            };
+            if window {
+                let side = |n: i32| u16::try_from(n).expect("a small display");
+                let size = (side(HEADLESS.width), side(HEADLESS.height));
+                let why = budwood::window::run(size, |screen| run(Some(screen)));
+                eprintln!("budwood: {why}");
+                ExitCode::from(EXIT_RUNTIME_ERROR)
+            } else {
+                ExitCode::from(run(None))
+            }
+        }
         Ok(Command::Help) => {
             println!("{}", cli::USAGE);
             ExitCode::SUCCESS
@@ -70,23 +92,30 @@ fn main() -> ExitCode {
     }
 }
 
+/// Runs the program, and gives budwood's exit status.
 fn run(
     config: &machine::Config,
     root: Option<&Path>,
     sockets: Vec<machine::InitSocket>,
     vulkan: Option<&Path>,
+    screen: Option<Arc<dyn Screen>>,
     program: &OsString,
     args: &[OsString],
-) -> ExitCode {
+) -> u8 {
     let fail = |message: String| {
         eprintln!("budwood: {message}");
-        ExitCode::from(EXIT_RUNTIME_ERROR)
+        EXIT_RUNTIME_ERROR
     };
     if !sockets.is_empty() && root.is_none() {
         return fail("--socket needs --root: it binds under the guest's /dev/socket".into());
     }
     if vulkan.is_some() && !root.is_some_and(android::is_android_root) {
         return fail("--vulkan needs --root with an Android system: it is Android's driver".into());
+    }
+    if screen.is_some() && !root.is_some_and(android::is_android_root) {
+        return fail(
+            "--window needs --root with an Android system: it is Android's display".into(),
+        );
     }
     // With the host's own root, start in the host's working directory, so
     // relative program paths work as in a shell.
@@ -113,11 +142,6 @@ fn run(
     let env: Vec<Vec<u8>> = std::env::vars_os()
         .map(|(key, value)| [key.as_bytes(), b"=", value.as_bytes()].concat())
         .collect();
-    if vulkan.is_some() && std::env::var_os("MVK_CONFIG_LOG_LEVEL").is_none() {
-        // MoltenVK describes the GPU at each start; its errors are enough.
-        // SAFETY: budwood has no other threads yet.
-        unsafe { std::env::set_var("MVK_CONFIG_LOG_LEVEL", "1") };
-    }
     let mut random = [0u8; 16];
     // SAFETY: `random` is valid for 16 bytes, within getentropy's limit.
     if unsafe { libc::getentropy(random.as_mut_ptr().cast(), random.len()) } != 0 {
@@ -262,7 +286,7 @@ fn run(
             let compositor = Compositor::new(HEADLESS);
             binder_services.push((
                 compositor::TRANSACTIONS_NAME.to_owned(),
-                Arc::new(compositor.transactions()),
+                Arc::new(compositor.transactions(screen)),
             ));
             binder_services.push((compositor::NAME.to_owned(), Arc::new(compositor)));
         }
@@ -295,7 +319,7 @@ fn run(
         init_services,
     };
     match machine::run(config, &launch) {
-        Ok(Outcome::Exited(status)) => ExitCode::from(status),
+        Ok(Outcome::Exited(status)) => status,
         Ok(Outcome::Signaled {
             signal,
             detail,
@@ -305,7 +329,7 @@ fn run(
             if let Some(message) = abort_message {
                 eprintln!("budwood: abort message: {message}");
             }
-            ExitCode::from(128 + signal.number())
+            128 + signal.number()
         }
         Err(e) => fail(e.to_string()),
     }

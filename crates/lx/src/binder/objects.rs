@@ -272,7 +272,7 @@ pub(super) fn u32_at(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.try_into().ok()?))
 }
 
-fn u64_at(data: &[u8], at: usize) -> u64 {
+pub(super) fn u64_at(data: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(data[at..at + 8].try_into().expect("checked bounds"))
 }
 

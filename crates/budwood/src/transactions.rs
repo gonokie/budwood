@@ -11,9 +11,8 @@
 //! - that the transaction was committed and is shown
 //!   (`onTransactionCompleted`). WindowManager waits for that.
 //!
-//! budwood does the same ([`Transactions`]), and shows nothing yet: of each
-//! layer it knows which buffer is its latest, and no more. A layer that
-//! asks for backpressure, as every window does, takes one buffer a refresh,
+//! budwood does the same ([`Transactions`]), and shows the display on a
+//! [`Screen`] if there is one ([`crate::scene`]). A layer that asks for backpressure, as every window does, takes one buffer a refresh,
 //! and the transactions after wait, so that a program which draws as fast as
 //! it can draws as fast as the display.
 //!
@@ -31,6 +30,7 @@ use lx::binder::parcel::{Parcel, Reader};
 use lx::fs::{Description, SocketType};
 
 use crate::compositor::Layers;
+use crate::scene::{Frame, Picture, Place, Rect, Scene, Screen};
 use crate::vsync::Vsync;
 
 /// The older `ISurfaceComposer`'s one call.
@@ -62,7 +62,7 @@ struct Listener {
 }
 
 /// A buffer a layer is to show.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct Buffer {
     id: i64,
     frame: i64,
@@ -70,14 +70,25 @@ struct Buffer {
     producer: i32,
     /// Who to tell when it is free.
     listener: Option<u32>,
+    /// What is in it, the first time it is sent, if it can be shown.
+    picture: Option<Arc<Picture>>,
+}
+
+/// Whether they are the same frame.
+impl PartialEq for Buffer {
+    fn eq(&self, other: &Self) -> bool {
+        (self.id, self.frame, self.producer, self.listener)
+            == (other.id, other.frame, other.producer, other.listener)
+    }
 }
 
 /// What a transaction changes of a layer.
 #[derive(Debug, Default)]
 struct Change {
     layer: i32,
-    /// Its flags, and which of them are meant.
-    flags: (i32, i32),
+    /// What changes, as `layer_state_t` has it.
+    what: i64,
+    place: Place,
     listeners: Vec<Listener>,
     /// Its new buffer, or that it is to have none.
     buffer: Option<Option<Buffer>>,
@@ -90,6 +101,8 @@ struct Transaction {
     /// Transactions with the same token are applied in order.
     token: Option<u32>,
     changes: Vec<Change>,
+    /// The buffers that will not be named by their IDs again.
+    forgotten: Vec<i64>,
     /// The listeners of no layer.
     listeners: Vec<Listener>,
 }
@@ -162,15 +175,28 @@ impl Reading<'_> {
         Some(listeners)
     }
 
-    /// Passes over a `SurfaceControl`, if there is one.
-    fn skip_surface(&mut self) -> Option<()> {
-        if self.bool()? {
-            // Its client and handle, ID, name, hint, size and format.
-            self.skip(2 * BINDER_SIZE + 4)?;
-            self.data.string()?;
-            self.skip(16)?;
+    fn f32(&mut self) -> Option<f32> {
+        self.i32().map(|bits| f32::from_bits(bits.cast_unsigned()))
+    }
+
+    /// The ID of the layer of a `SurfaceControl`, if there is one.
+    fn surface(&mut self) -> Option<Option<i32>> {
+        if !self.bool()? {
+            return Some(None);
         }
-        Some(())
+        // Its client and handle; then its name, hint, size and format.
+        self.skip(2 * BINDER_SIZE)?;
+        let id = self.i32()?;
+        self.data.string()?;
+        self.skip(16)?;
+        Some(Some(id))
+    }
+
+    /// A `Rect`, of whole numbers.
+    #[expect(clippy::cast_precision_loss, reason = "sides are small")]
+    fn rect(&mut self) -> Option<Rect> {
+        let mut edge = || self.i32().map(|edge| edge as f32);
+        Some(Rect::new(edge()?, edge()?, edge()?, edge()?))
     }
 
     /// Passes over a `WindowInfo`, if there is one.
@@ -209,6 +235,7 @@ impl Reading<'_> {
         // Present, and its flags.
         self.skip(8)?;
         let mut id = None;
+        let mut picture = None;
         if self.bool()? {
             // A `GraphicBuffer`, whose ID is its eighth and ninth words, the
             // high one first.
@@ -217,6 +244,8 @@ impl Reading<'_> {
             let (high, low) = (self.i32()?, self.i32()?);
             id = Some((i64::from(high) << 32) + i64::from(low.cast_unsigned()));
             self.skip(size.checked_sub(36)?)?;
+            let file = self.objects.file(self.data.at());
+            picture = file.and_then(|file| Picture::of(file)).map(Arc::new);
             self.skip_files(files)?;
         }
         if self.bool()? {
@@ -239,6 +268,7 @@ impl Reading<'_> {
             frame,
             producer,
             listener,
+            picture,
         }))
     }
 
@@ -247,19 +277,32 @@ impl Reading<'_> {
         self.skip(BINDER_SIZE)?;
         let layer = self.i32()?;
         let what = self.data.i64()?;
-        // Its position, order and stack.
-        self.skip(16)?;
-        let flags = (self.i32()?, self.i32()?);
-        // Its matrix and crop, then the layers it is above and in.
-        self.skip(32)?;
-        self.skip_surface()?;
-        self.skip_surface()?;
-        // Its colour, window, transparent region, buffer transform and
-        // dataspace, HDR metadata, damage and API.
-        self.skip(16)?;
+        let mut place = Place {
+            x: self.f32()?,
+            y: self.f32()?,
+            z: self.i32()?,
+            stack: self.i32()?,
+            flags: self.i32()?,
+            mask: self.i32()?,
+            ..Place::default()
+        };
+        for part in &mut place.matrix {
+            *part = self.f32()?;
+        }
+        // Its crop gives its top first.
+        let [top, left, bottom, right] = [self.f32()?, self.f32()?, self.f32()?, self.f32()?];
+        place.crop = Rect::new(left, top, right, bottom);
+        place.relative = self.surface()?;
+        place.parent = self.surface()?;
+        for part in &mut place.color {
+            *part = self.f32()?;
+        }
+        // Its window, transparent region, buffer transform and dataspace,
+        // HDR metadata, damage and API.
         self.skip_window()?;
         self.skip_sized()?;
-        self.skip(12)?;
+        place.transform = self.i32()?;
+        self.skip(8)?;
         self.skip_sized()?;
         self.skip_sized()?;
         self.skip(4)?;
@@ -287,10 +330,13 @@ impl Reading<'_> {
         self.skip(44)?;
         let blurs = self.count()?;
         self.skip(blurs.checked_mul(40)?)?;
-        // Its stretch and edges; its crop, frame, trust and input mode.
+        // Its stretch and edges; its buffer's crop, its frame, trust and
+        // input mode.
         self.skip(40)?;
         self.skip_parcelable()?;
-        self.skip(40)?;
+        place.buffer_crop = self.rect()?;
+        place.frame = self.rect()?;
+        self.skip(8)?;
         let mut buffer = None;
         if self.bool()? {
             buffer = Some(self.buffer()?);
@@ -323,11 +369,8 @@ impl Reading<'_> {
         }
         Some(Change {
             layer,
-            flags: if what & FLAGS_CHANGED != 0 {
-                flags
-            } else {
-                (0, 0)
-            },
+            what,
+            place,
             listeners,
             buffer: buffer.filter(|_| what & BUFFER_CHANGED != 0),
             channel,
@@ -357,14 +400,18 @@ impl Reading<'_> {
         let told = self.count()?;
         self.skip(told.checked_mul(BINDER_SIZE)?)?;
         // Buffers to forget, and the transactions merged into this one.
-        let forgotten = self.count()?;
-        self.skip(forgotten.checked_mul(BINDER_SIZE + 8)?)?;
+        let mut forgotten = Vec::new();
+        for _ in 0..self.count()? {
+            self.skip(BINDER_SIZE)?;
+            forgotten.push(self.data.i64()?);
+        }
         let merged = self.count()?;
         self.skip(merged.checked_mul(8)?)?;
         self.skip(4)?;
         Some(Transaction {
             token,
             changes,
+            forgotten,
             listeners: self.listeners()?,
         })
     }
@@ -495,6 +542,10 @@ impl News {
 struct State {
     waiting: VecDeque<Transaction>,
     layers: HashMap<i32, Layer>,
+    /// What is where on the display.
+    scene: Scene,
+    /// What is in the buffers sent so far, by their IDs.
+    pictures: HashMap<i64, Arc<Picture>>,
     /// Whether the next refresh will apply what waits.
     due: bool,
 }
@@ -503,6 +554,9 @@ impl State {
     /// Applies the transactions that wait at the refresh at `time`, but
     /// those that must wait for the next.
     fn refresh(&mut self, time: i64, period: i64, layers: &Layers) -> News {
+        for new in layers.take_new() {
+            self.scene.add(new.id, new.parent, new.hidden, new.color);
+        }
         let mut news = News::default();
         let mut told: BTreeMap<u32, Vec<Stats>> = BTreeMap::new();
         // The layers with a new buffer, and the tokens that must wait.
@@ -551,10 +605,11 @@ impl State {
         for change in transaction.changes {
             let handle = layers.handle(change.layer);
             let layer = self.layers.entry(change.layer).or_default();
-            let (flags, mask) = change.flags;
-            if mask & ENABLE_BACKPRESSURE != 0 {
-                layer.backpressure = flags & ENABLE_BACKPRESSURE != 0;
+            let place = &change.place;
+            if change.what & FLAGS_CHANGED != 0 && place.mask & ENABLE_BACKPRESSURE != 0 {
+                layer.backpressure = place.flags & ENABLE_BACKPRESSURE != 0;
             }
+            self.scene.change(change.layer, change.what, place);
             // Only a socket of the right kind is a channel: writing to
             // anything else might wait.
             if let Some(channel) = change.channel
@@ -565,8 +620,20 @@ impl State {
                 layer.channel = Some(channel);
             }
             let previous = layer.frame;
-            if let Some(buffer) = change.buffer {
+            if let Some(mut buffer) = change.buffer {
+                if let Some(buffer) = &mut buffer {
+                    // Sent whole once, and then by its ID.
+                    match &buffer.picture {
+                        Some(picture) => {
+                            self.pictures.insert(buffer.id, Arc::clone(picture));
+                        }
+                        None => buffer.picture = self.pictures.get(&buffer.id).cloned(),
+                    }
+                }
                 layer.show(buffer, news);
+                let shown = layer.buffer.as_ref();
+                let picture = shown.and_then(|buffer| buffer.picture.clone());
+                self.scene.show(change.layer, picture);
             }
             for listener in change.listeners {
                 let surface = handle.as_ref().map(|handle| Surface {
@@ -582,6 +649,9 @@ impl State {
                     None => entries.push((listener, surface.into_iter().collect())),
                 }
             }
+        }
+        for buffer in transaction.forgotten {
+            self.pictures.remove(&buffer);
         }
         entries.extend(transaction.listeners.into_iter().map(|l| (l, Vec::new())));
         for (listener, surfaces) in entries {
@@ -626,6 +696,8 @@ struct Composer {
     layers: Arc<Layers>,
     vsync: Arc<Vsync>,
     callbacks: Mutex<Callbacks>,
+    /// Where the display is shown, and its size.
+    screen: Option<(Arc<dyn Screen>, (i32, i32))>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -651,21 +723,32 @@ impl Composer {
     }
 
     /// The display refreshes at `time`.
+    #[expect(clippy::cast_precision_loss, reason = "sides are small")]
     fn refresh(self: &Arc<Self>, time: u64) {
         let period = self.vsync.period().cast_signed();
-        let news = {
+        let (news, frame) = {
             let mut state = lock(&self.state);
             let news = state.refresh(time.cast_signed(), period, &self.layers);
             state.due = !state.waiting.is_empty();
             if state.due {
                 self.wait();
             }
-            news
+            let frame = self.screen.as_ref().map(|(screen, (width, height))| {
+                (
+                    screen,
+                    Frame(state.scene.flatten(*width as f32, *height as f32)),
+                )
+            });
+            (news, frame)
         };
         // Not with the state locked: a call holds the device's lock when it
         // takes that one.
         let callbacks = lock(&self.callbacks).clone();
         callbacks.send(news.calls, &news.done);
+        // Before the next refresh, so before a buffer in it is given back.
+        if let Some((screen, frame)) = frame {
+            screen.show(&frame);
+        }
     }
 }
 
@@ -680,13 +763,18 @@ pub struct Transactions {
 impl Transactions {
     /// Takes transactions for `layers`, and applies them at `vsync`'s
     /// refreshes.
-    pub(crate) fn new(layers: Arc<Layers>, vsync: Arc<Vsync>) -> Self {
+    pub(crate) fn new(
+        layers: Arc<Layers>,
+        vsync: Arc<Vsync>,
+        screen: Option<(Arc<dyn Screen>, (i32, i32))>,
+    ) -> Self {
         Self {
             composer: Arc::new(Composer {
                 state: Mutex::default(),
                 layers,
                 vsync,
                 callbacks: Mutex::default(),
+                screen,
             }),
             warned: AtomicBool::new(false),
         }
@@ -749,6 +837,8 @@ mod tests {
         euid: 1000,
     };
     const TIME: i64 = 1000;
+    /// Every change the tests make.
+    const ALL: i64 = FLAGS_CHANGED | BUFFER_CHANGED;
     const PERIOD: i64 = 10;
 
     /// A parcel as libgui writes a transaction, and the objects in it.
@@ -811,9 +901,22 @@ mod tests {
             self
         }
 
-        /// A `SurfaceControl`, present.
-        fn surface(&mut self) -> &mut Self {
-            self.i32(1).binder(Some(90)).binder(None).i32(3);
+        fn f32(&mut self, value: f32) -> &mut Self {
+            self.i32(value.to_bits().cast_signed())
+        }
+
+        #[expect(clippy::cast_possible_truncation, reason = "whole numbers")]
+        fn rect(&mut self, rect: Rect) -> &mut Self {
+            self.i32(rect.left as i32).i32(rect.top as i32);
+            self.i32(rect.right as i32).i32(rect.bottom as i32)
+        }
+
+        /// A `SurfaceControl`, if there is one.
+        fn surface(&mut self, layer: Option<i32>) -> &mut Self {
+            let Some(layer) = layer else {
+                return self.i32(0);
+            };
+            self.i32(1).binder(Some(90)).binder(None).i32(layer);
             self.string("a longer name").words(4)
         }
 
@@ -849,10 +952,20 @@ mod tests {
         ) -> &mut Self {
             self.binder(Some(92)).i32(change.layer);
             self.p.i64(what);
-            self.words(4).i32(change.flags.0).i32(change.flags.1);
-            self.words(8);
+            let place = &change.place;
+            self.f32(place.x).f32(place.y).i32(place.z).i32(place.stack);
+            self.i32(place.flags).i32(place.mask);
+            for part in place.matrix {
+                self.f32(part);
+            }
+            let crop = place.crop;
+            self.f32(crop.top).f32(crop.left);
+            self.f32(crop.bottom).f32(crop.right);
+            self.surface(place.relative).surface(place.parent);
+            for part in place.color {
+                self.f32(part);
+            }
             if let Some(file) = full {
-                self.surface().surface().words(4);
                 // A window.
                 self.i32(1).binder(None).words(3).string("window").words(20);
                 self.string("a.package").words(2);
@@ -861,7 +974,8 @@ mod tests {
                 self.binder(None).binder(None).binder(None).words(1);
                 self.i32(1).words(6);
                 // Regions and HDR metadata.
-                self.i32(4).words(1).words(3).i32(8).words(2);
+                self.i32(4).words(1).i32(place.transform).words(2);
+                self.i32(8).words(2);
                 self.i32(4).words(1).words(1);
                 // A sideband stream: a file, and two words.
                 self.i32(1).i32(1).i32(2).file(file).words(2);
@@ -869,8 +983,8 @@ mod tests {
                 // Metadata: one entry, of 5 bytes.
                 self.i32(1).i32(1).i32(9).i32(5).words(2);
             } else {
-                self.i32(0).i32(0).words(4).i32(0);
-                self.i32(4).words(1).words(3).i32(4).words(1);
+                self.i32(0).i32(4).words(1).i32(place.transform).words(2);
+                self.i32(4).words(1);
                 self.i32(4).words(1).words(1).i32(0).words(19);
                 self.i32(1).i32(0);
             }
@@ -878,7 +992,8 @@ mod tests {
             self.parcelable(2).words(11);
             let blurs = usize::from(full.is_some());
             self.i32(i32::try_from(blurs).unwrap()).words(10 * blurs);
-            self.words(10).parcelable(4).words(10);
+            self.words(10).parcelable(4);
+            self.rect(place.buffer_crop).rect(place.frame).words(2);
             match &change.buffer {
                 Some(Some(buffer)) => self.i32(1).buffer(buffer, full),
                 Some(None) => self.i32(1).i32(1).i32(0).i32(0).i32(0).words(2),
@@ -934,7 +1049,8 @@ mod tests {
             }
             this.i32(count);
             for _ in 0..some {
-                this.binder(None).words(2);
+                this.binder(None);
+                this.p.i64(77);
             }
             this.i32(count).words(2 * some).i32(1);
             this.listeners(&sent.listeners);
@@ -971,6 +1087,7 @@ mod tests {
             frame,
             producer: 4,
             listener: Some(20),
+            picture: None,
         }
     }
 
@@ -994,7 +1111,7 @@ mod tests {
         Transaction {
             token: Some(30),
             changes,
-            listeners: Vec::new(),
+            ..Transaction::default()
         }
     }
 
@@ -1002,8 +1119,8 @@ mod tests {
     /// with which code, and the handles let go of.
     fn refresh(state: &mut State, transactions: Vec<Transaction>) -> (Vec<(u32, u32)>, Vec<u32>) {
         let layers = Layers::default();
-        layers.add();
-        layers.add();
+        layers.add(None, 0);
+        layers.add(None, 0);
         state.waiting.extend(transactions);
         let mut news = state.refresh(TIME, PERIOD, &layers);
         news.done.sort_unstable();
@@ -1020,30 +1137,51 @@ mod tests {
                 changes: vec![
                     Change {
                         layer: 1,
-                        flags: (0x100, 0x140),
+                        what: ALL,
+                        place: Place {
+                            x: 1.5,
+                            y: -2.0,
+                            z: -3,
+                            stack: 4,
+                            flags: 0x100,
+                            mask: 0x140,
+                            matrix: [0.5, 0.25, -0.25, 2.0],
+                            crop: Rect::new(1.0, 2.0, 3.0, 4.0),
+                            relative: Some(5),
+                            parent: Some(6),
+                            color: [0.1, 0.2, 0.3, 0.4],
+                            transform: 7,
+                            buffer_crop: Rect::new(5.0, 6.0, 7.0, 8.0),
+                            frame: Rect::new(9.0, 10.0, 11.0, 12.0),
+                        },
                         listeners: vec![listener(21, 5), listener(22, 6)],
                         buffer: Some(Some(buffer(0x7_8000_0001, 9))),
                         channel: Some(Arc::clone(&file)),
                     },
                     Change {
                         layer: 2,
+                        what: ALL,
                         buffer: Some(None),
                         ..Change::default()
                     },
                     Change {
                         layer: 3,
+                        what: ALL,
                         ..Change::default()
                     },
                 ],
+                forgotten: if full.is_some() { vec![77] } else { Vec::new() },
                 listeners: vec![listener(23, 7)],
             };
-            let parcel = Sent::transaction(&sent, FLAGS_CHANGED | BUFFER_CHANGED, full);
+            let parcel = Sent::transaction(&sent, ALL, full);
             let read = parcel.read().expect("a transaction");
             assert_eq!(read.token, Some(30));
             assert_eq!(read.listeners, sent.listeners);
+            assert_eq!(read.forgotten, sent.forgotten);
             assert_eq!(read.changes.len(), 3);
             for (read, sent) in read.changes.iter().zip(&sent.changes) {
-                assert_eq!((read.layer, read.flags), (sent.layer, sent.flags));
+                assert_eq!((read.layer, read.what), (sent.layer, sent.what));
+                assert_eq!(read.place, sent.place);
                 assert_eq!(read.listeners, sent.listeners);
                 assert_eq!(read.buffer, sent.buffer);
                 assert_eq!(read.channel.is_some(), sent.channel.is_some());
@@ -1055,10 +1193,7 @@ mod tests {
             assert_eq!(handles, [20, 21, 22, 23, 30]);
             // What is not said to change does not.
             let read = Sent::transaction(&sent, 0, full).read().unwrap();
-            assert_eq!(
-                (read.changes[0].flags, &read.changes[0].buffer),
-                ((0, 0), &None)
-            );
+            assert_eq!((read.changes[0].what, &read.changes[0].buffer), (0, &None));
             // One cut short anywhere is refused, and none panics.
             let data = parcel.p.data();
             for len in (0..data.len()).step_by(4) {
@@ -1088,6 +1223,7 @@ mod tests {
         let (calls, _) = refresh(&mut state, vec![with(vec![shows(buffer(7, 2))])]);
         assert_eq!(calls, [(20, 2)]);
         assert_eq!(state.layers[&1].buffer, Some(buffer(6, 3)));
+        assert_ne!(buffer(6, 3), buffer(6, 4));
         // One with the same number is not late either.
         refresh(&mut state, vec![with(vec![shows(buffer(9, 3))])]);
         assert_eq!(state.layers[&1].buffer, Some(buffer(9, 3)));
@@ -1141,8 +1277,8 @@ mod tests {
     #[test]
     fn listeners_are_told_what_was_shown_and_when() {
         let layers = Layers::default();
-        layers.add();
-        layers.add();
+        layers.add(None, 0);
+        layers.add(None, 0);
         let mut state = State::default();
         let both = |layer| Change {
             layer,
@@ -1197,7 +1333,12 @@ mod tests {
         let mut state = State::default();
         let pressed = |mask| Change {
             layer: 1,
-            flags: (ENABLE_BACKPRESSURE, mask),
+            what: FLAGS_CHANGED,
+            place: Place {
+                flags: ENABLE_BACKPRESSURE,
+                mask,
+                ..Place::default()
+            },
             ..Change::default()
         };
         // Without backpressure, the last of them wins at once; a flag that
@@ -1217,8 +1358,8 @@ mod tests {
         for token in [30, 31] {
             all.push(Transaction {
                 token: Some(token),
-                changes: Vec::new(),
                 listeners: vec![listener(token + 10, 1)],
+                ..Transaction::default()
             });
         }
         let (calls, _) = refresh(&mut state, all);
@@ -1227,9 +1368,23 @@ mod tests {
         assert_eq!((calls, state.waiting.len()), (vec![(20, 2)], 2));
         let (calls, _) = refresh(&mut state, Vec::new());
         assert_eq!((calls, state.waiting.len()), (vec![(20, 2), (40, 1)], 0));
+        // What does not say its flags change leaves them.
+        let silent = Change {
+            what: 0,
+            place: Place {
+                mask: ENABLE_BACKPRESSURE,
+                ..Place::default()
+            },
+            ..pressed(0)
+        };
+        refresh(&mut state, vec![with(vec![silent])]);
+        assert!(state.layers[&1].backpressure);
         // Until it is turned off.
         let off = Change {
-            flags: (0, ENABLE_BACKPRESSURE),
+            place: Place {
+                mask: ENABLE_BACKPRESSURE,
+                ..Place::default()
+            },
             ..pressed(0)
         };
         let mut all = vec![with(vec![off])];
@@ -1241,8 +1396,13 @@ mod tests {
     #[test]
     fn a_call_is_taken_and_applied_at_the_next_refreshes() {
         let layers = Arc::new(Layers::default());
-        layers.add();
-        let service = Transactions::new(layers, Vsync::new(1, 5_000_000));
+        layers.add(None, 0);
+        let screen = Arc::new(Seen::default());
+        let service = Transactions::new(
+            layers,
+            Vsync::new(1, 5_000_000),
+            Some((screen.clone(), (4, 1))),
+        );
         assert_eq!(service.descriptor(), "android.ui.ISurfaceComposer");
         for code in [1, 7, 9] {
             let refused = service.call(code, &[], SENDER);
@@ -1253,10 +1413,14 @@ mod tests {
         assert!(service.warned.load(Ordering::Relaxed));
         for frame in 1..4 {
             let sent = with(vec![Change {
-                flags: (ENABLE_BACKPRESSURE, ENABLE_BACKPRESSURE),
+                place: Place {
+                    flags: ENABLE_BACKPRESSURE,
+                    mask: ENABLE_BACKPRESSURE,
+                    ..Place::default()
+                },
                 ..shows(buffer(frame, frame))
             }]);
-            let sent = Sent::transaction(&sent, FLAGS_CHANGED | BUFFER_CHANGED, None);
+            let sent = Sent::transaction(&sent, ALL, None);
             let reply = service.call_with_objects(8, sent.p.data(), &sent.objects, SENDER);
             let reply = reply.unwrap();
             assert_eq!(reply.kept(), [30, 20]);
@@ -1271,5 +1435,46 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
             shown() == (3, false)
         }));
+        // The display was shown at each of those refreshes.
+        assert!((0..1000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            *lock(&screen.0) == 3
+        }));
+    }
+
+    /// Counts the frames it is shown.
+    #[derive(Debug, Default)]
+    struct Seen(Mutex<usize>);
+
+    impl Screen for Seen {
+        fn show(&self, _: &Frame) {
+            *lock(&self.0) += 1;
+        }
+    }
+
+    #[test]
+    fn a_buffer_is_sent_whole_once_and_then_named() {
+        let layers = Layers::default();
+        layers.add(None, 0);
+        let mut state = State::default();
+        let refresh = |state: &mut State, buffer, forgotten| {
+            state.waiting.push_back(Transaction {
+                forgotten,
+                ..with(vec![shows(buffer)])
+            });
+            state.refresh(TIME, PERIOD, &layers);
+            state.scene.flatten(9.0, 9.0).len()
+        };
+        let picture = Arc::new(Picture::test(2, 2, &[u32::MAX; 4]));
+        let whole = Buffer {
+            picture: Some(picture),
+            ..buffer(5, 1)
+        };
+        assert_eq!(refresh(&mut state, whole, Vec::new()), 1);
+        assert_eq!(refresh(&mut state, buffer(6, 2), Vec::new()), 0, "unknown");
+        assert_eq!(refresh(&mut state, buffer(5, 3), Vec::new()), 1, "known");
+        // Forgotten, it is still shown, and then no more.
+        assert_eq!(refresh(&mut state, buffer(5, 4), vec![5]), 1);
+        assert_eq!(refresh(&mut state, buffer(5, 5), Vec::new()), 0);
     }
 }

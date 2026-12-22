@@ -11,6 +11,7 @@
 //! nearest pixel.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -162,7 +163,7 @@ impl Rows {
         self.bands >> (y / self.band) & 1 == 1
     }
 
-    fn add(&mut self, rows: std::ops::Range<usize>) {
+    fn add(&mut self, rows: Range<usize>) {
         if rows.is_empty() {
             return;
         }
@@ -245,6 +246,26 @@ impl Map {
             self.a * x + self.b * y + self.tx,
             self.c * x + self.d * y + self.ty,
         )
+    }
+
+    /// Where in `picture` the pixels `across` of row `y` start, if this has
+    /// them next to each other in one row of it, as they are.
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "sides are small, and what is below 0 is left out"
+    )]
+    fn start(self, across: &Range<usize>, y: usize, picture: &Picture) -> Option<(usize, usize)> {
+        if (self.a, self.b, self.c, self.d) != (1.0, 0.0, 0.0, 1.0) || across.is_empty() {
+            return None;
+        }
+        let (left, top) = self.apply(across.start as f32 + 0.5, y as f32 + 0.5);
+        let inside = left >= 0.0
+            && top >= 0.0
+            && left as usize + across.len() <= picture.width
+            && (top as usize) < picture.height;
+        inside.then_some((left as usize, top as usize))
     }
 
     /// `inner`, and then this.
@@ -332,17 +353,17 @@ impl Picture {
         (picture.width <= picture.stride && size <= picture.pixels.len()).then_some(picture)
     }
 
-    /// Reads row `y` into `row`, which has its width. A program that draws
+    /// Reads row `y` into `row`, from its pixel `x` on. A program that draws
     /// meanwhile, which none should, may tear it.
-    fn row(&self, y: usize, row: &mut [u32]) {
-        assert!(y < self.height && row.len() == self.width);
+    fn row(&self, x: usize, y: usize, row: &mut [u32]) {
+        assert!(y < self.height && x <= self.width && row.len() <= self.width - x);
         let base: NonNull<u32> = self.pixels.base().cast();
         // SAFETY: the row is in the mapping, as `of` checked, and that is
         // aligned to a page.
-        let from = unsafe { base.add(y * self.stride) };
+        let from = unsafe { base.add(y * self.stride + x) };
         // SAFETY: as above, `row` is memory of the host's alone, and any
         // bits are a `u32`.
-        unsafe { from.copy_to_nonoverlapping(NonNull::from(row).cast(), self.width) };
+        unsafe { from.copy_to_nonoverlapping(NonNull::from(&mut *row).cast(), row.len()) };
     }
 }
 
@@ -936,7 +957,7 @@ fn compose(items: &[Item], width: usize, rows: &mut [(usize, &mut [u32])]) {
     clippy::cast_sign_loss,
     reason = "what is below 0 is 0, and what is too much the size"
 )]
-fn span(from: f32, to: f32, size: usize) -> std::ops::Range<usize> {
+fn span(from: f32, to: f32, size: usize) -> Range<usize> {
     let pixel = |edge: f32| ((edge - 0.5).ceil().max(0.0) as usize).min(size);
     pixel(from)..pixel(to)
 }
@@ -944,7 +965,7 @@ fn span(from: f32, to: f32, size: usize) -> std::ops::Range<usize> {
 impl Item {
     /// The rows of a display of `width` in which nothing behind it is seen,
     /// if there may be any.
-    fn covered(&self, width: usize) -> Option<std::ops::Range<usize>> {
+    fn covered(&self, width: usize) -> Option<Range<usize>> {
         let opaque = match self.paint {
             Paint::Color(_) => true,
             Paint::Picture { alpha, .. } => !alpha,
@@ -984,6 +1005,12 @@ impl Item {
             straight || x >= b.left && x < b.right && y >= b.top && y < b.bottom
         };
         let (picture, map, alpha) = match &self.paint {
+            Paint::Color(color) if straight => {
+                for under in &mut row[across] {
+                    *under = over(*color, self.alpha, *under);
+                }
+                return;
+            }
             Paint::Color(color) => {
                 for x in across {
                     let (lx, ly) = self.map.apply(x as f32 + 0.5, middle);
@@ -1001,6 +1028,22 @@ impl Item {
             } => (picture, map.after(self.map), *alpha),
         };
         let opaque = if alpha { 0 } else { 255 << 24 };
+        // Most are shown as large as they are: no pixel has to be looked for.
+        if straight && let Some((x, y)) = map.start(&across, y, picture) {
+            let row = &mut row[across];
+            if !alpha && self.alpha == 255 {
+                picture.row(x, y, row);
+                row.iter_mut().for_each(|pixel| *pixel |= opaque);
+                return;
+            }
+            read.0 = None;
+            read.1.resize(row.len(), 0);
+            picture.row(x, y, &mut read.1);
+            for (under, color) in row.iter_mut().zip(&read.1) {
+                *under = over(color | opaque, self.alpha, *under);
+            }
+            return;
+        }
         read.1.resize(picture.width, 0);
         let (last_x, last_y) = (picture.width - 1, picture.height - 1);
         for x in across {
@@ -1014,7 +1057,7 @@ impl Item {
             let (px, py) = map.apply(at, middle);
             let (px, py) = ((px as usize).min(last_x), (py as usize).min(last_y));
             if read.0 != Some(py) {
-                picture.row(py, &mut read.1);
+                picture.row(0, py, &mut read.1);
                 read.0 = Some(py);
             }
             let color = read.1[px] | opaque;
@@ -1683,6 +1726,69 @@ mod tests {
         assert_eq!(draw(&scene, w, h), pixels);
     }
 
+    #[test]
+    fn a_picture_as_large_as_it_is_looks_the_same_drawn_either_way() {
+        // Premultiplied, each unlike the others, some of them opaque.
+        let (w, h) = (7, 5);
+        let pixel = |i: usize| {
+            let i = u32::try_from(i).unwrap();
+            let alpha = if i.is_multiple_of(3) { 255 } else { 100 + i };
+            alpha << 24 | (i + 40) << 16 | (2 * i) << 8 | (99 - i)
+        };
+        let plain: Vec<u32> = (0..w * h).map(pixel).collect();
+        let mirrored: Vec<u32> = plain
+            .chunks(w)
+            .flat_map(|r| r.iter().rev().copied())
+            .collect();
+        // Whole, over each edge, between pixels, and cropped.
+        let crop = Rect::new(1.0, 1.0, 4.0, 3.0);
+        for (x, y, crop) in [
+            (0.0, 0.0, Rect::default()),
+            (-3.0, -2.0, Rect::default()),
+            (4.0, 3.0, Rect::default()),
+            (1.25, 0.75, Rect::default()),
+            (-0.75, 1.25, Rect::default()),
+            (2.0, 1.0, crop),
+        ] {
+            for (alpha, flags) in [(1.0, 0), (0.5, 0), (1.0, OPAQUE), (0.5, OPAQUE)] {
+                let draw = |pixels: &[u32], transform: i32| {
+                    let mut scene = scene();
+                    color(&mut scene, 2, 1, [0.0, 0.5, 1.0], 0, Rect::default());
+                    picture(&mut scene, 3, (w, h), pixels);
+                    let place = Place {
+                        x,
+                        y,
+                        z: 1,
+                        crop,
+                        transform,
+                        flags,
+                        mask: OPAQUE,
+                        color: [0.0, 0.0, 0.0, alpha],
+                        ..Place::default()
+                    };
+                    for what in [
+                        change::POSITION,
+                        change::LAYER,
+                        change::CROP,
+                        change::BUFFER_TRANSFORM,
+                        change::FLAGS,
+                        change::ALPHA,
+                    ] {
+                        set(&mut scene, 3, what, place);
+                    }
+                    draw(&scene, 9, 6)
+                };
+                let direct = draw(&plain, 0);
+                assert_eq!(
+                    direct,
+                    draw(&mirrored, FLIP_H),
+                    "{x} {y} {crop:?} {alpha} {flags}"
+                );
+                assert!(direct.iter().any(|&p| p != direct[0]), "it is seen");
+            }
+        }
+    }
+
     fn rows(height: usize, ranges: &[(usize, usize)]) -> Rows {
         let mut rows = Rows::none(height);
         for &(from, to) in ranges {
@@ -2040,7 +2146,7 @@ mod tests {
             (0..40).filter(|&y| changes.has(y)).collect::<Vec<_>>()
         };
         let rows = |top: f32, bottom: f32| Rect::new(0.0, top, 4.0, bottom);
-        let expected = |rows: std::ops::Range<usize>| rows.collect::<Vec<_>>();
+        let expected = |rows: Range<usize>| rows.collect::<Vec<_>>();
         assert_eq!(changes(rows(10.0, 30.0), app), expected(0..0));
         assert_eq!(changes(rows(12.0, 20.0), app), expected(0..0));
         assert_eq!(changes(rows(5.0, 20.0), app), expected(5..10));

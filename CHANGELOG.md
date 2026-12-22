@@ -10,8 +10,6 @@ then beta.
 
 ### Added
 
-- The `statx` system call, which Android's drawing code uses on fonts
-  ([#291](https://github.com/gonokie/budwood/issues/291)).
 - With an Android root, programs allocate graphics buffers and draw in them
   with the CPU, and share them with each other. budwood answers for the
   allocator, and makes the library that Android loads to map its buffers
@@ -318,6 +316,8 @@ then beta.
 - `mount` and `umount2`: tmpfs and bind mounts, in a mount table each
   namespace keeps, with propagation types and remounts accepted
   ([#173](https://github.com/gonokie/budwood/issues/173)).
+- The `statx` system call, which Android's drawing code uses on fonts
+  ([#291](https://github.com/gonokie/budwood/issues/291)).
 
 ### Changed
 

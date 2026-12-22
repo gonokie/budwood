@@ -219,6 +219,19 @@ fn rlimit(resource: &str, soft: &str, hard: &str) -> Option<Rlimit> {
     })
 }
 
+/// The limits a `.rc` file has init set itself, with `setrlimit` as the
+/// device starts, in order.
+fn limits(rc: &str) -> Vec<Rlimit> {
+    ["early-init", "init"]
+        .into_iter()
+        .flat_map(|trigger| data::commands(rc, trigger))
+        .filter_map(|words| match words[..] {
+            ["setrlimit", resource, soft, hard] => rlimit(resource, soft, hard),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The service a `service` line starts, with no options yet: `service`,
 /// a name, a program and its arguments.
 fn service_line(words: &[&str]) -> Option<Service> {
@@ -346,6 +359,8 @@ pub enum Request {
 #[derive(Debug, Default)]
 pub struct Services {
     services: Vec<Service>,
+    /// The limits init sets itself, which all it starts begin with.
+    limits: Vec<Rlimit>,
     state: Mutex<State>,
     asked: Condvar,
 }
@@ -374,6 +389,7 @@ impl Services {
         }
         Self {
             services,
+            limits: rc_files.iter().flat_map(|rc| limits(rc)).collect(),
             ..Self::default()
         }
     }
@@ -385,6 +401,11 @@ impl Services {
             .filter_map(|f| std::fs::read_to_string(f).ok())
             .collect();
         Self::new(&rcs)
+    }
+
+    /// The limits init sets itself, in order.
+    pub fn limits(&self) -> &[Rlimit] {
+        &self.limits
     }
 
     /// The service at `index`.
@@ -545,6 +566,30 @@ service statsd /apex/com.android.os.statsd/bin/statsd
         // The trigger after it is not one of its options.
         assert_eq!(pre_reboot.capabilities, None);
         assert_eq!(pre_reboot.gid, 0);
+    }
+
+    #[test]
+    fn init_sets_its_own_limits_as_the_device_starts() {
+        let rc = "\
+on init
+    setrlimit memlock 65536 unlimited
+on early-init
+    setrlimit nice 40 40
+    setrlimit nonsense 1 1
+    mkdir /dev/x
+on boot
+    setrlimit core 1 1
+service thing /system/bin/thing
+    rlimit rtprio 10 10
+";
+        let services = Services::new(&[String::new(), rc.to_owned()]);
+        let limit = |resource, soft, hard| Rlimit {
+            resource,
+            soft,
+            hard,
+        };
+        let expected = [limit(13, 40, 40), limit(8, 65536, u64::MAX)];
+        assert_eq!(services.limits(), expected);
     }
 
     #[test]

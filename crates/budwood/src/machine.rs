@@ -330,6 +330,11 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     }
     let (pgid, sid) = launch.session;
     process.set_session(pgid, sid);
+    for limit in launch.init_services.iter().flat_map(|s| s.limits()) {
+        process
+            .set_limit(limit.resource, limit.soft, limit.hard)
+            .map_err(|errno| RunError::Internal(format!("cannot set a limit: {errno:?}")))?;
+    }
     let mut env = launch.env.to_vec();
     for socket in &launch.sockets {
         let fd = process
@@ -2125,7 +2130,7 @@ impl<'env> Shared<'env> {
                 &service.groups,
                 service.capabilities,
             ));
-            for limit in &service.rlimits {
+            for limit in services.limits().iter().chain(&service.rlimits) {
                 process
                     .set_limit(limit.resource, limit.soft, limit.hard)
                     .map_err(errno)?;

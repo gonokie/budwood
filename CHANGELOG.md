@@ -10,6 +10,10 @@ then beta.
 
 ### Added
 
+- `setpriority` lowers a nice value as far as `RLIMIT_NICE` allows, and an
+  Android root's programs start with the limits its `init.rc` sets, which
+  let apps raise their threads' priorities
+  ([#267](https://github.com/gonokie/budwood/issues/267)).
 - With `--root`, files are opened, run and connected to by the guest
   user's rights, not the Mac user's, and new files belong to who made
   them. Files that services made in an existing Android root before this

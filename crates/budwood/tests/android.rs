@@ -396,6 +396,20 @@ fn programs_read_their_own_status() {
 }
 
 #[test]
+fn programs_start_with_the_limits_init_sets() {
+    let Some(root) = android_root() else { return };
+    // init.rc's `setrlimit nice 40 40`: any priority, for anyone.
+    let r = android(
+        &root,
+        environment(&root),
+        "/system/bin/sh",
+        &["-c", "ulimit -e"],
+    )
+    .success();
+    assert_eq!(r.stdout.trim(), "40");
+}
+
+#[test]
 fn cgroups_hold_the_processes_put_in_them() {
     let Some(root) = android_root() else { return };
     // As libprocessgroup makes an app's group and later finds what is in it.

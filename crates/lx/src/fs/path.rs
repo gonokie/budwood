@@ -94,13 +94,9 @@ impl Tmpfs {
     fn make(mode: u32, bpf: bool) -> Result<Arc<Self>, Errno> {
         use std::os::unix::fs::PermissionsExt as _;
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let name = format!(
-            "budwood-tmpfs-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let dir = std::env::temp_dir().join(name);
-        std::fs::create_dir(&dir).map_err(|e| Errno::from_io(&e))?;
+        let prefix = format!("budwood-tmpfs-{}-", std::process::id());
+        let dir = create_numbered(&std::env::temp_dir(), &prefix, &NEXT)
+            .map_err(|e| Errno::from_io(&e))?;
         let tmpfs = Arc::new(Self { dir, bpf });
         let permissions = std::fs::Permissions::from_mode(mode & 0o7777);
         std::fs::set_permissions(&tmpfs.dir, permissions).map_err(|e| Errno::from_io(&e))?;
@@ -115,6 +111,20 @@ impl Tmpfs {
     /// Whether it is a bpffs.
     pub fn is_bpf(&self) -> bool {
         self.bpf
+    }
+}
+
+/// Makes a directory in `parent` named `prefix` and a number from `next`,
+/// passing over names taken: a process killed before it could remove its
+/// own leaves them to whichever gets its ID next.
+fn create_numbered(parent: &Path, prefix: &str, next: &AtomicU64) -> std::io::Result<PathBuf> {
+    loop {
+        let number = next.fetch_add(1, Ordering::Relaxed);
+        let dir = parent.join(format!("{prefix}{number}"));
+        match std::fs::create_dir(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            made => return made.map(|()| dir),
+        }
     }
 }
 
@@ -414,6 +424,21 @@ mod tests {
         root.resolve(b"/", path.as_bytes(), Follow::Yes)
             .unwrap()
             .host
+    }
+
+    #[test]
+    fn numbered_directories_pass_over_names_taken() {
+        let dir = TempDir::new();
+        let next = AtomicU64::new(3);
+        std::fs::create_dir(dir.path().join("t-3")).unwrap();
+        std::fs::write(dir.path().join("t-3/kept"), b"").unwrap();
+        std::fs::create_dir(dir.path().join("t-4")).unwrap();
+        let made = create_numbered(dir.path(), "t-", &next).unwrap();
+        assert_eq!(made, dir.path().join("t-5"));
+        assert!(made.is_dir() && dir.path().join("t-3/kept").exists());
+        // Any other failure is the caller's to know of.
+        let missing = create_numbered(&dir.path().join("none"), "t-", &next);
+        assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]

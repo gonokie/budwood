@@ -9,6 +9,7 @@
 
 pub mod dex;
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -51,11 +52,11 @@ fn check(what: &str, output: &Output) {
 }
 
 /// Compiles and links `tests/guest/<name>.c`, returning the executable.
-/// Builds are cached per process and serialised, so tests can call this
-/// freely.
+/// Each is built once per process, one at a time, so tests can call this
+/// freely: linking again would take the file from under a test running it.
 pub fn guest(name: &str, link: Link) -> PathBuf {
-    static BUILD: Mutex<()> = Mutex::new(());
-    let _guard = BUILD
+    static BUILT: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    let mut built = BUILT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
@@ -66,6 +67,9 @@ pub fn guest(name: &str, link: Link) -> PathBuf {
         Link::Pie => "-pie",
     };
     let exe = out_dir.join(format!("{name}{suffix}"));
+    if built.contains(&exe) {
+        return exe;
+    }
     let object = out_dir.join(format!("{name}{suffix}.o"));
     let source = Path::new(GUEST_DIR).join(format!("{name}.c"));
 
@@ -108,6 +112,7 @@ pub fn guest(name: &str, link: Link) -> PathBuf {
         .output()
         .expect("run the guest linker");
     check(&format!("linking {name}"), &linked);
+    built.insert(exe.clone());
     exe
 }
 

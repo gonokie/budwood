@@ -306,6 +306,12 @@ then beta.
 
 ### Fixed
 
+- Starting budwood on a root no longer removes the sockets in its
+  `/dev/socket` while another budwood uses that root
+  ([#249](https://github.com/gonokie/budwood/issues/249)).
+- budwood starts when an earlier one that was killed left temporary
+  directories under the same process ID
+  ([#249](https://github.com/gonokie/budwood/issues/249)).
 - `madvise` refuses advice Linux doesn't define with `EINVAL`, as
   BoringSSL checks it does, and F2FS's `F2FS_IOC_GET_FEATURES`, which
   SQLite asks for, gives `ENOTTY`, as on any other file system

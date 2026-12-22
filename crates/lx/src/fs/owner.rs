@@ -7,6 +7,7 @@
 //! and the host owner stays the host user.
 
 use std::ffi::CStr;
+use std::sync::{Mutex, PoisonError};
 
 use super::ids::IdMap;
 use crate::errno::Errno;
@@ -14,6 +15,11 @@ use crate::platform::{XattrTarget, get_xattr, remove_xattr, set_xattr};
 
 /// The attribute that holds a guest owner.
 const OWNER: &CStr = c"user.budwood.owner";
+
+/// The mode bit that lets an owner read.
+const READ: u32 = 0o400;
+/// The mode bit that lets an owner write.
+const WRITE: u32 = 0o200;
 
 /// The ID that leaves an owner unchanged in `chown`.
 const UNCHANGED: u32 = u32::MAX;
@@ -41,7 +47,10 @@ pub(crate) fn guest_owner(ids: IdMap, target: XattrTarget<'_>, host: (u32, u32))
 fn stored_owner(ids: IdMap, target: XattrTarget<'_>) -> Option<(u32, u32)> {
     match ids {
         IdMap::Identity => None,
-        IdMap::Single { .. } => decode(&get_xattr(target, OWNER).ok()??),
+        IdMap::Single { .. } => {
+            let value = with_mode(target, READ, || get_xattr(target, OWNER));
+            decode(&value.ok()??)
+        }
     }
 }
 
@@ -52,6 +61,59 @@ fn chown_host(target: XattrTarget<'_>, uid: u32, gid: u32) -> Result<(), Errno> 
         XattrTarget::Path(path) => unsafe { libc::lchown(path.as_ptr(), uid, gid) },
         // SAFETY: fchown has no memory-safety preconditions.
         XattrTarget::Fd(fd) => unsafe { libc::fchown(fd, uid, gid) },
+    };
+    if result != 0 {
+        return Err(Errno::last_host());
+    }
+    Ok(())
+}
+
+/// Held while a file has another mode for [`with_mode`], so that no other
+/// takes that mode for the one to put back.
+static MODES: Mutex<()> = Mutex::new(());
+
+/// Runs `call`, a call on `target`'s attributes. The host allows those as
+/// it does the contents, and the file's mode may deny its owner, the host
+/// user: then the mode gains `bit`, the owner's to read or write, for the
+/// call.
+fn with_mode<T>(
+    target: XattrTarget<'_>,
+    bit: u32,
+    call: impl Fn() -> Result<T, Errno>,
+) -> Result<T, Errno> {
+    match call() {
+        Err(Errno::EACCES) => {}
+        result => return result,
+    }
+    let _guard = MODES.lock().unwrap_or_else(PoisonError::into_inner);
+    let mode = crate::platform::stat_fields(&stat(target)?).1 & 0o7777;
+    set_mode(target, mode | bit)?;
+    let result = call();
+    set_mode(target, mode)?;
+    result
+}
+
+/// The host `stat` of `target`, not following a link.
+fn stat(target: XattrTarget<'_>) -> Result<libc::stat, Errno> {
+    match target {
+        XattrTarget::Path(path) => {
+            use std::os::unix::ffi::OsStrExt as _;
+            let path = std::ffi::OsStr::from_bytes(path.to_bytes());
+            super::file::host_stat(path.as_ref(), false)
+        }
+        XattrTarget::Fd(fd) => super::file::host_fd_stat(fd),
+    }
+}
+
+/// Sets `target`'s mode on the host.
+fn set_mode(target: XattrTarget<'_>, mode: u32) -> Result<(), Errno> {
+    let result = match target {
+        XattrTarget::Path(path) => crate::platform::chmod_nofollow(path, mode),
+        XattrTarget::Fd(fd) => {
+            let mode = libc::mode_t::try_from(mode).expect("at most 0o7777");
+            // SAFETY: fchmod has no memory-safety preconditions.
+            unsafe { libc::fchmod(fd, mode) }
+        }
     };
     if result != 0 {
         return Err(Errno::last_host());
@@ -84,11 +146,14 @@ pub(crate) fn chown(
         (Some(host_uid), Some(host_gid)) => {
             chown_host(target, host_uid, host_gid)?;
             match stored {
-                Some(_) => remove_xattr(target, OWNER),
+                Some(_) => with_mode(target, WRITE, || remove_xattr(target, OWNER)),
                 None => Ok(()),
             }
         }
-        _ => set_xattr(target, OWNER, &encode(uid, gid)),
+        _ => {
+            let owner = encode(uid, gid);
+            with_mode(target, WRITE, || set_xattr(target, OWNER, &owner))
+        }
     }
 }
 
@@ -117,6 +182,7 @@ pub fn chown_path(ids: IdMap, host: &std::path::Path, uid: u32, gid: u32) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::OVERFLOW_ID;
     use crate::fs::testing::TempDir;
     use std::ffi::CString;
     use std::os::fd::AsRawFd;
@@ -248,5 +314,53 @@ mod tests {
         assert_eq!(guest_owner(ids, target, host), host);
         chown(ids, target, host, host.0, host.1).unwrap();
         assert_eq!(get_xattr(target, OWNER), Ok(Some(encode(7, 7))));
+    }
+
+    #[test]
+    fn owners_are_kept_whatever_the_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new();
+        let ids = IdMap::current_user_as(0, 0);
+        for mode in [0o060, 0o222, 0o444, 0o4511] {
+            let (path, c) = new_file(&dir);
+            let set = |mode| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
+            let kept = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+            set(mode).unwrap();
+            chown_path(ids, &path, 1000, 3007).unwrap();
+            assert_eq!(kept(), mode);
+            let owner = guest_owner(ids, XattrTarget::Path(&c), (0, 0));
+            assert_eq!(owner, (1000, 3007), "{mode:o}");
+            let file = std::fs::File::open(&path);
+            if let Ok(file) = file {
+                let fd = XattrTarget::Fd(file.as_raw_fd());
+                chown(ids, fd, (0, 0), UNCHANGED, 5).unwrap();
+                assert_eq!(guest_owner(ids, fd, (0, 0)), (1000, 5));
+            }
+            chown_path(ids, &path, 0, 0).unwrap();
+            assert_eq!(
+                guest_owner(ids, XattrTarget::Path(&c), (1, 1)).0,
+                OVERFLOW_ID
+            );
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_mode_gains_only_what_it_lacks_and_only_for_the_call() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new();
+        let (path, c) = new_file(&dir);
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        for (before, during) in [(0o040, 0o440), (0o600, 0o600)] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(before)).unwrap();
+            let seen = std::cell::RefCell::new(Vec::new());
+            let result = with_mode(XattrTarget::Path(&c), READ, || {
+                seen.borrow_mut().push(mode());
+                Err::<(), _>(Errno::EACCES)
+            });
+            assert_eq!(result, Err(Errno::EACCES));
+            assert_eq!(*seen.borrow(), [before, during]);
+            assert_eq!(mode(), before);
+        }
     }
 }

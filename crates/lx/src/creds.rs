@@ -260,6 +260,25 @@ impl Credentials {
         self.caps.effective & 1 << n != 0
     }
 
+    /// Whether it is in group `gid`, for its access to files: as its
+    /// filesystem group, or a supplementary one.
+    pub fn in_group(&self, gid: u32) -> bool {
+        self.gid.fs == gid || self.groups.contains(&gid)
+    }
+
+    /// These as `access(2)` goes by them (`access_override_creds`): the
+    /// real IDs, and the capabilities that go with that user.
+    pub fn for_access(&self) -> Self {
+        let mut creds = self.clone();
+        (creds.uid.fs, creds.gid.fs) = (self.uid.real, self.gid.real);
+        creds.caps.effective = if self.uid.real == 0 {
+            self.caps.permitted
+        } else {
+            0
+        };
+        creds
+    }
+
     /// Runs a change of user IDs, then has the capabilities follow it.
     fn change_uids(
         &mut self,

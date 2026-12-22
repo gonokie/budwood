@@ -1108,6 +1108,84 @@ static int test_record_locks(const char *path) {
     return 0;
 }
 
+#define NR_faccessat 48
+#define NR_fchownat 54
+#define NR_fchmodat 53
+#define NR_newfstatat 79
+#define NR_socket 198
+#define NR_bind 200
+#define NR_connect 203
+#define NR_listen 201
+#define EACCES 13
+#define O_RDONLY 0
+#define O_WRONLY 1
+#define O_CREAT 64
+
+/* Makes the file `path`, and gives it `uid`, `gid` and `mode`. */
+static void make_file(const char *path, int uid, int gid, int mode) {
+    i64 fd = syscall4(NR_openat, AT_FDCWD, path, O_CREAT | O_WRONLY, 0600);
+    CHECK(fd >= 0);
+    CHECK(syscall1(NR_close, fd) == 0);
+    CHECK(syscall5(NR_fchownat, AT_FDCWD, path, uid, gid, 0) == 0);
+    CHECK(syscall3(NR_fchmodat, AT_FDCWD, path, mode) == 0);
+}
+
+/* The result of an open, closed again if it worked. */
+static i64 try_open(const char *path, int flags) {
+    i64 fd = syscall4(NR_openat, AT_FDCWD, path, flags, 0600);
+    return fd < 0 ? fd : syscall1(NR_close, fd);
+}
+
+/* The result of connecting a new socket to `path`. */
+static i64 try_connect(const char *path, int listening) {
+    struct {
+        unsigned short family;
+        char path[32];
+    } address = {AF_UNIX, {0}};
+    memcpy(address.path, path, str_len(path));
+    i64 fd = syscall3(NR_socket, AF_UNIX, SOCK_STREAM, 0);
+    CHECK(fd >= 0);
+    if (listening) {
+        CHECK(syscall3(NR_bind, fd, &address, sizeof address) == 0);
+        return syscall2(NR_listen, fd, 1);
+    }
+    return syscall3(NR_connect, fd, &address, sizeof address);
+}
+
+/* Run as root: makes files, then uses them as an app does. */
+static int test_file_access(const char *self) {
+    make_file("/base.apk", 0, 0, 0644);
+    make_file("/secret", 1000, 1000, 0600);
+    CHECK(try_connect("/public.sock", 1) == 0);
+    CHECK(syscall3(NR_fchmodat, AT_FDCWD, "/public.sock", 0666) == 0);
+    CHECK(try_connect("/private.sock", 1) == 0);
+    CHECK(syscall3(NR_fchmodat, AT_FDCWD, "/private.sock", 0660) == 0);
+    /* Root passes them all. */
+    CHECK(try_open("/secret", O_RDWR) == 0);
+    CHECK(try_connect("/private.sock", 0) == 0);
+
+    CHECK(syscall3(NR_setresgid, 10057, 10057, 10057) == 0);
+    CHECK(syscall3(NR_setresuid, 10057, 10057, 10057) == 0);
+    /* What ART asks before it loads code: it must not be writable. */
+    CHECK(syscall3(NR_faccessat, AT_FDCWD, "/base.apk", 2) == -EACCES);
+    CHECK(syscall3(NR_faccessat, AT_FDCWD, "/base.apk", 4) == 0);
+    CHECK(try_open("/base.apk", O_RDWR) == -EACCES);
+    CHECK(try_open("/base.apk", O_RDONLY) == 0);
+    CHECK(try_open("/secret", O_RDONLY) == -EACCES);
+    CHECK(try_connect("/public.sock", 0) == 0);
+    CHECK(try_connect("/private.sock", 0) == -EACCES);
+    const char *argv[2] = {"/base.apk", 0};
+    const char *envp[1] = {0};
+    CHECK(syscall3(NR_execve, "/base.apk", argv, envp) == -EACCES);
+    CHECK(syscall3(NR_faccessat, AT_FDCWD, self, 1) == 0);
+    /* Its own are its own. */
+    CHECK(try_open("/own", O_CREAT | O_WRONLY) == 0);
+    CHECK(try_open("/own", O_RDWR) == 0);
+    CHECK(syscall3(NR_faccessat, AT_FDCWD, "/own", 6) == 0);
+    put("file access ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc >= 2);
@@ -1130,6 +1208,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(argv[1], "session")) return test_session();
     if (str_eq(argv[1], "shared-futex")) return test_shared_futex();
     if (str_eq(argv[1], "credentials")) return test_credentials(argv[0]);
+    if (str_eq(argv[1], "file-access")) return test_file_access(argv[0]);
     if (str_eq(argv[1], "exec-ids")) return test_exec_ids();
     if (str_eq(argv[1], "capabilities")) return test_capabilities(argv[0]);
     if (str_eq(argv[1], "exec-caps")) return test_exec_caps();

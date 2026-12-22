@@ -8,7 +8,7 @@ use super::{SysError, SysResult, SyscallResult};
 use crate::errno::Errno;
 use crate::fs::{
     Description, Follow, Name, Node, Object, OpenFile, OpenFlags, PATH_MAX, Resolved, STAT_SIZE,
-    fd_arg, host_stat, stat_path,
+    access, fd_arg, host_stat, stat_path,
 };
 use crate::layout::{PAGE_SIZE, align_down, to_usize};
 use crate::process::Process;
@@ -312,6 +312,7 @@ impl Process {
             .cgroups()
             .open(&resolved, flags, self.ids().pid)?
         {
+            access::check_open(self.root().ids(), self.credentials(), &resolved.host, flags)?;
             let file = Description::special(Object::Cgroup(file), flags.0);
             let fd = self
                 .fds
@@ -320,15 +321,7 @@ impl Process {
         }
         // The host applies its own umask too; it is normally no stricter.
         let mode = u32::try_from(mode & 0o7777).expect("masked") & !self.umask;
-        let creates = if flags.has(OpenFlags::CREAT) {
-            self.would_create(&resolved.host)
-        } else {
-            false
-        };
-        let mut file = OpenFile::open(&resolved, flags, mode)?;
-        if creates {
-            self.notify_created(&resolved.host);
-        }
+        let mut file = self.open_or_create(&resolved, flags, mode)?;
         // Reopened through its link, a memfd keeps its seals: they are the
         // file's.
         if follow == Follow::Yes
@@ -341,6 +334,34 @@ impl Process {
             .fds
             .insert(Arc::new(file.into()), flags.has(OpenFlags::CLOEXEC))?;
         Ok(fd as u64)
+    }
+
+    /// Opens `resolved` if this process may, or makes it, its own, if
+    /// `flags` ask for that and it is not there.
+    fn open_or_create(
+        &self,
+        resolved: &Resolved,
+        flags: OpenFlags,
+        mode: u32,
+    ) -> Result<OpenFile, Errno> {
+        let ids = self.root().ids();
+        while flags.has(OpenFlags::CREAT)
+            && host_stat(&resolved.host, false).err() == Some(Errno::ENOENT)
+        {
+            // Exclusively, so as to know that it is new.
+            match OpenFile::open(resolved, flags.with(OpenFlags::EXCL), mode) {
+                // Made by another meanwhile, for this open to find.
+                Err(Errno::EEXIST) => {}
+                Err(errno) => return Err(errno),
+                Ok(file) => {
+                    access::own_new(ids, self.credentials(), &resolved.host)?;
+                    self.notify_created(&resolved.host);
+                    return Ok(file);
+                }
+            }
+        }
+        access::check_open(ids, self.credentials(), &resolved.host, flags)?;
+        OpenFile::open(resolved, flags, mode)
     }
 
     pub(super) fn sys_close(&mut self, fd: u64) -> SysResult {
@@ -468,7 +489,11 @@ impl Process {
         let mode = libc::mode_t::try_from(mode & 0o7777 & !u64::from(self.umask)).expect("masked");
         // SAFETY: the path is NUL-terminated.
         host_ok(unsafe { libc::mkdir(c_path(&resolved.host)?.as_ptr(), mode) })?;
-        self.kernel().cgroups().made_directory(&resolved.host)?;
+        let (ids, creds) = (self.root().ids(), self.credentials());
+        access::own_new(ids, creds, &resolved.host)?;
+        for control in self.kernel().cgroups().made_directory(&resolved.host)? {
+            access::own_new(ids, creds, &control)?;
+        }
         self.notify_created(&resolved.host);
         Ok(0)
     }
@@ -493,6 +518,7 @@ impl Process {
         let target = CString::new(target).expect("read up to a NUL");
         // SAFETY: both paths are NUL-terminated.
         host_ok(unsafe { libc::symlink(target.as_ptr(), c_path(&resolved.host)?.as_ptr()) })?;
+        access::own_new(self.root().ids(), self.credentials(), &resolved.host)?;
         self.notify_created(&resolved.host);
         Ok(0)
     }
@@ -690,6 +716,15 @@ impl Process {
             };
             self.resolve_at(dirfd, &path, follow)?.host
         };
+        let real;
+        let who = if flags & AT_EACCESS == 0 {
+            real = self.credentials().for_access();
+            &real
+        } else {
+            self.credentials()
+        };
+        let want = u32::try_from(mode).expect("masked");
+        access::check(self.root().ids(), who, &host, want)?;
         let c_path = CString::new(host.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
         // R_OK, W_OK and X_OK have the same values on both systems.
         let host_mode = i32::try_from(mode).expect("masked");

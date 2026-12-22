@@ -77,6 +77,8 @@ pub struct InitSocket {
 impl InitSocket {
     /// The permissions init's services ask of their sockets.
     const MODE: u32 = 0o660;
+    /// Whose they are: root's and system's, as Zygote's is.
+    const OWNER: (u32, u32) = (0, 1000);
 
     /// Where it is bound in the guest.
     pub fn path(&self) -> Vec<u8> {
@@ -331,7 +333,13 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     let mut env = launch.env.to_vec();
     for socket in &launch.sockets {
         let fd = process
-            .bind_init_socket(&socket.path(), socket.kind, InitSocket::MODE, false)
+            .bind_init_socket(
+                &socket.path(),
+                socket.kind,
+                InitSocket::MODE,
+                InitSocket::OWNER,
+                false,
+            )
             .map_err(|errno| {
                 RunError::Internal(format!("cannot make socket {}: {errno:?}", socket.name))
             })?;
@@ -2138,6 +2146,7 @@ impl<'env> Shared<'env> {
                         path.as_bytes(),
                         socket.kind,
                         socket.mode,
+                        socket.owner,
                         socket.pass_credentials,
                     )
                     .map_err(errno)?;

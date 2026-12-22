@@ -472,6 +472,22 @@ fn root_changes_its_ids_as_on_linux() {
 }
 
 #[test]
+fn an_app_uses_only_files_it_may() {
+    let root = std::env::temp_dir().join(format!("budwood-file-access-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::copy(guest("processes", Link::Static), root.join("processes")).unwrap();
+    let r = run(
+        &["--root", root.to_str().unwrap()],
+        std::path::Path::new("/processes"),
+        &["file-access"],
+    )
+    .success();
+    assert_eq!(r.stdout, "file access ok\n");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn sockets_are_made_as_androids_init_makes_them() {
     let root = std::env::temp_dir().join(format!("budwood-init-sockets-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

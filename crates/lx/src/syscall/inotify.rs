@@ -104,12 +104,6 @@ impl Process {
         Ok(0)
     }
 
-    /// Whether an open with `O_CREAT` of `host` would make it, and an
-    /// inotify instance may want to hear of it.
-    pub(super) fn would_create(&self, host: &Path) -> bool {
-        self.kernel().inotify_watching() && host_stat(host, false).is_err()
-    }
-
     /// The file at `host`, if any inotify instance may want to hear of it:
     /// what a change to it is told with, looked at before the change.
     pub(super) fn watched_entry(&self, host: &Path) -> Option<Entry> {

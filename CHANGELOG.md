@@ -10,6 +10,11 @@ then beta.
 
 ### Added
 
+- With `--root`, files are opened, run and connected to by the guest
+  user's rights, not the Mac user's, and new files belong to who made
+  them. Files that services made in an existing Android root before this
+  are root's: rebuild it, or programs may be refused their own
+  ([#256](https://github.com/gonokie/budwood/issues/256)).
 - Control groups: a cgroup v2 hierarchy at `/sys/fs/cgroup`, which keeps
   track of the processes in each group and limits nothing, with
   `/proc/<pid>/cgroup`, `/proc/cgroups` and `/proc/mounts`. Android puts

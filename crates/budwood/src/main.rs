@@ -147,7 +147,10 @@ fn run(
             // What init and vold make in /data at boot, installd and
             // system_server expect.
             match data::prepare(&root, owners) {
-                Ok(data_data) => binds.push((data::USER_0.as_bytes().to_vec(), data_data)),
+                Ok(mounts) => {
+                    tmpfs.push((data::MIRROR.as_bytes().to_vec(), mounts.mirror));
+                    binds = mounts.binds;
+                }
                 Err(e) => return fail(format!("cannot lay out /data: {e}")),
             }
             match android::mnt_tmpfs() {

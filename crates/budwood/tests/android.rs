@@ -396,6 +396,35 @@ fn programs_read_their_own_status() {
 }
 
 #[test]
+fn an_app_gets_its_own_data_back_from_the_mirror() {
+    let Some(root) = android_root() else { return };
+    // As Zygote does for an app: it hides everyone's data under an empty
+    // tmpfs, and binds the app's own back from /data_mirror.
+    let r = android(
+        &root,
+        environment(&root),
+        "/system/bin/sh",
+        &[
+            "-c",
+            "same() { [ $(stat -c %i $1) = $(stat -c %i $2) ] && echo same; }; \
+             same /data/data /data_mirror/data_ce/null/0; \
+             same /data/user_de/0 /data_mirror/data_de/null/0; \
+             same /data/misc/profiles/ref /data_mirror/ref_profiles; \
+             stat -c '%a %u %g' /data_mirror; \
+             mount -t tmpfs tmpfs /data/user_de && ls /data/user_de && mkdir /data/user_de/0 && \
+             mount -o bind /data_mirror/data_de/null/0 /data/user_de/0 && \
+             same /data/user_de/0 /data_mirror/data_de/null/0",
+        ],
+    )
+    .success();
+    assert_eq!(r.stdout, "same\nsame\nsame\n700 0 1000\nsame\n");
+    assert!(
+        std::fs::read_dir(root.join("data_mirror")).is_ok_and(|mut d| d.next().is_none()),
+        "nothing is written to the image"
+    );
+}
+
+#[test]
 fn installd_runs_in_the_data_budwood_lays_out() {
     let Some(root) = android_root() else { return };
     // installd makes /data/misc/user/0 as it starts, and registers once it

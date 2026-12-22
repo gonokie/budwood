@@ -251,6 +251,12 @@ impl Process {
         self.exit_signal
     }
 
+    /// Sets it, as `clone` does from its flags.
+    #[cfg(test)]
+    pub(crate) fn set_exit_signal(&mut self, signal: Option<Signal>) {
+        self.exit_signal = signal;
+    }
+
     /// Whether `SIGCHLD` is set to `SIG_IGN` or `SA_NOCLDWAIT`.
     pub(crate) fn auto_reap(&self) -> bool {
         self.signals.auto_reap()

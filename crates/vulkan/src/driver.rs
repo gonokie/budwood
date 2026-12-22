@@ -1,6 +1,7 @@
 //! What the guest's driver has budwood do, for each process.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::host::{Arguments, Entry, Library};
 use crate::marshal::{Call, Handles, Memory};
@@ -98,7 +99,7 @@ impl Handles for Objects {
             at
         } else {
             // Past every address.
-            1 << 60 | self.made
+            (1 << 60) + self.made
         };
         self.made += 1;
         let owned = Owned {
@@ -177,13 +178,10 @@ impl Driver {
         (own || whole && self.entry(index).is_some()).then_some(index)
     }
 
+    /// The host's function. Before there is an instance, it has few.
     fn entry(&mut self, index: usize) -> Option<Entry> {
         let (library, instance) = (self.library, self.instance);
         let find = || library.find(instance, FUNCTIONS[index].name);
-        // Before there is an instance, the host has few functions.
-        if instance == 0 {
-            return find();
-        }
         *self.found.entry(index).or_insert_with(find)
     }
 
@@ -360,7 +358,7 @@ impl Driver {
 
     /// The host's extensions, as `VkExtensionProperties`.
     fn host_extensions(&self, entry: Entry, device: u64) -> Vec<u8> {
-        let count = std::sync::atomic::AtomicU32::new(0);
+        let count = AtomicU32::new(0);
         let ask = |to: u64| {
             let count = count.as_ptr().expose_provenance() as u64;
             let mut arguments = Arguments::default();
@@ -377,19 +375,16 @@ impl Driver {
             unsafe { self.library.call(entry, &arguments) }
         };
         ask(0);
-        let room = count.load(std::sync::atomic::Ordering::Relaxed) as usize;
-        let bytes: Vec<std::sync::atomic::AtomicU32> =
-            std::iter::repeat_with(|| std::sync::atomic::AtomicU32::new(0))
-                .take(room * EXTENSION_SIZE / 4)
+        let room = count.load(Ordering::Relaxed) as usize;
+        let extensions: Vec<[AtomicU32; EXTENSION_SIZE / 4]> =
+            std::iter::repeat_with(|| [const { AtomicU32::new(0) }; EXTENSION_SIZE / 4])
+                .take(room)
                 .collect();
-        ask(bytes.as_ptr().expose_provenance() as u64);
-        let given = count.load(std::sync::atomic::Ordering::Relaxed) as usize;
-        bytes[..given.min(room) * EXTENSION_SIZE / 4]
-            .iter()
-            .flat_map(|word| {
-                word.load(std::sync::atomic::Ordering::Relaxed)
-                    .to_ne_bytes()
-            })
+        ask(extensions.as_ptr().expose_provenance() as u64);
+        let given = count.load(Ordering::Relaxed) as usize;
+        let words = extensions.iter().take(given).flatten();
+        words
+            .flat_map(|word| word.load(Ordering::Relaxed).to_ne_bytes())
             .collect()
     }
 }
@@ -405,13 +400,11 @@ impl Drop for Driver {
         for device in devices {
             self.destroy("vkDeviceWaitIdle", &[device]);
         }
-        // A device is after all it made, and an instance after all else.
-        let last = |object| match object {
-            Object::Instance => 2,
-            Object::Device => 1,
-            _ => 0,
-        };
-        owned.sort_by_key(|&(guest, o)| (last(o.object), std::cmp::Reverse(guest)));
+        // Most are numbered past every address, so a device goes after all
+        // it made. An instance goes after all else.
+        owned.sort_by_key(|&(guest, own)| {
+            (own.object == Object::Instance, std::cmp::Reverse(guest))
+        });
         for (_, own) in owned {
             let name = match own.object {
                 // Gone with what they came from.
@@ -446,8 +439,8 @@ impl Driver {
 /// The program's arguments of `function`, from its registers and stack at
 /// `frame`.
 fn given(memory: &mut dyn Memory, function: &Function, frame: u64) -> Option<Vec<u64>> {
-    let floats = |param: &&Param| **param == Param::Float;
-    let whole = function.params.len() - function.params.iter().filter(floats).count();
+    let whole = |param: &&Param| **param != Param::Float;
+    let whole = function.params.iter().filter(whole).count();
     let mut bytes = vec![0; FRAME_SIZE + 8 * whole.saturating_sub(8)];
     if !memory.read(frame, &mut bytes) {
         return None;
@@ -526,6 +519,7 @@ mod tests {
     use super::*;
     use crate::marshal::Refused;
     use crate::registry::STRUCTS;
+    use crate::table::{Len, Needs};
 
     /// A program's memory: one range, whose last part is for objects.
     #[derive(Debug)]
@@ -624,12 +618,35 @@ mod tests {
 
     extern "C" fn properties(gpu: u64, to: u64) {
         assert_eq!(gpu, GPU);
+        poke(to, 1u32 << 22 | 2 << 12 | 9);
+    }
+
+    extern "C" fn version(to: u64) -> i32 {
         poke(to, 1u32 << 22 | 4 << 12 | 9);
+        0
+    }
+
+    /// One group, whose last device is the GPU.
+    extern "C" fn groups(_: u64, count: u64, to: u64) -> i32 {
+        assert_eq!(peek::<u64>(to + 24 + 8 * 31), 0, "not the program's");
+        poke(count, 1u32);
+        poke(to + 16, 32u32);
+        poke(to + 24 + 8 * 31, GPU);
+        0
+    }
+
+    extern "C" fn reset(_: u64, pool: u64, _: u32) -> i32 {
+        ask(format!("reset {pool:x}"));
+        0
+    }
+
+    extern "C" fn update(_: u64, _: u64, _: u64, size: u64, data: u64) {
+        ask(format!("update {size} {}", peek::<u64>(data)));
     }
 
     /// Fills the first structure's version, and the last word of the next.
     extern "C" fn properties2(_: u64, to: u64) {
-        poke(to + 16, 1u32 << 22 | 2 << 12 | 9);
+        poke(to + 16, 1u32 << 22 | 4 << 12 | 9);
         let next: u64 = peek(to + 8);
         ask(format!("chain {}", peek::<u32>(next)));
         assert_eq!(peek::<u64>(next + 8), 0);
@@ -728,9 +745,18 @@ mod tests {
         ));
     }
 
-    unsafe extern "C" fn get(_: *const c_void, name: *const c_char) -> *const c_void {
+    unsafe extern "C" fn get(instance: *const c_void, name: *const c_char) -> *const c_void {
         // SAFETY: the driver gives a C string.
-        match unsafe { CStr::from_ptr(name) }.to_bytes() {
+        let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+        let global = name == b"vkCreateInstance" || name.starts_with(b"vkEnumerateInstance");
+        if !global && instance.addr() as u64 != INSTANCE {
+            return std::ptr::null();
+        }
+        match name {
+            b"vkEnumerateInstanceVersion" => version as *const c_void,
+            b"vkEnumeratePhysicalDeviceGroups" => groups as *const c_void,
+            b"vkResetDescriptorPool" => reset as *const c_void,
+            b"vkCmdUpdateBuffer" => update as *const c_void,
             b"vkCreateInstance" => create_instance as *const c_void,
             b"vkEnumeratePhysicalDevices" => enumerate as *const c_void,
             b"vkGetPhysicalDeviceProperties" => properties as *const c_void,
@@ -912,7 +938,9 @@ mod tests {
         let gpu = p.gpu(instance);
         let to = p.put(&[0; 824]);
         p.call("vkGetPhysicalDeviceProperties", &[gpu, to]);
-        assert_eq!(p.word(to), NEWEST);
+        assert_eq!(p.word(to), 1 << 22 | 2 << 12 | 9, "older as it is");
+        p.call("vkEnumerateInstanceVersion", &[to]);
+        assert_eq!(p.word(to), 1 << 22 | 3 << 12 | 0xfff);
         asked();
         // A structure the tables lack, then one they have.
         let known = p.words(&[1_000_196_000]);
@@ -923,7 +951,7 @@ mod tests {
         head[8..16].copy_from_slice(&next.to_le_bytes());
         let to = p.put(&head);
         p.call("vkGetPhysicalDeviceProperties2", &[gpu, to]);
-        assert_eq!(p.word(to + 16), 1 << 22 | 2 << 12 | 9, "older as it is");
+        assert_eq!(p.word(to + 16), NEWEST);
         assert_eq!(p.long(to + 8), next, "its own pointers");
         assert_eq!(p.word(known + 16), 7);
         assert_eq!(asked(), ["chain 1000196000"]);
@@ -988,7 +1016,7 @@ mod tests {
     #[test]
     fn functions_are_offered_that_the_host_has() {
         let mut p = Program::new();
-        assert!(p.offered("vkCreateInstance"));
+        assert!(p.offered("vkCreateInstance") && !p.offered("vkEndCommandBuffer"));
         p.instance();
         for name in [
             "vkEndCommandBuffer",
@@ -1089,7 +1117,8 @@ mod tests {
         let image = p.objects_image();
         let list = p.words(&[45, 0, 0, 0, 0, image, 0, 0, 0]);
         // Junk above the 32 bits of the first.
-        let args = [buffer, 0xdead << 32 | 1, 2, 3, 1, memory, 0, 0, 1, list];
+        let one = 0xdead << 32 | 1;
+        let args = [buffer, one, 2, 3, one, memory, 0, 0, 1, list];
         p.call("vkCmdPipelineBarrier", &args);
         assert_eq!(asked(), ["bias 0.5 2 -1.5", "barrier 1 2 3 1 46 0 0 1 45"]);
     }
@@ -1102,6 +1131,81 @@ mod tests {
                 .guest(&mut self.memory, Object::Image, 0x6000, 0)
                 .unwrap()
         }
+    }
+
+    #[test]
+    fn long_sizes_are_not_cut_short() {
+        let mut p = Program::new();
+        let device = p.device();
+        let pool = p.pool(device);
+        let [buffer, _] = p.buffers(device, pool);
+        let to = p
+            .driver
+            .objects
+            .guest(&mut p.memory, Object::Buffer, 0x7000, 0);
+        let data = p.words(&[42]);
+        asked();
+        p.call("vkCmdUpdateBuffer", &[buffer, to.unwrap(), 0, 8, data]);
+        p.call(
+            "vkCmdUpdateBuffer",
+            &[buffer, to.unwrap(), 0, 1 << 32 | 8, data],
+        );
+        assert_eq!(asked(), ["update 8 42"], "the second is too much");
+    }
+
+    #[test]
+    fn a_reset_pool_is_empty() {
+        let mut p = Program::new();
+        let device = p.device();
+        let objects = &mut p.driver.objects;
+        let mut make = |object, host, parent| {
+            let made = objects.guest(&mut p.memory, object, host, parent);
+            made.unwrap()
+        };
+        let pool = make(Object::DescriptorPool, 0x8000, device);
+        let set = make(Object::DescriptorSet, 0x8001, pool);
+        assert_eq!(p.call("vkResetDescriptorPool", &[device, pool, 0]), 0);
+        let objects = &p.driver.objects;
+        assert_eq!(objects.host(Object::DescriptorSet, set), None);
+        assert_eq!(objects.host(Object::DescriptorPool, pool), Some(0x8000));
+        assert_eq!(objects.host(Object::Device, device), Some(DEVICE));
+    }
+
+    #[test]
+    fn arrays_of_objects_are_the_programs() {
+        let mut p = Program::new();
+        let instance = p.instance();
+        assert_eq!(p.driver.objects.owned[&instance].parent, 0);
+        let gpu = p.gpu(instance);
+        let count = p.words(&[1]);
+        let mut group = [u64::MAX; 36];
+        group[..2].copy_from_slice(&[1_000_070_000, 0]);
+        let to = p.words(&group);
+        let call = p.call("vkEnumeratePhysicalDeviceGroups", &[instance, count, to]);
+        assert_eq!(call, 0);
+        assert_eq!([p.long(to + 24), p.long(to + 24 + 8 * 31)], [0, gpu]);
+        assert_eq!(p.word(to + 16), 32);
+    }
+
+    #[test]
+    fn memory_for_objects_is_allocated_as_it_is_used() {
+        let mut p = Program::new();
+        let before = p.memory.bytes.len();
+        let made: Vec<u64> = (0..1025)
+            .map(|host| {
+                let objects = &mut p.driver.objects;
+                let queue = objects.guest(&mut p.memory, Object::Queue, host + 1, 0);
+                queue.unwrap()
+            })
+            .collect();
+        assert_eq!(p.memory.bytes.len(), before + 2 * 0x4000);
+        assert!(made.is_sorted_by(|a, b| a + 16 == *b));
+    }
+
+    #[test]
+    fn results_are_vulkans_numbers() {
+        let results = [INCOMPLETE, MAP_FAILED, EXTENSION_NOT_PRESENT, UNKNOWN];
+        assert_eq!(results, [5, -5, -7, -13]);
     }
 
     #[test]
@@ -1122,19 +1226,49 @@ mod tests {
         assert_eq!(asked(), [""; 0]);
     }
 
-    /// Copies `bytes`, a structure `name`, and gives the host's copy.
+    #[test]
+    fn structures_within_what_the_host_writes_are_the_programs() {
+        let mut p = Program::new();
+        let index = STRUCTS
+            .iter()
+            .position(|s| s.name == "VkComputePipelineCreateInfo")
+            .unwrap();
+        let own = [29, 0, 0, 18, 0, 0, 5, 1, 0, 0, 0, 0];
+        let at = p.words(&own);
+        // What it points to is not there, so the host is given nothing.
+        let function = test_function(Param::Out(To::Structs(index), Len::Fixed(1)));
+        let mut call = Call::new(&mut p.memory, &mut p.driver.objects);
+        assert_eq!(call.arguments(&function, &[at]), Err(Refused));
+        assert!(format!("{call:?}").contains("blocks"));
+        p.memory.write(at + 56, &[0; 8]);
+        let mut call = Call::new(&mut p.memory, &mut p.driver.objects);
+        let host = call.arguments(&function, &[at]).unwrap().whole[0];
+        assert_eq!(peek::<u64>(host + 48), 0);
+        poke(host + 48, 0x9000u64);
+        poke(host + 56, 0xbadu64);
+        call.finish(0).unwrap();
+        let module = p.long(at + 48);
+        assert_eq!(
+            p.driver.objects.host(Object::ShaderModule, module),
+            Some(0x9000)
+        );
+        assert_eq!(p.long(at + 56), 0, "never the host's pointers");
+    }
+
+    fn test_function(param: Param) -> Function {
+        Function {
+            name: "vkTest",
+            needs: Needs::Version(0),
+            gives: Gives::Nothing,
+            params: Box::leak(Box::new([param])),
+        }
+    }
+
+    /// Copies `words`, a structure `name`, and gives the host's copy.
     fn copied(p: &mut Program, name: &str, words: &[u64]) -> Result<Vec<u64>, Refused> {
         let index = STRUCTS.iter().position(|s| s.name == name).unwrap();
         let at = p.words(words);
-        let function = Function {
-            name: "vkTest",
-            needs: crate::table::Needs::Version(0),
-            gives: Gives::Nothing,
-            params: Box::leak(Box::new([Param::In(
-                To::Structs(index),
-                crate::table::Len::Fixed(1),
-            )])),
-        };
+        let function = test_function(Param::In(To::Structs(index), Len::Fixed(1)));
         let mut call = Call::new(&mut p.memory, &mut p.driver.objects);
         let host = call.arguments(&function, &[at])?.whole[0];
         let len = STRUCTS[index].size as u64 / 8;
@@ -1161,6 +1295,15 @@ mod tests {
             let host = copied(&mut p, "VkImageViewCreateInfo", &view(wrong));
             assert_eq!(host, Err(Refused));
         }
+        // Structures within a structure.
+        let module = p
+            .driver
+            .objects
+            .guest(&mut p.memory, Object::ShaderModule, 0x9000, 0);
+        let name = p.text("main");
+        let info = [29, 0, 0, 18, 0, 32 << 32, module.unwrap(), name, 0, 0, 0, 0];
+        let host = copied(&mut p, "VkComputePipelineCreateInfo", &info).unwrap();
+        assert_eq!((host[6], host_text(host[7])), (0x9000, "main".to_owned()));
         // Handles in a list of structures, null where they may be.
         let write = |list| [35, 0, 0, 0, 2, list, 0, 0];
         let list = p.words(&[0, 0, 7, 0, 0, 8]);
@@ -1176,6 +1319,16 @@ mod tests {
         let at = BASE + p.memory.used as u64;
         let host = copied(&mut p, "VkShaderModuleCreateInfo", &[16, at, 0, 0, 0]);
         assert_eq!(host, Err(Refused));
+        let next = p.words(&[0x7fff_ffff, 0]);
+        p.memory.write(next + 8, &next.to_le_bytes());
+        let host = copied(&mut p, "VkShaderModuleCreateInfo", &[16, next, 0, 0, 0]);
+        assert_eq!(host, Err(Refused), "of structures unknown");
+        // The longest that is not.
+        for (len, taken) in [(64, true), (65, false)] {
+            let next = (0..len).fold(0, |next, _| p.words(&[16, next, 0, 0, 0]));
+            let host = copied(&mut p, "VkShaderModuleCreateInfo", &[16, next, 0, 0, 0]);
+            assert_eq!(host.is_ok(), taken, "{len}");
+        }
         // So is code past the end of memory, and more than is ever sent.
         for size in [1 << 20, 1 << 40, u64::MAX] {
             let info = [16, 0, 0, size, code];

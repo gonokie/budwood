@@ -16,7 +16,8 @@ use crate::table::{Function, Kind, Len, Param, Struct, To};
 
 /// The most one call may copy: far more than programs pass in one.
 const MOST: usize = 64 << 20;
-/// How deep structures may point to structures, chains included.
+/// How deep a structure's chain may go, with the chains of the structures
+/// that those in it point to. Structures nest endlessly in no other way.
 const DEEPEST: usize = 64;
 /// The longest string.
 const LONGEST: usize = 4096;
@@ -81,6 +82,11 @@ impl Block {
 
     fn address(&self) -> u64 {
         self.0.as_ptr().expose_provenance() as u64
+    }
+
+    /// The number at `at`, of 32 bits or 64.
+    fn number(&self, at: usize, wide: bool) -> u64 {
+        number(&self.bytes(usize::MAX), at, wide)
     }
 
     fn bytes(&self, len: usize) -> Vec<u8> {
@@ -224,12 +230,12 @@ impl<'a> Call<'a> {
                 self.parameter(params, given, other, copied)?;
                 let block = copied[other].ok_or(Refused)?;
                 wrote = Some((block, wide));
-                number(&self.blocks[block].bytes(8), 0, wide)
+                self.blocks[block].number(0, wide)
             }
             Len::Within(other, at) => {
                 self.parameter(params, given, other, copied)?;
                 let block = copied[other].ok_or(Refused)?;
-                number(&self.blocks[block].bytes(at + 4), at, false)
+                self.blocks[block].number(at, false)
             }
             Len::Field(..) => return Err(Refused),
         };
@@ -287,9 +293,6 @@ impl<'a> Call<'a> {
         written: bool,
         depth: usize,
     ) -> Result<usize, Refused> {
-        if depth > DEEPEST {
-            return Err(Refused);
-        }
         let count = usize::try_from(count).map_err(|_| Refused)?;
         let size = size(to);
         let len = count.checked_mul(size).ok_or(Refused)?;
@@ -369,8 +372,8 @@ impl<'a> Call<'a> {
                     continue;
                 }
                 Kind::Next => self.chain(number(bytes, at, true), written, depth + 1)?,
-                Kind::Pointer(to, len) => self.follow(bytes, at, (to, len), false, depth + 1)?,
-                Kind::Filled(to, len) => self.follow(bytes, at, (to, len), true, depth + 1)?,
+                Kind::Pointer(to, len) => self.follow(bytes, at, (to, len), false, depth)?,
+                Kind::Filled(to, len) => self.follow(bytes, at, (to, len), true, depth)?,
                 Kind::Unknown => 0,
             };
             put(bytes, at, value);
@@ -431,7 +434,7 @@ impl<'a> Call<'a> {
     pub fn finish(&mut self, parent: u64) -> Result<(), Refused> {
         for result in std::mem::take(&mut self.results) {
             let wrote = result.wrote.map_or(usize::MAX, |(block, wide)| {
-                let count = number(&self.blocks[block].bytes(8), 0, wide);
+                let count = self.blocks[block].number(0, wide);
                 usize::try_from(count).unwrap_or(usize::MAX)
             });
             let size = size(result.to);

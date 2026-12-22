@@ -11,6 +11,7 @@ use std::os::unix::fs::FileTypeExt as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::fs::CWD;
 use super::io::Io;
 use super::pending::Sender;
 use super::signal::Target;
@@ -21,8 +22,8 @@ use crate::creds::cap;
 use crate::errno::Errno;
 use crate::fs::{
     AF_UNIX, Address, Description, Follow, Lookup, Name, OVERFLOW_ID, OpenFlags, Peer, Received,
-    SCM_MAX_FD, Shutdown, SocketType, Ucred, UnixSocket, access, create_socket_file, fd_arg,
-    socket_at,
+    Resolved, SCM_MAX_FD, Shutdown, SocketType, Ucred, UnixSocket, access, create_socket_file,
+    fd_arg, socket_at,
 };
 use crate::layout::to_usize;
 use crate::process::Process;
@@ -332,7 +333,7 @@ impl Process {
                         },
                     ));
                 }
-                let resolved = self.root().resolve(self.cwd(), path, Follow::Yes)?;
+                let resolved = self.resolve_at(CWD, path, Follow::Yes)?;
                 let ids = self.root().ids();
                 access::check(ids, self.credentials(), &resolved.host, access::WRITE)?;
                 let node = socket_at(&resolved.host)?.ok_or(Errno::ECONNREFUSED)?;
@@ -360,7 +361,9 @@ impl Process {
             SockAddr::Unspec => return Err(Errno::EINVAL.into()),
             SockAddr::Abstract(name) => Some(abstract_address(&name)),
             SockAddr::Path(path) => {
-                self.bind_path(&socket, path, 0o777 & !self.umask)?;
+                let resolved = self.resolve_at(CWD, &path, Follow::No)?;
+                access::check_create(self.root().ids(), self.credentials(), &resolved.host)?;
+                self.bind_path(&socket, path, &resolved, 0o777 & !self.umask)?;
                 return Ok(0);
             }
         };
@@ -368,10 +371,15 @@ impl Process {
         Ok(0)
     }
 
-    /// Binds `socket` at `path`, making its socket file with permissions
+    /// Binds `socket` at `path`, which is `resolved`, making its socket file with permissions
     /// `mode`, and takes the file away again if the bind fails.
-    fn bind_path(&self, socket: &Arc<UnixSocket>, path: Vec<u8>, mode: u32) -> Result<(), Errno> {
-        let resolved = self.root().resolve(self.cwd(), &path, Follow::No)?;
+    fn bind_path(
+        &self,
+        socket: &Arc<UnixSocket>,
+        path: Vec<u8>,
+        resolved: &Resolved,
+        mode: u32,
+    ) -> Result<(), Errno> {
         let node = create_socket_file(&resolved.host, mode)?;
         access::own_new(self.root().ids(), self.credentials(), &resolved.host)?;
         self.notify_created(&resolved.host);
@@ -413,7 +421,7 @@ impl Process {
         let socket = UnixSocket::new(kind, self.ucred());
         // Before anything can send to it.
         socket.set_pass_credentials(pass_credentials);
-        self.bind_path(&socket, path.to_vec(), mode)?;
+        self.bind_path(&socket, path.to_vec(), &resolved, mode)?;
         access::give(self.root().ids(), &resolved.host, owner)?;
         self.install_socket(socket, 0)
     }

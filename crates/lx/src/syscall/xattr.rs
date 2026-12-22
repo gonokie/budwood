@@ -12,7 +12,7 @@ use super::SysResult;
 use super::fs::CWD;
 use crate::errno::Errno;
 use crate::fs::xattr::{self, NAME_MAX, XATTR_SIZE_MAX};
-use crate::fs::{Follow, OpenFlags, fd_arg};
+use crate::fs::{Follow, OpenFlags, access, fd_arg};
 use crate::platform::XattrTarget;
 use crate::process::Process;
 
@@ -73,8 +73,15 @@ impl Process {
         Ok(bytes.len() as u64)
     }
 
+    /// Checks that this process may use `target`'s attribute `name`.
+    fn check_xattr(&self, target: &Target, name: &[u8], write: bool) -> Result<(), Errno> {
+        let (ids, who) = (self.root().ids(), self.credentials());
+        target.with(|t| access::check_xattr(ids, who, t, name, write))
+    }
+
     fn xattr_get(&mut self, target: &Target, name: u64, out: u64, size: u64) -> SysResult {
         let name = self.xattr_name(name)?;
+        self.check_xattr(target, &name, false)?;
         let value = target.with(|t| xattr::get(t, &name))?;
         self.xattr_out(&value, out, size)
     }
@@ -93,6 +100,7 @@ impl Process {
         }
         let mut bytes = vec![0u8; usize::try_from(size).expect("at most 64 KiB")];
         self.mm.read_user(value, &mut bytes)?;
+        self.check_xattr(target, &name, true)?;
         target.with(|t| xattr::set(t, &name, &bytes, flags))?;
         Ok(0)
     }
@@ -104,6 +112,7 @@ impl Process {
 
     fn xattr_remove(&mut self, target: &Target, name: u64) -> SysResult {
         let name = self.xattr_name(name)?;
+        self.check_xattr(target, &name, true)?;
         target.with(|t| xattr::remove(t, &name))?;
         Ok(0)
     }

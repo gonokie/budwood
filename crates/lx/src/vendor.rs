@@ -50,7 +50,8 @@ impl Caller<'_> {
     /// host's own mapping, which lasts whatever the process does.
     pub fn share(&mut self, size: u64) -> Result<(u64, HostMapping), Errno> {
         let size = align_up(size, HOST_PAGE_SIZE).ok_or(Errno::ENOMEM)?;
-        let file = Arc::new(OpenFile::shared_anonymous(size)?);
+        // The GPU may use it, so it must be no file on a disk.
+        let file = Arc::new(OpenFile::memory_object(b"vendor", size)?);
         let host = file.map_host(0, size, true)?;
         let anywhere = Placement::Hint(0);
         let at = self

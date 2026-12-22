@@ -2288,8 +2288,7 @@ impl<'env> Shared<'env> {
             if process.credentials().uid.real != victim.uid {
                 return Ok(None);
             }
-            let name = process.cmdline().split(|&b| b == 0).next();
-            String::from_utf8_lossy(name.unwrap_or_default()).into_owned()
+            process.name()
         };
         let pid = victim.pid;
         self.warn(&format!(

@@ -269,6 +269,11 @@ impl Kernel {
 }
 
 impl Process {
+    /// Its main thread's name. An Android app's is the end of its package's.
+    pub fn name(&self) -> String {
+        String::from_utf8_lossy(until_nul(&self.leader().name)).into_owned()
+    }
+
     /// Takes `contents`, which [`Kernel::process_file`] had for `file`, for
     /// the call that is then made again.
     pub fn answer(&mut self, file: ProcessFile, contents: Option<Vec<u8>>) {
@@ -1095,6 +1100,7 @@ mod tests {
     #[test]
     fn a_process_reads_anothers_files() {
         let (mut p, scratch, other) = two();
+        assert_eq!(lock(&other).name(), "acore");
         let stat = read(&mut p, scratch, "/proc/77/stat").unwrap();
         assert!(stat.starts_with(b"77 (acore) R 4242 77 77 "));
         let own = lock(&other).generated_file(b"/proc/self/stat").unwrap();

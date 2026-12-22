@@ -2,6 +2,7 @@
 //! themselves and the machine, generated from the process's state, and
 //! files the runtime provides.
 
+use crate::creds::Ids;
 use crate::errno::Errno;
 use crate::fs::{DirEntry, Listing, OpenFile};
 use crate::layout::PAGE_SIZE;
@@ -141,6 +142,15 @@ fn meminfo(ram: &GuestRam) -> String {
     text
 }
 
+/// A thread's name as `status` shows it: up to its NUL, with newlines and
+/// backslashes escaped, so that it stays on its line.
+fn status_name(name: &[u8; 16]) -> String {
+    let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    String::from_utf8_lossy(&name[..len])
+        .replace('\\', "\\\\")
+        .replace('\n', "\\n")
+}
+
 /// A `task/<tid>/<file>` path below `/proc/<pid>/`, as the tid and file.
 fn task_file(rest: &[u8]) -> Option<(Tid, &[u8])> {
     let task = rest.strip_prefix(b"task/")?;
@@ -242,10 +252,14 @@ impl Process {
             return match rest {
                 b"maps" => Some(self.maps()),
                 b"stat" => Some(self.stat_line(None).into_bytes()),
+                b"status" => Some(self.status(self.ids().pid).into_bytes()),
                 b"cmdline" => Some(self.cmdline().to_vec()),
                 _ => match task_file(rest) {
                     Some((tid, b"stat")) if self.has_thread(tid) => {
                         Some(self.stat_line(Some(tid)).into_bytes())
+                    }
+                    Some((tid, b"status")) if self.has_thread(tid) => {
+                        Some(self.status(tid).into_bytes())
                     }
                     _ => None,
                 },
@@ -298,12 +312,8 @@ impl Process {
         let name = named.name;
         let comm_len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
         let comm = String::from_utf8_lossy(&name[..comm_len]);
-        let vsize: u64 = self
-            .mm
-            .vmas()
-            .filter(|v| v.kind != VmaKind::Reserved)
-            .map(|v| v.end - v.start)
-            .sum();
+        let vsize = self.mm.mapped_bytes();
+        let rss = self.mm.resident_bytes() / PAGE_SIZE;
         let nice = named.nice;
         let signals = &self.signals;
         let shared = if task.is_some() {
@@ -334,7 +344,7 @@ impl Process {
             "0".into(),                      // 21 itrealvalue
             "0".into(),                      // 22 starttime
             vsize.to_string(),               // 23 vsize
-            "0".into(),                      // 24 rss
+            rss.to_string(),                 // 24 rss
             u64::MAX.to_string(),            // 25 rsslim
             "0".into(),
             "0".into(),                     // 26-27 startcode, endcode
@@ -365,6 +375,66 @@ impl Process {
             "0".into(), // 51-52 env_end, exit_code
         ];
         format!("{id} ({comm}) {}\n", fields.join(" "))
+    }
+
+    /// `/proc/self/task/<tid>/status`, or `/proc/self/status` for the main
+    /// thread: Linux's lines, in its order, leaving out those for what lx
+    /// does not track.
+    fn status(&self, tid: Tid) -> String {
+        let ids = self.ids();
+        // The main thread's outlives it, as `/proc/self` does.
+        let (thread, state) = if !self.has_thread(tid) {
+            (self.leader(), "Z (zombie)")
+        } else if self.is_blocked(tid) {
+            (self.thread_by_tid(tid), "S (sleeping)")
+        } else {
+            (self.thread_by_tid(tid), "R (running)")
+        };
+        let creds = self.credentials();
+        let four = |ids: Ids| format!("{}\t{}\t{}\t{}", ids.real, ids.effective, ids.saved, ids.fs);
+        let groups: String = creds.groups().iter().map(|g| format!("{g} ")).collect();
+        let kb = |bytes: u64| format!("{:>8} kB", bytes / 1024);
+        let mask = |bits: u64| format!("{bits:016x}");
+        let resident = self.mm.resident_set();
+        let caps = &creds.caps;
+        let lines = [
+            ("Name", status_name(&thread.name)),
+            ("Umask", format!("{:04o}", self.umask)),
+            ("State", state.into()),
+            ("Tgid", ids.pid.to_string()),
+            ("Pid", tid.to_string()),
+            ("PPid", ids.ppid.to_string()),
+            // Nothing traces: lx has no ptrace.
+            ("TracerPid", "0".into()),
+            ("Uid", four(creds.uid)),
+            ("Gid", four(creds.gid)),
+            ("Groups", groups),
+            ("VmSize", kb(self.mm.mapped_bytes())),
+            ("VmLck", kb(self.mm.total_locked())),
+            ("VmHWM", kb(self.mm.peak_resident_bytes())),
+            ("VmRSS", kb(resident.total())),
+            ("RssAnon", kb(resident.anonymous)),
+            ("RssFile", kb(resident.file)),
+            ("RssShmem", kb(resident.shared_memory)),
+            // The guest has no swap; macOS's paging is its own.
+            ("VmSwap", kb(0)),
+            ("Threads", self.thread_count().to_string()),
+            ("SigPnd", mask(thread.signals.pending.set())),
+            ("ShdPnd", mask(self.signals.pending.set())),
+            ("SigBlk", mask(thread.signals.mask)),
+            ("SigIgn", mask(self.signals.with_handler(Some(1)))),
+            ("SigCgt", mask(self.signals.with_handler(None))),
+            ("CapInh", mask(caps.inheritable)),
+            ("CapPrm", mask(caps.permitted)),
+            ("CapEff", mask(caps.effective)),
+            ("CapBnd", mask(caps.bounding)),
+            ("CapAmb", mask(caps.ambient)),
+            ("NoNewPrivs", u8::from(thread.no_new_privs).to_string()),
+        ];
+        lines
+            .iter()
+            .map(|(label, value)| format!("{label}:\t{value}\n"))
+            .collect()
     }
 
     fn maps(&self) -> Vec<u8> {
@@ -603,6 +673,133 @@ mod tests {
         // Each thread still has the one SELinux context.
         let attr = format!("/proc/self/task/{other}/attr/current");
         assert!(p.generated_file(attr.as_bytes()).is_some());
+    }
+
+    /// The value of `label` in a status file.
+    fn status_value(p: &Process, path: &str, label: &str) -> String {
+        let text = String::from_utf8(p.generated_file(path.as_bytes()).unwrap()).unwrap();
+        let mut values = text
+            .lines()
+            .filter_map(|l| l.strip_prefix(label)?.strip_prefix(":\t"));
+        let value = values
+            .next()
+            .unwrap_or_else(|| panic!("no {label}: {text}"));
+        assert_eq!(values.next(), None, "{label} once");
+        value.to_owned()
+    }
+
+    #[test]
+    fn status_describes_the_process() {
+        let (mut p, scratch) = crate::syscall::testing::process();
+        p.set_credentials(crate::creds::Credentials::service(
+            1000,
+            1001,
+            &[3003, 1007],
+            Some(0b101),
+        ));
+        p.umask = 0o77;
+        p.thread_by_tid_mut(4242).name = *b"a\\b\nc\0ignored\0\0\0";
+        p.thread_by_tid_mut(4242).no_new_privs = true;
+        p.mm.write_user(scratch, &[1]).unwrap();
+        p.mm.set_locked(scratch, PAGE_SIZE, true).unwrap();
+        let text = String::from_utf8(p.generated_file(b"/proc/self/status").unwrap()).unwrap();
+        assert!(text.ends_with('\n'));
+        assert_eq!(
+            p.generated_file(b"/proc/4242/status"),
+            Some(text.clone().into_bytes())
+        );
+        let kb = |bytes: u64| format!("{:>8} kB", bytes / 1024);
+        let set = p.mm.resident_set();
+        assert!(set.anonymous >= PAGE_SIZE);
+        let size: u64 =
+            p.mm.vmas()
+                .filter(|v| v.kind != VmaKind::Reserved)
+                .map(|v| v.end - v.start)
+                .sum();
+        for (label, value) in [
+            ("Name", "a\\\\b\\nc".to_owned()),
+            ("Umask", "0077".into()),
+            ("State", "R (running)".into()),
+            ("Tgid", "4242".into()),
+            ("Pid", "4242".into()),
+            ("PPid", "1".into()),
+            ("TracerPid", "0".into()),
+            ("Uid", "1000\t1000\t1000\t1000".into()),
+            ("Gid", "1001\t1001\t1001\t1001".into()),
+            ("Groups", "1007 3003 ".into()),
+            ("VmSize", kb(size)),
+            ("VmLck", "       4 kB".into()),
+            ("VmHWM", kb(p.mm.peak_resident_bytes())),
+            ("VmRSS", kb(p.mm.resident_bytes())),
+            ("RssAnon", kb(set.anonymous)),
+            ("RssFile", kb(set.file)),
+            ("RssShmem", kb(set.shared_memory)),
+            ("VmSwap", "       0 kB".into()),
+            ("Threads", "1".into()),
+            ("CapInh", "0000000000000005".into()),
+            ("CapPrm", "0000000000000005".into()),
+            ("CapEff", "0000000000000005".into()),
+            ("CapBnd", "0000000000000005".into()),
+            ("CapAmb", "0000000000000005".into()),
+            ("NoNewPrivs", "1".into()),
+        ] {
+            assert_eq!(
+                status_value(&p, "/proc/self/status", label),
+                value,
+                "{label}"
+            );
+        }
+        // `stat` counts the same pages.
+        let stat = stat_fields(&p.generated_file(b"/proc/self/stat").unwrap());
+        assert_eq!(
+            stat[24 - 3],
+            (p.mm.resident_bytes() / PAGE_SIZE).to_string()
+        );
+        assert_eq!(stat[23 - 3], size.to_string());
+        assert_eq!(p.generated_file(b"/proc/4243/status"), None);
+    }
+
+    #[test]
+    fn each_thread_has_its_own_status() {
+        let (mut p, _) = crate::syscall::testing::process();
+        let other = p.add_thread(0);
+        // SIGCHLD, blocked by both threads, waits for the process, and
+        // SIGUSR1 for the main thread.
+        let (chld, usr1) = (1 << 16, 1 << 9);
+        p.thread_by_tid_mut(4242).signals.mask = chld | usr1;
+        p.thread_by_tid_mut(other).signals.mask = chld | 0x40;
+        let _ = p.receive_signal(crate::syscall::SigInfo::child(
+            crate::signal::Signal::SIGCHLD,
+            1,
+            0,
+            1,
+            0,
+        ));
+        let sent = p.syscall(crate::syscall::table::nr::TGKILL, [4242, 4242, 10, 0, 0, 0]);
+        assert_eq!(sent, crate::syscall::testing::ret(0));
+        let whole = "/proc/self/status".to_owned();
+        let task = format!("/proc/self/task/{other}/status");
+        for (path, label, value) in [
+            (&whole, "Pid", "4242".to_owned()),
+            (&whole, "SigPnd", format!("{usr1:016x}")),
+            (&whole, "ShdPnd", format!("{chld:016x}")),
+            (&whole, "SigBlk", format!("{:016x}", chld | usr1)),
+            (&whole, "Threads", "2".into()),
+            (&task, "Pid", other.to_string()),
+            (&task, "Tgid", "4242".into()),
+            (&task, "SigPnd", format!("{:016x}", 0)),
+            (&task, "ShdPnd", format!("{chld:016x}")),
+            (&task, "SigBlk", format!("{:016x}", chld | 0x40)),
+        ] {
+            assert_eq!(status_value(&p, path, label), value, "{path} {label}");
+        }
+        // A thread in a blocking call sleeps.
+        p.block_on(&Arc::default());
+        assert_eq!(status_value(&p, &whole, "State"), "S (sleeping)");
+        assert_eq!(status_value(&p, &task, "State"), "R (running)");
+        p.unblock();
+        let missing = format!("/proc/self/task/{}/status", other + 1);
+        assert_eq!(p.generated_file(missing.as_bytes()), None);
     }
 
     /// The fields of `/proc/meminfo`, in order: label and value.

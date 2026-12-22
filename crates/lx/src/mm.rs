@@ -171,6 +171,27 @@ enum PendingFlush {
     TlbAndIcache,
 }
 
+/// How many bytes of its mappings a process has in memory, by what they
+/// map, as `/proc/<pid>/status` breaks its resident set down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ResidentSet {
+    /// Private anonymous memory.
+    pub anonymous: u64,
+    /// Files' pages. A private mapping's are here even once written, which
+    /// lx does not see.
+    pub file: u64,
+    /// Shared memory with no file of its own: memfds and shared anonymous
+    /// mappings.
+    pub shared_memory: u64,
+}
+
+impl ResidentSet {
+    /// All of it.
+    pub fn total(self) -> u64 {
+        self.anonymous + self.file + self.shared_memory
+    }
+}
+
 /// A process address space.
 #[derive(Debug)]
 pub struct AddressSpace {
@@ -180,6 +201,10 @@ pub struct AddressSpace {
     vmas: VmaSet,
     brk_start: u64,
     brk: u64,
+    /// How many of the program's pages are present, and the most that
+    /// ever were.
+    resident: u64,
+    peak_resident: u64,
     pending_flush: PendingFlush,
     /// Frames unmapped since the last flush request, not yet reusable.
     retired: Vec<u64>,
@@ -251,6 +276,8 @@ impl AddressSpace {
             vmas: VmaSet::new(),
             brk_start: 0,
             brk: 0,
+            resident: 0,
+            peak_resident: 0,
             pending_flush: PendingFlush::None,
             retired: Vec::new(),
             windows: None,
@@ -625,6 +652,7 @@ impl AddressSpace {
         let mut cursor = start;
         while let Some(page) = self.tables.next_present(&self.ram, cursor, end) {
             let old = self.tables.unmap(&self.ram, page).expect("present");
+            self.resident -= 1;
             // A shared page stays in its file.
             if self.ram.contains(old.ipa) {
                 self.retired.push(old.ipa);
@@ -679,6 +707,53 @@ impl AddressSpace {
             self.drop_pages(vma.start, vma.end);
         }
         checked
+    }
+
+    /// Counts `pages` more of the program's pages as present.
+    fn count_resident(&mut self, pages: u64) {
+        self.resident += pages;
+        self.peak_resident = self.peak_resident.max(self.resident);
+    }
+
+    /// How many bytes the program's mappings cover, touched or not.
+    pub fn mapped_bytes(&self) -> u64 {
+        self.vmas
+            .iter()
+            .filter(|v| v.kind != VmaKind::Reserved)
+            .map(|v| v.end - v.start)
+            .sum()
+    }
+
+    /// How many bytes of its mappings the program has in memory.
+    pub fn resident_bytes(&self) -> u64 {
+        self.resident * PAGE_SIZE
+    }
+
+    /// The most bytes it ever had in memory at once.
+    pub fn peak_resident_bytes(&self) -> u64 {
+        self.peak_resident * PAGE_SIZE
+    }
+
+    /// [`Self::resident_bytes`], by what is mapped. This looks at every
+    /// page present.
+    pub fn resident_set(&self) -> ResidentSet {
+        let mut set = ResidentSet::default();
+        for vma in self.vmas.iter().filter(|v| v.kind != VmaKind::Reserved) {
+            let bytes = match &vma.backing {
+                Backing::Anonymous => &mut set.anonymous,
+                Backing::Shared { window, .. } if window.file().is_memory() => {
+                    &mut set.shared_memory
+                }
+                Backing::File { .. } | Backing::Shared { .. } => &mut set.file,
+            };
+            let mut cursor = vma.start;
+            while let Some(page) = self.tables.next_present(&self.ram, cursor, vma.end) {
+                *bytes += PAGE_SIZE;
+                cursor = page + PAGE_SIZE;
+            }
+        }
+        debug_assert_eq!(set.total(), self.resident_bytes(), "counted as it came");
+        set
     }
 
     /// How much of `addr..addr + len` is locked, in bytes.
@@ -1185,6 +1260,7 @@ impl AddressSpace {
             })
             .collect();
         let mut downgraded = false;
+        let mut copied = 0;
         let mut result = Ok(());
         for vma in &kept {
             child
@@ -1195,9 +1271,11 @@ impl AddressSpace {
                 continue;
             }
             let ram = &self.ram;
+            let counts = u64::from(vma.kind != VmaKind::Reserved);
             result = self
                 .tables
                 .copy_to(&mut child.tables, ram, vma.start, vma.end, |_, page| {
+                    copied += counts;
                     // The runtime's pages and windows are not guest RAM.
                     if !ram.contains(page.ipa) {
                         return Copied {
@@ -1225,6 +1303,7 @@ impl AddressSpace {
             self.request_tlb_flush();
         }
         result?;
+        child.count_resident(copied);
         child.open_windows = self
             .open_windows
             .iter()
@@ -1429,6 +1508,7 @@ impl AddressSpace {
             Err(MapError::OutOfMemory) => return Err(PopulateError::OutOfMemory),
             Err(MapError::AlreadyMapped) => unreachable!("populating a mapped page"),
         }
+        self.count_resident(1);
         // Another mapping may have written code there.
         if vma.prot.exec {
             self.request_icache_flush();
@@ -1449,6 +1529,7 @@ impl AddressSpace {
             }
             Err(MapError::AlreadyMapped) => unreachable!("populating a mapped page"),
         }
+        self.count_resident(1);
         // The frame may have held other code; the I-cache must not serve it.
         if vma.prot.exec {
             self.request_icache_flush();
@@ -3034,6 +3115,49 @@ mod tests {
             // Shutting down, for the VM's end, takes the rest out.
             mm.close_windows();
             assert_eq!(mapped(&recorder), []);
+        }
+
+        #[test]
+        fn resident_pages_are_counted_by_what_they_map() {
+            let (mut mm, _recorder, file) = setup(2);
+            let start = mm.resident_set();
+            assert_eq!(start, ResidentSet::default());
+            let private = anon(&mut mm, Placement::Hint(0), 3);
+            assert_eq!(mm.resident_bytes(), 0, "nothing touched");
+            assert_eq!(mm.mapped_bytes(), 3 * PAGE_SIZE);
+            mm.write_user(private, &[1; to_usize(2 * PAGE_SIZE)])
+                .unwrap();
+            let shared = map(&mut mm, &file, 2 * PAGE_SIZE, 0);
+            mm.write_user(shared, &[1]).unwrap();
+            let set = ResidentSet {
+                anonymous: 2 * PAGE_SIZE,
+                file: 0,
+                shared_memory: PAGE_SIZE,
+            };
+            assert_eq!(mm.resident_set(), set);
+            assert_eq!(set.total(), 3 * PAGE_SIZE);
+            // A child has them too, and its peak starts there.
+            let child = mm.fork().unwrap();
+            assert_eq!(child.resident_set(), set);
+            assert_eq!(child.peak_resident_bytes(), 3 * PAGE_SIZE);
+            // Moving a page adds none; dropping one leaves the peak.
+            let moved = mm
+                .remap(private, PAGE_SIZE, PAGE_SIZE, Remap::MayMove, true)
+                .unwrap();
+            assert_eq!(mm.resident_set(), set);
+            mm.unmap(moved, PAGE_SIZE).unwrap();
+            mm.discard(shared, PAGE_SIZE).unwrap();
+            assert_eq!(mm.resident_set().total(), PAGE_SIZE);
+            assert_eq!(mm.peak_resident_bytes(), 3 * PAGE_SIZE);
+            // Coming back below the peak does not move it.
+            mm.write_user(shared, &[1]).unwrap();
+            assert_eq!(mm.peak_resident_bytes(), 3 * PAGE_SIZE);
+            // A new program starts from nothing.
+            let fresh = mm.empty_for_exec().unwrap();
+            assert_eq!(
+                (fresh.resident_bytes(), fresh.peak_resident_bytes()),
+                (0, 0)
+            );
         }
 
         #[test]

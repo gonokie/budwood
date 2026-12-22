@@ -66,6 +66,9 @@ pub trait SharedFile: fmt::Debug + Send + Sync {
     /// Flushes the file to stable storage, as `fsync`.
     fn sync(&self) -> Result<(), Errno>;
 
+    /// Whether it is memory with no file of its own, as a memfd is.
+    fn is_memory(&self) -> bool;
+
     /// Records a live writable shared VMA on this file, if the file tracks
     /// them across processes (as a memfd does for `F_SEAL_WRITE`).
     fn track_writable_map(&self) -> Option<WriteMapGuard> {

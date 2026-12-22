@@ -24,6 +24,11 @@
 //!   it. A pin has the label of the context its definition names, or else
 //!   its directory's.
 //!
+//! netbpfload then runs the platform's `bpfloader`, which does the same for
+//! the objects in `/system/etc/bpf` and `/vendor/etc/bpf`. budwood does
+//! too, but for `timeInState.bpf`: its maps hold the CPU time each app has
+//! used, which budwood does not count, and empty ones would say it is none.
+//!
 //! Maps are kept as [`lx::bpf`] keeps them. Programs are pinned, so that
 //! those who check for them find them, but their code is not loaded: no
 //! packet on a Mac passes through them.
@@ -40,6 +45,15 @@ use lx::kernel::Kernel;
 /// Where the Tethering APEX keeps its objects, one directory for each
 /// directory of the bpffs they pin in.
 pub const OBJECTS: &str = "apex/com.android.tethering/etc/bpf";
+/// Where the platform's loader looks for objects: the directory, the one of
+/// the bpffs they pin in (`""` for its root), and the program types it
+/// allows there. An object with a program of another type is left out, as
+/// is one no kernel of Linux's own has a type for (`fuse`).
+const PLATFORM: [(&str, &str, &[u32]); 3] = [
+    ("system/etc/bpf", "", &[1, 2, 5, 7]),
+    ("system/etc/bpf/memevents", "memevents", &[1, 5]),
+    ("vendor/etc/bpf", "vendor", &[1]),
+];
 /// Where the policy's file system labels are.
 pub const POLICY: &str = "system/etc/selinux/plat_sepolicy.cil";
 /// Where the bpffs is mounted.
@@ -514,6 +528,45 @@ pub struct Pin {
     pub label: Option<String>,
 }
 
+/// An object to load: the directory of the bpffs it pins in, its host
+/// path, and the program types it may have, if not any.
+type ObjectFile = (String, PathBuf, Option<&'static [u32]>);
+
+/// The objects of the Android root at `root`, in the order they are loaded:
+/// the Tethering APEX's, then the platform's.
+fn objects(root: &Path) -> io::Result<Vec<ObjectFile>> {
+    let in_dir = |dir: &Path| -> io::Result<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        for file in std::fs::read_dir(dir)? {
+            let path = file?.path();
+            if path.extension().is_some_and(|e| e == "o") {
+                found.push(path);
+            }
+        }
+        found.sort();
+        Ok(found)
+    };
+    let mut objects = Vec::new();
+    if let Ok(dirs) = std::fs::read_dir(root.join(OBJECTS)) {
+        for dir in dirs.flatten().filter(|d| d.path().is_dir()) {
+            let name = dir.file_name().to_string_lossy().into_owned();
+            for path in in_dir(&dir.path())? {
+                objects.push((name.clone(), path, None));
+            }
+        }
+    }
+    objects.sort();
+    for (dir, prefix, allowed) in PLATFORM {
+        let dir = root.join(dir);
+        if dir.is_dir() {
+            for path in in_dir(&dir)? {
+                objects.push((prefix.to_owned(), path, Some(allowed)));
+            }
+        }
+    }
+    Ok(objects)
+}
+
 /// The pins the objects of the Android root at `root` define, for loader
 /// version `loader` on kernel `kernel` of build type `build`, and the
 /// directories they and the policy's rules name, with their labels.
@@ -529,22 +582,9 @@ pub fn plan(
 ) -> io::Result<(Vec<Dir>, Vec<Pin>)> {
     let policy = std::fs::read_to_string(root.join(POLICY)).unwrap_or_default();
     let labels = labels(&policy);
-    let mut objects = Vec::new();
-    if let Ok(dirs) = std::fs::read_dir(root.join(OBJECTS)) {
-        for dir in dirs.flatten().filter(|d| d.path().is_dir()) {
-            for file in std::fs::read_dir(dir.path())?.flatten() {
-                let path = file.path();
-                if path.extension().is_some_and(|e| e == "o") {
-                    let dir = dir.file_name().to_string_lossy().into_owned();
-                    objects.push((dir, path));
-                }
-            }
-        }
-    }
-    objects.sort();
     let mut pins = Vec::new();
     let mut taken = HashSet::new();
-    for (dir, path) in objects {
+    for (dir, path, allowed) in objects(root)? {
         let name = path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -555,11 +595,17 @@ pub fn plan(
         if !(defined.loaders.0..defined.loaders.1).contains(&loader) {
             continue;
         }
-        let place = |subdir: &str| {
-            if subdir.is_empty() {
-                dir.clone()
+        let refused = |p: &ProgDef| allowed.is_some_and(|types| !types.contains(&p.kind()));
+        if defined.programs.iter().any(refused) {
+            continue;
+        }
+        // A pin's path: in `subdir`, or else the object's directory.
+        let place = |subdir: &str, pin: String| {
+            let dir = if subdir.is_empty() { &dir } else { subdir };
+            if dir.is_empty() {
+                pin
             } else {
-                subdir.to_owned()
+                format!("{dir}/{pin}")
             }
         };
         let label = |pin: &str, context: &str| {
@@ -574,7 +620,7 @@ pub fn plan(
                 continue;
             }
             let object = if map.shared { "" } else { name.as_str() };
-            let pin = format!("{}/map_{object}_{}", place(&map.subdir), map.name);
+            let pin = place(&map.subdir, format!("map_{object}_{}", map.name));
             if taken.insert(pin.clone()) {
                 pins.push(Pin {
                     label: label(&pin, &map.context),
@@ -589,7 +635,7 @@ pub fn plan(
             if !program.range.takes(loader, kernel) {
                 continue;
             }
-            let pin = format!("{}/{}", place(&program.subdir), program.pin_name(&name));
+            let pin = place(&program.subdir, program.pin_name(&name));
             let program_name = kernel_name(&program.function)?;
             if taken.insert(pin.clone()) {
                 pins.push(Pin {
@@ -1280,6 +1326,84 @@ mod tests {
         let (dirs, pins) = plan(empty.host(), LOADER_VERSION, KERNEL, "user").unwrap();
         assert_eq!(dirs, [(String::new(), None)]);
         assert!(pins.is_empty());
+    }
+
+    /// An object of one map, `total_map`, and a program in each of
+    /// `sections`.
+    fn traced(sections: &[&'static str]) -> Vec<u8> {
+        let map = map_def(words(1, (0, 1003), 0o640, ANY, ANY), "", "", false, 0);
+        let mut parts = vec![Part("maps", SHT_PROGBITS, 2, map)];
+        let def = prog_def((0, 1003), (0, 0), (0, 0), "");
+        parts.push(Part("progs", SHT_PROGBITS, 2, def));
+        let mut symbols = vec![("total_map", 1, 1, 0), ("run_def", 1, 2, 0)];
+        for (section, index) in sections.iter().zip(3..) {
+            parts.push(Part(
+                section,
+                SHT_PROGBITS,
+                6,
+                vec![0x95, 0, 0, 0, 0, 0, 0, 0],
+            ));
+            symbols.push(("run", STT_FUNC, index, 0));
+        }
+        elf(&parts, &symbols)
+    }
+
+    #[test]
+    fn the_platforms_objects_are_pinned_after_netbpfloads() {
+        let root = root();
+        let write = |path: &str, data: Vec<u8>| {
+            let path = root.host().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, data).unwrap();
+        };
+        let system = "system/etc/bpf";
+        write(
+            &format!("{system}/gpuMem.o"),
+            traced(&["tracepoint/gpu_mem/total"]),
+        );
+        // Its maps would say that no app has used the CPU.
+        write(
+            &format!("{system}/timeInState.bpf"),
+            traced(&["tracepoint/sched/switch"]),
+        );
+        // One program of a type Linux does not have, or that is not
+        // allowed where it is, leaves out all of the object.
+        write(
+            &format!("{system}/fuseMedia.o"),
+            traced(&["skfilter/ok", "fuse/media"]),
+        );
+        write(&format!("{system}/net.o"), traced(&["schedcls/ingress"]));
+        write(
+            &format!("{system}/memevents/events.o"),
+            traced(&["tracepoint/oom/mark_victim"]),
+        );
+        write(
+            &format!("{system}/memevents/probe.o"),
+            traced(&["kprobe/oom"]),
+        );
+        write("vendor/etc/bpf/filter.o", traced(&["skfilter/drop"]));
+        write("vendor/etc/bpf/trace.o", traced(&["tracepoint/a/b"]));
+        let (dirs, pins) = plan(root.host(), LOADER_VERSION, KERNEL, "userdebug").unwrap();
+        let summary: Vec<Summary<'_>> = pins[6..]
+            .iter()
+            .map(|p| (p.path.as_str(), p.owner, p.mode, p.label.clone()))
+            .collect();
+        let map = |path| (path, (0, 1003), 0o640, label("fs_bpf"));
+        let program = |path| (path, (0, 1003), 0o440, label("fs_bpf"));
+        assert_eq!(
+            summary,
+            [
+                map("map_gpuMem_total_map"),
+                program("prog_gpuMem_tracepoint_gpu_mem_total"),
+                map("memevents/map_events_total_map"),
+                program("memevents/prog_events_tracepoint_oom_mark_victim"),
+                map("vendor/map_filter_total_map"),
+                program("vendor/prog_filter_skfilter_drop"),
+            ]
+        );
+        // A pin in the root names no directory.
+        let dirs: Vec<&str> = dirs.iter().map(|(dir, _)| dir.as_str()).collect();
+        assert_eq!(dirs, ["", "memevents", "net_shared", "tethering", "vendor"]);
     }
 
     /// `host`'s guest label.

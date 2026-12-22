@@ -10,6 +10,10 @@ then beta.
 
 ### Added
 
+- An Android root's bpffs also has the maps and programs that the
+  platform's `bpfloader` pins from `/system/etc/bpf`. system_server
+  stopped without the one for GPU memory
+  ([#272](https://github.com/gonokie/budwood/issues/272)).
 - `/proc/config.gz`, listing the kernel options that describe what lx
   does. system_server stopped without it
   ([#257](https://github.com/gonokie/budwood/issues/257)).

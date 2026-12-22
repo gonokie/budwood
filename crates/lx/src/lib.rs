@@ -20,6 +20,7 @@ pub mod errno;
 pub mod exception;
 pub mod fs;
 pub mod gralloc;
+pub mod input;
 mod kconfig;
 pub mod kernel;
 pub mod layout;

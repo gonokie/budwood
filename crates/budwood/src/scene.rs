@@ -17,6 +17,8 @@ use std::sync::Arc;
 use lx::fs::Description;
 use lx::shared::HostMapping;
 
+use crate::windows::{Site, WindowInfo};
+
 /// `layer_state_t`'s changes to a layer's place, as bits of `what`.
 mod change {
     pub(super) const POSITION: i64 = 0x1;
@@ -32,6 +34,7 @@ mod change {
     pub(super) const BUFFER_TRANSFORM: i64 = 0x4_0000;
     pub(super) const CROP: i64 = 0x10_0000;
     pub(super) const DESTINATION_FRAME: i64 = 0x1_0000_0000;
+    pub(super) const TRUSTED_OVERLAY: i64 = 0x4000_0000_0000;
 }
 
 /// The layer flags `eLayerHidden`, `eLayerOpaque` and
@@ -187,7 +190,7 @@ impl Rect {
         !(self.right > self.left && self.bottom > self.top)
     }
 
-    fn intersect(self, other: Self) -> Self {
+    pub(crate) fn intersect(self, other: Self) -> Self {
         Self {
             left: self.left.max(other.left),
             top: self.top.max(other.top),
@@ -207,17 +210,17 @@ impl Rect {
 
 /// An affine map: `x' = a x + b y + tx` and `y' = c x + d y + ty`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Map {
-    a: f32,
-    b: f32,
-    c: f32,
-    d: f32,
-    tx: f32,
-    ty: f32,
+pub(crate) struct Map {
+    pub(crate) a: f32,
+    pub(crate) b: f32,
+    pub(crate) c: f32,
+    pub(crate) d: f32,
+    pub(crate) tx: f32,
+    pub(crate) ty: f32,
 }
 
 impl Map {
-    const IDENTITY: Self = Self {
+    pub(crate) const IDENTITY: Self = Self {
         a: 1.0,
         b: 0.0,
         c: 0.0,
@@ -247,7 +250,7 @@ impl Map {
     }
 
     /// The way back, if there is one.
-    fn inverse(self) -> Option<Self> {
+    pub(crate) fn inverse(self) -> Option<Self> {
         let det = self.a * self.d - self.b * self.c;
         if !det.is_normal() {
             return None;
@@ -269,7 +272,7 @@ impl Map {
     }
 
     /// The smallest rectangle around where `rect` goes.
-    fn bounds(self, rect: Rect) -> Rect {
+    pub(crate) fn bounds(self, rect: Rect) -> Rect {
         let corners = [
             self.apply(rect.left, rect.top),
             self.apply(rect.right, rect.top),
@@ -352,7 +355,13 @@ pub(crate) struct Place {
     pub(crate) transform: i32,
     pub(crate) buffer_crop: Rect,
     pub(crate) frame: Rect,
+    /// Whether it may be over what is touched: as its parent (0), not (1), or
+    /// so (2). Android drops touches through windows that may not.
+    pub(crate) trusted: i32,
 }
+
+/// `TrustedOverlay.ENABLED`.
+const TRUSTED: i32 = 2;
 
 impl Default for Place {
     fn default() -> Self {
@@ -371,6 +380,7 @@ impl Default for Place {
             transform: 0,
             buffer_crop: Rect::default(),
             frame: Rect::default(),
+            trusted: 0,
         }
     }
 }
@@ -469,6 +479,7 @@ struct Placed {
     bounds: Rect,
     alpha: f32,
     hidden: bool,
+    trusted: bool,
 }
 
 /// Every layer, by ID.
@@ -537,6 +548,9 @@ impl Scene {
         if has(change::DESTINATION_FRAME) {
             place.frame = new.frame;
         }
+        if has(change::TRUSTED_OVERLAY) {
+            place.trusted = new.trusted;
+        }
         if has(change::REPARENT) {
             place.parent = new.parent;
             layer.root = false;
@@ -561,6 +575,37 @@ impl Scene {
     /// What is to be seen on a display of `width` by `height`, from the back
     /// to the front.
     pub(crate) fn flatten(&self, width: f32, height: f32) -> Vec<Item> {
+        let mut flat = self.flat(width, height);
+        for &(_, id) in &flat.children.get(&None).cloned().unwrap_or_default() {
+            flat.visit(id, false, 0);
+        }
+        flat.items
+    }
+
+    /// The windows among the layers, which `infos` describes, as they are on a
+    /// display of `width` by `height`: from the front to the back, and those
+    /// that are hidden too.
+    pub(crate) fn windows(
+        &self,
+        width: f32,
+        height: f32,
+        infos: &BTreeMap<i32, WindowInfo>,
+    ) -> Vec<WindowInfo> {
+        let mut flat = self.flat(width, height);
+        let mut order = Vec::new();
+        for &(_, id) in &flat.children.get(&None).cloned().unwrap_or_default() {
+            flat.order(id, false, 0, &mut order);
+        }
+        let front_first = order.iter().rev();
+        front_first
+            .filter_map(|&(id, hidden)| {
+                let info = infos.get(&id).filter(|info| info.takes_input())?;
+                Some(info.placed(id, &flat.site(id, hidden, info)?))
+            })
+            .collect()
+    }
+
+    fn flat(&self, width: f32, height: f32) -> Flat<'_> {
         // Those in each layer, or above or below it, in order.
         let mut children: BTreeMap<Option<i32>, Vec<(i32, i32)>> = BTreeMap::new();
         for (&id, layer) in &self.layers {
@@ -574,17 +619,13 @@ impl Scene {
         for list in children.values_mut() {
             list.sort_unstable();
         }
-        let mut flat = Flat {
+        Flat {
             scene: self,
             children,
             display: Rect::new(0.0, 0.0, width, height),
             placed: BTreeMap::new(),
             items: Vec::new(),
-        };
-        for &(_, id) in &flat.children.get(&None).cloned().unwrap_or_default() {
-            flat.visit(id, false, 0);
         }
-        flat.items
     }
 }
 
@@ -624,6 +665,86 @@ impl Flat<'_> {
         }
     }
 
+    /// Puts layer `id` and those in it in `order`, as [`Flat::visit`] visits
+    /// them, but with the hidden ones, and whether each is.
+    fn order(&mut self, id: i32, hidden: bool, depth: u32, order: &mut Vec<(i32, bool)>) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let Some(placed) = self.place(id, 0) else {
+            return;
+        };
+        let hidden = hidden || placed.hidden;
+        let children = self.children.get(&Some(id)).cloned().unwrap_or_default();
+        let (below, above) = children.split_at(children.partition_point(|&(z, _)| z < 0));
+        for &(_, child) in below {
+            self.order(child, hidden, depth + 1, order);
+        }
+        order.push((id, hidden));
+        for &(_, child) in above {
+            self.order(child, hidden, depth + 1, order);
+        }
+    }
+
+    /// Where the window that layer `id` is, which `info` describes, takes
+    /// input. One with a picture takes it in its parent's coordinates, as its
+    /// own only make the picture fit.
+    fn site(&mut self, id: i32, hidden: bool, info: &WindowInfo) -> Option<Site> {
+        let placed = self.place(id, 0)?;
+        let crop = info.crop.and_then(|crop| self.place(crop, 0));
+        let crop = crop.map(|crop| crop.map.bounds(crop.bounds));
+        let layer = &self.scene.layers[&id];
+        let place = &layer.place;
+        let cropped = |size: Rect| {
+            if place.crop.is_empty() {
+                size
+            } else {
+                size.intersect(place.crop)
+            }
+        };
+        let size = layer.size().map(cropped);
+        let size = size.or((!place.crop.is_empty()).then_some(place.crop));
+        let (mut outer, mut bounds, mut shown) = (placed.map, size, placed.bounds);
+        if layer.picture.is_some() {
+            let own = layer.map();
+            outer = placed.map.after(own.inverse()?);
+            bounds = bounds.map(|bounds| own.bounds(bounds));
+            shown = own.bounds(shown);
+        }
+        #[expect(clippy::cast_precision_loss, reason = "a small margin")]
+        let inset = info.inset as f32;
+        let within = |bounds: Rect| {
+            let across = inset.clamp(0.0, bounds.width().max(0.0) / 2.0);
+            let down = inset.clamp(0.0, bounds.height().max(0.0) / 2.0);
+            Rect::new(
+                bounds.left + across,
+                bounds.top + down,
+                bounds.right - across,
+                bounds.bottom - down,
+            )
+        };
+        let on_display = |bounds: Rect| outer.bounds(shown.intersect(bounds));
+        // One with no size of its own is touched as far as what it is in lets
+        // it, if it is touched all over, but counts from where it is.
+        let whole = on_display(within(bounds.unwrap_or(shown)));
+        let within = within(bounds.unwrap_or_default());
+        let start = Map {
+            tx: within.left,
+            ty: within.top,
+            ..Map::IDENTITY
+        };
+        Some(Site {
+            map: outer.after(start),
+            frame: bounds.map_or(outer.bounds(within), |_| whole),
+            whole,
+            size: size.map(|size| (size.width(), size.height())),
+            alpha: placed.alpha,
+            trusted: placed.trusted,
+            visible: !hidden && (layer.picture.is_none() || placed.alpha > 0.0),
+            crop,
+        })
+    }
+
     /// Where layer `id` is, `depth` parents down from the one asked for;
     /// `None` if it is not on the display.
     fn place(&mut self, id: i32, depth: u32) -> Option<Placed> {
@@ -641,6 +762,7 @@ impl Flat<'_> {
                 bounds: self.display,
                 alpha: 1.0,
                 hidden: false,
+                trusted: false,
             }),
         };
         let placed = parent.and_then(|parent| {
@@ -657,6 +779,10 @@ impl Flat<'_> {
                 bounds,
                 alpha: parent.alpha * layer.place.color[3],
                 hidden: parent.hidden || layer.place.flags & HIDDEN != 0,
+                trusted: match layer.place.trusted {
+                    0 => parent.trusted,
+                    own => own == TRUSTED,
+                },
             })
         });
         self.placed.insert(id, placed);
@@ -1679,5 +1805,177 @@ mod tests {
         };
         set(&mut scene, 3, change::MATRIX, turned);
         assert!(!covers(&scene), "nor straight");
+    }
+
+    /// Where layer `id` is a window, `inset` from its edges and touched no
+    /// further than `crop`, on a display of 100 by 100.
+    fn site(scene: &Scene, id: i32, inset: i32, crop: Option<i32>) -> Option<Site> {
+        let mut info = WindowInfo::with_token(1);
+        (info.inset, info.crop) = (inset, crop);
+        scene.flat(100.0, 100.0).site(id, false, &info)
+    }
+
+    #[test]
+    fn a_window_is_where_its_layer_is() {
+        let mut scene = scene();
+        scene.add(2, Some(1), false, false);
+        let at = Place {
+            x: 10.0,
+            y: 20.0,
+            ..Place::default()
+        };
+        set(&mut scene, 2, change::POSITION, at);
+        // With no size of its own, all of what it is in is its to be touched,
+        // but it is where it is, and has no size there.
+        let there = site(&scene, 2, 0, None).unwrap();
+        assert_eq!((there.size, there.visible), (None, true));
+        assert_eq!(there.whole, Rect::new(0.0, 0.0, 100.0, 100.0));
+        assert_eq!(there.frame, Rect::new(10.0, 20.0, 10.0, 20.0));
+        assert_eq!(there.map.apply(0.0, 0.0), (10.0, 20.0));
+        let there = site(&scene, 2, 2, None).unwrap();
+        assert_eq!(there.whole, Rect::new(2.0, 2.0, 98.0, 98.0));
+        assert_eq!(there.map.apply(0.0, 0.0), (10.0, 20.0));
+        // One with a crop is that large, and starts there.
+        let crop = Rect::new(5.0, 6.0, 25.0, 46.0);
+        set(
+            &mut scene,
+            2,
+            change::CROP,
+            Place {
+                crop,
+                ..Place::default()
+            },
+        );
+        let there = site(&scene, 2, 0, None).unwrap();
+        assert_eq!(there.size, Some((20.0, 40.0)));
+        assert_eq!(there.frame, Rect::new(15.0, 26.0, 35.0, 66.0));
+        assert_eq!(there.whole, there.frame);
+        assert_eq!(there.map.apply(0.0, 0.0), (15.0, 26.0));
+        // Its shadow is not touched; one all shadow is no larger than nothing.
+        let there = site(&scene, 2, 3, None).unwrap();
+        assert_eq!(there.frame, Rect::new(18.0, 29.0, 32.0, 63.0));
+        assert_eq!(there.map.apply(0.0, 0.0), (18.0, 29.0));
+        let there = site(&scene, 2, 90, None).unwrap();
+        assert_eq!(there.frame, Rect::new(25.0, 46.0, 25.0, 46.0));
+        let there = site(&scene, 2, -4, None).unwrap();
+        assert_eq!(there.frame, Rect::new(15.0, 26.0, 35.0, 66.0));
+        // It is cropped to another layer, wherever that is.
+        color(&mut scene, 3, 1, [0.0; 3], 0, Rect::new(1.0, 2.0, 3.0, 4.0));
+        let there = site(&scene, 2, 0, Some(3)).unwrap();
+        assert_eq!(there.crop, Some(Rect::new(1.0, 2.0, 3.0, 4.0)));
+        assert_eq!(site(&scene, 2, 0, Some(99)).unwrap().crop, None);
+        assert!(site(&scene, 99, 0, None).is_none());
+    }
+
+    #[test]
+    fn a_window_with_a_picture_is_as_large_as_it_is_shown() {
+        let mut scene = scene();
+        picture(&mut scene, 2, (4, 2), &[RED; 8]);
+        let frame = Rect::new(10.0, 20.0, 18.0, 26.0);
+        set(
+            &mut scene,
+            2,
+            change::DESTINATION_FRAME,
+            Place {
+                frame,
+                ..Place::default()
+            },
+        );
+        // Its picture is twice and three times as large on the display, and a
+        // pixel there is a pixel to the window.
+        let there = site(&scene, 2, 1, None).unwrap();
+        assert_eq!(there.frame, Rect::new(11.0, 21.0, 17.0, 25.0));
+        assert_eq!(there.map.apply(1.0, 1.0), (12.0, 22.0));
+        assert_eq!(there.size, Some((4.0, 2.0)));
+        let crop = Rect::new(0.0, 0.0, 2.0, 2.0);
+        set(
+            &mut scene,
+            2,
+            change::CROP,
+            Place {
+                crop,
+                ..Place::default()
+            },
+        );
+        let there = site(&scene, 2, 0, None).unwrap();
+        assert_eq!(there.frame, Rect::new(10.0, 20.0, 14.0, 26.0));
+        // A picture seen through takes no touches; no picture does.
+        assert!(there.visible);
+        let clear = Place {
+            color: [0.0; 4],
+            ..Place::default()
+        };
+        set(&mut scene, 2, change::ALPHA, clear);
+        let there = site(&scene, 2, 0, None).unwrap();
+        assert_eq!((there.visible, there.alpha), (false, 0.0));
+        scene.show(2, None);
+        assert!(site(&scene, 2, 0, None).unwrap().visible);
+    }
+
+    #[test]
+    fn trust_is_inherited_until_a_layer_says_otherwise() {
+        let mut scene = scene();
+        scene.add(2, Some(1), false, false);
+        scene.add(3, Some(2), false, false);
+        let trusted = |scene: &Scene| [1, 2, 3].map(|id| site(scene, id, 0, None).unwrap().trusted);
+        assert_eq!(trusted(&scene), [false; 3]);
+        let trust = |trusted| Place {
+            trusted,
+            ..Place::default()
+        };
+        set(&mut scene, 1, change::TRUSTED_OVERLAY, trust(2));
+        assert_eq!(trusted(&scene), [true; 3]);
+        set(&mut scene, 2, change::TRUSTED_OVERLAY, trust(1));
+        assert_eq!(trusted(&scene), [true, false, false]);
+        set(&mut scene, 3, change::TRUSTED_OVERLAY, trust(2));
+        assert_eq!(trusted(&scene), [true, false, true]);
+    }
+
+    #[test]
+    fn windows_are_listed_from_the_front_with_the_hidden_ones() {
+        let mut scene = scene();
+        for (id, parent) in [(2, 1), (3, 1), (4, 3), (5, 3), (6, 1)] {
+            scene.add(id, Some(parent), false, false);
+        }
+        set(
+            &mut scene,
+            5,
+            change::LAYER,
+            Place {
+                z: -1,
+                ..Place::default()
+            },
+        );
+        let hidden = Place {
+            flags: HIDDEN,
+            mask: HIDDEN,
+            ..Place::default()
+        };
+        set(&mut scene, 3, change::FLAGS, hidden);
+        let window = WindowInfo::with_token(1);
+        // Layer 6 is no window, and 99 no layer.
+        let mut infos = BTreeMap::new();
+        for id in [2, 3, 4, 5, 99] {
+            infos.insert(id, window.clone());
+        }
+        infos.insert(6, WindowInfo::default());
+        let list = |scene: &Scene| {
+            let windows = scene.windows(100.0, 100.0, &infos);
+            let seen = |window: &WindowInfo| (window.id, window.is_visible());
+            windows.iter().map(seen).collect::<Vec<_>>()
+        };
+        let all = [(4, false), (3, false), (5, false), (2, true)];
+        assert_eq!(list(&scene), all);
+        // One taken out is in it no more.
+        set(&mut scene, 2, change::REPARENT, Place::default());
+        assert_eq!(list(&scene), all[..3]);
+        // Nor what is without a bottom.
+        for id in 100..160 {
+            let parent = if id == 100 { 1 } else { id - 1 };
+            scene.add(id, Some(parent), false, false);
+        }
+        let deep: BTreeMap<i32, WindowInfo> = [(120, window.clone()), (159, window)].into();
+        let windows = scene.windows(100.0, 100.0, &deep);
+        assert_eq!(windows.iter().map(|w| w.id).collect::<Vec<_>>(), [120]);
     }
 }

@@ -20,6 +20,7 @@ use budwood::dnsresolver;
 use budwood::gatekeeper;
 use budwood::health;
 use budwood::init;
+use budwood::input::{self, Inputs};
 use budwood::lmkd;
 use budwood::logd;
 use budwood::machine::{self, Launch, Outcome};
@@ -56,13 +57,13 @@ fn main() -> ExitCode {
                 // SAFETY: budwood has no other threads yet.
                 unsafe { std::env::set_var("MVK_CONFIG_LOG_LEVEL", "1") };
             }
-            let run = move |screen| {
+            let run = move |window| {
                 run(
                     &config,
                     root.as_deref(),
                     sockets,
                     vulkan.as_deref(),
-                    screen,
+                    window,
                     &program,
                     &args,
                 )
@@ -70,7 +71,7 @@ fn main() -> ExitCode {
             if window {
                 let side = |n: i32| u16::try_from(n).expect("a small display");
                 let size = (side(HEADLESS.width), side(HEADLESS.height));
-                let why = budwood::window::run(size, |screen| run(Some(screen)));
+                let why = budwood::window::run(size, |screen, inputs| run(Some((screen, inputs))));
                 eprintln!("budwood: {why}");
                 ExitCode::from(EXIT_RUNTIME_ERROR)
             } else {
@@ -98,7 +99,7 @@ fn run(
     root: Option<&Path>,
     sockets: Vec<machine::InitSocket>,
     vulkan: Option<&Path>,
-    screen: Option<Arc<dyn Screen>>,
+    window: Option<(Arc<dyn Screen>, Arc<Inputs>)>,
     program: &OsString,
     args: &[OsString],
 ) -> u8 {
@@ -112,7 +113,7 @@ fn run(
     if vulkan.is_some() && !root.is_some_and(android::is_android_root) {
         return fail("--vulkan needs --root with an Android system: it is Android's driver".into());
     }
-    if screen.is_some() && !root.is_some_and(android::is_android_root) {
+    if window.is_some() && !root.is_some_and(android::is_android_root) {
         return fail(
             "--window needs --root with an Android system: it is Android's display".into(),
         );
@@ -159,6 +160,7 @@ fn run(
     let mut binds = Vec::new();
     let mut bpf = Vec::new();
     let mut init_services = None;
+    let mut input_devices = Vec::new();
     let mut binder_services: Vec<(String, Arc<dyn HostService>)> = Vec::new();
     if root != Path::new("/") {
         // A separate root is a system image: run as its root user, with
@@ -297,6 +299,14 @@ fn run(
                 ));
             }
             // Nor is anything composed but by macOS.
+            let (screen, inputs) = window.unzip();
+            if let Some(inputs) = inputs {
+                input_devices = inputs.devices().to_vec();
+                match Inputs::directory() {
+                    Ok(dir) => tmpfs.push((input::DIRECTORY.as_bytes().to_vec(), dir)),
+                    Err(e) => return fail(format!("cannot make the input devices: {e}")),
+                }
+            }
             let compositor = Compositor::new(HEADLESS);
             binder_services.push((
                 compositor::TRANSACTIONS_NAME.to_owned(),
@@ -329,6 +339,7 @@ fn run(
         properties: property_service,
         bpf,
         vendor,
+        inputs: input_devices,
         random,
         init_services,
     };

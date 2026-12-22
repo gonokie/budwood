@@ -5,6 +5,9 @@
 //! each frame into an `IOSurface`, memory the Mac's GPU reads where it is,
 //! and gives it to the window's layer. macOS does the rest.
 //!
+//! The window's mouse and keys go to Android's input devices
+//! ([`crate::input`]).
+//!
 //! AppKit is Objective-C, called here through its runtime: budwood needs
 //! little of it, and no other crate.
 
@@ -12,6 +15,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::ptr::null_mut;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::input::Inputs;
 use crate::scene::{Frame, Rows, Screen};
 
 /// An Objective-C object, class or selector, or a Core Foundation object.
@@ -26,6 +30,13 @@ struct Rect {
     height: f64,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct Point {
+    x: f64,
+    y: f64,
+}
+
 #[link(name = "objc")]
 unsafe extern "C" {
     fn objc_getClass(name: *const c_char) -> Id;
@@ -37,6 +48,11 @@ unsafe extern "C" {
 
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {}
+
+#[link(name = "Foundation", kind = "framework")]
+unsafe extern "C" {
+    static NSDefaultRunLoopMode: Id;
+}
 
 #[link(name = "QuartzCore", kind = "framework")]
 unsafe extern "C" {
@@ -240,32 +256,148 @@ impl Screen for Window {
 /// if there can be no window, with why.
 pub fn run(
     (width, height): (u16, u16),
-    guest: impl FnOnce(Arc<dyn Screen>) -> u8 + Send + 'static,
+    guest: impl FnOnce(Arc<dyn Screen>, Arc<Inputs>) -> u8 + Send + 'static,
 ) -> String {
     let app = send!(class(c"NSApplication"), c"sharedApplication"; Id);
-    let window = pooled(|| open(app, width, height));
-    let Some(window) = window else {
+    let opened = pooled(|| open(app, width, height));
+    let Some((window, view)) = opened else {
         return "cannot make a window".into();
     };
     let window: Arc<dyn Screen> = Arc::new(window);
+    let inputs = Arc::new(Inputs::new(width, height));
+    let heard = Arc::clone(&inputs);
     let spawned = std::thread::Builder::new()
         .name("budwood-guest".into())
         // As much as a process's first thread has.
         .stack_size(8 << 20)
         .spawn(move || {
-            let status = guest(window);
+            let status = guest(window, inputs);
             std::process::exit(status.into());
         });
     if let Err(e) = spawned {
         return format!("cannot start a thread for the program: {e}");
     }
+    send!(app, c"finishLaunching"; ());
     // Ends the process itself, when the window is closed or the app quit.
-    send!(app, c"run"; ());
-    "the window's app stopped".into()
+    // SAFETY: a constant of the framework's, set when it is loaded.
+    let mode = unsafe { NSDefaultRunLoopMode };
+    loop {
+        pooled(|| {
+            let forever = send!(class(c"NSDate"), c"distantFuture"; Id);
+            let event = send!(
+                app,
+                c"nextEventMatchingMask:untilDate:inMode:dequeue:",
+                u64::MAX => u64,
+                forever => Id,
+                mode => Id,
+                true => bool;
+                Id
+            );
+            if !hear(app, view, (width, height), event, &heard) {
+                send!(app, c"sendEvent:", event => Id; ());
+            }
+        });
+    }
 }
 
-/// Makes the app and its window.
-fn open(app: Id, width: u16, height: u16) -> Option<Window> {
+/// `NSEventType`s.
+mod event {
+    pub(super) const MOUSE_DOWN: u64 = 1;
+    pub(super) const MOUSE_UP: u64 = 2;
+    pub(super) const MOUSE_DRAGGED: u64 = 6;
+    pub(super) const KEY_DOWN: u64 = 10;
+    pub(super) const KEY_UP: u64 = 11;
+    pub(super) const FLAGS_CHANGED: u64 = 12;
+    pub(super) const APP_KIT: u64 = 13;
+}
+/// `NSEventSubtypeApplicationDeactivated`.
+const DEACTIVATED: i16 = 2;
+/// `NSEventModifierFlagCommand`, and those of the other keys that change the
+/// flags: Caps Lock, Shift, Control and Option, by the keys' codes.
+const COMMAND: u64 = 1 << 20;
+const FLAG_KEYS: [(u16, u64); 7] = [
+    (57, 1 << 16),
+    (56, 1 << 17),
+    (60, 1 << 17),
+    (59, 1 << 18),
+    (62, 1 << 18),
+    (58, 1 << 19),
+    (61, 1 << 19),
+];
+/// The Q key's code: with Command it quits, as in every app.
+const Q: u16 = 12;
+
+/// Tells `inputs` of `event`, which happened to `view`, the content of the
+/// window for a display of `size`. Whether AppKit is not to have it too.
+fn hear(app: Id, view: Id, size: (u16, u16), event: Id, inputs: &Inputs) -> bool {
+    let kind = send!(event, c"type"; u64);
+    let flags = send!(event, c"modifierFlags"; u64);
+    match kind {
+        event::MOUSE_DOWN | event::MOUSE_DRAGGED => {
+            let at = send!(event, c"locationInWindow"; Point);
+            let bounds = send!(view, c"bounds"; Rect);
+            let inside = at.x >= 0.0
+                && at.y >= 0.0
+                && at.x < bounds.width
+                && at.y < bounds.height
+                && send!(event, c"window"; Id) == send!(view, c"window"; Id);
+            // One that starts inside is followed outside, along the edge.
+            if kind == event::MOUSE_DOWN && inside || kind == event::MOUSE_DRAGGED {
+                let (x, y) = on_display(at, bounds, size);
+                if kind == event::MOUSE_DOWN || inputs.is_touched() {
+                    inputs.touch(x, y);
+                }
+            }
+            false
+        }
+        event::MOUSE_UP => {
+            inputs.lift();
+            false
+        }
+        event::KEY_DOWN if flags & COMMAND != 0 => {
+            if send!(event, c"keyCode"; u16) == Q {
+                send!(app, c"terminate:", null_mut() => Id; ());
+            }
+            false
+        }
+        event::KEY_DOWN | event::KEY_UP => {
+            let code = send!(event, c"keyCode"; u16);
+            inputs.key(code, kind == event::KEY_DOWN);
+            // AppKit would beep, as nothing in the window takes keys.
+            true
+        }
+        event::FLAGS_CHANGED => {
+            let code = send!(event, c"keyCode"; u16);
+            if let Some(&(_, flag)) = FLAG_KEYS.iter().find(|&&(key, _)| key == code) {
+                // The flag stays while the other key of a pair is down.
+                inputs.key(code, flags & flag != 0 && !inputs.is_down(code));
+            }
+            false
+        }
+        event::APP_KIT if send!(event, c"subtype"; i16) == DEACTIVATED => {
+            inputs.release();
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Where `at`, a point in a view with `bounds`, is on a display of `size`:
+/// the view counts up from the bottom.
+#[expect(clippy::cast_possible_truncation, reason = "within the display")]
+fn on_display(at: Point, bounds: Rect, size: (u16, u16)) -> (i32, i32) {
+    let scale = |part: f64, whole: f64, side: u16| {
+        let side = f64::from(side);
+        (part / whole * side).floor().clamp(0.0, side - 1.0) as i32
+    };
+    (
+        scale(at.x, bounds.width, size.0),
+        scale(bounds.height - at.y, bounds.height, size.1),
+    )
+}
+
+/// Makes the app and its window, and gives the window's content too.
+fn open(app: Id, width: u16, height: u16) -> Option<(Window, Id)> {
     send!(app, c"setActivationPolicy:", REGULAR => i64; bool);
     let size = (usize::from(width), usize::from(height));
     let buffer = |_| {
@@ -332,7 +464,7 @@ fn open(app: Id, width: u16, height: u16) -> Option<Window> {
     send!(window, c"makeKeyAndOrderFront:", null_mut() => Id; ());
     // Where the user is, even if another app fills the screen.
     send!(app, c"activateIgnoringOtherApps:", true => bool; ());
-    Some(Window {
+    let window = Window {
         size,
         shown: Mutex::new(Shown {
             layer,
@@ -340,5 +472,6 @@ fn open(app: Id, width: u16, height: u16) -> Option<Window> {
             next: 0,
             last: Frame::default(),
         }),
-    })
+    };
+    Some((window, view))
 }

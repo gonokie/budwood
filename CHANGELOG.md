@@ -10,6 +10,10 @@ then beta.
 
 ### Added
 
+- The Mac's mouse and keyboard work in the window. Android has a touchscreen,
+  which the mouse touches, and a keyboard, on which Escape is Back; and it is
+  told where its windows are, so that touches and keys reach them
+  ([#304](https://github.com/gonokie/budwood/issues/304)).
 - Android finishes booting: the compositor takes WindowManager's word that it
   has. The launcher and other apps start
   ([#305](https://github.com/gonokie/budwood/issues/305)).

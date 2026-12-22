@@ -78,6 +78,9 @@ const ADD_TUNNEL_MODE_ENABLED_LISTENER: u32 = 44;
 const REMOVE_TUNNEL_MODE_ENABLED_LISTENER: u32 = 45;
 const ADD_HDR_LAYER_INFO_LISTENER: u32 = 50;
 const REMOVE_HDR_LAYER_INFO_LISTENER: u32 = 51;
+/// Who is to be told where the windows are.
+const ADD_WINDOW_INFOS_LISTENER: u32 = 66;
+const REMOVE_WINDOW_INFOS_LISTENER: u32 = 67;
 const GET_OVERLAY_SUPPORT: u32 = 68;
 /// Its last call: `removeActivePictureListener`.
 const LAST_CALL: u32 = 76;
@@ -274,6 +277,8 @@ pub struct Compositor {
     /// The layers made, through every client.
     layers: Arc<Layers>,
     vsync: Arc<Vsync>,
+    /// Whom those told of windows answer.
+    publisher: Arc<dyn HostService>,
 }
 
 impl Compositor {
@@ -283,6 +288,7 @@ impl Compositor {
             display,
             token: Arc::new(Token),
             layers: Arc::default(),
+            publisher: Arc::new(Publisher),
             vsync: Vsync::new(DISPLAY_ID, display.period().unsigned_abs()),
         }
     }
@@ -291,14 +297,41 @@ impl Compositor {
     /// display is shown on `screen`, if there is one.
     pub fn transactions(&self, screen: Option<Arc<dyn Screen>>) -> Transactions {
         let size = (self.display.width, self.display.height);
-        let screen = screen.map(|screen| (screen, size));
-        Transactions::new(Arc::clone(&self.layers), Arc::clone(&self.vsync), screen)
+        Transactions::new(
+            Arc::clone(&self.layers),
+            Arc::clone(&self.vsync),
+            screen,
+            size,
+        )
     }
 }
 
 impl HostService for Compositor {
     fn descriptor(&self) -> &str {
         "android.gui.ISurfaceComposer"
+    }
+
+    fn call_with_binders(
+        &self,
+        code: u32,
+        data: &[u8],
+        binders: &[u32],
+        sender: Sender,
+    ) -> Result<Parcel, i32> {
+        match (code, binders) {
+            // `WindowInfosListenerInfo`: its number, and whom it tells that it
+            // got the news.
+            (ADD_WINDOW_INFOS_LISTENER, &[listener]) => {
+                let number = self.layers.listen(listener);
+                let mut reply = present(|p| {
+                    p.i64(number).service(Arc::clone(&self.publisher));
+                })?;
+                reply.keep(listener);
+                Ok(reply)
+            }
+            (REMOVE_WINDOW_INFOS_LISTENER, _) => Parcel::ok(|_| {}),
+            _ => self.call(code, data, sender),
+        }
     }
 
     fn call(&self, code: u32, _data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
@@ -354,6 +387,9 @@ pub(crate) struct Layers(Mutex<Made>);
 
 #[derive(Debug, Default)]
 struct Made {
+    /// Those who are told of windows, and how many there ever were.
+    listeners: Vec<(u32, i64)>,
+    listened: i64,
     handles: Vec<Arc<dyn HostService>>,
     /// Those nobody asked about yet ([`Layers::take_new`]).
     new: Vec<NewLayer>,
@@ -408,6 +444,33 @@ impl Layers {
         std::mem::take(&mut self.lock().new)
     }
 
+    /// Adds `listener`, a handle, to those who are told of windows, and gives
+    /// its number.
+    pub(crate) fn listen(&self, listener: u32) -> i64 {
+        let mut made = self.lock();
+        made.listened += 1;
+        let number = made.listened;
+        made.listeners.push((listener, number));
+        number
+    }
+
+    /// Those who are told of windows, and how many there ever were.
+    pub(crate) fn listeners(&self) -> (Vec<u32>, i64) {
+        let made = self.lock();
+        let handles = made.listeners.iter().map(|&(handle, _)| handle);
+        (handles.collect(), made.listened)
+    }
+
+    /// The ID of the layer whose handle `service` is, if one's.
+    pub(crate) fn id_of(&self, service: &Arc<dyn HostService>) -> Option<i32> {
+        let index = self
+            .lock()
+            .handles
+            .iter()
+            .position(|h| Arc::ptr_eq(h, service))?;
+        i32::try_from(index + 1).ok()
+    }
+
     /// The handle of layer `id`, if there is one.
     pub(crate) fn handle(&self, id: i32) -> Option<Arc<dyn HostService>> {
         let index = usize::try_from(id).ok()?.checked_sub(1)?;
@@ -457,6 +520,21 @@ impl HostService for Client {
             }
             _ => unsupported(code, LAST_CLIENT_CALL),
         }
+    }
+}
+
+/// An `IWindowInfosPublisher`, which those told of windows tell that they were:
+/// nothing waits for that.
+#[derive(Debug)]
+struct Publisher;
+
+impl HostService for Publisher {
+    fn descriptor(&self) -> &str {
+        "android.gui.IWindowInfosPublisher"
+    }
+
+    fn call(&self, _code: u32, _data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
+        Parcel::ok(|_| {})
     }
 }
 
@@ -641,7 +719,7 @@ mod tests {
             EX_UNSUPPORTED_OPERATION,
             "budwood's display has no such feature",
         );
-        for code in [4, 9, 11, 33, 35, 67, 69, 76] {
+        for code in [4, 9, 11, 33, 35, 65, 69, 76] {
             assert_ne!(code, CREATE_CONNECTION);
             assert_eq!(
                 call(&compositor, code),
@@ -731,6 +809,32 @@ mod tests {
     }
 
     #[test]
+    fn who_wants_to_know_of_windows_is_kept() {
+        let compositor = Compositor::new(HEADLESS);
+        for (listener, number) in [(9, 1u32), (8, 2)] {
+            let reply = compositor.call_with_binders(66, &[], &[listener], SENDER);
+            let reply = reply.unwrap();
+            assert_eq!(reply.kept(), [listener]);
+            // No exception; present, its size, the number and the publisher.
+            let (data, objects) = reply.into_parts();
+            assert_eq!(objects, [20]);
+            assert_eq!(words_of(&data)[..5], [0, 1, 40, number, 0]);
+        }
+        assert_eq!(compositor.layers.listeners(), (vec![9, 8], 2));
+        let gone = compositor.call_with_binders(67, &[], &[9], SENDER);
+        assert_eq!(gone.map(Parcel::into_data), Ok(words(&[0])));
+        // Without a listener there is nobody to tell.
+        let none = compositor.call_with_binders(66, &[], &[], SENDER).unwrap();
+        assert_ne!(none.data()[..4], [0; 4]);
+        assert_eq!(compositor.layers.listeners().1, 2);
+        // Any other call is as it was.
+        let ids = compositor.call_with_binders(6, &[], &[], SENDER).unwrap();
+        assert_eq!(Ok(ids.into_data()), call(&compositor, 6));
+        assert_eq!(Publisher.descriptor(), "android.gui.IWindowInfosPublisher");
+        assert_eq!(call(&Publisher, 1), Ok(words(&[0])));
+    }
+
+    #[test]
     fn transactions_reach_the_layers_clients_make() {
         let compositor = Compositor::new(HEADLESS);
         let transactions = compositor.transactions(None);
@@ -739,6 +843,9 @@ mod tests {
         assert!(layers.handle(1).is_none());
         let (id, handle) = layers.add(None, 0).unwrap();
         assert!(Arc::ptr_eq(&layers.handle(id).unwrap(), &handle));
+        assert_eq!(layers.id_of(&handle), Some(id));
+        let other: Arc<dyn HostService> = Arc::new(Token);
+        assert_eq!(layers.id_of(&other), None);
         assert!([-1, 0, 2].iter().all(|&id| layers.handle(id).is_none()));
         // One in it, made through a client, with a colour and hidden.
         let client = Client {

@@ -303,6 +303,8 @@ pub struct Kernel {
     live: RwLock<BTreeMap<Vec<u8>, LiveFile>>,
     /// The Binder devices opened so far, by guest path.
     binder: Mutex<BTreeMap<&'static [u8], Arc<binder::Context>>>,
+    /// The input devices.
+    inputs: Mutex<Vec<Arc<crate::input::Device>>>,
     /// The waiters on futexes in shared mappings, by file and offset, with
     /// their bitsets. Taken after a process's lock.
     shared_futexes: Mutex<BTreeMap<SharedFutex, FutexQueue>>,
@@ -1029,6 +1031,23 @@ impl Kernel {
     /// The names Unix sockets are bound to.
     pub(crate) fn names(&self) -> MutexGuard<'_, Namespace> {
         lock(&self.names)
+    }
+
+    /// Has input device `device` at its path.
+    pub fn add_input(&self, device: Arc<crate::input::Device>) {
+        lock(&self.inputs).push(device);
+    }
+
+    /// Opens the input device at the canonical guest path `path`, if there is
+    /// one, as a program does.
+    pub fn open_input(&self, path: &[u8]) -> Option<crate::input::Handle> {
+        self.input_device(path).map(|device| device.open())
+    }
+
+    /// The input device at the canonical guest path `path`, if there is one.
+    pub(crate) fn input_device(&self, path: &[u8]) -> Option<Arc<crate::input::Device>> {
+        let inputs = lock(&self.inputs);
+        inputs.iter().find(|device| device.path() == path).cloned()
     }
 
     /// The Binder device at the canonical guest path `path`, if there is

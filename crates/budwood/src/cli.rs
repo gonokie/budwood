@@ -43,7 +43,7 @@ Options:
                        such as libMoltenVK.dylib. Needs an Android root.
                        Experimental
       --window         Show Android's display in a macOS window. Needs an
-                       Android root. There is no touch or keyboard yet
+                       Android root. The mouse is a finger on it
   -h, --help           Print help
   -V, --version        Print version
 

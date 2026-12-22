@@ -10,6 +10,9 @@ then beta.
 
 ### Added
 
+- The compositor tells apps what buffers its display can show: 8-bit sRGB
+  ones. Apps that draw crashed without an answer
+  ([#269](https://github.com/gonokie/budwood/issues/269)).
 - An Android root's bpffs also has the maps and programs that the
   platform's `bpfloader` pins from `/system/etc/bpf`. system_server
   stopped without the one for GPU memory

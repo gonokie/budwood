@@ -14,7 +14,7 @@ use budwood::apexservice::{self, ApexService};
 use budwood::audio;
 use budwood::bpfloader;
 use budwood::cli::{self, Command};
-use budwood::compositor::{self, Compositor, HEADLESS, Transactions};
+use budwood::compositor::{self, Compositor, HEADLESS};
 use budwood::data;
 use budwood::dnsresolver;
 use budwood::gatekeeper;
@@ -259,14 +259,12 @@ fn run(
                 ));
             }
             // Nor is anything composed but by macOS.
-            binder_services.push((
-                compositor::NAME.to_owned(),
-                Arc::new(Compositor::new(HEADLESS)),
-            ));
+            let compositor = Compositor::new(HEADLESS);
             binder_services.push((
                 compositor::TRANSACTIONS_NAME.to_owned(),
-                Arc::new(Transactions),
+                Arc::new(compositor.transactions()),
             ));
+            binder_services.push((compositor::NAME.to_owned(), Arc::new(compositor)));
         }
     }
     let launch = Launch {

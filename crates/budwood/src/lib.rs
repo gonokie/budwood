@@ -29,6 +29,7 @@ pub mod shim;
 pub mod suspend;
 #[cfg(test)]
 mod testing;
+pub mod transactions;
 pub mod vold;
 pub mod vsync;
 pub mod vulkan;

@@ -19,7 +19,7 @@
 //! - Client connections (`ISurfaceComposerClient`), which make layers:
 //!   each has a handle and its own ID, and nothing is drawn on it yet.
 //! - Transactions, which libgui sends to the older `ISurfaceComposer`
-//!   (as `SurfaceFlinger`): taken, and nothing done with them yet.
+//!   (as `SurfaceFlinger`): applied and answered ([`crate::transactions`]).
 //! - Listeners for region sampling, FPS, tunnel mode and HDR layers are
 //!   accepted, and never called: nothing is sampled or counted, no layer
 //!   is tunnelled, and none is HDR.
@@ -38,14 +38,14 @@
 //! their defaults, so the replies give only the fields up to the last one
 //! that matters.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use lx::binder::Sender;
 use lx::binder::host::{BAD_VALUE, HostService, UNKNOWN_TRANSACTION};
 use lx::binder::parcel::{EX_UNSUPPORTED_OPERATION, Parcel, Reader};
 use lx::fs::{Description, SocketType, Ucred, UnixSocket};
 
+use crate::transactions::Transactions;
 use crate::vsync::{Connection, Vsync};
 
 /// The compositor's name in servicemanager.
@@ -84,9 +84,6 @@ const LAST_CALL: u32 = 76;
 const CREATE_SURFACE: u32 = 1;
 /// Its last call: `getSchedulingPolicy`.
 const LAST_CLIENT_CALL: u32 = 6;
-
-/// The older `ISurfaceComposer`'s one call.
-const SET_TRANSACTION_STATE: u32 = 8;
 
 /// `IDisplayEventConnection`'s.
 const STEAL_RECEIVE_CHANNEL: u32 = 1;
@@ -281,6 +278,11 @@ impl Compositor {
             vsync: Vsync::new(DISPLAY_ID, display.period().unsigned_abs()),
         }
     }
+
+    /// Its older interface, for the same layers and display.
+    pub fn transactions(&self) -> Transactions {
+        Transactions::new(Arc::clone(&self.layers), Arc::clone(&self.vsync))
+    }
 }
 
 impl HostService for Compositor {
@@ -332,16 +334,25 @@ impl HostService for Compositor {
     }
 }
 
-/// The layers, as their IDs count them.
+/// The layers: their handles, the first of them layer 1's.
 #[derive(Debug, Default)]
-struct Layers {
-    last_id: AtomicI32,
-}
+pub(crate) struct Layers(Mutex<Vec<Arc<dyn HostService>>>);
 
 impl Layers {
-    /// A new layer's ID.
-    fn next_id(&self) -> i32 {
-        self.last_id.fetch_add(1, Ordering::Relaxed) + 1
+    /// A new layer: its ID, and its handle.
+    pub(crate) fn add(&self) -> (i32, Arc<dyn HostService>) {
+        // Every update leaves the list consistent.
+        let mut layers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let handle: Arc<dyn HostService> = Arc::new(Token);
+        layers.push(Arc::clone(&handle));
+        (i32::try_from(layers.len()).expect("few layers"), handle)
+    }
+
+    /// The handle of layer `id`, if there is one.
+    pub(crate) fn handle(&self, id: i32) -> Option<Arc<dyn HostService>> {
+        let layers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let index = usize::try_from(id).ok()?.checked_sub(1)?;
+        layers.get(index).cloned()
     }
 }
 
@@ -362,37 +373,18 @@ impl HostService for Client {
                 let mut args = Reader::new(data);
                 args.interface_token().ok_or(BAD_VALUE)?;
                 let name = args.string().ok_or(BAD_VALUE)?.unwrap_or_default();
-                let id = self.layers.next_id();
+                let (id, handle) = self.layers.add();
                 // `CreateSurfaceResult`: the layer's handle, its ID, its
                 // name as SurfaceFlinger makes it unique, and no transform
                 // hint.
                 present(|p| {
-                    p.service(Arc::new(Token))
+                    p.service(handle)
                         .i32(id)
                         .string(Some(&format!("{name}#{id}")))
                         .i32(0);
                 })
             }
             _ => unsupported(code, LAST_CLIENT_CALL),
-        }
-    }
-}
-
-/// The older `ISurfaceComposer`, which libgui sends transactions to.
-#[derive(Debug, Default)]
-pub struct Transactions;
-
-impl HostService for Transactions {
-    fn descriptor(&self) -> &str {
-        "android.ui.ISurfaceComposer"
-    }
-
-    fn call(&self, code: u32, _data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
-        match code {
-            // Applied, as far as anything shows: nothing is drawn yet. Its
-            // reply is a status alone, with no exception before it.
-            SET_TRANSACTION_STATE => Ok(Parcel::new()),
-            _ => Err(UNKNOWN_TRANSACTION),
         }
     }
 }
@@ -667,16 +659,15 @@ mod tests {
     }
 
     #[test]
-    fn transactions_are_taken() {
-        assert_eq!(Transactions.descriptor(), "android.ui.ISurfaceComposer");
-        assert_eq!(call(&Transactions, 8), Ok(Vec::new()), "a status alone");
-        for code in [1, 7, 9] {
-            assert_eq!(
-                call(&Transactions, code),
-                Err(UNKNOWN_TRANSACTION),
-                "{code}"
-            );
-        }
+    fn transactions_reach_the_layers_clients_make() {
+        let compositor = Compositor::new(HEADLESS);
+        let transactions = compositor.transactions();
+        assert_eq!(transactions.descriptor(), "android.ui.ISurfaceComposer");
+        let layers = &compositor.layers;
+        assert!(layers.handle(1).is_none());
+        let (id, handle) = layers.add();
+        assert!(Arc::ptr_eq(&layers.handle(id).unwrap(), &handle));
+        assert!([-1, 0, 2].iter().all(|&id| layers.handle(id).is_none()));
     }
 
     #[test]

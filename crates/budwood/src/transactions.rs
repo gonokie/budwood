@@ -1,0 +1,1275 @@
+//! The transactions programs send the compositor, and what it answers.
+//!
+//! A program changes its layers with a transaction: a new buffer to show,
+//! a position, a parent. SurfaceFlinger applies it at the display's next
+//! refresh, and then tells the program, through the listeners the
+//! transaction names (`ITransactionCompletedListener`):
+//!
+//! - that a buffer another replaced is free again (`onReleaseBuffer`, and on
+//!   the layer's release channel, if it has one). A window has three or so,
+//!   and draws no more once all are taken;
+//! - that the transaction was committed and is shown
+//!   (`onTransactionCompleted`). WindowManager waits for that.
+//!
+//! budwood does the same ([`Transactions`]), and shows nothing yet: of each
+//! layer it knows which buffer is its latest, and no more. A layer that
+//! asks for backpressure, as every window does, takes one buffer a refresh,
+//! and the transactions after wait, so that a program which draws as fast as
+//! it can draws as fast as the display.
+//!
+//! A transaction is one parcel with everything in it, so all of it is read,
+//! to find the few parts that matter. Its layout is that of the image's
+//! `libgui.so` (`TransactionState` and `layer_state_t`).
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use lx::binder::Sender;
+use lx::binder::host::{BAD_VALUE, Callbacks, HostService, Objects, UNKNOWN_TRANSACTION};
+use lx::binder::parcel::{Parcel, Reader};
+use lx::fs::{Description, SocketType};
+
+use crate::compositor::Layers;
+use crate::vsync::Vsync;
+
+/// The older `ISurfaceComposer`'s one call.
+const SET_TRANSACTION_STATE: u32 = 8;
+/// The listener's interface, and its calls.
+const LISTENER: &str = "android.gui.ITransactionComposerListener";
+const ON_TRANSACTION_COMPLETED: u32 = 1;
+const ON_RELEASE_BUFFER: u32 = 2;
+
+/// `layer_state_t`'s changes: its flags, and its buffer.
+const FLAGS_CHANGED: i64 = 0x40;
+const BUFFER_CHANGED: i64 = 0x20_0000;
+/// The layer flag `eEnableBackpressure`.
+const ENABLE_BACKPRESSURE: i32 = 0x100;
+
+/// The size of a binder in a parcel: its object, and its stability.
+const BINDER_SIZE: usize = 28;
+/// The size of a file in a parcel: its object.
+const FILE_SIZE: usize = 24;
+
+/// A callback a listener is to have: its ID, and its type.
+type CallbackId = (i64, i32);
+
+/// A listener, and the callbacks it is to have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Listener {
+    handle: u32,
+    ids: Vec<CallbackId>,
+}
+
+/// A buffer a layer is to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Buffer {
+    id: i64,
+    frame: i64,
+    /// Which of the program's queues numbered the frame.
+    producer: i32,
+    /// Who to tell when it is free.
+    listener: Option<u32>,
+}
+
+/// What a transaction changes of a layer.
+#[derive(Debug, Default)]
+struct Change {
+    layer: i32,
+    /// Its flags, and which of them are meant.
+    flags: (i32, i32),
+    listeners: Vec<Listener>,
+    /// Its new buffer, or that it is to have none.
+    buffer: Option<Option<Buffer>>,
+    channel: Option<Arc<Description>>,
+}
+
+/// A transaction, as far as budwood uses it.
+#[derive(Debug, Default)]
+struct Transaction {
+    /// Transactions with the same token are applied in order.
+    token: Option<u32>,
+    changes: Vec<Change>,
+    /// The listeners of no layer.
+    listeners: Vec<Listener>,
+}
+
+/// Reads a transaction from a call's parcel.
+struct Reading<'a> {
+    data: Reader<'a>,
+    objects: &'a Objects,
+}
+
+impl Reading<'_> {
+    fn i32(&mut self) -> Option<i32> {
+        self.data.i32()
+    }
+
+    fn skip(&mut self, len: usize) -> Option<()> {
+        self.data.skip(len)
+    }
+
+    fn bool(&mut self) -> Option<bool> {
+        self.i32().map(|value| value != 0)
+    }
+
+    fn count(&mut self) -> Option<usize> {
+        usize::try_from(self.i32()?).ok()
+    }
+
+    /// Passes over a value that gives its size.
+    fn skip_sized(&mut self) -> Option<()> {
+        let size = self.count()?;
+        self.skip(size)
+    }
+
+    /// Passes over an AIDL parcelable, if there is one.
+    fn skip_parcelable(&mut self) -> Option<()> {
+        if self.bool()? {
+            self.data.skip_parcelable()?;
+        }
+        Some(())
+    }
+
+    /// The handle to a binder, if it is another process's.
+    fn binder(&mut self) -> Option<Option<u32>> {
+        let at = self.data.at();
+        self.skip(BINDER_SIZE)?;
+        Some(self.objects.binder(at))
+    }
+
+    /// Passes over `count` files.
+    fn skip_files(&mut self, count: usize) -> Option<()> {
+        self.skip(count.checked_mul(FILE_SIZE)?)
+    }
+
+    fn listener(&mut self) -> Option<Option<Listener>> {
+        let handle = self.binder()?;
+        let mut ids = Vec::new();
+        for _ in 0..self.count()? {
+            // Present.
+            self.i32()?;
+            ids.push((self.data.i64()?, self.i32()?));
+        }
+        Some(handle.map(|handle| Listener { handle, ids }))
+    }
+
+    fn listeners(&mut self) -> Option<Vec<Listener>> {
+        let mut listeners = Vec::new();
+        for _ in 0..self.count()? {
+            listeners.extend(self.listener()?);
+        }
+        Some(listeners)
+    }
+
+    /// Passes over a `SurfaceControl`, if there is one.
+    fn skip_surface(&mut self) -> Option<()> {
+        if self.bool()? {
+            // Its client and handle, ID, name, hint, size and format.
+            self.skip(2 * BINDER_SIZE + 4)?;
+            self.data.string()?;
+            self.skip(16)?;
+        }
+        Some(())
+    }
+
+    /// Passes over a `WindowInfo`, if there is one.
+    fn skip_window(&mut self) -> Option<()> {
+        if !self.bool()? {
+            return Some(());
+        }
+        // Its token, dispatching timeout and ID.
+        self.skip(BINDER_SIZE + 8 + 4)?;
+        self.data.string()?;
+        // Its flags and type, frame, content size, inset, scale, alpha,
+        // transform, touch occlusion mode and owner.
+        self.skip(8 + 16 + 8 + 4 + 8 + 24 + 12)?;
+        self.data.string()?;
+        // Its input configuration and display.
+        self.skip(8)?;
+        self.data.skip_parcelable()?;
+        // Its touchable region, whether that is cropped, and three binders.
+        self.skip_sized()?;
+        self.skip(4 + 3 * BINDER_SIZE + 4)?;
+        if self.bool()? {
+            self.skip(24)?;
+        }
+        Some(())
+    }
+
+    /// Passes over a value with files (`Flattenable`).
+    fn skip_flattened(&mut self) -> Option<()> {
+        let (size, files) = (self.count()?, self.count()?);
+        self.skip(size)?;
+        self.skip_files(files)
+    }
+
+    /// A `BufferData`, or `None` in it if it has no buffer.
+    fn buffer(&mut self) -> Option<Option<Buffer>> {
+        // Present, and its flags.
+        self.skip(8)?;
+        let mut id = None;
+        if self.bool()? {
+            // A `GraphicBuffer`, whose ID is its eighth and ninth words, the
+            // high one first.
+            let (size, files) = (self.count()?, self.count()?);
+            self.skip(28)?;
+            let (high, low) = (self.i32()?, self.i32()?);
+            id = Some((i64::from(high) << 32) + i64::from(low.cast_unsigned()));
+            self.skip(size.checked_sub(36)?)?;
+            self.skip_files(files)?;
+        }
+        if self.bool()? {
+            // The fence it is drawn at: budwood's driver is done drawing
+            // when it hands a buffer on, so there is nothing to wait for.
+            self.skip_flattened()?;
+        }
+        let frame = self.data.i64()?;
+        let listener = self.binder()?;
+        // The endpoint, and the cache's token.
+        self.skip(2 * BINDER_SIZE)?;
+        // A buffer sent before is named by its ID alone.
+        let cached = self.data.i64()?;
+        self.skip(12)?;
+        let producer = self.i32()?;
+        self.skip(8)?;
+        let id = id.or((cached != 0).then_some(cached));
+        Some(id.map(|id| Buffer {
+            id,
+            frame,
+            producer,
+            listener,
+        }))
+    }
+
+    /// A `layer_state_t`.
+    fn change(&mut self) -> Option<Change> {
+        self.skip(BINDER_SIZE)?;
+        let layer = self.i32()?;
+        let what = self.data.i64()?;
+        // Its position, order and stack.
+        self.skip(16)?;
+        let flags = (self.i32()?, self.i32()?);
+        // Its matrix and crop, then the layers it is above and in.
+        self.skip(32)?;
+        self.skip_surface()?;
+        self.skip_surface()?;
+        // Its colour, window, transparent region, buffer transform and
+        // dataspace, HDR metadata, damage and API.
+        self.skip(16)?;
+        self.skip_window()?;
+        self.skip_sized()?;
+        self.skip(12)?;
+        self.skip_sized()?;
+        self.skip_sized()?;
+        self.skip(4)?;
+        if self.bool()? {
+            // A sideband stream.
+            let (files, words) = (self.count()?, self.count()?);
+            self.skip_files(files)?;
+            self.skip(words.checked_mul(4)?)?;
+        }
+        // Its colour transform, corners and blur.
+        self.skip(64 + 12)?;
+        if self.bool()? {
+            // Its metadata, by key.
+            for _ in 0..self.count()? {
+                self.skip(4)?;
+                self.data.bytes()?;
+            }
+        }
+        // Its background.
+        self.skip(24)?;
+        let listeners = self.listeners()?;
+        // Its shadow and border, then its frame rate, hint and dimming.
+        self.skip(4)?;
+        self.skip_parcelable()?;
+        self.skip(44)?;
+        let blurs = self.count()?;
+        self.skip(blurs.checked_mul(40)?)?;
+        // Its stretch and edges; its crop, frame, trust and input mode.
+        self.skip(40)?;
+        self.skip_parcelable()?;
+        self.skip(40)?;
+        let mut buffer = None;
+        if self.bool()? {
+            buffer = Some(self.buffer()?);
+        }
+        // Its trusted presentation's thresholds and listener; HDR ratios
+        // and caching.
+        self.skip_parcelable()?;
+        if self.bool()? {
+            self.skip(BINDER_SIZE + 4)?;
+        }
+        self.skip(12)?;
+        let mut channel = None;
+        if self.bool()? {
+            self.i32()?;
+            self.data.string()?;
+            let at = self.data.at();
+            self.skip_files(1)?;
+            channel = self.objects.file(at).cloned();
+        }
+        // Its picture profile and priority.
+        self.skip(12)?;
+        if self.bool()? {
+            // Its lookup tables: a file, their offsets and properties.
+            self.i32()?;
+            self.skip_files(1)?;
+            let offsets = self.count()?;
+            self.skip(offsets.checked_mul(4)?)?;
+            let tables = self.count()?;
+            self.skip(tables.checked_mul(12)?)?;
+        }
+        Some(Change {
+            layer,
+            flags: if what & FLAGS_CHANGED != 0 {
+                flags
+            } else {
+                (0, 0)
+            },
+            listeners,
+            buffer: buffer.filter(|_| what & BUFFER_CHANGED != 0),
+            channel,
+        })
+    }
+
+    /// The call's arguments: a `TransactionState`.
+    fn transaction(&mut self) -> Option<Transaction> {
+        self.data.interface_token()?;
+        // Its ID and flags; when it is to be shown, and whether that is
+        // only a guess.
+        self.skip(24)?;
+        self.skip_parcelable()?;
+        let token = self.binder()?;
+        self.skip(8)?;
+        // Displays: a token and a surface, what changes, and the values.
+        let displays = self.count()?;
+        self.skip(displays.checked_mul(2 * BINDER_SIZE + 56)?)?;
+        let mut changes = Vec::new();
+        for _ in 0..self.count()? {
+            changes.push(self.change()?);
+        }
+        // Input commands: whom to focus, and whom to tell of windows.
+        for _ in 0..self.count()? {
+            self.skip_parcelable()?;
+        }
+        let told = self.count()?;
+        self.skip(told.checked_mul(BINDER_SIZE)?)?;
+        // Buffers to forget, and the transactions merged into this one.
+        let forgotten = self.count()?;
+        self.skip(forgotten.checked_mul(BINDER_SIZE + 8)?)?;
+        let merged = self.count()?;
+        self.skip(merged.checked_mul(8)?)?;
+        self.skip(4)?;
+        Some(Transaction {
+            token,
+            changes,
+            listeners: self.listeners()?,
+        })
+    }
+}
+
+impl Transaction {
+    /// The handles in it, each as often as it is there.
+    fn handles(&self) -> Vec<u32> {
+        let changes = self.changes.iter();
+        let buffers = changes
+            .clone()
+            .filter_map(|change| change.buffer.as_ref()?.as_ref()?.listener);
+        let listeners = changes.flat_map(|change| &change.listeners);
+        let listeners = listeners.chain(&self.listeners).map(|l| l.handle);
+        self.token
+            .into_iter()
+            .chain(buffers)
+            .chain(listeners)
+            .collect()
+    }
+}
+
+/// What is known of a layer.
+#[derive(Debug, Default)]
+struct Layer {
+    backpressure: bool,
+    buffer: Option<Buffer>,
+    /// The number of the last frame it showed.
+    frame: i64,
+    channel: Option<Arc<Description>>,
+}
+
+/// A layer a listener is told of: its handle, the frame it shows, and the
+/// one before.
+#[derive(Debug)]
+struct Surface {
+    handle: Arc<dyn HostService>,
+    frame: i64,
+    previous: i64,
+}
+
+/// What a listener is told of one transaction.
+type Stats = (Vec<CallbackId>, Vec<Surface>);
+
+/// What a refresh gives programs: the calls to send, and the handles there
+/// is no more use for.
+#[derive(Debug, Default)]
+struct News {
+    calls: Vec<(u32, u32, Parcel)>,
+    done: Vec<u32>,
+}
+
+/// An empty `Fence`, one that is over: its size, no files, and that number
+/// again.
+fn write_no_fence(p: &mut Parcel) {
+    p.i32(4).i32(0).i32(0);
+}
+
+impl News {
+    /// Tells the program that `buffer`, which a layer with `channel`
+    /// showed, is free.
+    fn release(&mut self, buffer: &Buffer, channel: Option<&Arc<Description>>) {
+        // As if there were no limit on how many it may have waiting: that
+        // stays as it is.
+        let limit = -1;
+        if let Some(channel) = channel {
+            // `BufferReleaseChannel::Message`: no fence, the buffer, the
+            // frame, and the limit. A program that went hears nothing.
+            let mut message = Parcel::new();
+            message.i32(0).i64(buffer.id).i64(buffer.frame).i32(limit);
+            let _ = channel.write(message.data(), false);
+        }
+        let Some(listener) = buffer.listener else {
+            return;
+        };
+        let mut call = Parcel::new();
+        // `ReleaseCallbackId`, present; no fence; the limit.
+        call.interface_token(LISTENER)
+            .i32(1)
+            .i64(buffer.id)
+            .i64(buffer.frame);
+        write_no_fence(&mut call);
+        call.i32(limit);
+        self.calls.push((listener, ON_RELEASE_BUFFER, call));
+        self.done.push(listener);
+    }
+
+    /// Tells `listener` that the transactions of `stats` were committed at
+    /// the refresh at `time`, and are shown.
+    fn complete(&mut self, listener: u32, stats: Vec<Stats>, time: i64, period: i64) {
+        let mut p = Parcel::new();
+        let count = |len: usize| i32::try_from(len).expect("as many as came");
+        // `ListenerStats`, and each `TransactionStats` in it, present.
+        p.interface_token(LISTENER).i32(1).i32(count(stats.len()));
+        for (ids, surfaces) in stats {
+            p.i32(1).i32(count(ids.len()));
+            for (id, kind) in ids {
+                p.i32(1).i64(id).i32(kind);
+            }
+            // When it was latched, and the fence it was shown at.
+            p.i64(time).bool(true);
+            write_no_fence(&mut p);
+            p.i32(count(surfaces.len()));
+            for surface in surfaces {
+                // `SurfaceStats`: the layer, when its buffer came, no fence
+                // for the last one, no rotation to draw with, and how many
+                // buffers it may have waiting.
+                p.i32(1).service(surface.handle);
+                p.bool(false).i64(time).bool(false);
+                p.bool(true).i32(0).i32(1);
+                // `FrameEventHistoryStats`: the frames, no fence for the
+                // GPU, the next deadline, the period and how long a frame
+                // takes to show; when it was composed, and when the last
+                // buffer was free.
+                p.i32(1).i64(surface.frame).i64(surface.previous);
+                p.bool(false).i64(time + period).i64(period).i64(period);
+                p.i64(time).i64(time);
+                // No buffer is released here: that is a call of its own.
+                p.i32(1).i64(0).i64(0);
+            }
+        }
+        self.calls.push((listener, ON_TRANSACTION_COMPLETED, p));
+    }
+}
+
+/// The transactions that wait, and what those before did.
+#[derive(Debug, Default)]
+struct State {
+    waiting: VecDeque<Transaction>,
+    layers: HashMap<i32, Layer>,
+    /// Whether the next refresh will apply what waits.
+    due: bool,
+}
+
+impl State {
+    /// Applies the transactions that wait at the refresh at `time`, but
+    /// those that must wait for the next.
+    fn refresh(&mut self, time: i64, period: i64, layers: &Layers) -> News {
+        let mut news = News::default();
+        let mut told: BTreeMap<u32, Vec<Stats>> = BTreeMap::new();
+        // The layers with a new buffer, and the tokens that must wait.
+        let mut fresh = HashSet::new();
+        let mut held = HashSet::new();
+        for transaction in std::mem::take(&mut self.waiting) {
+            let early = transaction.changes.iter().any(|change| {
+                change.buffer.is_some()
+                    && fresh.contains(&change.layer)
+                    && self
+                        .layers
+                        .get(&change.layer)
+                        .is_some_and(|l| l.backpressure)
+            });
+            if early || held.contains(&transaction.token) {
+                held.insert(transaction.token);
+                self.waiting.push_back(transaction);
+                continue;
+            }
+            fresh.extend(
+                transaction
+                    .changes
+                    .iter()
+                    .filter(|change| change.buffer.is_some())
+                    .map(|change| change.layer),
+            );
+            self.apply(transaction, layers, &mut news, &mut told);
+        }
+        for (listener, stats) in told {
+            news.complete(listener, stats, time, period);
+        }
+        news
+    }
+
+    fn apply(
+        &mut self,
+        transaction: Transaction,
+        layers: &Layers,
+        news: &mut News,
+        told: &mut BTreeMap<u32, Vec<Stats>>,
+    ) {
+        news.done.extend(transaction.token);
+        // What each listener is told of this transaction, one entry for the
+        // same callbacks.
+        let mut entries: Vec<(Listener, Vec<Surface>)> = Vec::new();
+        for change in transaction.changes {
+            let handle = layers.handle(change.layer);
+            let layer = self.layers.entry(change.layer).or_default();
+            let (flags, mask) = change.flags;
+            if mask & ENABLE_BACKPRESSURE != 0 {
+                layer.backpressure = flags & ENABLE_BACKPRESSURE != 0;
+            }
+            // Only a socket of the right kind is a channel: writing to
+            // anything else might wait.
+            if let Some(channel) = change.channel
+                && channel
+                    .as_socket()
+                    .is_some_and(|s| s.kind() == SocketType::SeqPacket)
+            {
+                layer.channel = Some(channel);
+            }
+            let previous = layer.frame;
+            if let Some(buffer) = change.buffer {
+                layer.show(buffer, news);
+            }
+            for listener in change.listeners {
+                let surface = handle.as_ref().map(|handle| Surface {
+                    handle: Arc::clone(handle),
+                    frame: layer.frame,
+                    previous,
+                });
+                match entries.iter_mut().find(|(known, _)| *known == listener) {
+                    Some((_, surfaces)) => {
+                        news.done.push(listener.handle);
+                        surfaces.extend(surface);
+                    }
+                    None => entries.push((listener, surface.into_iter().collect())),
+                }
+            }
+        }
+        entries.extend(transaction.listeners.into_iter().map(|l| (l, Vec::new())));
+        for (listener, surfaces) in entries {
+            news.done.push(listener.handle);
+            told.entry(listener.handle)
+                .or_default()
+                .push((listener.ids, surfaces));
+        }
+    }
+}
+
+impl Layer {
+    /// Shows `new`, or nothing, in place of the buffer it has.
+    fn show(&mut self, new: Option<Buffer>, news: &mut News) {
+        let old = self.buffer.take();
+        let (stays, goes) = match (old, new) {
+            (Some(old), Some(new)) if (old.id, old.frame) == (new.id, new.frame) => {
+                // The same one again: it is not free.
+                news.done.extend(old.listener);
+                (Some(new), None)
+            }
+            // One that comes after a later one of its queue is not shown.
+            (Some(old), Some(new)) if old.producer == new.producer && new.frame < old.frame => {
+                (Some(old), Some(new))
+            }
+            (old, new) => (new, old),
+        };
+        if let Some(buffer) = goes {
+            news.release(&buffer, self.channel.as_ref());
+        }
+        if let Some(buffer) = &stays {
+            self.frame = buffer.frame;
+        }
+        self.buffer = stays;
+    }
+}
+
+/// What applies the transactions, and tells the programs.
+#[derive(Debug)]
+struct Composer {
+    state: Mutex<State>,
+    layers: Arc<Layers>,
+    vsync: Arc<Vsync>,
+    callbacks: Mutex<Callbacks>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Every update leaves the state consistent.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Composer {
+    /// Has `transaction` applied at the next refresh.
+    fn queue(self: &Arc<Self>, transaction: Transaction) {
+        let mut state = lock(&self.state);
+        state.waiting.push_back(transaction);
+        if !state.due {
+            state.due = true;
+            self.wait();
+        }
+    }
+
+    /// Waits for the next refresh.
+    fn wait(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        self.vsync.then(move |time| this.refresh(time));
+    }
+
+    /// The display refreshes at `time`.
+    fn refresh(self: &Arc<Self>, time: u64) {
+        let period = self.vsync.period().cast_signed();
+        let news = {
+            let mut state = lock(&self.state);
+            let news = state.refresh(time.cast_signed(), period, &self.layers);
+            state.due = !state.waiting.is_empty();
+            if state.due {
+                self.wait();
+            }
+            news
+        };
+        // Not with the state locked: a call holds the device's lock when it
+        // takes that one.
+        let callbacks = lock(&self.callbacks).clone();
+        callbacks.send(news.calls, &news.done);
+    }
+}
+
+/// The older `ISurfaceComposer`, which libgui sends transactions to.
+#[derive(Debug)]
+pub struct Transactions {
+    composer: Arc<Composer>,
+    /// Whether it was said that one could not be read.
+    warned: AtomicBool,
+}
+
+impl Transactions {
+    /// Takes transactions for `layers`, and applies them at `vsync`'s
+    /// refreshes.
+    pub(crate) fn new(layers: Arc<Layers>, vsync: Arc<Vsync>) -> Self {
+        Self {
+            composer: Arc::new(Composer {
+                state: Mutex::default(),
+                layers,
+                vsync,
+                callbacks: Mutex::default(),
+            }),
+            warned: AtomicBool::new(false),
+        }
+    }
+}
+
+impl HostService for Transactions {
+    fn descriptor(&self) -> &str {
+        "android.ui.ISurfaceComposer"
+    }
+
+    fn call(&self, code: u32, data: &[u8], sender: Sender) -> Result<Parcel, i32> {
+        self.call_with_objects(code, data, &Objects::default(), sender)
+    }
+
+    fn call_with_objects(
+        &self,
+        code: u32,
+        data: &[u8],
+        objects: &Objects,
+        _sender: Sender,
+    ) -> Result<Parcel, i32> {
+        if code != SET_TRANSACTION_STATE {
+            return Err(UNKNOWN_TRANSACTION);
+        }
+        let mut reading = Reading {
+            data: Reader::new(data),
+            objects,
+        };
+        let Some(transaction) = reading.transaction() else {
+            if !self.warned.swap(true, Ordering::Relaxed) {
+                eprintln!("budwood: warning: a window transaction could not be read; ignored");
+            }
+            return Err(BAD_VALUE);
+        };
+        // Its reply is a status alone, with no exception before it. The
+        // handles are kept until the last call to each.
+        let mut reply = Parcel::new();
+        for handle in transaction.handles() {
+            reply.keep(handle);
+        }
+        self.composer.queue(transaction);
+        Ok(reply)
+    }
+
+    fn served(&self, callbacks: Callbacks) {
+        *lock(&self.composer.callbacks) = callbacks;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lx::fs::{Ucred, UnixSocket};
+
+    use super::*;
+
+    const SENDER: Sender = Sender {
+        tid: 1,
+        pid: 1,
+        euid: 1000,
+    };
+    const TIME: i64 = 1000;
+    const PERIOD: i64 = 10;
+
+    /// A parcel as libgui writes a transaction, and the objects in it.
+    #[derive(Default)]
+    struct Sent {
+        p: Parcel,
+        objects: Objects,
+    }
+
+    impl Sent {
+        fn words(&mut self, count: usize) -> &mut Self {
+            for _ in 0..count {
+                self.p.i32(0x5555);
+            }
+            self
+        }
+
+        fn i32(&mut self, value: i32) -> &mut Self {
+            self.p.i32(value);
+            self
+        }
+
+        fn string(&mut self, value: &str) -> &mut Self {
+            self.p.string(Some(value));
+            self
+        }
+
+        /// A parcelable, present, of `words` words.
+        fn parcelable(&mut self, words: usize) -> &mut Self {
+            let size = i32::try_from(4 + 4 * words).unwrap();
+            self.i32(1).i32(size).words(words)
+        }
+
+        /// A binder, null if `handle` is.
+        fn binder(&mut self, handle: Option<u32>) -> &mut Self {
+            let at = self.p.data().len();
+            self.objects
+                .binders
+                .extend(handle.map(|handle| (at, handle)));
+            self.p.binder(0, 0);
+            self
+        }
+
+        fn file(&mut self, file: &Arc<Description>) -> &mut Self {
+            let at = self.p.data().len();
+            self.objects.files.push((at, Arc::clone(file)));
+            self.p.file(Arc::clone(file));
+            self
+        }
+
+        fn listeners(&mut self, listeners: &[Listener]) -> &mut Self {
+            self.i32(i32::try_from(listeners.len()).unwrap());
+            for listener in listeners {
+                self.binder(Some(listener.handle));
+                self.i32(i32::try_from(listener.ids.len()).unwrap());
+                for &(id, kind) in &listener.ids {
+                    self.p.i32(1).i64(id).i32(kind);
+                }
+            }
+            self
+        }
+
+        /// A `SurfaceControl`, present.
+        fn surface(&mut self) -> &mut Self {
+            self.i32(1).binder(Some(90)).binder(None).i32(3);
+            self.string("a longer name").words(4)
+        }
+
+        fn buffer(&mut self, buffer: &Buffer, new: Option<&Arc<Description>>) -> &mut Self {
+            self.i32(1).i32(7);
+            if let Some(file) = new {
+                // 13 words, and two of the handle's; one file.
+                self.i32(1).i32(60).i32(1).words(7);
+                let [low, high] = [0, 32].map(|shift| {
+                    let word = buffer.id.cast_unsigned() >> shift & 0xffff_ffff;
+                    u32::try_from(word).unwrap().cast_signed()
+                });
+                self.p.i32(high).i32(low);
+                self.words(6).file(file);
+                // A fence with a file.
+                self.i32(1).i32(4).i32(1).i32(1).file(file);
+            } else {
+                self.i32(0).i32(0);
+            }
+            self.p.i64(buffer.frame);
+            self.binder(buffer.listener).binder(Some(91)).binder(None);
+            self.p.i64(if new.is_some() { 0 } else { buffer.id });
+            self.words(3).i32(buffer.producer).words(2)
+        }
+
+        /// A `layer_state_t`, with every optional part if `full` gives a
+        /// file for those that have one.
+        fn change(
+            &mut self,
+            change: &Change,
+            what: i64,
+            full: Option<&Arc<Description>>,
+        ) -> &mut Self {
+            self.binder(Some(92)).i32(change.layer);
+            self.p.i64(what);
+            self.words(4).i32(change.flags.0).i32(change.flags.1);
+            self.words(8);
+            if let Some(file) = full {
+                self.surface().surface().words(4);
+                // A window.
+                self.i32(1).binder(None).words(3).string("window").words(20);
+                self.string("a.package").words(2);
+                self.i32(8).words(1);
+                self.i32(20).words(5).words(1);
+                self.binder(None).binder(None).binder(None).words(1);
+                self.i32(1).words(6);
+                // Regions and HDR metadata.
+                self.i32(4).words(1).words(3).i32(8).words(2);
+                self.i32(4).words(1).words(1);
+                // A sideband stream: a file, and two words.
+                self.i32(1).i32(1).i32(2).file(file).words(2);
+                self.words(19);
+                // Metadata: one entry, of 5 bytes.
+                self.i32(1).i32(1).i32(9).i32(5).words(2);
+            } else {
+                self.i32(0).i32(0).words(4).i32(0);
+                self.i32(4).words(1).words(3).i32(4).words(1);
+                self.i32(4).words(1).words(1).i32(0).words(19);
+                self.i32(1).i32(0);
+            }
+            self.words(6).listeners(&change.listeners).words(1);
+            self.parcelable(2).words(11);
+            let blurs = usize::from(full.is_some());
+            self.i32(i32::try_from(blurs).unwrap()).words(10 * blurs);
+            self.words(10).parcelable(4).words(10);
+            match &change.buffer {
+                Some(Some(buffer)) => self.i32(1).buffer(buffer, full),
+                Some(None) => self.i32(1).i32(1).i32(0).i32(0).i32(0).words(2),
+                None => self.i32(0),
+            };
+            if let Some(None) = &change.buffer {
+                self.binder(None).binder(None).binder(None);
+                self.p.i64(0);
+                self.words(6);
+            }
+            self.parcelable(3).i32(1).binder(None).words(1).words(3);
+            match &change.channel {
+                Some(channel) => self.i32(1).i32(1).string("channel").file(channel),
+                None => self.i32(0),
+            };
+            self.words(3);
+            match full {
+                // Lookup tables: two offsets, one table.
+                Some(file) => self
+                    .i32(1)
+                    .i32(1)
+                    .file(file)
+                    .i32(2)
+                    .words(2)
+                    .i32(1)
+                    .words(3),
+                None => self.i32(0),
+            }
+        }
+
+        /// A `TransactionState`, with displays and commands if `full`.
+        fn transaction(sent: &Transaction, what: i64, full: Option<&Arc<Description>>) -> Self {
+            let mut this = Self::default();
+            this.p.interface_token("android.ui.ISurfaceComposer");
+            this.words(6).parcelable(10).binder(sent.token).words(2);
+            let some = usize::from(full.is_some());
+            let count = i32::try_from(some).unwrap();
+            this.i32(count);
+            for _ in 0..some {
+                this.binder(None).binder(None).words(14);
+            }
+            this.i32(i32::try_from(sent.changes.len()).unwrap());
+            for change in &sent.changes {
+                this.change(change, what, full);
+            }
+            this.i32(count);
+            for _ in 0..some {
+                this.parcelable(5);
+            }
+            this.i32(count);
+            for _ in 0..some {
+                this.binder(None);
+            }
+            this.i32(count);
+            for _ in 0..some {
+                this.binder(None).words(2);
+            }
+            this.i32(count).words(2 * some).i32(1);
+            this.listeners(&sent.listeners);
+            this
+        }
+
+        fn read(&self) -> Option<Transaction> {
+            let mut reading = Reading {
+                data: Reader::new(self.p.data()),
+                objects: &self.objects,
+            };
+            let read = reading.transaction()?;
+            assert_eq!(reading.data.at(), self.p.data().len(), "all of it");
+            Some(read)
+        }
+    }
+
+    fn pair() -> (Arc<Description>, Arc<Description>) {
+        let creds = Ucred {
+            pid: 1,
+            uid: 1000,
+            gid: 1000,
+        };
+        let (a, b) = UnixSocket::pair(SocketType::SeqPacket, creds);
+        (
+            Arc::new(Description::socket(a, 0)),
+            Arc::new(Description::socket(b, 0)),
+        )
+    }
+
+    fn buffer(id: i64, frame: i64) -> Buffer {
+        Buffer {
+            id,
+            frame,
+            producer: 4,
+            listener: Some(20),
+        }
+    }
+
+    fn listener(handle: u32, id: i64) -> Listener {
+        Listener {
+            handle,
+            ids: vec![(id, 0), (id, 1)],
+        }
+    }
+
+    /// A change of layer 1 to show `buffer`.
+    fn shows(buffer: Buffer) -> Change {
+        Change {
+            layer: 1,
+            buffer: Some(Some(buffer)),
+            ..Change::default()
+        }
+    }
+
+    fn with(changes: Vec<Change>) -> Transaction {
+        Transaction {
+            token: Some(30),
+            changes,
+            listeners: Vec::new(),
+        }
+    }
+
+    /// Applies `transactions` at one refresh: the calls, each to whom and
+    /// with which code, and the handles let go of.
+    fn refresh(state: &mut State, transactions: Vec<Transaction>) -> (Vec<(u32, u32)>, Vec<u32>) {
+        let layers = Layers::default();
+        layers.add();
+        layers.add();
+        state.waiting.extend(transactions);
+        let mut news = state.refresh(TIME, PERIOD, &layers);
+        news.done.sort_unstable();
+        let calls = news.calls.iter().map(|&(to, code, _)| (to, code));
+        (calls.collect(), news.done)
+    }
+
+    #[test]
+    fn transactions_are_read_whatever_is_in_them() {
+        let (file, _other) = pair();
+        for full in [None, Some(&file)] {
+            let sent = Transaction {
+                token: Some(30),
+                changes: vec![
+                    Change {
+                        layer: 1,
+                        flags: (0x100, 0x140),
+                        listeners: vec![listener(21, 5), listener(22, 6)],
+                        buffer: Some(Some(buffer(0x7_8000_0001, 9))),
+                        channel: Some(Arc::clone(&file)),
+                    },
+                    Change {
+                        layer: 2,
+                        buffer: Some(None),
+                        ..Change::default()
+                    },
+                    Change {
+                        layer: 3,
+                        ..Change::default()
+                    },
+                ],
+                listeners: vec![listener(23, 7)],
+            };
+            let parcel = Sent::transaction(&sent, FLAGS_CHANGED | BUFFER_CHANGED, full);
+            let read = parcel.read().expect("a transaction");
+            assert_eq!(read.token, Some(30));
+            assert_eq!(read.listeners, sent.listeners);
+            assert_eq!(read.changes.len(), 3);
+            for (read, sent) in read.changes.iter().zip(&sent.changes) {
+                assert_eq!((read.layer, read.flags), (sent.layer, sent.flags));
+                assert_eq!(read.listeners, sent.listeners);
+                assert_eq!(read.buffer, sent.buffer);
+                assert_eq!(read.channel.is_some(), sent.channel.is_some());
+            }
+            let channel = read.changes[0].channel.as_ref().unwrap();
+            assert!(Arc::ptr_eq(channel, &file));
+            let mut handles = read.handles();
+            handles.sort_unstable();
+            assert_eq!(handles, [20, 21, 22, 23, 30]);
+            // What is not said to change does not.
+            let read = Sent::transaction(&sent, 0, full).read().unwrap();
+            assert_eq!(
+                (read.changes[0].flags, &read.changes[0].buffer),
+                ((0, 0), &None)
+            );
+            // One cut short anywhere is refused, and none panics.
+            let data = parcel.p.data();
+            for len in (0..data.len()).step_by(4) {
+                let mut reading = Reading {
+                    data: Reader::new(&data[..len]),
+                    objects: &parcel.objects,
+                };
+                assert!(reading.transaction().is_none(), "{len}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_buffer_is_free_once_another_replaces_it() {
+        let mut state = State::default();
+        let (calls, done) = refresh(&mut state, vec![with(vec![shows(buffer(5, 1))])]);
+        assert_eq!((calls, done), (vec![], vec![30]), "it is shown");
+        // The same again, then another.
+        let (calls, done) = refresh(&mut state, vec![with(vec![shows(buffer(5, 1))])]);
+        assert_eq!((calls, done), (vec![], vec![20, 30]));
+        let (calls, done) = refresh(&mut state, vec![with(vec![shows(buffer(6, 2))])]);
+        assert_eq!((calls, done), (vec![(20, 2)], vec![20, 30]));
+        // The same buffer with a new frame in it is another.
+        let (calls, _) = refresh(&mut state, vec![with(vec![shows(buffer(6, 3))])]);
+        assert_eq!(calls, [(20, 2)]);
+        // One that comes late is free at once; another queue's is not late.
+        let (calls, _) = refresh(&mut state, vec![with(vec![shows(buffer(7, 2))])]);
+        assert_eq!(calls, [(20, 2)]);
+        assert_eq!(state.layers[&1].buffer, Some(buffer(6, 3)));
+        // One with the same number is not late either.
+        refresh(&mut state, vec![with(vec![shows(buffer(9, 3))])]);
+        assert_eq!(state.layers[&1].buffer, Some(buffer(9, 3)));
+        let other = Buffer {
+            producer: 5,
+            listener: None,
+            ..buffer(8, 1)
+        };
+        refresh(&mut state, vec![with(vec![shows(other.clone())])]);
+        assert_eq!(state.layers[&1].buffer, Some(other));
+        assert_eq!(state.layers[&1].frame, 1);
+        // Nobody asked to hear of that one. A layer may show nothing.
+        let nothing = Change {
+            buffer: Some(None),
+            ..shows(buffer(0, 0))
+        };
+        let (calls, done) = refresh(&mut state, vec![with(vec![nothing])]);
+        assert_eq!((calls, done), (vec![], vec![30]));
+        assert_eq!(state.layers[&1].buffer, None);
+    }
+
+    #[test]
+    fn a_free_buffer_is_named_to_its_listener_and_on_its_channel() {
+        let (receive, send) = pair();
+        let mut news = News::default();
+        news.release(&buffer(0x1_0000_0002, 3), Some(&send));
+        let mut message = [0; 32];
+        assert_eq!(receive.read(&mut message), Ok(24));
+        let mut expected = Parcel::new();
+        expected.i32(0).i64(0x1_0000_0002).i64(3).i32(-1);
+        assert_eq!(message[..24], *expected.data());
+        let mut expected = Parcel::new();
+        expected.interface_token("android.gui.ITransactionComposerListener");
+        expected.i32(1).i64(0x1_0000_0002).i64(3);
+        expected.i32(4).i32(0).i32(0).i32(-1);
+        assert_eq!(news.calls[0].2.data(), expected.data());
+        // Only a packet socket is taken for a channel.
+        let (stream, _other) = UnixSocket::pair(SocketType::Stream, Ucred::default());
+        let stream = Arc::new(Description::socket(stream, 0));
+        for (channel, taken) in [(stream, false), (send, true)] {
+            let mut state = State::default();
+            let change = Change {
+                channel: Some(channel),
+                ..shows(buffer(5, 1))
+            };
+            refresh(&mut state, vec![with(vec![change])]);
+            assert_eq!(state.layers[&1].channel.is_some(), taken);
+        }
+    }
+
+    #[test]
+    fn listeners_are_told_what_was_shown_and_when() {
+        let layers = Layers::default();
+        layers.add();
+        layers.add();
+        let mut state = State::default();
+        let both = |layer| Change {
+            layer,
+            listeners: vec![listener(21, 5)],
+            ..shows(buffer(4 + i64::from(layer), 8))
+        };
+        let mut transaction = with(vec![both(1), both(2)]);
+        transaction.listeners = vec![listener(23, 7)];
+        state.waiting.push_back(transaction);
+        let news = state.refresh(TIME, PERIOD, &layers);
+        let mut done = news.done.clone();
+        done.sort_unstable();
+        assert_eq!(done, [21, 21, 23, 30], "each as often as it was sent");
+        let [(21, 1, two), (23, 1, none)] = &news.calls[..] else {
+            panic!("{:?}", news.calls);
+        };
+        // The callbacks with no layer: one transaction, two callbacks, when
+        // it was latched, a fence that is over, and no layers.
+        let start = |id| {
+            let mut p = Parcel::new();
+            p.interface_token("android.gui.ITransactionComposerListener");
+            p.i32(1).i32(1).i32(1).i32(2);
+            p.i32(1).i64(id).i32(0).i32(1).i64(id).i32(1);
+            p.i64(TIME).i32(1).i32(4).i32(0).i32(0);
+            p
+        };
+        let mut expected = start(7);
+        expected.i32(0);
+        assert_eq!(none.data(), expected.data());
+        // The same callbacks for two layers are one entry.
+        let mut expected = start(5);
+        expected.i32(2);
+        for _ in 0..2 {
+            expected.i32(1).binder(0, 0);
+            expected.i32(0).i64(TIME).i32(0).i32(1).i32(0).i32(1);
+            expected.i32(1).i64(8).i64(0).i32(0);
+            expected.i64(TIME + PERIOD).i64(PERIOD).i64(PERIOD);
+            expected.i64(TIME).i64(TIME);
+            expected.i32(1).i64(0).i64(0);
+        }
+        assert_eq!(two.data(), expected.data());
+        // A layer nobody made is not named.
+        state.waiting.push_back(with(vec![both(9)]));
+        let news = state.refresh(TIME, PERIOD, &layers);
+        let mut expected = start(5);
+        expected.i32(0);
+        assert_eq!(news.calls[0].2.data(), expected.data());
+    }
+
+    #[test]
+    fn a_window_shows_one_buffer_a_refresh() {
+        let mut state = State::default();
+        let pressed = |mask| Change {
+            layer: 1,
+            flags: (ENABLE_BACKPRESSURE, mask),
+            ..Change::default()
+        };
+        // Without backpressure, the last of them wins at once; a flag that
+        // is not meant asks for nothing.
+        let frames = |from: i64| {
+            let frames = (from..from + 3).map(|frame| with(vec![shows(buffer(frame, frame))]));
+            frames.collect::<Vec<_>>()
+        };
+        let mut all = vec![with(vec![pressed(0)])];
+        all.extend(frames(1));
+        let (calls, _) = refresh(&mut state, all);
+        assert_eq!((calls.len(), state.waiting.len()), (2, 0));
+        // With it, one is shown each time. What has the same token waits
+        // behind it, and what has another does not.
+        let mut all = vec![with(vec![pressed(ENABLE_BACKPRESSURE)])];
+        all.extend(frames(4));
+        for token in [30, 31] {
+            all.push(Transaction {
+                token: Some(token),
+                changes: Vec::new(),
+                listeners: vec![listener(token + 10, 1)],
+            });
+        }
+        let (calls, _) = refresh(&mut state, all);
+        assert_eq!((calls, state.waiting.len()), (vec![(20, 2), (41, 1)], 3));
+        let (calls, _) = refresh(&mut state, Vec::new());
+        assert_eq!((calls, state.waiting.len()), (vec![(20, 2)], 2));
+        let (calls, _) = refresh(&mut state, Vec::new());
+        assert_eq!((calls, state.waiting.len()), (vec![(20, 2), (40, 1)], 0));
+        // Until it is turned off.
+        let off = Change {
+            flags: (0, ENABLE_BACKPRESSURE),
+            ..pressed(0)
+        };
+        let mut all = vec![with(vec![off])];
+        all.extend(frames(7));
+        refresh(&mut state, all);
+        assert_eq!(state.waiting.len(), 0);
+    }
+
+    #[test]
+    fn a_call_is_taken_and_applied_at_the_next_refreshes() {
+        let layers = Arc::new(Layers::default());
+        layers.add();
+        let service = Transactions::new(layers, Vsync::new(1, 5_000_000));
+        assert_eq!(service.descriptor(), "android.ui.ISurfaceComposer");
+        for code in [1, 7, 9] {
+            let refused = service.call(code, &[], SENDER);
+            assert_eq!(refused.map(Parcel::into_data), Err(UNKNOWN_TRANSACTION));
+        }
+        let refused = service.call(8, &[0; 8], SENDER);
+        assert_eq!(refused.map(Parcel::into_data), Err(BAD_VALUE));
+        assert!(service.warned.load(Ordering::Relaxed));
+        for frame in 1..4 {
+            let sent = with(vec![Change {
+                flags: (ENABLE_BACKPRESSURE, ENABLE_BACKPRESSURE),
+                ..shows(buffer(frame, frame))
+            }]);
+            let sent = Sent::transaction(&sent, FLAGS_CHANGED | BUFFER_CHANGED, None);
+            let reply = service.call_with_objects(8, sent.p.data(), &sent.objects, SENDER);
+            let reply = reply.unwrap();
+            assert_eq!(reply.kept(), [30, 20]);
+            assert!(reply.data().is_empty(), "a status alone");
+        }
+        let shown = || {
+            let state = lock(&service.composer.state);
+            let frame = state.layers.get(&1).map_or(0, |layer| layer.frame);
+            (frame, state.due)
+        };
+        assert!((0..1000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            shown() == (3, false)
+        }));
+    }
+}

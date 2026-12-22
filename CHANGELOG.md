@@ -408,6 +408,8 @@ then beta.
 
 ### Fixed
 
+- Android has shared storage, at `/storage/emulated/0`, so Files lists what is
+  in it ([#335](https://github.com/gonokie/budwood/issues/335)).
 - The navigation bar's buttons are dark over light apps, where they were white
   on white ([#330](https://github.com/gonokie/budwood/issues/330)).
 - The window never shows a half-drawn row, such as an app without the

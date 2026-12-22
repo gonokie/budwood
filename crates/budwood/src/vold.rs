@@ -14,7 +14,13 @@
 //! - No checkpoint, no rollback, and no incremental file system.
 //! - Maintenance (`fstrim`, idle maintenance): done at once, as its
 //!   listener hears.
-//! - Disks, volumes, OBBs, FUSE and storage statistics are not supported.
+//! - Each user's shared storage: a volume of its own, as the emulated one
+//!   of a device without an SD card, at [`SHARED`], which shows
+//!   [`SHARED_DATA`]. On a device a FUSE file system in between checks what
+//!   each app may see. There is none here, so apps reach shared files as
+//!   the permissions of `/data/media` let them: through Android's providers.
+//! - Other disks and volumes, OBBs, FUSE and storage statistics are not
+//!   supported.
 //!
 //! storaged, which reports how the disk performs and wears, has no
 //! figures to give either.
@@ -22,11 +28,12 @@
 //! Codes are the order of `IVold`'s and `IStoraged`'s methods, as the
 //! image's `framework.jar` numbers them.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lx::binder::Sender;
 use lx::binder::host::{HostService, UNKNOWN_TRANSACTION};
-use lx::binder::parcel::Parcel;
+use lx::binder::parcel::{Parcel, Reader};
 
 /// Why vold refuses what it does not do.
 const REFUSAL: &str = "macOS manages a Mac's disks";
@@ -48,6 +55,8 @@ const ON_USER_STOPPED: u32 = 9;
 const ADD_APP_IDS: u32 = 10;
 const ADD_SANDBOX_IDS: u32 = 11;
 const ON_SECURE_KEYGUARD_STATE_CHANGED: u32 = 12;
+const MOUNT: u32 = 15;
+const UNMOUNT: u32 = 16;
 const REMOUNT_UID: u32 = 20;
 const REMOUNT_APP_STORAGE_DIRS: u32 = 21;
 const UNMOUNT_APP_STORAGE_DIRS: u32 = 22;
@@ -91,6 +100,21 @@ const STORAGED_ON_USER_STARTED: u32 = 1;
 const STORAGED_ON_USER_STOPPED: u32 = 2;
 const GET_RECENT_PERF: u32 = 3;
 
+/// Where a user's shared storage is, in a directory of the user's ID.
+pub const SHARED: &str = "/storage/emulated";
+/// Where its files are kept, in the same way.
+pub const SHARED_DATA: &str = "/data/media";
+
+/// `IVoldListener`'s interface and calls.
+const LISTENER: &str = "android.os.IVoldListener";
+const ON_VOLUME_CREATED: u32 = 5;
+const ON_VOLUME_STATE_CHANGED: u32 = 6;
+const ON_VOLUME_PATH_CHANGED: u32 = 8;
+const ON_VOLUME_INTERNAL_PATH_CHANGED: u32 = 9;
+const ON_VOLUME_DESTROYED: u32 = 10;
+/// `VOLUME_TYPE_EMULATED`.
+const EMULATED: i32 = 2;
+
 /// `IVoldTaskListener.onFinished(status, extras)`.
 const ON_FINISHED: u32 = 2;
 /// Its interface.
@@ -108,27 +132,164 @@ fn finished() -> Parcel {
     call
 }
 
-/// `IVold`, with nothing to mount.
+/// What a volume is doing: its `VOLUME_STATE_*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VolumeState {
+    Unmounted = 0,
+    Checking = 1,
+    Mounted = 2,
+    Ejecting = 5,
+}
+
 #[derive(Debug, Default)]
-pub struct Vold;
+struct Volumes {
+    /// Whom to tell of them, as the runtime's handle.
+    listener: Option<u32>,
+    /// The state of each started user's shared storage.
+    shared: BTreeMap<i32, VolumeState>,
+}
+
+/// The volume with user `user`'s shared storage.
+fn id(user: i32) -> String {
+    format!("emulated;{user}")
+}
+
+/// A call of the listener's about volume `id`, with `rest` after its name.
+fn news(id: &str, rest: impl FnOnce(&mut Parcel)) -> Parcel {
+    let mut call = Parcel::new();
+    call.interface_token(LISTENER).string(Some(id));
+    rest(&mut call);
+    call
+}
+
+/// The calls that tell the listener what happened, in order.
+type News = Vec<(u32, Parcel)>;
+
+impl Volumes {
+    fn set(&mut self, user: i32, state: VolumeState, told: &mut News) {
+        self.shared.insert(user, state);
+        let call = news(&id(user), |c| {
+            c.i32(state as i32).i32(user);
+        });
+        told.push((ON_VOLUME_STATE_CHANGED, call));
+    }
+
+    /// Makes `user`'s volume, unless there is one.
+    fn start(&mut self, user: i32, told: &mut News) {
+        if self.shared.contains_key(&user) {
+            return;
+        }
+        let call = news(&id(user), |c| {
+            // On no disk, and no partition.
+            c.i32(EMULATED).string(Some("")).string(Some("")).i32(user);
+        });
+        told.push((ON_VOLUME_CREATED, call));
+        self.set(user, VolumeState::Unmounted, told);
+    }
+
+    /// Takes `user`'s volume away, if there is one.
+    fn stop(&mut self, user: i32, told: &mut News) {
+        self.unmount(user, told);
+        if self.shared.remove(&user).is_some() {
+            told.push((ON_VOLUME_DESTROYED, news(&id(user), |_| {})));
+        }
+    }
+
+    fn mount(&mut self, user: i32, told: &mut News) {
+        if self.shared.get(&user) != Some(&VolumeState::Unmounted) {
+            return;
+        }
+        self.set(user, VolumeState::Checking, told);
+        for (code, path) in [
+            (ON_VOLUME_INTERNAL_PATH_CHANGED, SHARED_DATA),
+            (ON_VOLUME_PATH_CHANGED, SHARED),
+        ] {
+            let call = news(&id(user), |c| {
+                c.string(Some(path));
+            });
+            told.push((code, call));
+        }
+        self.set(user, VolumeState::Mounted, told);
+    }
+
+    fn unmount(&mut self, user: i32, told: &mut News) {
+        if self.shared.get(&user) == Some(&VolumeState::Mounted) {
+            self.set(user, VolumeState::Ejecting, told);
+            self.set(user, VolumeState::Unmounted, told);
+        }
+    }
+
+    /// The user whose volume `id` is.
+    fn user(&self, volume: &str) -> Option<i32> {
+        self.shared.keys().copied().find(|&user| id(user) == volume)
+    }
+}
+
+/// `IVold`, whose volumes are users' shared storage.
+#[derive(Debug, Default)]
+pub struct Vold(Mutex<Volumes>);
+
+impl Vold {
+    fn volumes(&self) -> MutexGuard<'_, Volumes> {
+        // Every update leaves them whole.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Does what call `code` asks of users' volumes, and gives what to tell
+    /// the listener. `None` if there is no such volume, or the call is not
+    /// understood.
+    fn change(&self, code: u32, data: &[u8]) -> Option<News> {
+        let mut volumes = self.volumes();
+        let mut args = Reader::new(data);
+        let mut told = News::new();
+        if code == RESET || code == SHUTDOWN {
+            for user in volumes.shared.keys().copied().collect::<Vec<_>>() {
+                volumes.stop(user, &mut told);
+            }
+            return Some(told);
+        }
+        args.interface_token()?;
+        match code {
+            ON_USER_STARTED => volumes.start(args.i32()?, &mut told),
+            ON_USER_STOPPED => volumes.stop(args.i32()?, &mut told),
+            _ => {
+                let user = volumes.user(&args.string()??)?;
+                if code == MOUNT {
+                    volumes.mount(user, &mut told);
+                } else {
+                    volumes.unmount(user, &mut told);
+                }
+            }
+        }
+        Some(told)
+    }
+}
 
 impl HostService for Vold {
     fn descriptor(&self) -> &str {
         "android.os.IVold"
     }
 
-    fn call(&self, code: u32, _data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
+    fn call(&self, code: u32, data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
         match code {
-            // Accepted, and nothing to do: there are no volumes to tell
-            // the listener of, and `/data` is laid out for every user.
+            RESET | SHUTDOWN | ON_USER_STARTED | ON_USER_STOPPED | MOUNT | UNMOUNT => {
+                let Some(told) = self.change(code, data) else {
+                    return Parcel::unsupported(REFUSAL);
+                };
+                let mut reply = Parcel::ok(|_| {})?;
+                if let Some(listener) = self.volumes().listener {
+                    for (code, call) in told {
+                        reply.then_call(listener, code, call);
+                    }
+                }
+                Ok(reply)
+            }
+            // Accepted, and nothing to do: `/data` is laid out for every
+            // user.
             SET_LISTENER
             | MONITOR
-            | RESET
-            | SHUTDOWN
             | ON_USER_ADDED
             | ON_USER_REMOVED
-            | ON_USER_STARTED
-            | ON_USER_STOPPED
             | ADD_APP_IDS
             | ADD_SANDBOX_IDS
             | ON_SECURE_KEYGUARD_STATE_CHANGED
@@ -181,7 +342,8 @@ impl HostService for Vold {
         }
     }
 
-    /// Maintenance's listener hears at once that it is done.
+    /// Maintenance's listener hears at once that it is done, and the
+    /// volumes' is kept.
     fn call_with_binders(
         &self,
         code: u32,
@@ -192,6 +354,10 @@ impl HostService for Vold {
         let mut reply = self.call(code, data, sender)?;
         if let (FSTRIM | RUN_IDLE_MAINT, &[listener]) = (code, binders) {
             reply.then_call(listener, ON_FINISHED, finished());
+        }
+        if let (SET_LISTENER, &[listener]) = (code, binders) {
+            reply.keep(listener);
+            self.volumes().listener = Some(listener);
         }
         Ok(reply)
     }
@@ -222,7 +388,7 @@ impl HostService for Storaged {
 /// vold and storaged, by their names in servicemanager.
 pub fn services() -> [(String, Arc<dyn HostService>); 2] {
     [
-        (NAME.to_owned(), Arc::new(Vold)),
+        (NAME.to_owned(), Arc::new(Vold::default())),
         (STORAGED_NAME.to_owned(), Arc::new(Storaged)),
     ]
 }
@@ -235,14 +401,14 @@ mod tests {
     use crate::testing::{SENDER, reply, words};
 
     fn call(code: u32) -> Result<Vec<u8>, i32> {
-        reply(&Vold, code)
+        reply(&Vold::default(), code)
     }
 
     #[test]
     fn users_and_their_storage_are_accepted_and_unlocked() {
         for code in [
-            1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 20, 21, 22, 23, 24, 25, 30, 32, 33, 37, 38, 41, 42,
-            43, 44, 46, 47, 48, 49, 50, 51, 56, 57, 61, 66,
+            1, 3, 4, 5, 6, 7, 10, 11, 12, 20, 21, 22, 23, 24, 25, 30, 32, 33, 37, 38, 41, 42, 43,
+            44, 46, 47, 48, 49, 50, 51, 56, 57, 61, 66,
         ] {
             assert_eq!(call(code), Ok(words(&[0])), "{code}");
         }
@@ -259,7 +425,9 @@ mod tests {
     #[test]
     fn maintenance_is_done_at_once_as_its_listener_hears() {
         for code in [28, 29] {
-            let reply = Vold.call_with_binders(code, &[], &[5], SENDER).unwrap();
+            let reply = Vold::default()
+                .call_with_binders(code, &[], &[5], SENDER)
+                .unwrap();
             assert_eq!(reply.data(), words(&[0]), "{code}");
             let [(handle, callback, news)] = reply.calls() else {
                 panic!("one call back");
@@ -275,16 +443,102 @@ mod tests {
         }
     }
 
+    /// The calls to the listener that `code` with `args` makes.
+    fn told(vold: &Vold, code: u32, args: impl FnOnce(&mut Parcel)) -> Vec<(u32, Vec<u8>)> {
+        let mut call = Parcel::new();
+        call.interface_token("android.os.IVold");
+        args(&mut call);
+        let reply = vold.call(code, call.data(), SENDER).unwrap();
+        assert_eq!(reply.data(), words(&[0]), "{code}");
+        let calls = reply.calls().iter();
+        calls
+            .map(|(handle, code, call)| {
+                assert_eq!(*handle, 5);
+                (*code, call.data().to_vec())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_started_user_has_shared_storage() {
+        let vold = Vold::default();
+        let user = |c: &mut Parcel| {
+            c.i32(0);
+        };
+        let volume = |c: &mut Parcel| {
+            c.string(Some("emulated;0")).i32(1).i32(0);
+        };
+        let about = |rest: &dyn Fn(&mut Parcel)| {
+            let mut call = Parcel::new();
+            call.interface_token("android.os.IVoldListener");
+            call.string(Some("emulated;0"));
+            rest(&mut call);
+            call.into_data()
+        };
+        let state = |state: i32| {
+            (
+                6,
+                about(&|c| {
+                    c.i32(state).i32(0);
+                }),
+            )
+        };
+        let path = |code: u32, path: &str| {
+            (
+                code,
+                about(&|c| {
+                    c.string(Some(path));
+                }),
+            )
+        };
+        let reply = vold.call_with_binders(1, &[], &[5], SENDER).unwrap();
+        assert_eq!(reply.kept(), [5]);
+        let created = about(&|c| {
+            c.i32(2).string(Some("")).string(Some("")).i32(0);
+        });
+        let made = vec![(5, created), state(0)];
+        let mounted = vec![
+            state(1),
+            path(9, "/data/media"),
+            path(8, "/storage/emulated"),
+            state(2),
+        ];
+        assert_eq!(told(&vold, 8, user), made);
+        assert_eq!(told(&vold, 8, user), [], "it has one");
+        assert_eq!(told(&vold, 16, volume), [], "not mounted");
+        assert_eq!(told(&vold, 15, volume), mounted);
+        assert_eq!(told(&vold, 15, volume), [], "mounted");
+        assert_eq!(told(&vold, 16, volume), [state(5), state(0)]);
+        // A reset, and a user who stops, take it away, mounted or not.
+        let gone = (10, about(&|_| {}));
+        assert_eq!(told(&vold, 9, user), std::slice::from_ref(&gone));
+        assert_eq!(told(&vold, 9, user), []);
+        for code in [4, 5] {
+            assert_eq!(told(&vold, 8, user), made);
+            assert_eq!(told(&vold, 15, volume), mounted);
+            assert_eq!(
+                told(&vold, code, |_| {}),
+                [state(5), state(0), gone.clone()]
+            );
+        }
+        let mut other = Parcel::new();
+        other
+            .interface_token("android.os.IVold")
+            .string(Some("public:8,1"));
+        let refused = vold.call(15, other.data(), SENDER).unwrap();
+        assert_ne!(refused.data(), words(&[0]), "no such volume");
+    }
+
     #[test]
     fn disks_and_volumes_are_refused() {
         let mut refused = Parcel::new();
         refused.exception(EX_UNSUPPORTED_OPERATION, "macOS manages a Mac's disks");
-        for code in [2, 13, 15, 16, 17, 26, 35, 52, 76, 82] {
+        for code in [2, 8, 9, 13, 15, 16, 17, 26, 35, 52, 76, 82] {
             assert_eq!(call(code), Ok(refused.clone().into_data()), "{code}");
         }
         assert_eq!(call(0), Err(UNKNOWN_TRANSACTION));
         assert_eq!(call(83), Err(UNKNOWN_TRANSACTION));
-        assert_eq!(Vold.descriptor(), "android.os.IVold");
+        assert_eq!(Vold::default().descriptor(), "android.os.IVold");
     }
 
     #[test]

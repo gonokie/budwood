@@ -220,7 +220,7 @@ fn run(
             }
             match android::mnt_tmpfs() {
                 Ok(mnt) => {
-                    binds.extend(android::mnt_binds(&mnt));
+                    binds.extend(android::mnt_binds(&mnt, &root));
                     tmpfs.push((b"/mnt".to_vec(), mnt));
                 }
                 Err(e) => return fail(format!("cannot make /mnt: {e}")),

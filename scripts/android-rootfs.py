@@ -2,10 +2,10 @@
 """Build an Android root filesystem directory from Google's emulator image.
 
 The result is what an Android device's init and apexd would present to
-processes: /system and /system_ext from the image's dynamic partitions,
-every APEX in /system/apex unpacked at /apex/<name>, each file with the
-owner, mode and label the image gives it, and what init sets up at
-boot before any app runs (the /data directories, the dynamic linker's
+processes: /system, /system_ext and /product from the image's dynamic
+partitions, every APEX in /system/apex unpacked at /apex/<name>, each file
+with the owner, mode and label the image gives it, and what init sets up
+at boot before any app runs (the /data directories, the dynamic linker's
 configuration from linkerconfig, and the classpaths from derive_classpath;
 the last two run under budwood). Run programs in it with
 `budwood --root DIR`.
@@ -217,6 +217,12 @@ def keep_metadata(metadata):
             os.chmod(path, mode)
 
 
+# The partitions mounted under /, after system: system_ext for the
+# platform's own additions, product for the image's apps (ModuleMetadata,
+# WebView, the keyboard), its overlays and its configuration.
+PARTITIONS = ("system_ext.img", "product.img")
+
+
 def extract_filesystem(image, dest, tools):
     dest.mkdir(parents=True, exist_ok=True)
     if filesystem_kind(image) == "ext4":
@@ -289,14 +295,16 @@ def main():
             f"-o{scratch}",
             scratch / "1.super.img",
             "system.img",
-            "system_ext.img",
+            *PARTITIONS,
         )
         (scratch / "1.super.img").unlink()
 
         print("extracting system")
         extract_filesystem(scratch / "system.img", args.out, tools)
-        print("extracting system_ext")
-        extract_filesystem(scratch / "system_ext.img", args.out / "system_ext", tools)
+        for partition in PARTITIONS:
+            name = partition.removesuffix(".img")
+            print(f"extracting {name}")
+            extract_filesystem(scratch / partition, args.out / name, tools)
 
         apex_root = args.out / "apex"
         for apex in sorted((args.out / "system" / "apex").iterdir()):

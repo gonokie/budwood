@@ -270,6 +270,11 @@ then beta.
   gives it, as budwood keeps them. The Connectivity module's checks of
   clatd pass. Roots built before need building again
   ([#228](https://github.com/gonokie/budwood/issues/228)).
+- `scripts/android-rootfs.py` adds the image's product partition at
+  `/product`: its apps (ModuleMetadata, WebView, the keyboard), its
+  overlays and its configuration, with their owners, modes and labels.
+  system_server gets past `systemReady`. Roots built before need building
+  again ([#239](https://github.com/gonokie/budwood/issues/239)).
 
 ### Fixed
 

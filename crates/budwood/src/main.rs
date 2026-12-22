@@ -154,7 +154,10 @@ fn run(
                 Err(e) => return fail(format!("cannot lay out /data: {e}")),
             }
             match android::mnt_tmpfs() {
-                Ok(mnt) => tmpfs.push((b"/mnt".to_vec(), mnt)),
+                Ok(mnt) => {
+                    binds.extend(android::mnt_binds(&mnt));
+                    tmpfs.push((b"/mnt".to_vec(), mnt));
+                }
                 Err(e) => return fail(format!("cannot make /mnt: {e}")),
             }
             // What init mounts and netbpfload pins at boot, which the

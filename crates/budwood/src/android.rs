@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lx::fs::Tmpfs;
@@ -128,21 +128,36 @@ const MNT_LINKS: &[(&str, &str)] = &[
     ("runtime/default/self/primary", "/mnt/user/0/primary"),
 ];
 
+/// The views of `/mnt/user` in `/mnt`: Zygote binds each user's directory
+/// in one of them at `/storage` for apps that may write to others' shared
+/// files, such as installers. init makes them before it runs `init.rc`.
+const MNT_USER_VIEWS: [&str; 2] = ["installer", "androidwritable"];
+
 /// A file system for `/mnt` as Android's first-stage init mounts it (a
-/// tmpfs, `0755`) and `init.rc` fills it, so nothing is written to the
-/// system image.
+/// tmpfs, `0755`) and init and `init.rc` fill it, so nothing is written to
+/// the system image. [`mnt_binds`] gives what init binds there.
 pub fn mnt_tmpfs() -> std::io::Result<Arc<Tmpfs>> {
     use std::os::unix::fs::PermissionsExt as _;
     let tmpfs = Tmpfs::new(0o755).map_err(|errno| std::io::Error::other(format!("{errno:?}")))?;
-    for (dir, mode) in MNT_DIRECTORIES {
+    let views = MNT_USER_VIEWS.iter().map(|view| (*view, 0o755));
+    for (dir, mode) in MNT_DIRECTORIES.iter().copied().chain(views) {
         let path = tmpfs.host().join(dir);
         std::fs::create_dir(&path)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(*mode))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
     }
     for (link, target) in MNT_LINKS {
         std::os::unix::fs::symlink(target, tmpfs.host().join(link))?;
     }
     Ok(tmpfs)
+}
+
+/// What init binds in `/mnt`, the file system [`mnt_tmpfs`] made: the
+/// views of `/mnt/user`, as guest paths and the host directory each shows.
+pub fn mnt_binds(mnt: &Tmpfs) -> Vec<(Vec<u8>, PathBuf)> {
+    MNT_USER_VIEWS
+        .iter()
+        .map(|view| (format!("/mnt/{view}").into_bytes(), mnt.host().join("user")))
+        .collect()
 }
 
 /// Whether `root` holds an Android system image.
@@ -847,7 +862,16 @@ mod tests {
         assert_eq!(mode("appfuse"), 0o40711);
         assert_eq!(mode("runtime/full/self"), 0o40755);
         let entries = std::fs::read_dir(mnt.host()).unwrap().count();
-        assert_eq!(entries, 10, "nine directories and /mnt/sdcard");
+        assert_eq!(entries, 12, "eleven directories and /mnt/sdcard");
+        assert_eq!(mode("installer"), 0o40755);
+        let user = mnt.host().join("user");
+        assert_eq!(
+            mnt_binds(&mnt),
+            [
+                (b"/mnt/installer".to_vec(), user.clone()),
+                (b"/mnt/androidwritable".to_vec(), user),
+            ]
+        );
         let link = |at: &str| std::fs::read_link(mnt.host().join(at)).unwrap();
         assert_eq!(link("sdcard"), Path::new("/storage/self/primary"));
         assert_eq!(

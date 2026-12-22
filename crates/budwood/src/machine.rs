@@ -699,7 +699,7 @@ impl Shared<'_> {
             Outcome::Exited(code) => ExitStatus::Exited(code),
             Outcome::Signaled { signal, .. } => ExitStatus::Signaled(signal),
         };
-        self.deliver_notice(self.kernel.record_exit(pid, status))
+        self.tell_parent(pid, |kernel| kernel.record_exit(pid, status))
     }
 
     /// Stops every thread of process `pid` until `SIGCONT`, records the stop
@@ -712,7 +712,7 @@ impl Shared<'_> {
         caller: Option<Tid>,
     ) -> Result<Option<Outcome>, RunError> {
         self.scheduler.stop_job(self.vm, pid, caller)?;
-        self.deliver_notice(self.kernel.record_stop(pid, signal))
+        self.tell_parent(pid, |kernel| kernel.record_stop(pid, signal))
     }
 
     /// Resumes every stopped thread of process `pid` on `SIGCONT`, records the
@@ -720,24 +720,21 @@ impl Shared<'_> {
     /// `SA_NOCLDSTOP`). Must not be called with any process lock held.
     fn handle_process_continue(&self, pid: u32) -> Result<Option<Outcome>, RunError> {
         self.scheduler.continue_job(pid);
-        self.deliver_notice(self.kernel.record_continue(pid))
+        self.tell_parent(pid, |kernel| kernel.record_continue(pid))
     }
 
-    fn deliver_notice(&self, notice: Option<ExitNotice>) -> Result<Option<Outcome>, RunError> {
-        let Some(notice) = notice else {
+    /// Records what became of process `pid` with `record`, and sends its
+    /// parent the signal for it.
+    fn tell_parent(
+        &self,
+        pid: u32,
+        record: impl FnOnce(&Kernel) -> Option<ExitNotice>,
+    ) -> Result<Option<Outcome>, RunError> {
+        let Some(told) = self.kernel.tell_parent(pid, record) else {
             return Ok(None);
         };
-        let Some(parent_arc) = self.kernel.process(notice.parent_pid) else {
-            return Ok(None);
-        };
-        let (outcome, kicks) = {
-            let mut parent = lock(&parent_arc);
-            let outcome = notice.deliver(&mut parent);
-            let kicks = parent.take_kicks();
-            (outcome, kicks)
-        };
-        self.scheduler.kick_threads(self.vm, &kicks)?;
-        self.apply_signal_outcome(notice.parent_pid, outcome)
+        self.scheduler.kick_threads(self.vm, &told.kicks)?;
+        self.apply_signal_outcome(told.pid, told.outcome)
     }
 
     fn apply_signal_outcome(

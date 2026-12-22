@@ -23,7 +23,7 @@ use crate::errno::Errno;
 use crate::fs::record_lock::RecordLocks;
 use crate::fs::{DatagramService, Name, Namespace, OpenFile, StreamService};
 use crate::fs::{FileId, Inotify};
-use crate::process::Process;
+use crate::process::{Process, Tid};
 use crate::shared::SharedFile;
 use crate::signal::Signal;
 use crate::syscall::{FutexQueue, SigInfo, SignalOutcome};
@@ -157,6 +157,17 @@ impl ExitNotice {
     pub fn deliver(&self, parent: &mut Process) -> SignalOutcome {
         parent.receive_signal(self.info.clone())
     }
+}
+
+/// What came of telling a parent of its child ([`Kernel::tell_parent`]).
+#[derive(Debug)]
+pub struct ParentTold {
+    /// The parent.
+    pub pid: u32,
+    /// What the signal did to it.
+    pub outcome: SignalOutcome,
+    /// Its threads to kick, so that they see the signal.
+    pub kicks: Vec<Tid>,
 }
 
 /// System-wide PID/TID allocator (Linux shares one ID space across processes
@@ -398,6 +409,38 @@ impl Kernel {
             processes.remove(&pid);
         }
         process
+    }
+
+    /// Has `record` record what became of process `pid`
+    /// ([`Kernel::record_exit`], [`Kernel::record_stop`] or
+    /// [`Kernel::record_continue`]), and sends its parent the signal that
+    /// tells of it. The parent sees both at once, as on Linux: its system
+    /// calls need its lock, which is held meanwhile, so it cannot collect a
+    /// child before it has the signal, nor have the signal and find no child.
+    /// Must not be called with any process lock held.
+    pub fn tell_parent(
+        &self,
+        pid: u32,
+        record: impl FnOnce(&Self) -> Option<ExitNotice>,
+    ) -> Option<ParentTold> {
+        let ppid = lock(&self.tree).nodes.get(&pid).map(|node| node.ppid);
+        let parent = ppid.and_then(|ppid| self.process(ppid));
+        let held = parent.as_ref().map(|parent| lock(parent));
+        let notice = record(self)?;
+        let tell = |mut parent: MutexGuard<'_, Process>| ParentTold {
+            pid: notice.parent_pid,
+            outcome: notice.deliver(&mut parent),
+            kicks: parent.take_kicks(),
+        };
+        match held {
+            Some(parent) if ppid == Some(notice.parent_pid) => Some(tell(parent)),
+            // Its parent ended just now, and it has another.
+            held => {
+                drop(held);
+                let parent = self.process(notice.parent_pid)?;
+                Some(tell(lock(&parent)))
+            }
+        }
     }
 
     /// The initial (root) process ID registered in this kernel.
@@ -1017,6 +1060,68 @@ fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A child of `ppid`, whose end sends `SIGKILL`: that the parent got it
+    /// shows in what it did.
+    fn child(kernel: &Arc<Kernel>, pid: u32, ppid: u32) -> Arc<Mutex<Process>> {
+        let ids = Identity { pid, ppid, ..IDS };
+        let (mut process, _) = process_of(kernel, ids, Path::new("/"));
+        process.set_exit_signal(Some(Signal::SIGKILL));
+        kernel.add(process).unwrap()
+    }
+
+    #[test]
+    fn a_parent_sees_its_childs_end_and_signal_at_once() {
+        let kernel = Kernel::new();
+        let (init, _) = process_of(&kernel, IDS, Path::new("/"));
+        let init = kernel.add(init).unwrap();
+        let pid = IDS.pid + 1;
+        let _child = child(&kernel, pid, IDS.pid);
+        let told = kernel.tell_parent(pid, |kernel| {
+            assert!(init.try_lock().is_err(), "it cannot look before");
+            let notice = kernel.record_exit(pid, ExitStatus::Exited(3));
+            assert!(init.try_lock().is_err(), "nor between");
+            // It is told as it is held, and not looked for again.
+            lock(&kernel.processes).remove(&IDS.pid);
+            notice
+        });
+        let told = told.expect("a parent");
+        assert_eq!(told.pid, IDS.pid);
+        assert_eq!(told.outcome, SignalOutcome::Killed(Signal::SIGKILL));
+        assert!(init.try_lock().is_ok(), "and then it can");
+        // What nobody is to be told of tells nobody.
+        assert!(kernel.tell_parent(pid, |_| None).is_none());
+        assert!(kernel.tell_parent(999, |_| None).is_none());
+    }
+
+    #[test]
+    fn a_child_whose_parent_just_ended_tells_its_new_one() {
+        let kernel = Kernel::new();
+        let (init, _) = process_of(&kernel, IDS, Path::new("/"));
+        let init = kernel.add(init).unwrap();
+        let (mid, pid) = (IDS.pid + 1, IDS.pid + 2);
+        let parent = child(&kernel, mid, IDS.pid);
+        let _child = child(&kernel, pid, mid);
+        let told = kernel.tell_parent(pid, |kernel| {
+            assert!(parent.try_lock().is_err() && init.try_lock().is_ok());
+            let _ = kernel.record_exit(mid, ExitStatus::Exited(0));
+            kernel.record_exit(pid, ExitStatus::Exited(3))
+        });
+        let told = told.expect("a parent");
+        assert_eq!(told.pid, IDS.pid);
+        assert_eq!(told.outcome, SignalOutcome::Killed(Signal::SIGKILL));
+        assert!(parent.try_lock().is_ok() && init.try_lock().is_ok());
+        // Nor is the old one told if the new one is gone as well.
+        let mid = IDS.pid + 3;
+        let _parent = child(&kernel, mid, IDS.pid);
+        let _child = child(&kernel, mid + 1, mid);
+        let told = kernel.tell_parent(mid + 1, |kernel| {
+            let _ = kernel.record_exit(mid, ExitStatus::Exited(0));
+            lock(&kernel.processes).remove(&IDS.pid);
+            kernel.record_exit(mid + 1, ExitStatus::Exited(3))
+        });
+        assert!(told.is_none());
+    }
 
     #[test]
     fn inotify_instances_are_told_while_they_live() {

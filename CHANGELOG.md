@@ -444,6 +444,9 @@ then beta.
 - Empty memory ranges, and `MADV_FREE` limited to anonymous memory.
 - `prctl` keeps the `no_new_privs` flag.
 - A vCPU finishes booting before it accepts kicks.
+- A parent always has `SIGCHLD` once it can collect a child, and the other way
+  round, as on Linux
+  ([#315](https://github.com/gonokie/budwood/issues/315)).
 
 ## [0.1.0-alpha.1] - 2026-12-13
 

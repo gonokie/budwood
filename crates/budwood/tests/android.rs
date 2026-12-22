@@ -290,7 +290,7 @@ fn mnt_is_a_tmpfs_filled_as_init_fills_it() {
     .success();
     assert_eq!(
         r.stdout,
-        "drwxr-xr-x /mnt/user/0/emulated/0\ndrwx--x--- /mnt/pass_through/0\n/storage/self/primary\n\
+        "drwxrwx--- /mnt/user/0/emulated/0\ndrwx--x--- /mnt/pass_through/0\n/storage/self/primary\n\
          app\napp\n"
     );
     assert!(

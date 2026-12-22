@@ -414,6 +414,9 @@ struct Transaction {
     /// The server's stack below this call.
     to_parent: Option<u64>,
     reply: bool,
+    /// Whether it was read: its buffer is then the receiver's, which may
+    /// have freed it, for another transaction to have now.
+    received: bool,
     /// What the receiver reads.
     data: TransactionData,
     /// The guest address of the caller's security context, if it carries
@@ -502,14 +505,14 @@ impl State {
         let mut txn = self.transactions.remove(&id)?;
         self.graveyard
             .extend(txn.files.drain(..).map(|(_, file)| file));
-        if let Some(buffer) = self
-            .procs
-            .get_mut(&txn.to_proc)
-            .and_then(|p| p.buffer.as_mut())
+        if !txn.received
+            && let Some(buffer) = self
+                .procs
+                .get_mut(&txn.to_proc)
+                .and_then(|p| p.buffer.as_mut())
             && let Some(offset) = txn.data.buffer.checked_sub(buffer.guest)
-            && buffer.used.get(&offset).is_some_and(|a| !a.delivered)
+            && let Some(allocation) = buffer.unalloc(offset)
         {
-            let allocation = buffer.unalloc(offset).expect("just found");
             self.release_holds(txn.to_proc, allocation.holds);
         }
         Some(txn)
@@ -680,6 +683,7 @@ impl State {
                 to_thread,
                 to_parent: None,
                 reply: false,
+                received: false,
                 data: TransactionData {
                     target: ptr,
                     cookie,
@@ -810,6 +814,7 @@ impl State {
                 to_thread: Some(caller_tid),
                 to_parent: None,
                 reply: true,
+                received: false,
                 data: TransactionData {
                     sender_euid: sender.euid,
                     ..copied.data
@@ -957,6 +962,7 @@ impl State {
             out.extend_from_slice(&context.to_le_bytes());
         }
         files.append(&mut txn.files);
+        txn.received = true;
         let (buffer, waits) = (txn.data.buffer, !txn.reply && txn.from.is_some());
         let proc = self.procs.get_mut(&me).expect("an open Binder process");
         if let Some(buffer_state) = proc.buffer.as_mut()
@@ -1742,6 +1748,30 @@ mod tests {
             Some(vec![Ret::Plain(BR_TRANSACTION_COMPLETE)])
         );
         assert_eq!(received(manager.read(10), &[]).buffer, manager.base);
+    }
+
+    /// Servers free a call's buffer before they reply, and another call can
+    /// come between the two.
+    #[test]
+    fn a_reply_leaves_the_calls_that_took_its_calls_place() {
+        let (context, manager, client) = manager_and_client();
+        client.send(20, &call(1, 0), false, b"first");
+        let first = received(manager.read(10), &[]);
+        manager.binder.free_buffer(10, first.buffer);
+        let others = [30, 40].map(|pid| Side::new(&context, pid));
+        others[0].send(30, &call(2, 0), false, b"second");
+        manager.send(10, &call(0, 0), true, b"");
+        others[1].send(40, &call(3, 0), false, b"third");
+        let sent = Some(vec![Ret::Plain(BR_TRANSACTION_COMPLETE)]);
+        assert_eq!(manager.read(10), sent);
+        let second = received(manager.read(10), &[]);
+        assert_eq!(second.buffer, first.buffer, "where the first was");
+        assert_eq!(manager.data(&second), b"second");
+        manager.binder.free_buffer(10, second.buffer);
+        manager.send(10, &call(0, 0), true, b"");
+        assert_eq!(manager.read(10), sent);
+        let third = received(manager.read(10), &[]);
+        assert_eq!(manager.data(&third), b"third");
     }
 
     #[test]

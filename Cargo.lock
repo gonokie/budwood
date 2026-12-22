@@ -9,6 +9,7 @@ dependencies = [
  "hvf",
  "libc",
  "lx",
+ "vulkan",
 ]
 
 [[package]]
@@ -46,4 +47,11 @@ dependencies = [
  "hvf",
  "libc",
  "lx",
+]
+
+[[package]]
+name = "vulkan"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "libc",
 ]

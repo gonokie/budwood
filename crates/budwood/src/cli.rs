@@ -38,6 +38,11 @@ Options:
                        stream (default), dgram or seqpacket. Needs --root.
                        With an Android root, zygote also starts the
                        services system_server needs, such as keystore2
+      --vulkan <LIBRARY>
+                       Draw with the Vulkan library at LIBRARY on the Mac,
+                       such as libMoltenVK.dylib. Needs an Android root.
+                       Experimental: OpenGL ES and Vulkan start, but do
+                       not draw yet
   -h, --help           Print help
   -V, --version        Print version
 
@@ -55,6 +60,8 @@ pub enum Command {
         root: Option<PathBuf>,
         /// Sockets to make for the program.
         sockets: Vec<InitSocket>,
+        /// The host's Vulkan library to draw with.
+        vulkan: Option<PathBuf>,
         /// The program's guest path.
         program: OsString,
         /// Its arguments, including `argv[0]`.
@@ -78,6 +85,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
     };
     let mut root = None;
     let mut sockets = Vec::new();
+    let mut vulkan = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(Command::Help),
@@ -103,14 +111,17 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
                 let value = args.next().ok_or("--socket needs a value")?;
                 sockets.push(parse_socket(&value)?);
             }
+            Some("--vulkan") => {
+                vulkan = Some(PathBuf::from(args.next().ok_or("--vulkan needs a value")?));
+            }
             Some("--") => {
                 let program = args.next().ok_or("missing program")?;
-                return Ok(run(config, (root, sockets), program, args));
+                return Ok(run(config, (root, sockets, vulkan), program, args));
             }
             Some(option) if option.starts_with('-') => {
                 return Err(format!("unknown option {option}"));
             }
-            _ => return Ok(run(config, (root, sockets), arg, args)),
+            _ => return Ok(run(config, (root, sockets, vulkan), arg, args)),
         }
     }
     Err("missing program".into())
@@ -118,7 +129,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
 
 fn run(
     config: Config,
-    (root, sockets): (Option<PathBuf>, Vec<InitSocket>),
+    (root, sockets, vulkan): (Option<PathBuf>, Vec<InitSocket>, Option<PathBuf>),
     program: OsString,
     rest: impl Iterator<Item = OsString>,
 ) -> Command {
@@ -127,6 +138,7 @@ fn run(
         config,
         root,
         sockets,
+        vulkan,
         program,
         args,
     }
@@ -223,6 +235,7 @@ mod tests {
             config,
             root,
             sockets,
+            vulkan,
             program,
             args,
         } = parse_strs(&["--trace", "./hello", "--trace", "x"]).unwrap()
@@ -231,7 +244,7 @@ mod tests {
         };
         assert!(config.trace && !config.permissive);
         assert_eq!(root, None);
-        assert!(sockets.is_empty());
+        assert!(sockets.is_empty() && vulkan.is_none());
         assert_eq!(program, "./hello");
         assert_eq!(
             args,
@@ -239,6 +252,17 @@ mod tests {
             "options after the program belong to it"
         );
         assert_eq!(config.ram_size, 4096 << 20);
+    }
+
+    #[test]
+    fn the_vulkan_library_is_the_users() {
+        let library = "/lib/libMoltenVK.dylib";
+        let Command::Run { vulkan, .. } = parse_strs(&["--vulkan", library, "p"]).unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(vulkan, Some(library.into()));
+        let error = parse_strs(&["--vulkan"]);
+        assert_eq!(error, Err("--vulkan needs a value".into()));
     }
 
     #[test]

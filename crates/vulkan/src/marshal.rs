@@ -1,0 +1,530 @@
+//! Copies a call's arguments from the guest to the host, and its results
+//! back.
+//!
+//! What the host reads is a copy, checked as it is made: a program that
+//! changes its memory during a call changes nothing the host sees. Counts
+//! are read from the copies for the same reason, so that the host finds as
+//! many items as were copied.
+
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::host::Arguments;
+use crate::registry::{Object, STRUCTS};
+use crate::table::{Function, Kind, Len, Param, Struct, To};
+
+/// The most one call may copy: far more than programs pass in one.
+const MOST: usize = 64 << 20;
+/// How deep a structure's chain may go, with the chains of the structures
+/// that those in it point to. Structures nest endlessly in no other way.
+const DEEPEST: usize = 64;
+/// The longest string.
+const LONGEST: usize = 4096;
+
+/// The extension that budwood answers itself, so that the host's library
+/// must not be asked to enable it, and one to ask for in its place: part of
+/// every Vulkan since 1.1.
+const NATIVE_BUFFER: &[u8] = b"VK_ANDROID_native_buffer\0";
+const HARMLESS: &[u8] = b"VK_KHR_maintenance1\0";
+
+/// A program's memory, with its own rights.
+pub trait Memory {
+    /// Reads `to.len()` bytes at `at`; whether it could.
+    fn read(&mut self, at: u64, to: &mut [u8]) -> bool;
+    /// Writes `bytes` at `at`; whether it could.
+    fn write(&mut self, at: u64, bytes: &[u8]) -> bool;
+    /// Memory for objects, of `size` bytes, which starts as 0.
+    fn allocate(&mut self, size: u64) -> Option<u64>;
+}
+
+/// A call the program got wrong: a pointer to nothing, an object it does not
+/// have, or too much of anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refused;
+
+/// The host's objects, by what the program calls them.
+pub trait Handles {
+    /// The host's handle of the program's `guest`, if that is a live
+    /// `object`.
+    fn host(&self, object: Object, guest: u64) -> Option<u64>;
+    /// What the program is to call the host's `host`, which came from its
+    /// object `parent`.
+    fn guest(
+        &mut self,
+        memory: &mut dyn Memory,
+        object: Object,
+        host: u64,
+        parent: u64,
+    ) -> Option<u64>;
+}
+
+/// Memory of the host's that a Vulkan function may write.
+#[derive(Debug)]
+struct Block(Box<[AtomicU64]>);
+
+impl Block {
+    fn new(bytes: &[u8]) -> Self {
+        // Never empty, so that it has an address.
+        let mut words: Vec<AtomicU64> = bytes
+            .chunks(8)
+            .map(|chunk| {
+                let mut word = [0; 8];
+                word[..chunk.len()].copy_from_slice(chunk);
+                AtomicU64::new(u64::from_ne_bytes(word))
+            })
+            .collect();
+        if words.is_empty() {
+            words.push(AtomicU64::new(0));
+        }
+        Self(words.into())
+    }
+
+    fn address(&self) -> u64 {
+        self.0.as_ptr().expose_provenance() as u64
+    }
+
+    /// The number at `at`, of 32 bits or 64.
+    fn number(&self, at: usize, wide: bool) -> u64 {
+        number(&self.bytes(usize::MAX), at, wide)
+    }
+
+    fn bytes(&self, len: usize) -> Vec<u8> {
+        let words = self.0.iter().map(|word| word.load(Ordering::Relaxed));
+        let mut bytes: Vec<u8> = words.flat_map(u64::to_ne_bytes).collect();
+        bytes.truncate(len);
+        bytes
+    }
+}
+
+/// Something the host may write, for the program.
+#[derive(Debug)]
+struct Result_ {
+    guest: u64,
+    block: usize,
+    to: To,
+    count: usize,
+    /// The copy whose number says how many the host wrote, and whether it is
+    /// 64 bits.
+    wrote: Option<(usize, bool)>,
+}
+
+/// A call's copies.
+pub struct Call<'a> {
+    memory: &'a mut dyn Memory,
+    handles: &'a mut dyn Handles,
+    blocks: Vec<Block>,
+    results: Vec<Result_>,
+    left: usize,
+    /// The program's names of the objects it passed itself, in order.
+    pub passed: Vec<(Object, u64)>,
+}
+
+impl std::fmt::Debug for Call<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Call")
+            .field("blocks", &self.blocks)
+            .field("results", &self.results)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The number at `at`, of 32 bits or 64.
+fn number(bytes: &[u8], at: usize, wide: bool) -> u64 {
+    if wide {
+        u64::from_ne_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
+    } else {
+        u32::from_ne_bytes(bytes[at..at + 4].try_into().expect("4 bytes")).into()
+    }
+}
+
+fn put(bytes: &mut [u8], at: usize, value: u64) {
+    bytes[at..at + 8].copy_from_slice(&value.to_ne_bytes());
+}
+
+/// The structure whose `sType` is `kind`, by its index.
+fn structure(kind: u32) -> Option<usize> {
+    static KINDS: OnceLock<BTreeMap<u32, usize>> = OnceLock::new();
+    let kinds = KINDS.get_or_init(|| {
+        let numbered = STRUCTS.iter().enumerate();
+        numbered
+            .filter_map(|(i, structure)| Some((structure.kind?, i)))
+            .collect()
+    });
+    kinds.get(&kind).copied()
+}
+
+impl<'a> Call<'a> {
+    /// Copies nothing yet.
+    pub fn new(memory: &'a mut dyn Memory, handles: &'a mut dyn Handles) -> Self {
+        Self {
+            memory,
+            handles,
+            blocks: Vec::new(),
+            results: Vec::new(),
+            left: MOST,
+            passed: Vec::new(),
+        }
+    }
+
+    /// The host's arguments for `function`, whose parameters the program
+    /// gave as `given`: `float`s as their bits.
+    pub fn arguments(&mut self, function: &Function, given: &[u64]) -> Result<Arguments, Refused> {
+        let mut copied = vec![None; given.len()];
+        for i in 0..given.len() {
+            self.parameter(function.params, given, i, &mut copied)?;
+        }
+        let mut arguments = Arguments::default();
+        let (mut whole, mut floats) = (0, 0);
+        for ((&param, &value), copy) in function.params.iter().zip(given).zip(copied) {
+            if param == Param::Float {
+                arguments.floats[floats] = low(value);
+                floats += 1;
+                continue;
+            }
+            arguments.whole[whole] = match param {
+                Param::Word => low(value).into(),
+                Param::Long => value,
+                Param::Handle(object, null) => {
+                    self.passed.push((object, value));
+                    self.handle(object, null, value)?
+                }
+                Param::In(..) | Param::Out(..) => {
+                    copy.map_or(0, |copy: usize| self.blocks[copy].address())
+                }
+                Param::Nothing => 0,
+                Param::Float | Param::Unknown => return Err(Refused),
+            };
+            whole += 1;
+        }
+        Ok(arguments)
+    }
+
+    /// Copies what parameter `i` points to, if it is a pointer, after what
+    /// says how many that is.
+    fn parameter(
+        &mut self,
+        params: &[Param],
+        given: &[u64],
+        i: usize,
+        copied: &mut [Option<usize>],
+    ) -> Result<(), Refused> {
+        let (to, len, written) = match params[i] {
+            Param::In(to, len) => (to, len, false),
+            Param::Out(to, len) => (to, len, true),
+            _ => return Ok(()),
+        };
+        if copied[i].is_some() || given[i] == 0 {
+            return Ok(());
+        }
+        let mut wrote = None;
+        let count = match len {
+            Len::Fixed(count) => count as u64,
+            Len::Text => {
+                copied[i] = Some(self.text(given[i])?);
+                return Ok(());
+            }
+            Len::Param(other) if params[other] == Param::Word => low(given[other]).into(),
+            Len::Param(other) => given[other],
+            Len::At(other, wide) => {
+                self.parameter(params, given, other, copied)?;
+                let block = copied[other].ok_or(Refused)?;
+                wrote = Some((block, wide));
+                self.blocks[block].number(0, wide)
+            }
+            Len::Within(other, at) => {
+                self.parameter(params, given, other, copied)?;
+                let block = copied[other].ok_or(Refused)?;
+                self.blocks[block].number(at, false)
+            }
+            Len::Field(..) => return Err(Refused),
+        };
+        let results = self.results.len();
+        copied[i] = Some(self.copy(given[i], to, count, written, 0)?);
+        if written {
+            self.results[results].wrote = wrote;
+        }
+        Ok(())
+    }
+
+    fn handle(&self, object: Object, null: bool, guest: u64) -> Result<u64, Refused> {
+        if guest == 0 && null {
+            return Ok(0);
+        }
+        self.handles.host(object, guest).ok_or(Refused)
+    }
+
+    fn read(&mut self, at: u64, len: usize) -> Result<Vec<u8>, Refused> {
+        self.left = self.left.checked_sub(len).ok_or(Refused)?;
+        let mut bytes = vec![0; len];
+        if self.memory.read(at, &mut bytes) {
+            Ok(bytes)
+        } else {
+            Err(Refused)
+        }
+    }
+
+    fn keep(&mut self, bytes: &[u8]) -> usize {
+        self.blocks.push(Block::new(bytes));
+        self.blocks.len() - 1
+    }
+
+    /// Copies the string at `at`, with its NUL.
+    fn text(&mut self, at: u64) -> Result<usize, Refused> {
+        let mut text = Vec::new();
+        while text.last() != Some(&0) {
+            if text.len() == LONGEST {
+                return Err(Refused);
+            }
+            let next = at.checked_add(text.len() as u64).ok_or(Refused)?;
+            text.extend(self.read(next, 1)?);
+        }
+        Ok(self.keep(&text))
+    }
+
+    /// Copies `count` of what is at `at`, and gives the block with the copy.
+    /// What is `written` is to be copied back. Nothing copied before its own
+    /// result is.
+    fn copy(
+        &mut self,
+        at: u64,
+        to: To,
+        count: u64,
+        written: bool,
+        depth: usize,
+    ) -> Result<usize, Refused> {
+        let count = usize::try_from(count).map_err(|_| Refused)?;
+        let size = size(to);
+        let len = count.checked_mul(size).ok_or(Refused)?;
+        let mut bytes = self.read(at, len)?;
+        let result = self.results.len();
+        if written {
+            self.results.push(Result_ {
+                guest: at,
+                block: 0,
+                to,
+                count,
+                wrote: None,
+            });
+        }
+        match to {
+            To::Bytes(_) => {}
+            // What was there is not the host's to read.
+            To::Handles(..) if written => bytes.fill(0),
+            To::Handles(object, null) => {
+                for at in (0..len).step_by(8) {
+                    let guest = number(&bytes, at, true);
+                    self.passed.push((object, guest));
+                    put(&mut bytes, at, self.handle(object, null, guest)?);
+                }
+            }
+            To::Structs(index) => {
+                for bytes in bytes.chunks_mut(size) {
+                    self.fix(bytes, &STRUCTS[index], written, depth)?;
+                }
+            }
+            To::Texts => {
+                for at in (0..len).step_by(8) {
+                    let mut text = self.text(number(&bytes, at, true))?;
+                    if self.blocks[text].bytes(NATIVE_BUFFER.len()) == NATIVE_BUFFER {
+                        text = self.keep(HARMLESS);
+                    }
+                    put(&mut bytes, at, self.blocks[text].address());
+                }
+            }
+        }
+        let block = self.keep(&bytes);
+        if written {
+            self.results[result].block = block;
+        }
+        Ok(block)
+    }
+
+    /// Makes `bytes`, a copy of the program's `structure`, the host's.
+    fn fix(
+        &mut self,
+        bytes: &mut [u8],
+        structure: &Struct,
+        written: bool,
+        depth: usize,
+    ) -> Result<(), Refused> {
+        for &(at, kind) in structure.fields {
+            let value = match kind {
+                Kind::Handles(object, null, count) => {
+                    for at in (at..at + 8 * count).step_by(8) {
+                        let guest = number(bytes, at, true);
+                        let host = if written {
+                            0
+                        } else {
+                            self.passed.push((object, guest));
+                            self.handle(object, null, guest)?
+                        };
+                        put(bytes, at, host);
+                    }
+                    continue;
+                }
+                Kind::Structs(index, count) => {
+                    let inner = &STRUCTS[index];
+                    let end = at + inner.size * count;
+                    for bytes in bytes[at..end].chunks_mut(inner.size) {
+                        self.fix(bytes, inner, written, depth)?;
+                    }
+                    continue;
+                }
+                Kind::Next => self.chain(number(bytes, at, true), written, depth + 1)?,
+                Kind::Pointer(to, len) => self.follow(bytes, at, (to, len), false, depth)?,
+                Kind::Filled(to, len) => self.follow(bytes, at, (to, len), true, depth)?,
+                Kind::Unknown => 0,
+            };
+            put(bytes, at, value);
+        }
+        Ok(())
+    }
+
+    /// Copies what the pointer at `at` in a structure points to, and gives
+    /// the copy's address.
+    fn follow(
+        &mut self,
+        bytes: &[u8],
+        at: usize,
+        (to, len): (To, Len),
+        written: bool,
+        depth: usize,
+    ) -> Result<u64, Refused> {
+        let guest = number(bytes, at, true);
+        if guest == 0 {
+            return Ok(0);
+        }
+        let count = match len {
+            Len::Fixed(count) => count as u64,
+            Len::Field(at, wide, unit) => unit.items(number(bytes, at, wide)),
+            Len::Text => {
+                let text = self.text(guest)?;
+                return Ok(self.blocks[text].address());
+            }
+            Len::Param(_) | Len::At(..) | Len::Within(..) => return Err(Refused),
+        };
+        // Vulkan does not look at a pointer to nothing.
+        if count == 0 {
+            return Ok(0);
+        }
+        let block = self.copy(guest, to, count, written, depth)?;
+        Ok(self.blocks[block].address())
+    }
+
+    /// Copies the chain of structures at `at`, but for those the tables do
+    /// not have, and gives its address.
+    fn chain(&mut self, at: u64, written: bool, depth: usize) -> Result<u64, Refused> {
+        if at == 0 {
+            return Ok(0);
+        }
+        if depth > DEEPEST {
+            return Err(Refused);
+        }
+        let start = self.read(at, 16)?;
+        let Some(index) = structure(low(number(&start, 0, false))) else {
+            return self.chain(number(&start, 8, true), written, depth + 1);
+        };
+        let block = self.copy(at, To::Structs(index), 1, written, depth)?;
+        Ok(self.blocks[block].address())
+    }
+
+    /// Copies what the host wrote to the program. New objects come from its
+    /// object `parent`.
+    pub fn finish(&mut self, parent: u64) -> Result<(), Refused> {
+        for result in std::mem::take(&mut self.results) {
+            let wrote = result.wrote.map_or(usize::MAX, |(block, wide)| {
+                let count = self.blocks[block].number(0, wide);
+                usize::try_from(count).unwrap_or(usize::MAX)
+            });
+            let size = size(result.to);
+            let len = result.count.min(wrote) * size;
+            let mut bytes = self.blocks[result.block].bytes(len);
+            match result.to {
+                To::Bytes(_) => {}
+                To::Handles(object, _) => {
+                    for at in (0..len).step_by(8) {
+                        self.name(&mut bytes, at, object, parent)?;
+                    }
+                }
+                To::Structs(index) => {
+                    let mut own = vec![0; len];
+                    if !self.memory.read(result.guest, &mut own) {
+                        return Err(Refused);
+                    }
+                    for (bytes, own) in bytes.chunks_mut(size).zip(own.chunks(size)) {
+                        self.unfix(bytes, own, &STRUCTS[index], parent)?;
+                    }
+                }
+                To::Texts => continue,
+            }
+            if !self.memory.write(result.guest, &bytes) {
+                return Err(Refused);
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the host's handle at `at` the program's.
+    fn name(
+        &mut self,
+        bytes: &mut [u8],
+        at: usize,
+        object: Object,
+        parent: u64,
+    ) -> Result<(), Refused> {
+        let host = number(bytes, at, true);
+        if host != 0 {
+            let guest = self.handles.guest(self.memory, object, host, parent);
+            put(bytes, at, guest.ok_or(Refused)?);
+        }
+        Ok(())
+    }
+
+    /// Makes `bytes`, which the host wrote, the program's, with the pointers
+    /// it has in `own`.
+    fn unfix(
+        &mut self,
+        bytes: &mut [u8],
+        own: &[u8],
+        structure: &Struct,
+        parent: u64,
+    ) -> Result<(), Refused> {
+        for &(at, kind) in structure.fields {
+            match kind {
+                Kind::Handles(object, _, count) => {
+                    for at in (at..at + 8 * count).step_by(8) {
+                        self.name(bytes, at, object, parent)?;
+                    }
+                }
+                Kind::Structs(index, count) => {
+                    let inner = &STRUCTS[index];
+                    let all = at..at + inner.size * count;
+                    let own = own[all.clone()].chunks(inner.size);
+                    for (bytes, own) in bytes[all].chunks_mut(inner.size).zip(own) {
+                        self.unfix(bytes, own, inner, parent)?;
+                    }
+                }
+                Kind::Next | Kind::Pointer(..) | Kind::Filled(..) | Kind::Unknown => {
+                    bytes[at..at + 8].copy_from_slice(&own[at..at + 8]);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The size of one item.
+fn size(to: To) -> usize {
+    match to {
+        To::Bytes(size) => size,
+        To::Handles(..) | To::Texts => 8,
+        To::Structs(index) => STRUCTS[index].size,
+    }
+}
+
+/// The low half of a register, which is all a 32-bit argument has.
+fn low(value: u64) -> u32 {
+    let [a, b, c, d, ..] = value.to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
+}

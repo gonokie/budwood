@@ -1,6 +1,6 @@
 # 2. Drawing: a Vulkan driver whose calls run on the Mac
 
-- **Status:** proposed.
+- **Status:** accepted.
 - **Date:** 2026-12-22
 - **Issues:** #9 (graphics), #279 (graphics buffers), #286 (this driver)
 

@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 
 use crate::binder;
 use crate::bpf;
@@ -27,6 +27,7 @@ use crate::process::Process;
 use crate::shared::SharedFile;
 use crate::signal::Signal;
 use crate::syscall::{FutexQueue, SigInfo, SignalOutcome};
+use crate::vendor::Vendor;
 use crate::wait::Waiter;
 
 /// `si_code` for a child that exited normally (`CLD_EXITED`).
@@ -284,6 +285,8 @@ pub struct Kernel {
     names: Mutex<Namespace>,
     /// Read-only files the runtime provides, by canonical guest path.
     provided: RwLock<BTreeMap<Vec<u8>, Arc<[u8]>>>,
+    /// What answers the calls of the vendor's libraries, if there are any.
+    vendor: OnceLock<Arc<dyn Vendor>>,
     /// Files the runtime provides and changes, by canonical guest path: the
     /// host file each open opens, and its identity for shared futexes.
     live: RwLock<BTreeMap<Vec<u8>, LiveFile>>,
@@ -813,6 +816,17 @@ impl Kernel {
             .filter(|(_, n)| n.exited.is_none())
             .map(|(&pid, _)| pid)
             .collect()
+    }
+
+    /// Has `vendor` answer the calls of the vendor's libraries, unless
+    /// something does already.
+    pub fn set_vendor(&self, vendor: Arc<dyn Vendor>) {
+        let _ = self.vendor.set(vendor);
+    }
+
+    /// What answers the calls of the vendor's libraries.
+    pub(crate) fn vendor(&self) -> Option<&Arc<dyn Vendor>> {
+        self.vendor.get()
     }
 
     /// Makes `contents` the file at the canonical guest path `path`, in

@@ -12,6 +12,7 @@ pub mod cli;
 pub mod compositor;
 pub mod data;
 pub mod dnsresolver;
+mod elf;
 pub mod gatekeeper;
 pub mod gralloc;
 pub mod health;
@@ -29,3 +30,4 @@ pub mod suspend;
 #[cfg(test)]
 mod testing;
 pub mod vold;
+pub mod vulkan;

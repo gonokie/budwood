@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::fs::{AT_FDCWD, dirfd_arg};
 use super::socket::lexical_path;
 use super::thread::{Block, Resume};
-use super::{SysError, SyscallResult};
+use super::{SysError, SysResult, SyscallResult};
 use crate::binder::objects::RefChange;
 use crate::binder::{
     BR_NOOP, BR_SPAWN_LOOPER, BUFFER_MAX, Binder, Looper, PROTOCOL_VERSION, Payload, Sender,
@@ -129,15 +129,15 @@ impl WriteRead {
 type ReadPayload = (Vec<u8>, Vec<u64>, Vec<Vec<u8>>);
 
 impl Process {
-    /// Opens `path` if it names a Binder device, as `openat` with `flags`,
-    /// and returns the descriptor; `None` if it names none.
     /// Whether `path`, from `dirfd`, names a Binder device.
     pub(super) fn is_binder_device(&self, dirfd: u64, path: &[u8]) -> bool {
         (path.starts_with(b"/") || dirfd_arg(dirfd) == AT_FDCWD)
             && crate::binder::DEVICES.contains(&lexical_path(self.cwd(), path).as_slice())
     }
 
-    pub(super) fn open_binder(
+    /// Opens `path` if it names a Binder or input device, as `openat` with
+    /// `flags`, and returns the descriptor; `None` if it names none.
+    pub(super) fn open_device(
         &mut self,
         dirfd: u64,
         path: &[u8],
@@ -147,21 +147,44 @@ impl Process {
             return Ok(None);
         }
         let path = lexical_path(self.cwd(), path);
-        let Some(context) = self.kernel().binder_device(&path) else {
+        let binder = self.kernel().binder_device(&path);
+        let input = self.kernel().input_device(&path);
+        if binder.is_none() && input.is_none() {
             return Ok(None);
-        };
+        }
         if flags.has(OpenFlags::DIRECTORY) {
             return Err(Errno::ENOTDIR.into());
         }
         if flags.has(CREATE_NEW) {
             return Err(Errno::EEXIST.into());
         }
-        let binder = Binder::open(&context, self.ids().pid);
-        let file = Description::binder(binder, flags.0);
+        let file = match (binder, input) {
+            (Some(context), _) => {
+                let binder = Binder::open(&context, self.ids().pid);
+                Description::binder(binder, flags.0)
+            }
+            (None, Some(device)) => Description::input(device.open(), flags.0),
+            (None, None) => return Ok(None),
+        };
         let fd = self
             .fds
             .insert(Arc::new(file), flags.has(OpenFlags::CLOEXEC))?;
         Ok(Some(fd as u64))
+    }
+
+    /// `ioctl(fd, request, arg)` on the input device `device`. The request
+    /// says how large its argument is.
+    pub(super) fn input_ioctl(
+        &mut self,
+        device: &crate::input::Handle,
+        request: u64,
+        arg: u64,
+    ) -> SysResult {
+        let mut given = vec![0; usize::try_from(request >> 16 & 0x3fff).expect("small")];
+        self.mm.read_user(arg, &mut given)?;
+        let (returned, out) = device.ioctl(request, &given)?;
+        self.mm.write_user(arg, &out)?;
+        Ok(returned)
     }
 
     /// `ioctl(fd, request, arg)` on the Binder device open as `file`.

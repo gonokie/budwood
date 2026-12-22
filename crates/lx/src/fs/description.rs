@@ -68,6 +68,8 @@ pub enum Object {
     KeySocket(super::KeySocket),
     /// A control group's file.
     Cgroup(ControlFile),
+    /// An open input device.
+    Input(crate::input::Handle),
 }
 
 /// `S_IFIFO`.
@@ -145,6 +147,11 @@ impl Description {
             Object::Binder(binder),
             OpenFlags::RDWR | flags & OpenFlags::NONBLOCK,
         )
+    }
+
+    /// An open input device, as `flags` says.
+    pub fn input(device: crate::input::Handle, flags: u32) -> Self {
+        Self::object(Object::Input(device), flags & SPECIAL_FLAGS)
     }
 
     /// A file the runtime makes on the fly, such as a thread's SELinux
@@ -231,6 +238,7 @@ impl Description {
                 Object::Userfaultfd(_) => b"anon_inode:[userfaultfd]".to_vec(),
                 Object::Socket(socket) => format!("socket:[{}]", socket.ino()).into_bytes(),
                 Object::Binder(binder) => binder.path().to_vec(),
+                Object::Input(device) => device.path().to_vec(),
                 Object::Attr(attr) => attr.path().to_vec(),
                 Object::Cgroup(file) => file.path().to_vec(),
                 Object::Context(_) => b"/sys/fs/selinux/context".to_vec(),
@@ -294,6 +302,7 @@ impl Description {
             Object::KeySocket(socket) => (to_mode(S_IFSOCK + 0o777), socket.ino()),
             // Android's `/dev/binder` is open to everyone.
             Object::Binder(_) => (to_mode(S_IFCHR + 0o666), 0),
+            Object::Input(_) => (to_mode(S_IFCHR + 0o660), 0),
             Object::Attr(_) | Object::Context(_) => (to_mode(S_IFREG + 0o666), 0),
             Object::Cgroup(_) => (to_mode(S_IFREG + 0o644), 0),
         };
@@ -316,6 +325,7 @@ impl Description {
                 Object::EventFd(eventfd) => eventfd.read(buf),
                 Object::Inotify(inotify) => inotify.read(buf),
                 Object::Timer(timer) => timer.read(buf),
+                Object::Input(device) => device.read(buf),
                 Object::Userfaultfd(uffd) => uffd.read(buf),
                 Object::Epoll(_) | Object::Binder(_) | Object::Bpf(_) => Err(Errno::EINVAL),
                 Object::KeySocket(socket) => socket.message(),
@@ -341,6 +351,7 @@ impl Description {
             Self::Object { object, .. } => match object {
                 Object::Pipe(end) => end.write(data, atomic),
                 Object::EventFd(eventfd) => eventfd.write(data),
+                Object::Input(device) => device.write(data),
                 Object::Timer(_)
                 | Object::Inotify(_)
                 | Object::Epoll(_)
@@ -399,6 +410,7 @@ impl Description {
                 Object::Socket(socket) => socket.poll(),
                 Object::Userfaultfd(uffd) => uffd.poll(self.is_nonblocking()),
                 Object::Binder(binder) => binder.poll(),
+                Object::Input(device) => device.poll(),
                 Object::Cgroup(file) => file.poll(),
                 Object::Attr(_) | Object::Context(_) | Object::Bpf(_) | Object::KeySocket(_) => {
                     DEFAULT_POLLMASK
@@ -422,6 +434,7 @@ impl Description {
             Some(Object::Socket(socket)) => socket.wait(waiter, events),
             Some(Object::Userfaultfd(uffd)) => uffd.wait(waiter, events),
             Some(Object::Binder(binder)) => binder.wait(waiter, events),
+            Some(Object::Input(device)) => device.wait(waiter, events),
             Some(Object::Cgroup(file)) => file.wait(waiter, events),
             Some(Object::Epoll(_) | Object::Attr(_) | Object::Context(_))
             | Some(Object::Bpf(_) | Object::KeySocket(_))
@@ -443,6 +456,7 @@ impl Description {
             }
             Some(Object::Userfaultfd(uffd)) => uffd.watch(waiter, events),
             Some(Object::Binder(binder)) => binder.watch(waiter, events),
+            Some(Object::Input(device)) => device.watch(waiter, events),
             Some(Object::Cgroup(file)) => file.watch(waiter, events),
             // Nothing it watches changes.
             None

@@ -147,6 +147,8 @@ pub struct Launch<'a> {
     pub bpf: Vec<crate::bpfloader::Ready>,
     /// What answers the calls of the vendor's libraries, if there are any.
     pub vendor: Option<Arc<dyn Vendor>>,
+    /// The input devices.
+    pub inputs: Vec<Arc<lx::input::Device>>,
     /// The bytes `AT_RANDOM` points to.
     pub random: [u8; 16],
     /// Init's services, which control messages start and stop, if the
@@ -295,6 +297,9 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     let boot_ttbr = boot_mm.translation_table_base();
     for (path, contents) in &launch.provided {
         kernel.provide_file(path, Arc::clone(contents));
+    }
+    for device in &launch.inputs {
+        kernel.add_input(Arc::clone(device));
     }
     if let Some(vendor) = &launch.vendor {
         kernel.set_vendor(Arc::clone(vendor));

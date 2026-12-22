@@ -10,9 +10,6 @@ then beta.
 
 ### Added
 
-- The compositor says which colours and format it prefers, and how often the
-  display refreshes. Android's drawing code needs both before it draws
-  ([#290](https://github.com/gonokie/budwood/issues/290)).
 - With an Android root, programs allocate graphics buffers and draw in them
   with the CPU, and share them with each other. budwood answers for the
   allocator, and makes the library that Android loads to map its buffers
@@ -137,6 +134,9 @@ then beta.
   Binder node of the runtime's own, registered with servicemanager once it
   runs, which answers on the host. system_server no longer waits for apexd
   ([#194](https://github.com/gonokie/budwood/issues/194)).
+- The compositor says which colours and format it prefers, and how often the
+  display refreshes. Android's drawing code needs both before it draws
+  ([#290](https://github.com/gonokie/budwood/issues/290)).
 - `/proc/meminfo`, in Linux's layout, from the guest's RAM: its size, what
   is free, and what programs use
   ([#196](https://github.com/gonokie/budwood/issues/196)).

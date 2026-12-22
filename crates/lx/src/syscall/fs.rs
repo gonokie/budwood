@@ -316,7 +316,7 @@ impl Process {
                 .insert(Arc::new(file.into()), flags.has(OpenFlags::CLOEXEC))?;
             return Ok(fd as u64);
         }
-        if let Some(fd) = self.open_binder(dirfd, &path, flags)? {
+        if let Some(fd) = self.open_device(dirfd, &path, flags)? {
             return Ok(fd);
         }
         let resolved = self.resolve_at(dirfd, &path, follow)?;
@@ -959,6 +959,10 @@ impl Process {
                         .map(SyscallResult::Return);
                 }
                 Some(Object::Binder(_)) => return self.binder_ioctl(file, request, arg),
+                Some(Object::Input(device)) => {
+                    let done = self.input_ioctl(device, request, arg);
+                    return done.map(SyscallResult::Return);
+                }
                 Some(Object::Inotify(inotify)) if request == super::inotify::FIONREAD => {
                     return self
                         .inotify_fionread(inotify, arg)

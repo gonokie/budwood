@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use super::host::HostService;
-use super::objects::{BINDER_TYPE_BINDER, BINDER_TYPE_FD};
+use super::objects::{BINDER_TYPE_BINDER, BINDER_TYPE_FD, BINDER_TYPE_HANDLE};
 use crate::fs::Description;
 
 /// `STRICT_MODE_PENALTY_GATHER`, which every interface token carries.
@@ -168,6 +168,23 @@ impl Parcel {
         self.data.extend_from_slice(&ptr.to_le_bytes());
         self.data.extend_from_slice(&cookie.to_le_bytes());
         self.i32(STABILITY_SYSTEM)
+    }
+
+    /// A strong reference to the binder the sender has handle `handle` to.
+    pub fn handle(&mut self, handle: u32) -> &mut Self {
+        self.objects.push(self.data.len() as u64);
+        for word in [BINDER_TYPE_HANDLE.into(), u64::from(handle), 0] {
+            self.i64(u64::cast_signed(word));
+        }
+        self.i32(STABILITY_SYSTEM)
+    }
+
+    /// No binder, where there may be one.
+    pub fn null_binder(&mut self) -> &mut Self {
+        for word in [BINDER_TYPE_BINDER.into(), 0, 0] {
+            self.i64(u64::cast_signed(word));
+        }
+        self.i32(0)
     }
 
     /// A parcelable, as AIDL writes one: its size in bytes, counting the
@@ -346,6 +363,25 @@ mod tests {
         assert_eq!((r.skip_parcelable(), r.i32()), (None, Some(3)));
         assert_eq!((r.skip(1), r.skip(usize::MAX)), (None, None));
         assert_eq!((r.skip(0), r.at()), (Some(()), 36));
+    }
+
+    #[test]
+    fn a_handle_is_an_object_and_no_binder_is_none() {
+        let mut p = Parcel::new();
+        p.i32(1).handle(7).null_binder();
+        let (data, objects) = p.into_parts();
+        assert_eq!(objects, [4], "only the handle");
+        let word = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+        assert_eq!(
+            [word(4), word(12), word(20)],
+            [BINDER_TYPE_HANDLE.into(), 7, 0]
+        );
+        assert_eq!(data[28..32], STABILITY_SYSTEM.to_le_bytes());
+        assert_eq!(
+            [word(32), word(40), word(48)],
+            [BINDER_TYPE_BINDER.into(), 0, 0]
+        );
+        assert_eq!((data[56..].len(), &data[56..]), (4, &[0; 4][..]));
     }
 
     #[test]

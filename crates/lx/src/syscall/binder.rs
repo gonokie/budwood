@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::fs::{AT_FDCWD, dirfd_arg};
 use super::socket::lexical_path;
 use super::thread::{Block, Resume};
-use super::{SysError, SyscallResult};
+use super::{SysError, SysResult, SyscallResult};
 use crate::binder::objects::RefChange;
 use crate::binder::{
     BR_NOOP, BR_SPAWN_LOOPER, BUFFER_MAX, Binder, Looper, PROTOCOL_VERSION, Payload, Sender,
@@ -129,15 +129,15 @@ impl WriteRead {
 type ReadPayload = (Vec<u8>, Vec<u64>, Vec<Vec<u8>>);
 
 impl Process {
-    /// Opens `path` if it names a Binder device, as `openat` with `flags`,
-    /// and returns the descriptor; `None` if it names none.
     /// Whether `path`, from `dirfd`, names a Binder device.
     pub(super) fn is_binder_device(&self, dirfd: u64, path: &[u8]) -> bool {
         (path.starts_with(b"/") || dirfd_arg(dirfd) == AT_FDCWD)
             && crate::binder::DEVICES.contains(&lexical_path(self.cwd(), path).as_slice())
     }
 
-    pub(super) fn open_binder(
+    /// Opens `path` if it names a Binder or input device, as `openat` with
+    /// `flags`, and returns the descriptor; `None` if it names none.
+    pub(super) fn open_device(
         &mut self,
         dirfd: u64,
         path: &[u8],
@@ -147,21 +147,44 @@ impl Process {
             return Ok(None);
         }
         let path = lexical_path(self.cwd(), path);
-        let Some(context) = self.kernel().binder_device(&path) else {
+        let binder = self.kernel().binder_device(&path);
+        let input = self.kernel().input_device(&path);
+        if binder.is_none() && input.is_none() {
             return Ok(None);
-        };
+        }
         if flags.has(OpenFlags::DIRECTORY) {
             return Err(Errno::ENOTDIR.into());
         }
         if flags.has(CREATE_NEW) {
             return Err(Errno::EEXIST.into());
         }
-        let binder = Binder::open(&context, self.ids().pid);
-        let file = Description::binder(binder, flags.0);
+        let file = match (binder, input) {
+            (Some(context), _) => {
+                let binder = Binder::open(&context, self.ids().pid);
+                Description::binder(binder, flags.0)
+            }
+            (None, Some(device)) => Description::input(device.open(), flags.0),
+            (None, None) => return Ok(None),
+        };
         let fd = self
             .fds
             .insert(Arc::new(file), flags.has(OpenFlags::CLOEXEC))?;
         Ok(Some(fd as u64))
+    }
+
+    /// `ioctl(fd, request, arg)` on the input device `device`. The request
+    /// says how large its argument is.
+    pub(super) fn input_ioctl(
+        &mut self,
+        device: &crate::input::Handle,
+        request: u64,
+        arg: u64,
+    ) -> SysResult {
+        let mut given = vec![0; usize::try_from(request >> 16 & 0x3fff).expect("small")];
+        self.mm.read_user(arg, &mut given)?;
+        let (returned, out) = device.ioctl(request, &given)?;
+        self.mm.write_user(arg, &out)?;
+        Ok(returned)
     }
 
     /// `ioctl(fd, request, arg)` on the Binder device open as `file`.
@@ -1153,5 +1176,69 @@ mod tests {
         assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
         // A thread's state goes on request.
         assert_eq!(ioctl(&mut p, fd, BINDER_THREAD_EXIT, 0), Ok(0));
+    }
+
+    #[test]
+    fn input_devices_are_files_programs_read_and_ask() {
+        use crate::fs::IdMap;
+        use crate::input::{Description as Has, Device, kind};
+        use crate::wait::{Waiter, events};
+        let (mut p, scratch) = process();
+        let device = Device::new(
+            "/dev/input/event0",
+            Has {
+                name: "keys".into(),
+                ..Has::default()
+            },
+        );
+        p.kernel().add_input(Arc::clone(&device));
+        let fd = open(
+            &mut p,
+            scratch,
+            b"/dev/input/event0",
+            O_RDWR | O_NONBLOCK | u64::from(OpenFlags::CLOEXEC),
+        );
+        let file = Arc::clone(p.fds.get(usize::try_from(fd).unwrap()).unwrap());
+        assert_eq!(file.path(), b"/dev/input/event0");
+        assert!(file.is_readable() && file.is_writable());
+        assert_eq!(u64::from(file.status_flags()), O_RDWR | O_NONBLOCK);
+        let mode = file.stat(IdMap::Identity).unwrap()[16..20]
+            .try_into()
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(mode), 0o020_660, "a character device");
+        // EVIOCGNAME(8): it says how much there was.
+        let name = 2 << 30 | 8 << 16 | 0x45 << 8 | 6;
+        p.mm.write_user(scratch, &[9; 8]).unwrap();
+        let asked = p.syscall(nr::IOCTL, [fd, name, scratch, 0, 0, 0]);
+        assert_eq!(asked, ret(5));
+        let mut read = [0; 8];
+        p.mm.read_user(scratch, &mut read).unwrap();
+        assert_eq!(&read, b"keys\0\x09\x09\x09");
+        // An argument that is not there, and one there is no such request for.
+        let asked = p.syscall(nr::IOCTL, [fd, name, 8, 0, 0, 0]);
+        assert_eq!(asked, err(Errno::EFAULT));
+        let asked = p.syscall(nr::IOCTL, [fd, name + 0x100, scratch, 0, 0, 0]);
+        assert_eq!(asked, err(Errno::ENOTTY));
+        // Reading, writing and polling are the device's.
+        let read = |p: &mut Process| p.syscall(nr::READ, [fd, scratch, 48, 0, 0, 0]);
+        assert_eq!(read(&mut p), err(Errno::EAGAIN));
+        let waiter = || Arc::new(Waiter::new());
+        let (waits, watches) = (waiter(), waiter());
+        file.wait(&waits, events::IN);
+        file.watch(&watches, events::IN);
+        assert_eq!(file.poll() & events::IN, 0);
+        device.send(&[(kind::KEY, 30, 1)]);
+        assert_eq!(file.poll() & events::IN, events::IN);
+        assert!(waits.ended().is_some() && watches.ended().is_some());
+        assert_eq!(read(&mut p), ret(48));
+        assert_eq!(p.syscall(nr::WRITE, [fd, scratch, 24, 0, 0, 0]), ret(24));
+        // The runtime opens it as a program does.
+        let own = p.kernel().open_input(b"/dev/input/event0").unwrap();
+        assert_eq!(own.path(), device.path());
+        assert!(p.kernel().open_input(b"/dev/input/event1").is_none());
+        // No other name there is one.
+        p.mm.write_user(scratch, b"/dev/input/event1\0").unwrap();
+        let other = p.syscall(nr::OPENAT, [AT_FDCWD, scratch, O_RDWR, 0, 0, 0]);
+        assert_eq!(other, err(Errno::ENOENT));
     }
 }

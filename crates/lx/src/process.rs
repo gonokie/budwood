@@ -731,9 +731,14 @@ fn load_into(
     let mut cur_path = path.to_vec();
     let mut cur_args: Vec<Vec<u8>> = exec.args.to_vec();
     for depth in 0..=MAX_SHEBANG_DEPTH {
-        let resolved = root
-            .resolve(cwd, &cur_path, Follow::Yes)
-            .map_err(LoadError::Read)?;
+        // The caller was let through to the program itself already; the
+        // interpreters it names are looked up here.
+        let resolved = if depth == 0 {
+            root.resolve(cwd, &cur_path, Follow::Yes)
+        } else {
+            root.resolve_for(creds, cwd, &cur_path, Follow::Yes)
+        }
+        .map_err(LoadError::Read)?;
         let image = read_executable(root, creds, &resolved.host).map_err(LoadError::Read)?;
         if let Some((interp, opt_arg)) = parse_shebang(&image) {
             if depth == MAX_SHEBANG_DEPTH {
@@ -750,7 +755,7 @@ fn load_into(
             continue;
         }
         let mut read_interpreter = |interpreter: &str| {
-            let resolved = root.resolve(b"/", interpreter.as_bytes(), Follow::Yes)?;
+            let resolved = root.resolve_for(creds, b"/", interpreter.as_bytes(), Follow::Yes)?;
             read_executable(root, creds, &resolved.host)
         };
         let loaded = loader::load(

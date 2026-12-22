@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
+use super::access;
 use super::ids::IdMap;
+use crate::creds::Credentials;
 use crate::errno::Errno;
 
 /// Linux's `PATH_MAX`, including the terminating NUL.
@@ -341,8 +343,34 @@ impl Root {
 
     /// Resolves `path`, relative to the canonical guest directory `cwd` if
     /// it is not absolute. Every component before the last must exist; the
-    /// last need not (so a file can be created).
+    /// last need not (so a file can be created). Nobody in the guest asks,
+    /// so nothing is refused.
     pub fn resolve(&self, cwd: &[u8], path: &[u8], follow: Follow) -> Result<Resolved, Errno> {
+        self.walk(None, cwd, path, follow)
+    }
+
+    /// [`Root::resolve`] for `who`, who must be allowed to search every
+    /// directory that `path` leads through, `cwd` included but not those
+    /// above it: `EACCES` otherwise. Where guest users are host users, the
+    /// host checks that instead.
+    pub fn resolve_for(
+        &self,
+        who: &Credentials,
+        cwd: &[u8],
+        path: &[u8],
+        follow: Follow,
+    ) -> Result<Resolved, Errno> {
+        let who = (self.ids != IdMap::Identity).then_some(who);
+        self.walk(who, cwd, path, follow)
+    }
+
+    fn walk(
+        &self,
+        who: Option<&Credentials>,
+        cwd: &[u8],
+        path: &[u8],
+        follow: Follow,
+    ) -> Result<Resolved, Errno> {
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
@@ -354,13 +382,28 @@ impl Root {
         let follow = if must_be_dir { Follow::Yes } else { follow };
 
         let mut current: Vec<Vec<u8>> = Vec::new();
-        let mut pending: Vec<Vec<u8>> = Vec::new(); // reversed: next is last
-        push_components(&mut pending, path);
+        // Reversed: next is last. Each with who must be allowed to look it
+        // up, which for the working directory's own path is nobody.
+        let mut pending: Vec<(Vec<u8>, Option<&Credentials>)> = Vec::new();
+        push_components(&mut pending, path, who);
         if !path.starts_with(b"/") {
-            push_components(&mut pending, cwd);
+            push_components(&mut pending, cwd, None);
         }
+        // What `current` is, if the last step looked at it.
+        let mut looked_at: Option<std::fs::Metadata> = None;
         let mut links = 0;
-        while let Some(component) = pending.pop() {
+        while let Some((component, who)) = pending.pop() {
+            let directory = looked_at.take();
+            if let Some(who) = who {
+                let host = self.host_path(&current);
+                let directory = match directory {
+                    Some(directory) => directory,
+                    None => std::fs::symlink_metadata(&host).map_err(|e| Errno::from_io(&e))?,
+                };
+                if directory.is_dir() {
+                    access::check_search(self.ids, who, &host, &directory)?;
+                }
+            }
             match component.as_slice() {
                 b"." => continue,
                 b".." => {
@@ -373,7 +416,7 @@ impl Root {
                 return Err(Errno::ENAMETOOLONG);
             }
             current.push(component);
-            let is_last = pending.iter().all(|c| c == b".");
+            let is_last = pending.iter().all(|(c, _)| c == b".");
             let host = self.host_path(&current);
             let metadata = match std::fs::symlink_metadata(&host) {
                 Ok(m) => m,
@@ -391,9 +434,11 @@ impl Root {
                 if target.starts_with(b"/") {
                     current.clear();
                 }
-                push_components(&mut pending, target);
+                push_components(&mut pending, target, who);
             } else if !is_last && !metadata.is_dir() {
                 return Err(Errno::ENOTDIR);
+            } else {
+                looked_at = Some(metadata);
             }
         }
         let resolved = Resolved {
@@ -407,11 +452,15 @@ impl Root {
     }
 }
 
-/// Pushes the components of `path` onto `stack` so that the first component
-/// is popped first.
-fn push_components(stack: &mut Vec<Vec<u8>>, path: &[u8]) {
+/// Pushes the components of `path`, which `who` looks up, onto `stack` so
+/// that the first component is popped first.
+fn push_components<'a>(
+    stack: &mut Vec<(Vec<u8>, Option<&'a Credentials>)>,
+    path: &[u8],
+    who: Option<&'a Credentials>,
+) {
     for c in path.split(|&b| b == b'/').rev().filter(|c| !c.is_empty()) {
-        stack.push(c.to_vec());
+        stack.push((c.to_vec(), who));
     }
 }
 

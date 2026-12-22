@@ -323,6 +323,16 @@ then beta.
 
 ### Changed
 
+- With an image root, folders go by the guest's user too: looking inside
+  one needs search permission, and making, removing or renaming what is in
+  one needs write permission, or the file's owner in a sticky one
+  ([#264](https://github.com/gonokie/budwood/issues/264)).
+- With an image root, only a file's owner changes its mode, and only root
+  gives it away. Extended attributes follow Linux's rules for each
+  namespace ([#265](https://github.com/gonokie/budwood/issues/265)).
+- An Android root's `/data` folders get the owners and modes that its
+  `init.rc` gives them even if they are there already, and each APEX has a
+  folder for its data.
 - Guest threads are scheduled M:N on a pool of persistent vCPU workers,
   so a program is no longer limited to 64 threads
   ([#37](https://github.com/gonokie/budwood/issues/37)).
@@ -353,6 +363,9 @@ then beta.
   replies to the call that had the place before. The next one overwrote it,
   so services crashed or misread what they were sent
   ([#270](https://github.com/gonokie/budwood/issues/270)).
+- Android's programs may use as much heap as on a phone. The limit was 16 MB,
+  and system_server sometimes ran out while Android started
+  ([#284](https://github.com/gonokie/budwood/issues/284)).
 - A thread no longer reads what a page held before the kernel wrote to it,
   when another thread had just written to the same page after a fork. Apps
   could misread any system call's results this way

@@ -54,6 +54,8 @@ pub mod cap {
     pub const SYS_RESOURCE: u64 = 24;
     /// Make device files.
     pub const MKNOD: u64 = 27;
+    /// Give a program file capabilities.
+    pub const SETFCAP: u64 = 31;
     /// Override mandatory access control.
     pub const MAC_OVERRIDE: u64 = 32;
     /// Make BPF maps and programs.

@@ -11,6 +11,7 @@ repository.workspace = true
 [dependencies]
 hvf.workspace = true
 lx.workspace = true
+vulkan.workspace = true
 libc.workspace = true
 
 [[bench]]

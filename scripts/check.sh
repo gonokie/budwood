@@ -8,7 +8,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 if [ "${1:-}" = "--fast" ] && [ "$#" -eq 1 ]; then
-    set -- -p hvf -p lx -p budwood
+    set -- -p hvf -p lx -p vulkan -p budwood
 elif [ "$#" -gt 0 ]; then
     echo "usage: scripts/check.sh [--fast]" >&2
     exit 2

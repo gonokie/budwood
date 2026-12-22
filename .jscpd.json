@@ -1,6 +1,6 @@
 {
   "format": ["rust", "c", "python", "bash"],
-  "ignore": ["**/target/**", "**/.git/**"],
+  "ignore": ["**/target/**", "**/.git/**", "crates/vulkan/src/registry.rs"],
   "minLines": 5,
   "minTokens": 50,
   "reporters": ["json", "console"],

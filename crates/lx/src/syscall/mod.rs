@@ -43,6 +43,7 @@ use crate::fs::Follow;
 use crate::loader::Loaded;
 use crate::process::Process;
 use crate::signal::Signal;
+use crate::vendor;
 use pending::Sender;
 use table::nr;
 
@@ -134,6 +135,7 @@ pub fn name(number: u64) -> Option<&'static str> {
         .ok()
         .map(|i| table::NAMES[i].1)
         .or_else(|| gralloc::Call::of(number).map(gralloc::Call::name))
+        .or_else(|| vendor::call(number).map(|_| "budwood_vendor"))
 }
 
 impl Process {
@@ -146,6 +148,12 @@ impl Process {
         args: [u64; 6],
     ) -> Result<SyscallResult, SyscallError> {
         let [a0, a1, a2, a3, a4, a5] = args;
+        if let Some(call) = vendor::call(number) {
+            let done = self.vendor_call(call, args);
+            return done
+                .map(SyscallResult::Return)
+                .ok_or(SyscallError::Unimplemented);
+        }
         if let Some(result) = self.credentials_call(number, [a0, a1, a2]) {
             return outcome(result.map(SyscallResult::Return));
         }

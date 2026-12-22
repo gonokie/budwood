@@ -44,9 +44,17 @@ fn main() -> ExitCode {
             config,
             root,
             sockets,
+            vulkan,
             program,
             args,
-        }) => run(&config, root.as_deref(), sockets, &program, &args),
+        }) => run(
+            &config,
+            root.as_deref(),
+            sockets,
+            vulkan.as_deref(),
+            &program,
+            &args,
+        ),
         Ok(Command::Help) => {
             println!("{}", cli::USAGE);
             ExitCode::SUCCESS
@@ -66,6 +74,7 @@ fn run(
     config: &machine::Config,
     root: Option<&Path>,
     sockets: Vec<machine::InitSocket>,
+    vulkan: Option<&Path>,
     program: &OsString,
     args: &[OsString],
 ) -> ExitCode {
@@ -75,6 +84,9 @@ fn run(
     };
     if !sockets.is_empty() && root.is_none() {
         return fail("--socket needs --root: it binds under the guest's /dev/socket".into());
+    }
+    if vulkan.is_some() && !root.is_some_and(android::is_android_root) {
+        return fail("--vulkan needs --root with an Android system: it is Android's driver".into());
     }
     // With the host's own root, start in the host's working directory, so
     // relative program paths work as in a shell.
@@ -101,6 +113,11 @@ fn run(
     let env: Vec<Vec<u8>> = std::env::vars_os()
         .map(|(key, value)| [key.as_bytes(), b"=", value.as_bytes()].concat())
         .collect();
+    if vulkan.is_some() && std::env::var_os("MVK_CONFIG_LOG_LEVEL").is_none() {
+        // MoltenVK describes the GPU at each start; its errors are enough.
+        // SAFETY: budwood has no other threads yet.
+        unsafe { std::env::set_var("MVK_CONFIG_LOG_LEVEL", "1") };
+    }
     let mut random = [0u8; 16];
     // SAFETY: `random` is valid for 16 bytes, within getentropy's limit.
     if unsafe { libc::getentropy(random.as_mut_ptr().cast(), random.len()) } != 0 {
@@ -112,6 +129,7 @@ fn run(
     let mut ids = host_identity();
     let mut owners = IdMap::Identity;
     let mut provided = Vec::new();
+    let mut vendor: Option<Arc<dyn lx::vendor::Vendor>> = None;
     let mut property_service = None;
     let mut tmpfs = Vec::new();
     let mut binds = Vec::new();
@@ -125,7 +143,20 @@ fn run(
         (ids.uid, ids.gid) = (0, 0);
         owners = IdMap::current_user_as(0, 0);
         if android::is_android_root(&root) {
-            let properties = android::load_properties(&root);
+            let mut properties = android::load_properties(&root);
+            if let Some(library) = vulkan {
+                match budwood::vulkan::Host::open(library) {
+                    Ok(host) => vendor = Some(Arc::new(host)),
+                    Err(e) => return fail(format!("cannot use {}: {e}", library.display())),
+                }
+                for (name, value) in budwood::vulkan::PROPERTIES {
+                    properties.insert((*name).to_owned(), (*value).to_owned());
+                }
+                provided.push((
+                    budwood::vulkan::path().into_bytes(),
+                    Arc::from(budwood::vulkan::library()),
+                ));
+            }
             let area = PropertyArea::from_properties(
                 properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             );
@@ -261,6 +292,7 @@ fn run(
         binder_services,
         properties: property_service,
         bpf,
+        vendor,
         random,
         init_services,
     };

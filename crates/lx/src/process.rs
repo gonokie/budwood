@@ -17,6 +17,7 @@ use crate::loader::{self, AuxInfo, Exec, LoadError, Loaded};
 use crate::mm::AddressSpace;
 use crate::signal::Signal;
 use crate::syscall::{FutexQueue, Limits, RestartBlock, SignalState, ThreadSignals};
+use crate::vendor::VendorProcess;
 use crate::wait::Waiter;
 
 /// Who a process is. The runtime reports its own host IDs, so tools such as
@@ -117,6 +118,8 @@ pub struct Process {
     pub(crate) umask: u32,
     /// Resource limits.
     pub(crate) limits: Limits,
+    /// What answers its calls of the vendor's, once it made one.
+    vendor: Option<Box<dyn VendorProcess>>,
     /// `membarrier(2)` commands registered for this process.
     pub(crate) membarrier_registered: u64,
     /// Where the initial stack pointer was: `startstack` in
@@ -185,6 +188,7 @@ impl Process {
             leader_status: None,
             umask: 0o022,
             limits: Limits::default(),
+            vendor: None,
             membarrier_registered: 0,
             start_stack: 0,
             exe: Vec::new(),
@@ -500,6 +504,15 @@ impl Process {
         Ok(loaded)
     }
 
+    /// Does the vendor's call `number`, if the runtime answers them.
+    pub(crate) fn vendor_call(&mut self, number: u32, args: [u64; 6]) -> Option<u64> {
+        if self.vendor.is_none() {
+            self.vendor = Some(self.kernel.vendor()?.connect());
+        }
+        let vendor = self.vendor.as_mut()?;
+        Some(vendor.call(&mut self.mm, number, args))
+    }
+
     /// Creates a child process by copy-on-write forking this address space and
     /// duplicating descriptors, signal dispositions, and calling-thread state.
     pub(crate) fn fork_process(
@@ -551,6 +564,7 @@ impl Process {
             leader_status: None,
             umask: self.umask,
             limits: self.limits.clone(),
+            vendor: None,
             membarrier_registered: self.membarrier_registered,
             start_stack: self.start_stack,
             exe: self.exe.clone(),
@@ -614,6 +628,7 @@ impl Process {
         self.threads.insert(self.ids.pid, survivor);
         self.current = self.ids.pid;
         self.interrupt_all();
+        self.vendor = None;
         self.blocked.clear();
         self.futexes.clear();
         self.kicks.clear();

@@ -44,6 +44,7 @@ use lx::syscall::{
     self, Block, Delivery, ExternalSignal, Fault, NewProcess, NewThread, SignalOutcome,
     SyscallError, SyscallResult,
 };
+use lx::vendor::Vendor;
 use lx::wait::Waiter;
 
 use crate::init::{Request, Services};
@@ -144,6 +145,8 @@ pub struct Launch<'a> {
     /// The BPF objects to pin before the program starts, as Android's
     /// loader would have.
     pub bpf: Vec<crate::bpfloader::Ready>,
+    /// What answers the calls of the vendor's libraries, if there are any.
+    pub vendor: Option<Arc<dyn Vendor>>,
     /// The bytes `AT_RANDOM` points to.
     pub random: [u8; 16],
     /// Init's services, which control messages start and stop, if the
@@ -292,6 +295,9 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     let boot_ttbr = boot_mm.translation_table_base();
     for (path, contents) in &launch.provided {
         kernel.provide_file(path, Arc::clone(contents));
+    }
+    if let Some(vendor) = &launch.vendor {
+        kernel.set_vendor(Arc::clone(vendor));
     }
     for (path, service) in &launch.services {
         kernel.serve_datagrams(path, Arc::clone(service));

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/hvf", "crates/lx", "crates/budwood", "experiments/vm-memory", "experiments/coordinator-cost"]
+members = ["crates/hvf", "crates/lx", "crates/vulkan", "crates/budwood", "experiments/vm-memory", "experiments/coordinator-cost"]
 
 [workspace.package]
 version = "0.1.0-alpha.1"
@@ -13,6 +13,7 @@ repository = "https://github.com/gonokie/budwood"
 [workspace.dependencies]
 hvf = { path = "crates/hvf" }
 lx = { path = "crates/lx" }
+vulkan = { path = "crates/vulkan" }
 libc = "0.2"
 
 [workspace.lints.rust]

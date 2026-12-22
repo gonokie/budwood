@@ -10,6 +10,10 @@ then beta.
 
 ### Added
 
+- With `--vulkan` and a Vulkan library for the Mac, such as MoltenVK, Android
+  programs can start OpenGL ES. budwood makes the Vulkan driver that Android
+  loads, and passes its calls to the Mac's library. Nothing is drawn yet
+  ([#286](https://github.com/gonokie/budwood/issues/286)).
 - With an Android root, programs allocate graphics buffers and draw in them
   with the CPU, and share them with each other. budwood answers for the
   allocator, and makes the library that Android loads to map its buffers

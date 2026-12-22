@@ -1,0 +1,1189 @@
+//! What the guest's driver has budwood do, for each process.
+
+use std::collections::HashMap;
+
+use crate::host::{Arguments, Entry, Library};
+use crate::marshal::{Call, Handles, Memory};
+use crate::registry::{EXTENSIONS, FUNCTIONS, Object};
+use crate::table::{Function, Gives, Param, To};
+
+/// `VK_SUCCESS`.
+const SUCCESS: i32 = 0;
+/// `VK_INCOMPLETE`.
+const INCOMPLETE: i32 = 5;
+/// `VK_ERROR_MEMORY_MAP_FAILED`.
+const MAP_FAILED: i32 = -5;
+/// `VK_ERROR_EXTENSION_NOT_PRESENT`.
+const EXTENSION_NOT_PRESENT: i32 = -7;
+/// `VK_ERROR_UNKNOWN`: what a call gets that Vulkan leaves undefined.
+const UNKNOWN: i32 = -13;
+
+/// The newest Vulkan the driver offers, 1.3, with the host's patch.
+const NEWEST: u32 = 1 << 22 | 3 << 12 | 0xfff;
+
+/// The size of a `VkExtensionProperties`: a name, then its version.
+const EXTENSION_SIZE: usize = 260;
+const NAME_SIZE: usize = 256;
+
+/// The extension through which Android's Vulkan loader makes swapchains,
+/// which budwood answers itself, and the version of it.
+const NATIVE_BUFFER: &str = "VK_ANDROID_native_buffer";
+const NATIVE_BUFFER_VERSION: u32 = 8;
+/// `GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_RENDER`: what a swapchain's
+/// buffers are for.
+const SWAPCHAIN_USAGE: u32 = 0x100 + 0x200;
+
+/// What the Vulkan loader expects a new object's memory to start with
+/// (`HWVULKAN_DISPATCH_MAGIC`), before it puts its own pointer there.
+const DISPATCH_MAGIC: u64 = 0x01cd_c0de;
+/// The memory of one object the program holds as a pointer.
+const CELL_SIZE: u64 = 16;
+/// How much of it is allocated at a time.
+const CELLS_SIZE: u64 = 0x4000;
+
+/// Where the driver's registers and stack arguments are in what its
+/// functions pass: `x0`-`x7`, `s0`-`s3`, then the stack.
+pub const FRAME_SIZE: usize = 80;
+const FLOATS: usize = 64;
+
+/// An object of a process's.
+#[derive(Debug, Clone, Copy)]
+struct Owned {
+    object: Object,
+    host: u64,
+    /// The program's name of the object it goes with.
+    parent: u64,
+}
+
+/// A process's objects, by what the program calls them.
+#[derive(Debug, Default)]
+struct Objects {
+    owned: HashMap<u64, Owned>,
+    /// How many were ever made.
+    made: u64,
+    /// Where the next object the program holds as a pointer goes, and how
+    /// much memory is left there.
+    cells: (u64, u64),
+}
+
+impl Handles for Objects {
+    fn host(&self, object: Object, guest: u64) -> Option<u64> {
+        let owned = self.owned.get(&guest)?;
+        (owned.object == object).then_some(owned.host)
+    }
+
+    fn guest(
+        &mut self,
+        memory: &mut dyn Memory,
+        object: Object,
+        host: u64,
+        parent: u64,
+    ) -> Option<u64> {
+        let guest = if object.is_dispatchable() {
+            // Vulkan gives these more than once, always the same.
+            let same = |(_, owned): &(&u64, &Owned)| owned.object == object && owned.host == host;
+            if let Some((&guest, _)) = self.owned.iter().find(same) {
+                return Some(guest);
+            }
+            let (at, left) = self.cells;
+            let (at, left) = if left == 0 {
+                (memory.allocate(CELLS_SIZE)?, CELLS_SIZE)
+            } else {
+                (at, left)
+            };
+            self.cells = (at + CELL_SIZE, left - CELL_SIZE);
+            if !memory.write(at, &DISPATCH_MAGIC.to_le_bytes()) {
+                return None;
+            }
+            at
+        } else {
+            // Past every address.
+            1 << 60 | self.made
+        };
+        self.made += 1;
+        let owned = Owned {
+            object,
+            host,
+            parent,
+        };
+        self.owned.insert(guest, owned);
+        Some(guest)
+    }
+}
+
+impl Objects {
+    /// Forgets `guest`, and all that went with it.
+    fn forget(&mut self, guest: u64) {
+        self.owned.remove(&guest);
+        self.empty(guest);
+    }
+
+    /// Forgets all that goes with `parent`.
+    fn empty(&mut self, parent: u64) {
+        let children = self
+            .owned
+            .iter()
+            .filter(|(_, owned)| owned.parent == parent);
+        let children: Vec<u64> = children.map(|(&guest, _)| guest).collect();
+        for child in children {
+            self.forget(child);
+        }
+    }
+}
+
+/// The function `name`, by its index.
+fn index(name: &str) -> Option<usize> {
+    FUNCTIONS
+        .binary_search_by_key(&name, |function| function.name)
+        .ok()
+}
+
+/// A process's use of Vulkan.
+#[derive(Debug)]
+pub struct Driver {
+    library: Library,
+    /// The host's instance made last, for its functions.
+    instance: u64,
+    found: HashMap<usize, Option<Entry>>,
+    objects: Objects,
+}
+
+impl Driver {
+    /// A process that has not used `library` yet.
+    pub fn new(library: Library) -> Self {
+        Self {
+            library,
+            instance: 0,
+            found: HashMap::new(),
+            objects: Objects::default(),
+        }
+    }
+
+    /// The index of the function whose name is at `name`, if the driver
+    /// offers it.
+    pub fn offered(&mut self, memory: &mut dyn Memory, name: u64) -> Option<usize> {
+        let index = index(&text(memory, name)?)?;
+        let whole = !FUNCTIONS[index]
+            .params
+            .iter()
+            .any(|&param| matches!(param, Param::Unknown));
+        let own = matches!(
+            FUNCTIONS[index].name,
+            "vkGetSwapchainGrallocUsageANDROID"
+                | "vkAcquireImageANDROID"
+                | "vkMapMemory"
+                | "vkQueueSignalReleaseImageANDROID"
+        );
+        (own || whole && self.entry(index).is_some()).then_some(index)
+    }
+
+    fn entry(&mut self, index: usize) -> Option<Entry> {
+        let (library, instance) = (self.library, self.instance);
+        let find = || library.find(instance, FUNCTIONS[index].name);
+        // Before there is an instance, the host has few functions.
+        if instance == 0 {
+            return find();
+        }
+        *self.found.entry(index).or_insert_with(find)
+    }
+
+    /// Does the function numbered `index`, whose arguments the program left
+    /// at `frame`, and gives what it returns.
+    pub fn call(&mut self, memory: &mut dyn Memory, index: usize, frame: u64) -> u64 {
+        let Some(function) = FUNCTIONS.get(index) else {
+            return 0;
+        };
+        self.done(memory, index, function, frame)
+            .unwrap_or(match function.gives {
+                Gives::Result => result(UNKNOWN),
+                Gives::Nothing | Gives::Value => 0,
+            })
+    }
+
+    fn done(
+        &mut self,
+        memory: &mut dyn Memory,
+        index: usize,
+        function: &Function,
+        frame: u64,
+    ) -> Option<u64> {
+        let given = given(memory, function, frame)?;
+        match function.name {
+            "vkEnumerateInstanceExtensionProperties" => {
+                return self.extensions(memory, index, 0, &given);
+            }
+            "vkEnumerateDeviceExtensionProperties" => {
+                let device = self.objects.host(Object::PhysicalDevice, given[0])?;
+                return self.extensions(memory, index, device, &given[1..]);
+            }
+            "vkGetSwapchainGrallocUsageANDROID" => {
+                let written = memory.write(given[3], &SWAPCHAIN_USAGE.to_le_bytes());
+                return written.then_some(result(SUCCESS));
+            }
+            // The host's memory is not the program's yet.
+            "vkMapMemory" => return Some(result(MAP_FAILED)),
+            // `ppEnabledExtensionNames`, after how many there are.
+            "vkCreateInstance" if !known(memory, given[0].checked_add(48)?)? => {
+                return Some(result(EXTENSION_NOT_PRESENT));
+            }
+            "vkCreateDevice" if !known(memory, given[1].checked_add(48)?)? => {
+                return Some(result(EXTENSION_NOT_PRESENT));
+            }
+            _ => {}
+        }
+        let entry = self.entry(index)?;
+        let mut call = Call::new(memory, &mut self.objects);
+        let arguments = call.arguments(function, &given).ok()?;
+        // SAFETY: the function is the host's, and its arguments are of its
+        // own objects and of copies that live until `call` goes.
+        let returned = unsafe { self.library.call(entry, &arguments) };
+        // The object a new one goes with: the pool it came from, or the
+        // first argument.
+        let pool = |(object, _): &&(Object, u64)| {
+            matches!(object, Object::CommandPool | Object::DescriptorPool)
+        };
+        let parent = match call.passed.iter().find(pool) {
+            Some(&(_, pool)) => pool,
+            None if matches!(function.params.first(), Some(Param::Handle(..))) => given[0],
+            None => 0,
+        };
+        let finished = call.finish(parent);
+        let passed = std::mem::take(&mut call.passed);
+        self.after(memory, function, &given, &passed);
+        finished.ok()?;
+        Some(match function.gives {
+            Gives::Nothing => 0,
+            Gives::Result => returned & 0xffff_ffff,
+            Gives::Value => returned,
+        })
+    }
+
+    /// What a call to `function` changes here.
+    fn after(
+        &mut self,
+        memory: &mut dyn Memory,
+        function: &Function,
+        given: &[u64],
+        passed: &[(Object, u64)],
+    ) {
+        let name = function.name;
+        if name.starts_with("vkDestroy") || name.starts_with("vkFree") {
+            // The last kind of object it takes.
+            let last = function.params.iter().rev().find_map(|param| match param {
+                Param::Handle(object, _) | Param::In(To::Handles(object, _), _) => Some(*object),
+                _ => None,
+            });
+            for &(object, guest) in passed {
+                if Some(object) == last {
+                    self.objects.forget(guest);
+                }
+            }
+            return;
+        }
+        match name {
+            "vkResetDescriptorPool" => self.objects.empty(given[1]),
+            "vkCreateInstance" => {
+                let mut made = [0; 8];
+                if memory.read(given[2], &mut made)
+                    && let Some(host) = self
+                        .objects
+                        .host(Object::Instance, u64::from_le_bytes(made))
+                {
+                    self.instance = host;
+                    self.found.clear();
+                }
+            }
+            "vkEnumerateInstanceVersion" => limit(memory, given[0]),
+            "vkGetPhysicalDeviceProperties" => limit(memory, given[1]),
+            "vkGetPhysicalDeviceProperties2" | "vkGetPhysicalDeviceProperties2KHR" => {
+                limit(memory, given[1] + 16);
+            }
+            _ => {}
+        }
+    }
+
+    /// `vkEnumerate*ExtensionProperties`: those of the host's that the
+    /// driver may offer. `given` is a layer's name, where the count is and
+    /// where the extensions go.
+    fn extensions(
+        &mut self,
+        memory: &mut dyn Memory,
+        index: usize,
+        device: u64,
+        given: &[u64],
+    ) -> Option<u64> {
+        let [layer, count_at, to] = *given else {
+            return None;
+        };
+        let entry = self.entry(index)?;
+        // The driver has no layers.
+        let host = if layer == 0 {
+            self.host_extensions(entry, device)
+        } else {
+            Vec::new()
+        };
+        let mut native_buffer = NATIVE_BUFFER.as_bytes().to_vec();
+        native_buffer.resize(NAME_SIZE, 0);
+        native_buffer.extend(NATIVE_BUFFER_VERSION.to_le_bytes());
+        let mut offered: Vec<&[u8]> = host
+            .chunks(EXTENSION_SIZE)
+            .filter(|extension| {
+                let name = extension[..NAME_SIZE].split(|&b| b == 0).next();
+                let name = name.and_then(|name| std::str::from_utf8(name).ok());
+                name.is_some_and(|name| EXTENSIONS.contains(&name))
+            })
+            .collect();
+        if layer == 0 && device != 0 {
+            offered.push(&native_buffer);
+        }
+        let mut count = [0; 4];
+        if !memory.read(count_at, &mut count) {
+            return None;
+        }
+        let room = usize::try_from(u32::from_le_bytes(count)).ok()?;
+        let given = if to == 0 {
+            offered.len()
+        } else {
+            offered.len().min(room)
+        };
+        let written = to == 0 || memory.write(to, &offered[..given].concat());
+        let count = u32::try_from(given).ok()?;
+        if !written || !memory.write(count_at, &count.to_le_bytes()) {
+            return None;
+        }
+        Some(result(if given < offered.len() {
+            INCOMPLETE
+        } else {
+            SUCCESS
+        }))
+    }
+
+    /// The host's extensions, as `VkExtensionProperties`.
+    fn host_extensions(&self, entry: Entry, device: u64) -> Vec<u8> {
+        let count = std::sync::atomic::AtomicU32::new(0);
+        let ask = |to: u64| {
+            let count = count.as_ptr().expose_provenance() as u64;
+            let mut arguments = Arguments::default();
+            // The instance's function has no device before the layer.
+            let own = if device == 0 {
+                &mut arguments.whole[..3]
+            } else {
+                arguments.whole[0] = device;
+                &mut arguments.whole[1..4]
+            };
+            own.copy_from_slice(&[0, count, to]);
+            // SAFETY: the device is a live one, and the function writes a
+            // count, and no more extensions than it said.
+            unsafe { self.library.call(entry, &arguments) }
+        };
+        ask(0);
+        let room = count.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        let bytes: Vec<std::sync::atomic::AtomicU32> =
+            std::iter::repeat_with(|| std::sync::atomic::AtomicU32::new(0))
+                .take(room * EXTENSION_SIZE / 4)
+                .collect();
+        ask(bytes.as_ptr().expose_provenance() as u64);
+        let given = count.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        bytes[..given.min(room) * EXTENSION_SIZE / 4]
+            .iter()
+            .flat_map(|word| {
+                word.load(std::sync::atomic::Ordering::Relaxed)
+                    .to_ne_bytes()
+            })
+            .collect()
+    }
+}
+
+impl Drop for Driver {
+    /// Destroys what the process left, the newest first, as Vulkan wants
+    /// objects gone before those they came from.
+    fn drop(&mut self) {
+        let mut owned: Vec<(u64, Owned)> = self.objects.owned.drain().collect();
+        let all: HashMap<u64, Owned> = owned.iter().copied().collect();
+        let devices = owned.iter().filter(|(_, o)| o.object == Object::Device);
+        let devices: Vec<u64> = devices.map(|(_, owned)| owned.host).collect();
+        for device in devices {
+            self.destroy("vkDeviceWaitIdle", &[device]);
+        }
+        // A device is after all it made, and an instance after all else.
+        let last = |object| match object {
+            Object::Instance => 2,
+            Object::Device => 1,
+            _ => 0,
+        };
+        owned.sort_by_key(|&(guest, o)| (last(o.object), std::cmp::Reverse(guest)));
+        for (_, own) in owned {
+            let name = match own.object {
+                // Gone with what they came from.
+                Object::PhysicalDevice
+                | Object::Queue
+                | Object::CommandBuffer
+                | Object::DescriptorSet => continue,
+                Object::DeviceMemory => "vkFreeMemory".to_owned(),
+                object => format!("vkDestroy{object:?}"),
+            };
+            if matches!(own.object, Object::Instance | Object::Device) {
+                self.destroy(&name, &[own.host, 0]);
+            } else if let Some(parent) = all.get(&own.parent) {
+                self.destroy(&name, &[parent.host, own.host, 0]);
+            }
+        }
+    }
+}
+
+impl Driver {
+    fn destroy(&mut self, name: &str, whole: &[u64]) {
+        let mut arguments = Arguments::default();
+        arguments.whole[..whole.len()].copy_from_slice(whole);
+        if let Some(entry) = index(name).and_then(|index| self.entry(index)) {
+            // SAFETY: the function takes these: live objects of its kinds,
+            // which nothing uses after.
+            unsafe { self.library.call(entry, &arguments) };
+        }
+    }
+}
+
+/// The program's arguments of `function`, from its registers and stack at
+/// `frame`.
+fn given(memory: &mut dyn Memory, function: &Function, frame: u64) -> Option<Vec<u64>> {
+    let floats = |param: &&Param| **param == Param::Float;
+    let whole = function.params.len() - function.params.iter().filter(floats).count();
+    let mut bytes = vec![0; FRAME_SIZE + 8 * whole.saturating_sub(8)];
+    if !memory.read(frame, &mut bytes) {
+        return None;
+    }
+    let mut whole = (0..FLOATS).step_by(8).chain((FRAME_SIZE..).step_by(8));
+    let mut floats = (FLOATS..FRAME_SIZE).step_by(4);
+    let mut given = Vec::with_capacity(function.params.len());
+    for param in function.params {
+        given.push(if *param == Param::Float {
+            let at = floats.next()?;
+            u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?).into()
+        } else {
+            let at = whole.next()?;
+            u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?)
+        });
+    }
+    Some(given)
+}
+
+/// Whether the driver has every extension in the list whose count is at
+/// `at`, with the pointer to it next.
+fn known(memory: &mut dyn Memory, at: u64) -> Option<bool> {
+    let mut list = [0; 16];
+    if !memory.read(at, &mut list) {
+        return None;
+    }
+    let [count, names] = [0, 8].map(|i| u64::from_le_bytes(list[i..i + 8].try_into().expect("8")));
+    for i in 0..count & 0xffff_ffff {
+        let mut name = [0; 8];
+        if !memory.read(names.checked_add(8 * i)?, &mut name) {
+            return None;
+        }
+        let name = text(memory, u64::from_le_bytes(name))?;
+        if !EXTENSIONS.contains(&name.as_str()) {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// The string at `at`, if it is a name Vulkan could have.
+fn text(memory: &mut dyn Memory, at: u64) -> Option<String> {
+    let mut text = Vec::new();
+    for i in 0..NAME_SIZE as u64 {
+        let mut byte = [0];
+        if !memory.read(at.checked_add(i)?, &mut byte) {
+            return None;
+        }
+        if byte == [0] {
+            return String::from_utf8(text).ok();
+        }
+        text.extend(byte);
+    }
+    None
+}
+
+/// Lowers the version at `at` to the newest the driver offers.
+fn limit(memory: &mut dyn Memory, at: u64) {
+    let mut version = [0; 4];
+    if memory.read(at, &mut version) {
+        let version = u32::from_le_bytes(version).min(NEWEST);
+        memory.write(at, &version.to_le_bytes());
+    }
+}
+
+/// A `VkResult` as a function returns it.
+fn result(value: i32) -> u64 {
+    value.cast_unsigned().into()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::ffi::{CStr, c_char, c_void};
+
+    use super::*;
+    use crate::marshal::Refused;
+    use crate::registry::STRUCTS;
+
+    /// A program's memory: one range, whose last part is for objects.
+    #[derive(Debug)]
+    struct Range {
+        bytes: Vec<u8>,
+        used: usize,
+    }
+
+    const BASE: u64 = 0x10_0000;
+    const OBJECTS: usize = 0x1_0000;
+
+    impl Range {
+        fn at(&self, at: u64, len: usize) -> Option<std::ops::Range<usize>> {
+            let start = usize::try_from(at.checked_sub(BASE)?).ok()?;
+            let end = start.checked_add(len)?;
+            (end <= self.bytes.len()).then_some(start..end)
+        }
+    }
+
+    impl Memory for Range {
+        fn read(&mut self, at: u64, to: &mut [u8]) -> bool {
+            self.at(at, to.len())
+                .map(|range| to.copy_from_slice(&self.bytes[range]))
+                .is_some()
+        }
+
+        fn write(&mut self, at: u64, bytes: &[u8]) -> bool {
+            self.at(at, bytes.len())
+                .map(|range| self.bytes[range].copy_from_slice(bytes))
+                .is_some()
+        }
+
+        fn allocate(&mut self, size: u64) -> Option<u64> {
+            assert_eq!(size, CELLS_SIZE);
+            self.bytes.resize(self.bytes.len() + 0x4000, 0);
+            Some(BASE + self.bytes.len() as u64 - size)
+        }
+    }
+
+    thread_local! {
+        /// What the host's library was asked, by the test on this thread.
+        static ASKED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn ask(what: String) {
+        ASKED.with_borrow_mut(|asked| asked.push(what));
+    }
+
+    fn asked() -> Vec<String> {
+        ASKED.take()
+    }
+
+    const INSTANCE: u64 = 0x1000;
+    const GPU: u64 = 0x2000;
+    const DEVICE: u64 = 0x3000;
+
+    /// Reads a `T` of the copies a call made.
+    fn peek<T: Copy>(at: u64) -> T {
+        let at = std::ptr::with_exposed_provenance::<T>(usize::try_from(at).unwrap());
+        // SAFETY: the driver gives its own copies, of what the functions
+        // here are to have.
+        unsafe { at.read() }
+    }
+
+    fn poke<T>(at: u64, value: T) {
+        let at = std::ptr::with_exposed_provenance_mut::<T>(usize::try_from(at).unwrap());
+        // SAFETY: as in `peek`.
+        unsafe { at.write(value) }
+    }
+
+    fn host_text(at: u64) -> String {
+        let at = std::ptr::with_exposed_provenance(usize::try_from(at).unwrap());
+        // SAFETY: the driver copied a string with its NUL.
+        let text = unsafe { CStr::from_ptr(at) };
+        text.to_str().unwrap().to_owned()
+    }
+
+    extern "C" fn create_instance(info: u64, allocator: u64, to: u64) -> i32 {
+        let (count, names) = (peek::<u32>(info + 48), peek::<u64>(info + 56));
+        let names: Vec<String> = (0..u64::from(count))
+            .map(|i| host_text(peek(names + 8 * i)))
+            .collect();
+        ask(format!("instance {names:?} {allocator}"));
+        poke(to, INSTANCE);
+        0
+    }
+
+    extern "C" fn enumerate(instance: u64, count: u64, to: u64) -> i32 {
+        ask(format!("gpus of {instance:x}"));
+        if to != 0 && peek::<u32>(count) > 0 {
+            poke(to, GPU);
+        }
+        poke(count, 1u32);
+        0
+    }
+
+    extern "C" fn properties(gpu: u64, to: u64) {
+        assert_eq!(gpu, GPU);
+        poke(to, 1u32 << 22 | 4 << 12 | 9);
+    }
+
+    /// Fills the first structure's version, and the last word of the next.
+    extern "C" fn properties2(_: u64, to: u64) {
+        poke(to + 16, 1u32 << 22 | 2 << 12 | 9);
+        let next: u64 = peek(to + 8);
+        ask(format!("chain {}", peek::<u32>(next)));
+        assert_eq!(peek::<u64>(next + 8), 0);
+        poke(next + 16, 7u32);
+    }
+
+    extern "C" fn extensions(layer: u64, count: u64, to: u64) -> i32 {
+        assert_eq!(layer, 0);
+        let names = ["VK_KHR_maintenance1", "VK_EXT_secret", "VK_KHR_multiview"];
+        if to != 0 {
+            for (i, name) in (0..).zip(names) {
+                let at = to + 260 * i;
+                for (j, byte) in (0..).zip(name.bytes()) {
+                    poke(at + j, byte);
+                }
+                poke(at + 256, u32::try_from(i).unwrap() + 1);
+            }
+        }
+        poke(count, 3u32);
+        0
+    }
+
+    extern "C" fn device_extensions(gpu: u64, layer: u64, count: u64, to: u64) -> i32 {
+        assert_eq!(gpu, GPU);
+        extensions(layer, count, to)
+    }
+
+    extern "C" fn create_device(gpu: u64, info: u64, _: u64, to: u64) -> i32 {
+        let name = host_text(peek(peek::<u64>(info + 56)));
+        ask(format!("device of {gpu:x} with {name}"));
+        poke(to, DEVICE);
+        0
+    }
+
+    extern "C" fn create_pool(device: u64, _: u64, _: u64, to: u64) -> i32 {
+        ask(format!("pool of {device:x}"));
+        poke(to, 0x4000u64);
+        0
+    }
+
+    extern "C" fn buffers(_: u64, info: u64, to: u64) -> i32 {
+        let (pool, count) = (peek::<u64>(info + 16), peek::<u32>(info + 28));
+        ask(format!("{count} buffers of {pool:x}"));
+        for i in 0..u64::from(count) {
+            poke(to + 8 * i, 0x5000 + i);
+        }
+        0
+    }
+
+    extern "C" fn free_buffers(_: u64, pool: u64, count: u32, from: u64) {
+        ask(format!("free {count} of {pool:x}: {:x}", peek::<u64>(from)));
+    }
+
+    extern "C" fn end(buffer: u64) -> i32 {
+        ask(format!("end {buffer:x}"));
+        -4
+    }
+
+    extern "C" fn wait(device: u64) -> i32 {
+        ask(format!("wait {device:x}"));
+        0
+    }
+
+    extern "C" fn destroy_pool(device: u64, pool: u64, _: u64) {
+        ask(format!("destroy pool {pool:x} of {device:x}"));
+    }
+
+    extern "C" fn destroy_device(device: u64, _: u64) {
+        ask(format!("destroy device {device:x}"));
+    }
+
+    extern "C" fn destroy_instance(instance: u64, _: u64) {
+        ask(format!("destroy instance {instance:x}"));
+    }
+
+    extern "C" fn bias(_: u64, a: f32, b: f32, c: f32) {
+        ask(format!("bias {a} {b} {c}"));
+    }
+
+    extern "C" fn barrier(
+        _: u64,
+        source: u32,
+        target: u32,
+        flags: u32,
+        memories: u32,
+        memory: u64,
+        buffers: u32,
+        buffer: u64,
+        images: u32,
+        image: u64,
+    ) {
+        ask(format!(
+            "barrier {source} {target} {flags} {memories} {} {buffers} {buffer} {images} {}",
+            peek::<u32>(memory),
+            peek::<u32>(image)
+        ));
+    }
+
+    unsafe extern "C" fn get(_: *const c_void, name: *const c_char) -> *const c_void {
+        // SAFETY: the driver gives a C string.
+        match unsafe { CStr::from_ptr(name) }.to_bytes() {
+            b"vkCreateInstance" => create_instance as *const c_void,
+            b"vkEnumeratePhysicalDevices" => enumerate as *const c_void,
+            b"vkGetPhysicalDeviceProperties" => properties as *const c_void,
+            b"vkGetPhysicalDeviceProperties2" => properties2 as *const c_void,
+            b"vkEnumerateInstanceExtensionProperties" => extensions as *const c_void,
+            b"vkEnumerateDeviceExtensionProperties" => device_extensions as *const c_void,
+            b"vkCreateDevice" => create_device as *const c_void,
+            b"vkCreateCommandPool" => create_pool as *const c_void,
+            b"vkAllocateCommandBuffers" => buffers as *const c_void,
+            b"vkFreeCommandBuffers" => free_buffers as *const c_void,
+            b"vkEndCommandBuffer" => end as *const c_void,
+            b"vkDeviceWaitIdle" => wait as *const c_void,
+            b"vkDestroyCommandPool" => destroy_pool as *const c_void,
+            b"vkDestroyDevice" => destroy_device as *const c_void,
+            b"vkDestroyInstance" => destroy_instance as *const c_void,
+            b"vkCmdSetDepthBias" => bias as *const c_void,
+            b"vkCmdPipelineBarrier" => barrier as *const c_void,
+            _ => std::ptr::null(),
+        }
+    }
+
+    /// A program with the driver.
+    struct Program {
+        memory: Range,
+        driver: Driver,
+    }
+
+    impl Program {
+        fn new() -> Self {
+            asked();
+            Self {
+                memory: Range {
+                    bytes: vec![0; OBJECTS],
+                    used: 0,
+                },
+                driver: Driver::new(Library::with(get)),
+            }
+        }
+
+        /// Puts `bytes` in memory, 8-byte aligned.
+        fn put(&mut self, bytes: &[u8]) -> u64 {
+            let at = BASE + self.memory.used as u64;
+            self.memory.used = (self.memory.used + bytes.len()).next_multiple_of(8);
+            assert!(self.memory.used < OBJECTS && self.memory.write(at, bytes));
+            at
+        }
+
+        fn words(&mut self, words: &[u64]) -> u64 {
+            let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            self.put(&bytes)
+        }
+
+        fn text(&mut self, text: &str) -> u64 {
+            self.put(&[text.as_bytes(), b"\0"].concat())
+        }
+
+        fn long(&mut self, at: u64) -> u64 {
+            let mut bytes = [0; 8];
+            assert!(self.memory.read(at, &mut bytes));
+            u64::from_le_bytes(bytes)
+        }
+
+        fn word(&mut self, at: u64) -> u32 {
+            u32::from_le_bytes(self.long(at).to_le_bytes()[..4].try_into().unwrap())
+        }
+
+        /// Calls `name` with whole numbers `args` and `floats`. What the
+        /// registers have above 32 bits is not for Vulkan to see.
+        fn call_with(&mut self, name: &str, args: &[u64], floats: &[f32]) -> u64 {
+            let mut frame = vec![0; FRAME_SIZE + 8 * 3];
+            for (i, arg) in args.iter().enumerate() {
+                let at = if i < 8 {
+                    8 * i
+                } else {
+                    FRAME_SIZE + 8 * (i - 8)
+                };
+                frame[at..at + 8].copy_from_slice(&arg.to_le_bytes());
+            }
+            for (i, float) in floats.iter().enumerate() {
+                let at = FLOATS + 4 * i;
+                frame[at..at + 4].copy_from_slice(&float.to_le_bytes());
+            }
+            let frame = self.put(&frame);
+            let index = index(name).unwrap();
+            self.driver.call(&mut self.memory, index, frame)
+        }
+
+        fn call(&mut self, name: &str, args: &[u64]) -> u64 {
+            self.call_with(name, args, &[])
+        }
+
+        /// A `Vk*CreateInfo` that enables extensions `names`.
+        fn info(&mut self, kind: u64, names: &[&str]) -> u64 {
+            let names: Vec<u64> = names.iter().map(|name| self.text(name)).collect();
+            let list = self.words(&names);
+            self.words(&[kind, 0, 0, 0, 0, 0, names.len() as u64, list, 0])
+        }
+
+        fn instance(&mut self) -> u64 {
+            let (info, to) = (
+                self.info(1, &["VK_KHR_get_physical_device_properties2"]),
+                self.words(&[0]),
+            );
+            assert_eq!(self.call("vkCreateInstance", &[info, 0x77, to]), 0);
+            self.long(to)
+        }
+
+        fn gpu(&mut self, instance: u64) -> u64 {
+            let (count, to) = (self.words(&[1]), self.words(&[0]));
+            assert_eq!(
+                self.call("vkEnumeratePhysicalDevices", &[instance, count, to]),
+                0
+            );
+            self.long(to)
+        }
+
+        fn device(&mut self) -> u64 {
+            let instance = self.instance();
+            let gpu = self.gpu(instance);
+            let (info, to) = (self.info(3, &[NATIVE_BUFFER]), self.words(&[0]));
+            assert_eq!(self.call("vkCreateDevice", &[gpu, info, 0, to]), 0);
+            self.long(to)
+        }
+
+        fn pool(&mut self, device: u64) -> u64 {
+            let (info, to) = (self.words(&[39, 0, 0]), self.words(&[0]));
+            assert_eq!(self.call("vkCreateCommandPool", &[device, info, 0, to]), 0);
+            self.long(to)
+        }
+
+        /// Two command buffers of `pool`.
+        fn buffers(&mut self, device: u64, pool: u64) -> [u64; 2] {
+            let info = self.words(&[40, 0, pool, 2 << 32]);
+            let to = self.words(&[0, 0]);
+            assert_eq!(
+                self.call("vkAllocateCommandBuffers", &[device, info, to]),
+                0
+            );
+            [self.long(to), self.long(to + 8)]
+        }
+
+        fn offered(&mut self, name: &str) -> bool {
+            let name = self.text(name);
+            self.driver.offered(&mut self.memory, name).is_some()
+        }
+    }
+
+    #[test]
+    fn programs_have_their_own_names_for_objects() {
+        let mut p = Program::new();
+        let instance = p.instance();
+        assert_ne!(instance, INSTANCE);
+        // The loader writes over what it finds there.
+        assert_eq!(p.long(instance), DISPATCH_MAGIC);
+        let gpu = p.gpu(instance);
+        assert_eq!(gpu, instance + CELL_SIZE);
+        assert_eq!(p.gpu(instance), gpu, "always the same");
+        assert_eq!(
+            asked(),
+            [
+                "instance [\"VK_KHR_get_physical_device_properties2\"] 0",
+                "gpus of 1000",
+                "gpus of 1000",
+            ]
+        );
+        // The host's own handles, and other kinds of object, are nothing.
+        for wrong in [INSTANCE, gpu, 0, instance + 1] {
+            let count = p.words(&[1]);
+            let call = p.call("vkEnumeratePhysicalDevices", &[wrong, count, 0]);
+            assert_eq!(call, result(UNKNOWN));
+        }
+        assert_eq!(asked(), [""; 0]);
+    }
+
+    #[test]
+    fn versions_are_at_most_the_newest_offered() {
+        let mut p = Program::new();
+        let instance = p.instance();
+        let gpu = p.gpu(instance);
+        let to = p.put(&[0; 824]);
+        p.call("vkGetPhysicalDeviceProperties", &[gpu, to]);
+        assert_eq!(p.word(to), NEWEST);
+        asked();
+        // A structure the tables lack, then one they have.
+        let known = p.words(&[1_000_196_000]);
+        p.put(&[0; 528]);
+        let next = p.words(&[0x7fff_ffff, known]);
+        let mut head = vec![0; 840];
+        head[..4].copy_from_slice(&1_000_059_001u32.to_le_bytes());
+        head[8..16].copy_from_slice(&next.to_le_bytes());
+        let to = p.put(&head);
+        p.call("vkGetPhysicalDeviceProperties2", &[gpu, to]);
+        assert_eq!(p.word(to + 16), 1 << 22 | 2 << 12 | 9, "older as it is");
+        assert_eq!(p.long(to + 8), next, "its own pointers");
+        assert_eq!(p.word(known + 16), 7);
+        assert_eq!(asked(), ["chain 1000196000"]);
+    }
+
+    #[test]
+    fn only_known_extensions_are_offered() {
+        let mut p = Program::new();
+        let list = "vkEnumerateInstanceExtensionProperties";
+        let count = p.words(&[0]);
+        assert_eq!(p.call(list, &[0, count, 0]), 0);
+        assert_eq!(p.word(count), 2);
+        let to = p.put(&[0xff; 780]);
+        p.memory.write(count, &1u32.to_le_bytes());
+        assert_eq!(p.call(list, &[0, count, to]), result(INCOMPLETE));
+        assert_eq!((p.word(count), p.word(to + 260)), (1, 0xffff_ffff));
+        p.memory.write(count, &3u32.to_le_bytes());
+        assert_eq!(p.call(list, &[0, count, to]), 0);
+        assert_eq!(
+            (p.word(count), p.word(to + 256), p.word(to + 516)),
+            (2, 1, 3)
+        );
+        let name = text(&mut p.memory, to + 260);
+        assert_eq!(name.as_deref(), Some("VK_KHR_multiview"));
+        let layer = p.text("VK_LAYER_any");
+        assert_eq!(p.call(list, &[layer, count, 0]), 0);
+        assert_eq!(p.word(count), 0);
+        // A device also has Android's.
+        let instance = p.instance();
+        let gpu = p.gpu(instance);
+        let list = "vkEnumerateDeviceExtensionProperties";
+        p.memory.write(count, &3u32.to_le_bytes());
+        assert_eq!(p.call(list, &[gpu, 0, count, to]), 0);
+        let name = text(&mut p.memory, to + 520);
+        assert_eq!(name.as_deref(), Some(NATIVE_BUFFER));
+        assert_eq!((p.word(count), p.word(to + 776)), (3, 8));
+        assert_eq!(p.call(list, &[gpu, layer, count, 0]), 0);
+        assert_eq!(p.word(count), 0);
+        assert_eq!(p.call(list, &[instance, 0, count, 0]), result(UNKNOWN));
+    }
+
+    #[test]
+    fn other_extensions_are_refused() {
+        let mut p = Program::new();
+        let to = p.words(&[0]);
+        let info = p.info(1, &["VK_KHR_multiview", "VK_EXT_secret"]);
+        let refused = result(EXTENSION_NOT_PRESENT);
+        assert_eq!(p.call("vkCreateInstance", &[info, 0, to]), refused);
+        let instance = p.instance();
+        let gpu = p.gpu(instance);
+        assert_eq!(p.call("vkCreateDevice", &[gpu, info, 0, to]), refused);
+        assert_eq!(p.long(to), 0);
+        // One that budwood answers is not the host's to enable.
+        asked();
+        p.device();
+        assert_eq!(
+            asked().pop().unwrap(),
+            "device of 2000 with VK_KHR_maintenance1"
+        );
+    }
+
+    #[test]
+    fn functions_are_offered_that_the_host_has() {
+        let mut p = Program::new();
+        assert!(p.offered("vkCreateInstance"));
+        p.instance();
+        for name in [
+            "vkEndCommandBuffer",
+            "vkMapMemory",
+            "vkGetSwapchainGrallocUsageANDROID",
+            "vkAcquireImageANDROID",
+            "vkQueueSignalReleaseImageANDROID",
+        ] {
+            assert!(p.offered(name), "{name}");
+        }
+        // The host's lacks it; the tables cannot describe it; none is so
+        // called.
+        for name in [
+            "vkCreateImage",
+            "vkUpdateDescriptorSetWithTemplate",
+            "vkNothing",
+            "",
+        ] {
+            assert!(!p.offered(name), "{name}");
+        }
+        assert_eq!(p.driver.offered(&mut p.memory, 0), None);
+        let unended = p.put(&[b'v'; 300]);
+        assert_eq!(p.driver.offered(&mut p.memory, unended), None);
+    }
+
+    #[test]
+    fn budwood_answers_for_android() {
+        let mut p = Program::new();
+        let device = p.device();
+        let to = p.words(&[0]);
+        let usage = "vkGetSwapchainGrallocUsageANDROID";
+        assert_eq!(p.call(usage, &[device, 37, 16, to]), 0);
+        assert_eq!(p.word(to), 0x300);
+        assert_eq!(p.call(usage, &[device, 37, 16, 1]), result(UNKNOWN));
+        let map = [device, 0, 0, 0, 0, to];
+        assert_eq!(p.call("vkMapMemory", &map), result(MAP_FAILED));
+        // Not yet.
+        let image = [device, 0, u64::MAX, 0, 0];
+        assert_eq!(p.call("vkAcquireImageANDROID", &image), result(UNKNOWN));
+    }
+
+    #[test]
+    fn objects_go_with_what_they_came_from() {
+        let mut p = Program::new();
+        let device = p.device();
+        let pool = p.pool(device);
+        assert!(pool >= 1 << 60);
+        let [first, second] = p.buffers(device, pool);
+        asked();
+        // Results that are errors are the program's to see.
+        assert_eq!(p.call("vkEndCommandBuffer", &[first]), result(-4));
+        let list = p.words(&[first]);
+        p.call("vkFreeCommandBuffers", &[device, pool, 1, list]);
+        assert_eq!(p.call("vkEndCommandBuffer", &[first]), result(UNKNOWN));
+        assert_eq!(p.call("vkEndCommandBuffer", &[second]), result(-4));
+        assert_eq!(asked(), ["end 5000", "free 1 of 4000: 5000", "end 5001"]);
+        // The pool's buffers go with it.
+        p.call("vkDestroyCommandPool", &[device, pool, 0]);
+        assert_eq!(p.call("vkEndCommandBuffer", &[second]), result(UNKNOWN));
+        assert_eq!(asked(), ["destroy pool 4000 of 3000"]);
+        // And all of a device's.
+        let pool = p.pool(device);
+        p.call("vkDestroyDevice", &[device, 0]);
+        let destroyed = p.driver.objects.host(Object::CommandPool, pool);
+        assert_eq!(destroyed, None);
+    }
+
+    #[test]
+    fn what_a_process_leaves_is_destroyed() {
+        let mut p = Program::new();
+        let device = p.device();
+        let pool = p.pool(device);
+        p.buffers(device, pool);
+        p.pool(device);
+        asked();
+        drop(p);
+        assert_eq!(
+            asked(),
+            [
+                "wait 3000",
+                "destroy pool 4000 of 3000",
+                "destroy pool 4000 of 3000",
+                "destroy device 3000",
+                "destroy instance 1000",
+            ]
+        );
+    }
+
+    #[test]
+    fn every_argument_reaches_the_host() {
+        let mut p = Program::new();
+        let device = p.device();
+        let pool = p.pool(device);
+        let [buffer, _] = p.buffers(device, pool);
+        asked();
+        p.call_with("vkCmdSetDepthBias", &[buffer], &[0.5, 2.0, -1.5]);
+        let memory = p.words(&[46, 0, 0]);
+        let image = p.objects_image();
+        let list = p.words(&[45, 0, 0, 0, 0, image, 0, 0, 0]);
+        // Junk above the 32 bits of the first.
+        let args = [buffer, 0xdead << 32 | 1, 2, 3, 1, memory, 0, 0, 1, list];
+        p.call("vkCmdPipelineBarrier", &args);
+        assert_eq!(asked(), ["bias 0.5 2 -1.5", "barrier 1 2 3 1 46 0 0 1 45"]);
+    }
+
+    impl Program {
+        /// An image, as if the host had made one.
+        fn objects_image(&mut self) -> u64 {
+            let objects = &mut self.driver.objects;
+            objects
+                .guest(&mut self.memory, Object::Image, 0x6000, 0)
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn calls_that_make_no_sense_change_nothing() {
+        let mut p = Program::new();
+        let device = p.device();
+        asked();
+        // No memory there, nor any for the arguments themselves.
+        let failed = result(UNKNOWN);
+        assert_eq!(p.call("vkCreateCommandPool", &[device, 8, 0, 8]), failed);
+        let index = index("vkCreateCommandPool").unwrap();
+        assert_eq!(p.driver.call(&mut p.memory, index, 8), failed);
+        assert_eq!(p.driver.call(&mut p.memory, FUNCTIONS.len(), BASE), 0);
+        // Endless lists.
+        let info = p.words(&[40, 0, 0, u64::MAX]);
+        let call = p.call("vkAllocateCommandBuffers", &[device, info, BASE]);
+        assert_eq!(call, failed);
+        assert_eq!(asked(), [""; 0]);
+    }
+
+    /// Copies `bytes`, a structure `name`, and gives the host's copy.
+    fn copied(p: &mut Program, name: &str, words: &[u64]) -> Result<Vec<u64>, Refused> {
+        let index = STRUCTS.iter().position(|s| s.name == name).unwrap();
+        let at = p.words(words);
+        let function = Function {
+            name: "vkTest",
+            needs: crate::table::Needs::Version(0),
+            gives: Gives::Nothing,
+            params: Box::leak(Box::new([Param::In(
+                To::Structs(index),
+                crate::table::Len::Fixed(1),
+            )])),
+        };
+        let mut call = Call::new(&mut p.memory, &mut p.driver.objects);
+        let host = call.arguments(&function, &[at])?.whole[0];
+        let len = STRUCTS[index].size as u64 / 8;
+        // Leave the copies for the test to look at.
+        std::mem::forget(call);
+        Ok((0..len).map(|i| peek(host + 8 * i)).collect())
+    }
+
+    #[test]
+    fn structures_are_copied_with_all_they_point_to() {
+        let mut p = Program::new();
+        // Code, whose size is in bytes.
+        let code = p.words(&[0x0723_0203, 5, 6]);
+        let host = copied(&mut p, "VkShaderModuleCreateInfo", &[16, 0, 0, 24, code]).unwrap();
+        assert_eq!((host[0], host[3], peek::<u64>(host[4] + 16)), (16, 24, 6));
+        assert_ne!(host[4], code);
+        // Handles are looked up.
+        let image = p.objects_image();
+        let range = [1 << 32, 1 << 32, 0];
+        let view = |image| [15, 0, 0, image, 0, 0, 0, range[0], range[1], range[2]];
+        let host = copied(&mut p, "VkImageViewCreateInfo", &view(image)).unwrap();
+        assert_eq!(host[3], 0x6000);
+        for wrong in [0, 0x6000, image + 1] {
+            let host = copied(&mut p, "VkImageViewCreateInfo", &view(wrong));
+            assert_eq!(host, Err(Refused));
+        }
+        // Handles in a list of structures, null where they may be.
+        let write = |list| [35, 0, 0, 0, 2, list, 0, 0];
+        let list = p.words(&[0, 0, 7, 0, 0, 8]);
+        let host = copied(&mut p, "VkWriteDescriptorSet", &write(list)).unwrap();
+        assert_eq!(
+            (peek::<u64>(host[5] + 16), peek::<u64>(host[5] + 40)),
+            (7, 8)
+        );
+        let list = p.words(&[0, 0, 7, 0, image, 8]);
+        let host = copied(&mut p, "VkWriteDescriptorSet", &write(list));
+        assert_eq!(host, Err(Refused), "an image is no view");
+        // A chain that never ends is refused.
+        let at = BASE + p.memory.used as u64;
+        let host = copied(&mut p, "VkShaderModuleCreateInfo", &[16, at, 0, 0, 0]);
+        assert_eq!(host, Err(Refused));
+        // So is code past the end of memory, and more than is ever sent.
+        for size in [1 << 20, 1 << 40, u64::MAX] {
+            let info = [16, 0, 0, size, code];
+            let host = copied(&mut p, "VkShaderModuleCreateInfo", &info);
+            assert_eq!(host, Err(Refused), "{size}");
+        }
+        // A pointer to none of something may point anywhere.
+        let host = copied(&mut p, "VkShaderModuleCreateInfo", &[16, 0, 0, 0, 1]).unwrap();
+        assert_eq!(host[4], 0);
+    }
+}

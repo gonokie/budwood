@@ -620,6 +620,50 @@ fn lmkds_own_client_gets_budwoods_answers() {
     );
 }
 
+/// The Vulkan library to test with: `BUDWOOD_VULKAN`, or Homebrew's
+/// MoltenVK.
+fn vulkan_library() -> Option<PathBuf> {
+    let found = std::env::var_os("BUDWOOD_VULKAN").map(PathBuf::from);
+    let library = found.unwrap_or_else(|| "/opt/homebrew/lib/libMoltenVK.dylib".into());
+    library.is_file().then_some(library)
+}
+
+#[test]
+fn opengl_es_starts_on_the_macs_gpu() {
+    let Some(root) = android_root() else { return };
+    let Some(library) = vulkan_library() else {
+        eprintln!("no MoltenVK; set BUDWOOD_VULKAN to its library; skipping");
+        return;
+    };
+    let dir = root.join("data/local/tmp/budwood-tests");
+    std::fs::create_dir_all(&dir).expect("create the test directory in the root");
+    let libraries = [
+        "system/lib64/libEGL.so",
+        "apex/com.android.runtime/lib64/bionic/libc.so",
+    ];
+    support::android_guest(&root, "gles", &libraries, &dir.join("gles"));
+    let _held = ZYGOTE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Zygote's socket has hwservicemanager start, which libEGL waits for.
+    let r = android_with(
+        &root,
+        &[
+            "--socket",
+            "zygote",
+            "--vulkan",
+            library.to_str().expect("a UTF-8 path"),
+        ],
+        environment(&root),
+        "/data/local/tmp/budwood-tests/gles",
+        &[],
+    )
+    .success();
+    assert_eq!(r.stdout, "EGL 1.5\nOpenGL_ES\n", "{}", r.stderr);
+    // ANGLE names the GPU it found.
+    assert!(r.stderr.contains("Renderer (Vulkan 1."), "{}", r.stderr);
+}
+
 #[test]
 fn programs_share_graphics_buffers() {
     let Some(root) = android_root() else { return };

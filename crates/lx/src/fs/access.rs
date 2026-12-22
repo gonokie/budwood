@@ -997,7 +997,7 @@ mod tests {
         assert_eq!(ask(&app, &root, 0, UNCHANGED), Err(Errno::EPERM));
         assert_eq!(ask(&app, &root, UNCHANGED, APP), Err(Errno::EPERM));
         // An owner: to itself, and to its groups or the file's.
-        for (uid, gid, allowed) in [
+        for (case, (uid, gid, allowed)) in [
             (APP, UNCHANGED, true),
             (APP, 1000, true),
             (UNCHANGED, APP, true),
@@ -1005,9 +1005,12 @@ mod tests {
             (UNCHANGED, 2000, false),
             (0, UNCHANGED, false),
             (0, APP, false),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let result = ask(&app, &own, uid, gid);
-            assert_eq!(result.is_ok(), allowed, "{uid} {gid}");
+            assert_eq!(result.is_ok(), allowed, "case {case}");
         }
         let chowner = user(1, 1, &[cap::CHOWN]);
         assert_eq!(ask(&chowner, &root, 5, 6), Ok(None));

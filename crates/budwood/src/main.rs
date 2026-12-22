@@ -230,6 +230,10 @@ fn run(
                 }
                 Err(e) => return fail(format!("cannot load the BPF objects: {e}")),
             }
+            match android::hidden_apps(&root) {
+                Ok(hidden) => tmpfs.extend(hidden),
+                Err(e) => return fail(format!("cannot hide another device's apps: {e}")),
+            }
             let apexes = android::installed_apexes(&root);
             provided.push((
                 android::APEX_INFO_LIST_PATH.to_vec(),

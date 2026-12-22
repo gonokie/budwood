@@ -183,6 +183,25 @@ pub fn is_android_root(root: &Path) -> bool {
     root.join("system/build.prop").is_file()
 }
 
+/// Apps of the image that are for the device it was made for, Google's
+/// emulator. Its setup turns on that device's Wi-Fi, and crashes with none.
+/// As the first home app it is started again each time, and no other is.
+const OTHER_DEVICES_APPS: [&str; 1] = ["/system_ext/priv-app/SdkSetup"];
+
+/// Empty file systems for the directories of the apps in `root` that are for
+/// another device, so that Android does not find them.
+pub fn hidden_apps(root: &Path) -> std::io::Result<Vec<(Vec<u8>, Arc<Tmpfs>)>> {
+    OTHER_DEVICES_APPS
+        .iter()
+        .filter(|app| root.join(app.trim_start_matches('/')).is_dir())
+        .map(|app| {
+            let empty =
+                Tmpfs::new(0o755).map_err(|errno| std::io::Error::other(format!("{errno:?}")))?;
+            Ok((app.as_bytes().to_vec(), empty))
+        })
+        .collect()
+}
+
 /// The properties init would load from the image at `root`, on the device
 /// budwood presents.
 pub fn load_properties(root: &Path) -> BTreeMap<String, String> {
@@ -1327,5 +1346,19 @@ mod tests {
             Some("false")
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn apps_for_another_device_are_hidden_where_they_are() {
+        let root = Tmpfs::new(0o755).unwrap();
+        assert!(hidden_apps(root.host()).unwrap().is_empty());
+        let app = "system_ext/priv-app/SdkSetup";
+        std::fs::create_dir_all(root.host().join(app)).unwrap();
+        let hidden = hidden_apps(root.host()).unwrap();
+        let [(path, empty)] = &hidden[..] else {
+            panic!("{hidden:?}");
+        };
+        assert_eq!(path, format!("/{app}").as_bytes());
+        assert_eq!(std::fs::read_dir(empty.host()).unwrap().count(), 0);
     }
 }

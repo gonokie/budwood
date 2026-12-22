@@ -123,19 +123,17 @@ fn command(
             )?;
             Ok(format!(" {} {}", mapped.as_nanos(), took.as_nanos()))
         }
+        // Lets go of the ports it inherited, which keep what they name.
+        "forget-ports" => {
+            mach::pass_to_children(&[]).map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }
         "unmap" => {
             let ipa = num(0)?;
             let memory = regions.remove(&ipa).ok_or(format!("nothing at {ipa:#x}"))?;
             vm.unmap(ipa, memory.len()).map_err(|e| e.to_string())?;
             drop(memory);
             Ok(String::new())
-        }
-        "close" => {
-            // SAFETY: closes an inherited descriptor nothing here owns.
-            match unsafe { libc::close(fd(0)?) } {
-                0 => Ok(String::new()),
-                _ => Err(io::Error::last_os_error().to_string()),
-            }
         }
         "snapshot" => {
             let ipa = num(0)?;

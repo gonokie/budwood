@@ -111,7 +111,7 @@ struct Check {
 pub(crate) fn main(sizes: &Sizes) -> Result<(), String> {
     let inbox = mach::new_port().map_err(|e| e.to_string())?;
     mach::pass_to_children(&[inbox]).map_err(|e| e.to_string())?;
-    let mut checks = shared(sizes)?;
+    let mut checks = shared(inbox, sizes)?;
     for &size in &sizes.snapshots {
         checks.push(hand_off(inbox, size)?);
     }
@@ -262,14 +262,15 @@ fn mib(bytes: usize) -> String {
 }
 
 /// The shared-memory checks, with two workers that map one object.
-fn shared(sizes: &Sizes) -> Result<Vec<Check>, String> {
+fn shared(inbox: Port, sizes: &Sizes) -> Result<Vec<Check>, String> {
     let object = shared_object(SHARED_SIZE).map_err(|e| e.to_string())?;
-    let released = shared_object(sizes.release).map_err(|e| e.to_string())?;
+    let released = mach::owned_object(sizes.release).map_err(|e| e.to_string())?;
     let host = Mapping::shared(object.as_raw_fd(), 0, SHARED_SIZE).map_err(|e| e.to_string())?;
+    mach::pass_to_children(&[inbox, released]).map_err(|e| e.to_string())?;
     let mut workers = [Worker::spawn()?, Worker::spawn()?];
     // From here only the workers hold the object whose release is measured.
-    let released_fd = released.as_raw_fd();
-    drop(released);
+    mach::pass_to_children(&[inbox]).map_err(|e| e.to_string())?;
+    mach::release(released);
     let fd = object.as_raw_fd();
     for w in &mut workers {
         w.call(&format!("map {fd} 0 {SHARED_SIZE:#x} {SHARED_IPA:#x} rw"))?;
@@ -303,7 +304,7 @@ fn shared(sizes: &Sizes) -> Result<Vec<Check>, String> {
     )?);
     checks.push(message_passing(&mut workers, &host, sizes.messages)?);
     checks.extend(permissions(&mut workers[1], &host)?);
-    checks.push(release(&mut workers, released_fd, sizes.release)?);
+    checks.push(release(&mut workers, sizes.release)?);
     drop(object);
     for w in workers {
         w.finish()?;
@@ -504,36 +505,33 @@ fn permissions(worker: &mut Worker, host: &Mapping) -> Result<Vec<Check>, String
 
 /// Both workers map and touch an object only they hold; its pages must
 /// stay while either maps it, and be released when the last unmaps it.
-fn release(workers: &mut [Worker; 2], fd: i32, size: usize) -> Result<Check, String> {
+fn release(workers: &mut [Worker; 2], size: usize) -> Result<Check, String> {
     for w in workers.iter_mut() {
-        w.call(&format!("map {fd} 0 {size:#x} {RELEASE_IPA:#x} rw"))?;
-        w.call(&format!("close {fd}"))?;
+        w.call(&format!("map-entry 1 {size:#x} {RELEASE_IPA:#x} rw"))?;
+        w.call("forget-ports")?;
     }
     let fill = pattern(0x77);
-    let untouched = mach::anonymous_bytes().map_err(|e| e.to_string())?;
+    let untouched = mach::owned_bytes().map_err(|e| e.to_string())?;
     workers[0].run_ok(Entry::Fill, [RELEASE_IPA, size as u64, fill, 0])?;
     let (wrong, _) = workers[1].run_ok(Entry::Verify, [RELEASE_IPA, size as u64, fill, 0])?;
-    let mapped = mach::anonymous_bytes().map_err(|e| e.to_string())?;
+    let mapped = mach::owned_bytes().map_err(|e| e.to_string())?;
     workers[0].call(&format!("unmap {RELEASE_IPA:#x}"))?;
-    let one_left = mach::anonymous_bytes().map_err(|e| e.to_string())?;
+    let one_left = mach::owned_bytes().map_err(|e| e.to_string())?;
     workers[1].call(&format!("unmap {RELEASE_IPA:#x}"))?;
-    let none_left = mach::anonymous_bytes().map_err(|e| e.to_string())?;
+    let none_left = mach::owned_bytes().map_err(|e| e.to_string())?;
 
-    let change = |before: u64, after: u64| i128::from(after) - i128::from(before);
-    let touched = change(untouched, mapped);
-    let first = -change(mapped, one_left);
-    let last = -change(one_left, none_left);
-    // The count is host-wide, so other processes move it a little.
-    let quarter = (size / 4) as i128;
+    // Only this object's pages are counted, so the numbers are exact.
+    let all = size as u64;
     Ok(Check {
         name: "Pages are released when the last VM unmaps them".to_owned(),
-        held: wrong == 0 && touched > 3 * quarter && first < quarter && last > 3 * quarter,
+        held: wrong == 0 && [untouched, mapped, one_left, none_left] == [0, all, all, 0],
         detail: format!(
-            "{}: touching it took {} MiB of anonymous memory; unmapping freed {} MiB in the first VM, {} MiB in the last (host-wide count)",
+            "{}: the object had {} MiB untouched, {} MiB touched, {} MiB once the first VM unmapped it and {} MiB once the last did",
             mib(size),
-            touched >> 20,
-            first >> 20,
-            last >> 20
+            untouched >> 20,
+            mapped >> 20,
+            one_left >> 20,
+            none_left >> 20
         ),
     })
 }

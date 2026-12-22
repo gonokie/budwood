@@ -278,6 +278,17 @@ mod tests {
     }
 
     #[test]
+    fn a_descriptors_name_ends_at_its_nul() {
+        let data = request(100, 0, 0);
+        let mut r = Reader::new(&data);
+        r.interface_token().unwrap();
+        let (descriptor, options) = descriptor(&mut r).unwrap();
+        assert_eq!(descriptor.name, b"test");
+        assert_eq!((descriptor.width, descriptor.height), (100, 50));
+        assert!(!options);
+    }
+
+    #[test]
     fn it_says_what_it_supports() {
         let supported = |data: &[u8]| call(IS_SUPPORTED, data).into_data()[4];
         assert_eq!(supported(&request(100, 0, 0)), 1);

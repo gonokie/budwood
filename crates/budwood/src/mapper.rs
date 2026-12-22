@@ -186,8 +186,7 @@ pub fn library() -> Vec<u8> {
 
     // Strings, which start with an empty one.
     let start = image.string("");
-    let load_name = image.string(LOAD) - start;
-    let own_name = image.string(&name()) - start;
+    let [load_name, own_name] = [LOAD, &name()].map(|text| image.string(text) - start);
     let strings = Span::since(start, &image);
     let type_name = image.string(STANDARD_METADATA);
 
@@ -537,6 +536,8 @@ mod tests {
 
         // The symbol, and what the linker finds through the dynamic section.
         let ([strings, strings_size], [symbols, symbols_size]) = (span(2), span(1));
+        // The strings follow the headers.
+        assert_eq!(strings, 64 + 4 * 56);
         assert_eq!(symbols_size, 48);
         assert!(file[symbols..symbols + 24].iter().all(|&b| b == 0));
         let symbol = symbols + 24;

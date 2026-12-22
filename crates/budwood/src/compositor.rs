@@ -11,6 +11,8 @@
 //! - The display: its ID and token, its static and dynamic information
 //!   (one mode), and the mode specs DisplayManager wants before it takes a
 //!   display as its default.
+//! - Its stats: the time between refreshes, which Vulkan's loader needs for
+//!   a swapchain. There has been no vsync, so the last one's time is 0.
 //! - Display event connections, whose channel is a socket pair, as on a
 //!   device. No vsync or hotplug event is sent on it yet.
 //! - Client connections (`ISurfaceComposerClient`), which make layers:
@@ -23,6 +25,9 @@
 //! - The overlay properties, which say what buffers the display can show
 //!   without the GPU's help: plain sRGB ones, as nothing composes any
 //!   other yet. An app's renderer asks for them before it draws.
+//! - The composition preference, the colours and format that buffers do best
+//!   to have: plain sRGB too, also for wide colours. An app's renderer stops
+//!   the app if it cannot have it.
 //! - Boot display modes and brightness are unsupported; every other call
 //!   is an unsupported operation.
 //!
@@ -50,10 +55,12 @@ const CREATE_DISPLAY_EVENT_CONNECTION: u32 = 2;
 const CREATE_CONNECTION: u32 = 3;
 const GET_PHYSICAL_DISPLAY_IDS: u32 = 6;
 const GET_PHYSICAL_DISPLAY_TOKEN: u32 = 7;
+const GET_DISPLAY_STATS: u32 = 10;
 const GET_STATIC_DISPLAY_INFO: u32 = 12;
 const GET_DYNAMIC_DISPLAY_INFO_FROM_ID: u32 = 13;
 const GET_DYNAMIC_DISPLAY_INFO_FROM_TOKEN: u32 = 14;
 const GET_BOOT_DISPLAY_MODE_SUPPORT: u32 = 19;
+const GET_COMPOSITION_PREFERENCE: u32 = 34;
 const GET_DESIRED_DISPLAY_MODE_SPECS: u32 = 47;
 const GET_DISPLAY_BRIGHTNESS_SUPPORT: u32 = 48;
 /// The listeners' registrations: region sampling, FPS, tunnel mode and
@@ -179,6 +186,11 @@ impl Display {
             .i32(NATIVE);
     }
 
+    /// Its `DisplayStatInfo`: the last vsync's time, and the period.
+    fn write_stats(self, p: &mut Parcel) {
+        p.i64(0).i64(self.period());
+    }
+
     /// Its `DisplayModeSpecs`: its mode, at its rate.
     fn write_specs(self, p: &mut Parcel) {
         let hertz = f32::from(self.hertz);
@@ -214,6 +226,13 @@ fn write_overlay_properties(p: &mut Parcel) {
     p.bool(false);
     // A null array of lookup tables' properties.
     p.i32(-1);
+}
+
+/// The `CompositionPreference`: 8-bit sRGB, by default and for wide colour
+/// gamuts, which the display does not show.
+fn write_composition_preference(p: &mut Parcel) {
+    let srgb = STANDARD_BT709 | TRANSFER_SRGB | RANGE_FULL;
+    p.i32(srgb).i32(RGBA_8888).i32(srgb).i32(RGBA_8888);
 }
 
 /// A reply with no exception, and then, present, the parcelable `write`
@@ -280,11 +299,13 @@ impl HostService for Compositor {
             GET_PHYSICAL_DISPLAY_TOKEN => Parcel::ok(|r| {
                 r.service(Arc::clone(&self.token));
             }),
+            GET_DISPLAY_STATS => present(|p| display.write_stats(p)),
             GET_STATIC_DISPLAY_INFO => present(|p| display.write_static(p)),
             GET_DYNAMIC_DISPLAY_INFO_FROM_ID | GET_DYNAMIC_DISPLAY_INFO_FROM_TOKEN => {
                 present(|p| display.write_dynamic(p))
             }
             GET_DESIRED_DISPLAY_MODE_SPECS => present(|p| display.write_specs(p)),
+            GET_COMPOSITION_PREFERENCE => present(write_composition_preference),
             GET_OVERLAY_SUPPORT => present(write_overlay_properties),
             ADD_REGION_SAMPLING_LISTENER
             | REMOVE_REGION_SAMPLING_LISTENER
@@ -500,6 +521,21 @@ mod tests {
     }
 
     #[test]
+    fn the_display_refreshes_at_its_rate() {
+        let compositor = Compositor::new(HEADLESS);
+        let stats = [0, 1, 4 * 5, 0, 0, 16_666_666, 0];
+        assert_eq!(call(&compositor, 10), Ok(words(&stats)));
+    }
+
+    #[test]
+    fn buffers_do_best_as_plain_srgb() {
+        let compositor = Compositor::new(HEADLESS);
+        // `HAL_DATASPACE_V0_SRGB`, `RGBA_8888`; the same for wide colours.
+        let preference = [0, 1, 4 * 5, 142_671_872, 1, 142_671_872, 1];
+        assert_eq!(call(&compositor, 34), Ok(words(&preference)));
+    }
+
+    #[test]
     fn other_calls_are_unsupported() {
         let compositor = Compositor::new(HEADLESS);
         let mut refused = Parcel::new();
@@ -507,7 +543,7 @@ mod tests {
             EX_UNSUPPORTED_OPERATION,
             "budwood's display has no such feature",
         );
-        for code in [1, 34, 67, 69, 76] {
+        for code in [1, 9, 11, 33, 35, 67, 69, 76] {
             assert_ne!(code, CREATE_CONNECTION);
             assert_eq!(
                 call(&compositor, code),

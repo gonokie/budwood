@@ -10,6 +10,9 @@ then beta.
 
 ### Added
 
+- The compositor says which colours and format it prefers, and how often the
+  display refreshes. Android's drawing code needs both before it draws
+  ([#290](https://github.com/gonokie/budwood/issues/290)).
 - budwood answers for lmkd, Android's low-memory daemon. system_server
   tried to connect to it every second, and waited up to 3 seconds for it as
   it started apps ([#278](https://github.com/gonokie/budwood/issues/278)).

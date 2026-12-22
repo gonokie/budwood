@@ -1,7 +1,6 @@
 //! The Mach calls the copy-on-write hand-off needs: memory entries, ports
-//! children inherit, a message carrying a port, and the host's page counts.
-
-use std::ffi::CStr;
+//! children inherit, a message carrying a port, and objects whose memory is
+//! counted as this task's.
 
 use std::io;
 use std::ptr::NonNull;
@@ -26,6 +25,14 @@ const MACH_RCV_MSG: i32 = 2;
 const MACH_RCV_TIMEOUT: i32 = 0x100;
 const VM_PROT_READ_WRITE: i32 = 0b011;
 const MAP_MEM_VM_COPY: i32 = 0x20_0000;
+const MAP_MEM_NAMED_CREATE: i32 = 0x2_0000;
+const MAP_MEM_LEDGER_TAGGED: i32 = 0x2000;
+const VM_LEDGER_TAG_GRAPHICS: i32 = 4;
+const TASK_VM_INFO: u32 = 22;
+/// The size of `task_vm_info`, in words, and where it has
+/// `ledger_tag_graphics_footprint`, which the compressed part follows.
+const TASK_VM_INFO_COUNT: usize = 93;
+const GRAPHICS_FOOTPRINT: usize = 272 / 4;
 const VM_FLAGS_ANYWHERE: i32 = 1;
 const VM_INHERIT_NONE: u32 = 2;
 
@@ -76,6 +83,8 @@ unsafe extern "C" {
         entry: *mut Port,
         parent: Port,
     ) -> KernReturn;
+    fn mach_memory_entry_ownership(entry: Port, owner: Port, tag: i32, flags: i32) -> KernReturn;
+    fn task_info(task: Port, flavor: u32, info: *mut u32, count: *mut u32) -> KernReturn;
     fn mach_vm_map(
         task: Port,
         address: *mut u64,
@@ -194,6 +203,32 @@ pub(crate) fn snapshot(memory: &Mapping) -> io::Result<Port> {
     Ok(entry)
 }
 
+/// A new memory object of `len` bytes, as a memory entry, which this task
+/// owns: its pages count in [`owned_bytes`] as long as the object lives,
+/// even while only other tasks map it.
+pub(crate) fn owned_object(len: usize) -> io::Result<Port> {
+    let mut size = len as u64;
+    let mut entry = 0;
+    // SAFETY: makes a new object; the out-pointers are valid.
+    let code = unsafe {
+        mach_make_memory_entry_64(
+            task(),
+            &raw mut size,
+            0,
+            VM_PROT_READ_WRITE | MAP_MEM_NAMED_CREATE | MAP_MEM_LEDGER_TAGGED,
+            &raw mut entry,
+            0,
+        )
+    };
+    check("mach_make_memory_entry_64", code)?;
+    // Counted apart from this task's own memory, under a tag it has no
+    // other use for.
+    // SAFETY: `entry` is a memory entry this task holds.
+    let code = unsafe { mach_memory_entry_ownership(entry, task(), VM_LEDGER_TAG_GRAPHICS, 0) };
+    check("mach_memory_entry_ownership", code)?;
+    Ok(entry)
+}
+
 /// Maps the memory entry `entry` of `len` bytes into this task.
 pub(crate) fn map_entry(entry: Port, len: usize) -> io::Result<Mapping> {
     let mut address = 0;
@@ -274,30 +309,17 @@ pub(crate) fn receive_port(port: Port, timeout: Duration) -> io::Result<Port> {
     Ok(message.name)
 }
 
-/// The host's pageable anonymous memory, in bytes: shared memory objects
-/// included. It comes from `sysctl`, as `host_statistics64` answers
-/// repeated calls from the cache it rate-limits them with.
-pub(crate) fn anonymous_bytes() -> io::Result<u64> {
-    Ok(sysctl_u32(c"vm.page_pageable_internal_count")? * sysctl_u32(c"vm.pagesize")?)
-}
-
-fn sysctl_u32(name: &CStr) -> io::Result<u64> {
-    let mut value = 0u32;
-    let mut size = size_of::<u32>();
-    // SAFETY: `value` is a valid out-buffer of `size` bytes.
-    let code = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            (&raw mut value).cast(),
-            &raw mut size,
-            core::ptr::null_mut(),
-            0,
-        )
-    };
-    if code != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(value.into())
+/// The memory of the objects this task owns ([`owned_object`]), in bytes,
+/// whoever maps them. No other task's memory is in it.
+pub(crate) fn owned_bytes() -> io::Result<u64> {
+    let mut info = [0u32; TASK_VM_INFO_COUNT];
+    let mut count = u32::try_from(info.len()).unwrap_or(0);
+    // SAFETY: `info` is a valid out-buffer of `count` words.
+    let code = unsafe { task_info(task(), TASK_VM_INFO, info.as_mut_ptr(), &raw mut count) };
+    check("task_info", code)?;
+    let long = |at: usize| u64::from(info[at]) | u64::from(info[at + 1]) << 32;
+    // In memory, and compressed.
+    Ok(long(GRAPHICS_FOOTPRINT) + long(GRAPHICS_FOOTPRINT + 2))
 }
 
 #[cfg(test)]
@@ -348,14 +370,17 @@ mod tests {
     }
 
     #[test]
-    fn anonymous_memory_is_counted() {
-        let size = 64 << 20;
-        let fd = crate::memory::shared_object(size).unwrap();
-        let before = anonymous_bytes().unwrap();
-        let memory = Mapping::shared(std::os::fd::AsRawFd::as_raw_fd(&fd), 0, size).unwrap();
-        memory.write(0, &vec![1; size]);
-        let after = anonymous_bytes().unwrap();
-        // Other processes allocate too; most of it shows.
-        assert!(after > before + size as u64 / 2, "{before} {after}");
+    fn owned_memory_is_counted_while_it_is_mapped() {
+        let size = 16 << 20;
+        let entry = owned_object(size).unwrap();
+        let memory = map_entry(entry, size).unwrap();
+        release(entry);
+        assert_eq!(owned_bytes().unwrap(), 0, "nothing touched");
+        memory.write(0, &vec![1; size / 2]);
+        // Memory it does not own is not in it.
+        let _other = vec![1; size];
+        assert_eq!(owned_bytes().unwrap(), size as u64 / 2);
+        drop(memory);
+        assert_eq!(owned_bytes().unwrap(), 0);
     }
 }

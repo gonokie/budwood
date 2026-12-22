@@ -315,13 +315,17 @@ pub(crate) fn rc_in(dir: &Path) -> Vec<PathBuf> {
 /// absent, and has its owner and mode corrected if not. Modes are set once
 /// all are made, deepest first, so that a directory that takes no new
 /// entries (`/data/user`, 0511) still gets the ones made in it. Of two for
-/// one path, the later has its way. Gives the directories made.
+/// one path, the later has its way. Gives the directories made. Programs
+/// that do this to one root at the same time do it one after the other.
 ///
 /// # Errors
 ///
 /// A directory cannot be made or looked at, or its owner or mode set.
 pub fn make(root: &Path, owners: IdMap, mkdirs: &[Mkdir]) -> io::Result<Vec<String>> {
     let from_errno = |errno: lx::errno::Errno| io::Error::from_raw_os_error(errno.get());
+    // Programs started together in one root take turns.
+    let turn = std::fs::File::open(root)?;
+    turn.lock()?;
     let mut made = Vec::new();
     let mut wanted = BTreeMap::new();
     for mkdir in mkdirs {
@@ -602,6 +606,21 @@ on post-fs-data
         assert_eq!(owner("data/unknown"), (0, 9998), "an unknown user is root");
         // Made again, nothing changes.
         assert!(make(root, owners, &mkdirs).unwrap().is_empty());
+    }
+
+    #[test]
+    fn programs_started_together_make_each_directory_once() {
+        let scratch = Scratch::new("together");
+        let owners = IdMap::current_user_as(0, 0);
+        let mkdirs: Vec<Mkdir> = (0..50)
+            .map(|n| Mkdir::new(&format!("/data/{n}"), 0o771, "system", "system"))
+            .collect();
+        let made: usize = std::thread::scope(|scope| {
+            let make = || make(&scratch.0, owners, &mkdirs).unwrap().len();
+            let programs: Vec<_> = (0..4).map(|_| scope.spawn(make)).collect();
+            programs.into_iter().map(|p| p.join().unwrap()).sum()
+        });
+        assert_eq!(made, mkdirs.len());
     }
 
     #[test]

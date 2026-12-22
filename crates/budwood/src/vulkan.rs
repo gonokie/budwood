@@ -9,12 +9,13 @@
 
 use std::path::Path;
 
-use lx::mm::{AddressSpace, Placement};
-use lx::vendor::{FIRST, Vendor, VendorProcess};
+use lx::mm::Placement;
+use lx::shared::HostMapping;
+use lx::vendor::{Caller, FIRST, Vendor, VendorProcess};
 use lx::vma::{Prot, VmaKind};
 use vulkan::driver::{Driver, FRAME_SIZE};
 use vulkan::host::Library as HostLibrary;
-use vulkan::marshal::Memory;
+use vulkan::marshal::{HostMemory, Memory, Pixels};
 use vulkan::registry::FUNCTIONS;
 
 use crate::elf::{Library, SEGMENT, Symbol, Target, asm};
@@ -176,8 +177,8 @@ impl Vendor for Host {
 struct Process(Driver);
 
 impl VendorProcess for Process {
-    fn call(&mut self, mm: &mut AddressSpace, number: u32, [frame, ..]: [u64; 6]) -> u64 {
-        let mut memory = Guest(mm);
+    fn call(&mut self, caller: Caller<'_>, number: u32, [frame, ..]: [u64; 6]) -> u64 {
+        let mut memory = Guest(caller);
         let index = number as usize;
         if !FUNCTIONS.get(index).is_some_and(|f| finds(f.name)) {
             return self.0.call(&mut memory, index, frame);
@@ -194,22 +195,57 @@ impl VendorProcess for Process {
 }
 
 /// A program's memory.
-struct Guest<'a>(&'a mut AddressSpace);
+struct Guest<'a>(Caller<'a>);
 
 impl Memory for Guest<'_> {
     fn read(&mut self, at: u64, to: &mut [u8]) -> bool {
-        self.0.read_user(at, to).is_ok()
+        self.0.mm.read_user(at, to).is_ok()
     }
 
     fn write(&mut self, at: u64, bytes: &[u8]) -> bool {
-        self.0.write_user(at, bytes).is_ok()
+        self.0.mm.write_user(at, bytes).is_ok()
     }
 
     fn allocate(&mut self, size: u64) -> Option<u64> {
         let anywhere = Placement::Hint(0);
         self.0
+            .mm
             .map_anonymous(anywhere, size, Prot::RW, VmaKind::Anonymous)
             .ok()
+    }
+
+    fn share(&mut self, size: u64) -> Option<(u64, Box<dyn HostMemory>)> {
+        let (at, host) = self.0.share(size).ok()?;
+        Some((at, Box::new(Mapped(host))))
+    }
+
+    fn unshare(&mut self, at: u64, size: u64) {
+        // The program may have unmapped it itself.
+        let _ = self.0.mm.unmap(at, size);
+    }
+
+    fn buffer(&mut self, handle: u64) -> Option<Pixels> {
+        let (buffer, host) = self.0.buffer(handle)?;
+        Some(Pixels {
+            width: buffer.stride().into(),
+            height: buffer.descriptor.height.unsigned_abs().into(),
+            row: buffer.row_size(),
+            host: Box::new(Mapped(host)),
+        })
+    }
+}
+
+/// Memory the program shares with the host.
+#[derive(Debug)]
+struct Mapped(HostMapping);
+
+impl HostMemory for Mapped {
+    fn address(&self) -> u64 {
+        self.0.base().as_ptr().expose_provenance() as u64
+    }
+
+    fn len(&self) -> u64 {
+        self.0.len() as u64
     }
 }
 

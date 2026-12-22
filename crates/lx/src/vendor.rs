@@ -4,8 +4,16 @@
 //! system calls that Linux does not have, and the runtime answers them.
 
 use std::fmt;
+use std::sync::Arc;
 
-use crate::mm::AddressSpace;
+use crate::errno::Errno;
+use crate::fs::{FdTable, OpenFile};
+use crate::gralloc::{Buffer, HEADER_SIZE};
+use crate::layout::{HOST_PAGE_SIZE, align_up};
+use crate::mm::{AddressSpace, Placement};
+use crate::shared::{HostMapping, SharedFile as _};
+use crate::syscall::gralloc::buffer_at;
+use crate::vma::Prot;
 
 /// The first call's number: past every one of Linux's, and of
 /// [`crate::syscall::gralloc`]'s.
@@ -25,7 +33,40 @@ pub trait Vendor: Send + Sync + fmt::Debug {
 pub trait VendorProcess: Send + fmt::Debug {
     /// Does the call numbered [`FIRST`]` + number`, and gives what it
     /// returns.
-    fn call(&mut self, mm: &mut AddressSpace, number: u32, args: [u64; 6]) -> u64;
+    fn call(&mut self, caller: Caller<'_>, number: u32, args: [u64; 6]) -> u64;
+}
+
+/// A process that makes a call.
+#[derive(Debug)]
+pub struct Caller<'a> {
+    /// Its memory.
+    pub mm: &'a mut AddressSpace,
+    pub(crate) fds: &'a FdTable,
+}
+
+impl Caller<'_> {
+    /// Maps `size` bytes, in whole pages of the host's, that start as 0 and
+    /// that the host has too. Gives where the process has them, and the
+    /// host's own mapping, which lasts whatever the process does.
+    pub fn share(&mut self, size: u64) -> Result<(u64, HostMapping), Errno> {
+        let size = align_up(size, HOST_PAGE_SIZE).ok_or(Errno::ENOMEM)?;
+        let file = Arc::new(OpenFile::shared_anonymous(size)?);
+        let host = file.map_host(0, size, true)?;
+        let anywhere = Placement::Hint(0);
+        let at = self
+            .mm
+            .map_shared(anywhere, size, Prot::RW, file, 0, true)?;
+        Ok((at, host))
+    }
+
+    /// The graphics buffer whose `native_handle_t` is at `handle`, and the
+    /// host's own mapping of it from its first pixel on.
+    pub fn buffer(&mut self, handle: u64) -> Option<(Buffer, HostMapping)> {
+        let (buffer, file) = buffer_at(self.mm, self.fds, handle)?;
+        let size = buffer.reserved_offset() - HEADER_SIZE;
+        let host = file.map_host(HEADER_SIZE, size, true).ok()?;
+        Some((buffer, host))
+    }
 }
 
 /// The call numbered `number`, counted from [`FIRST`], if it is one.
@@ -36,7 +77,6 @@ pub(crate) fn call(number: u64) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
@@ -67,9 +107,12 @@ mod tests {
     }
 
     impl VendorProcess for Counted {
-        fn call(&mut self, mm: &mut AddressSpace, number: u32, args: [u64; 6]) -> u64 {
+        fn call(&mut self, caller: Caller<'_>, number: u32, args: [u64; 6]) -> u64 {
             self.calls += 1;
-            mm.write_user(args[0], &number.to_le_bytes()).unwrap();
+            caller
+                .mm
+                .write_user(args[0], &number.to_le_bytes())
+                .unwrap();
             100 * self.calls + args[5]
         }
     }

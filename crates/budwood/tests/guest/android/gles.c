@@ -2,7 +2,9 @@
 // on budwood's Vulkan driver.
 //
 // Linked to the image's libraries, as the NDK links a program. Prints what
-// EGL is, and exits with the number of the first check that fails, or 0.
+// EGL is, then clears a window's buffers to colours and reads them back:
+// through OpenGL ES, and then in the graphics buffer itself, as the CPU finds
+// it. Exits with the number of the first check that fails, or 0.
 
 typedef void *Display;
 Display eglGetDisplay(void *);
@@ -10,6 +12,36 @@ unsigned eglInitialize(Display, int *, int *);
 const char *eglQueryString(Display, int);
 unsigned eglTerminate(Display);
 int eglGetError(void);
+unsigned eglChooseConfig(Display, const int *, void **, int, int *);
+void *eglCreateContext(Display, void *, void *, const int *);
+void *eglCreateWindowSurface(Display, void *, void *, const int *);
+unsigned eglMakeCurrent(Display, void *, void *, void *);
+unsigned eglSwapBuffers(Display, void *);
+unsigned eglDestroySurface(Display, void *);
+unsigned eglDestroyContext(Display, void *);
+
+void glClearColor(float, float, float, float);
+void glClear(unsigned);
+void glEnable(unsigned);
+void glScissor(int, int, int, int);
+void glReadPixels(int, int, int, int, unsigned, unsigned, void *);
+unsigned glGetError(void);
+
+// A window whose images this program takes itself.
+int AImageReader_newWithUsage(int, int, int, unsigned long, int, void **);
+int AImageReader_getWindow(void *, void **);
+int AImageReader_acquireLatestImage(void *, void **);
+void AImageReader_delete(void *);
+int AImage_getHardwareBuffer(const void *, void **);
+void AImage_delete(void *);
+typedef struct {
+    unsigned width, height, layers, format;
+    unsigned long usage;
+    unsigned stride, reserved[3];
+} BufferDescription;
+void AHardwareBuffer_describe(const void *, BufferDescription *);
+int AHardwareBuffer_lock(void *, unsigned long, int, const void *, void **);
+int AHardwareBuffer_unlock(void *, int *);
 
 // The rest of bionic's that this uses.
 int puts(const char *);
@@ -25,6 +57,69 @@ void __libc_init(void *, void (*)(void), int (*)(int, char **, char **), const v
         }                                                                      \
     } while (0)
 
+// Not a whole number of the units rows are padded to.
+enum { WIDTH = 100, HEIGHT = 50 };
+
+// Red, with a green corner at the bottom left, as OpenGL ES counts.
+static unsigned expected(unsigned x, unsigned from_bottom) {
+    return x < 30 && from_bottom < 20 ? 0xff00ff00 : 0xff0000ff;
+}
+
+static int draw(Display display) {
+    void *reader = 0, *window = 0, *image = 0, *buffer = 0, *config = 0;
+    // RGBA_8888; read by the CPU, and drawn in and read by the GPU.
+    CHECK(10, !AImageReader_newWithUsage(WIDTH, HEIGHT, 1, 0x303, 3, &reader));
+    CHECK(11, !AImageReader_getWindow(reader, &window));
+    // Red, green, blue and alpha of 8 bits, for windows and OpenGL ES 2.
+    const int wanted[] = {0x3024, 8,      0x3023, 8,      0x3022, 8,     0x3021,
+                          8,      0x3033, 4,      0x3040, 4,      0x3038};
+    int found = 0;
+    CHECK(12, eglChooseConfig(display, wanted, &config, 1, &found) && found);
+    const int version[] = {0x3098, 2, 0x3038};
+    void *context = eglCreateContext(display, config, 0, version);
+    CHECK(13, context);
+    void *surface = eglCreateWindowSurface(display, config, window, 0);
+    CHECK(14, surface);
+    CHECK(15, eglMakeCurrent(display, surface, surface, context));
+
+    // Several times, so that buffers are used again.
+    for (int frame = 0; frame < 6; frame++) {
+        glClearColor(1, 0, 0, 1);
+        glClear(0x4000);
+        glEnable(0x0c11);
+        glScissor(0, 0, 30, 20);
+        glClearColor(0, 1, 0, 1);
+        glClear(0x4000);
+        unsigned pixels[4] = {0};
+        glReadPixels(29, 19, 2, 2, 0x1908, 0x1401, pixels);
+        CHECK(16, !glGetError());
+        for (unsigned i = 0; i < 4; i++)
+            CHECK(17, pixels[i] == expected(29 + i % 2, 19 + i / 2));
+        CHECK(18, eglSwapBuffers(display, surface));
+
+        CHECK(19, !AImageReader_acquireLatestImage(reader, &image));
+        CHECK(20, !AImage_getHardwareBuffer(image, &buffer));
+        BufferDescription is;
+        AHardwareBuffer_describe(buffer, &is);
+        CHECK(21, is.width == WIDTH && is.height == HEIGHT);
+        void *at = 0;
+        CHECK(22, !AHardwareBuffer_lock(buffer, 3, -1, 0, &at));
+        for (unsigned y = 0; y < HEIGHT; y++)
+            for (unsigned x = 0; x < WIDTH; x++)
+                CHECK(23, ((unsigned *)at)[y * is.stride + x] == expected(x, HEIGHT - 1 - y));
+        CHECK(24, !AHardwareBuffer_unlock(buffer, 0));
+        AImage_delete(image);
+        // The whole of the next frame is cleared first.
+        glScissor(0, 0, WIDTH, HEIGHT);
+    }
+    puts("6 frames");
+    CHECK(25, eglMakeCurrent(display, 0, 0, 0));
+    CHECK(26, eglDestroySurface(display, surface));
+    CHECK(27, eglDestroyContext(display, context));
+    AImageReader_delete(reader);
+    return 0;
+}
+
 static int run(int argc, char **argv, char **envp) {
     (void)argc, (void)argv, (void)envp;
     Display display = eglGetDisplay(0);
@@ -35,6 +130,9 @@ static int run(int argc, char **argv, char **envp) {
     // EGL_VENDOR, and EGL_CLIENT_APIS.
     CHECK(3, eglQueryString(display, 0x3053));
     puts(eglQueryString(display, 0x308d));
+    int drawn = draw(display);
+    if (drawn)
+        return drawn;
     CHECK(4, eglTerminate(display));
     return 0;
 }

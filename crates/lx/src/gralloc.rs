@@ -324,6 +324,11 @@ impl Buffer {
         placed
     }
 
+    /// The bytes in each row of its first plane.
+    pub fn row_size(&self) -> u64 {
+        self.planes()[0].stride
+    }
+
     /// The size of every layer's pixels.
     fn pixels_size(&self) -> u64 {
         let layer: u64 = self.planes().iter().map(|p| p.stride * p.height).sum();

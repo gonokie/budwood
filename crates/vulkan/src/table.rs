@@ -38,6 +38,17 @@ pub enum Gives {
     Value,
 }
 
+impl Gives {
+    /// The bits of the register that mean anything.
+    pub(crate) const fn mask(self) -> u64 {
+        match self {
+            Self::Nothing => 0,
+            Self::Result => 0xffff_ffff,
+            Self::Value => u64::MAX,
+        }
+    }
+}
+
 /// A parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Param {

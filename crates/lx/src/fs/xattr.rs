@@ -36,7 +36,7 @@ pub(crate) const XATTR_REPLACE: u64 = 2;
 const FLAGS: u64 = XATTR_CREATE | XATTR_REPLACE;
 
 /// The attribute holding a file's SELinux label.
-const SELINUX: &[u8] = b"security.selinux";
+pub(super) const SELINUX: &[u8] = b"security.selinux";
 /// The label of a file nothing has labelled, as SELinux gives it: its
 /// `unlabeled` initial context, NUL included.
 pub(crate) const UNLABELED: &[u8] = b"u:object_r:unlabeled:s0\0";

@@ -1,20 +1,23 @@
-//! Who may use a file, and who owns a new one.
+//! Who may use a file, who may change it or its folder, and who owns a new
+//! one.
 //!
 //! With an image root, every file is the host user's on the host, whoever
 //! owns it in the guest, so the host's own checks say nothing about the
 //! guest's users. These follow Linux's `fs/namei.c` instead: a file's
-//! owner, group and mode decide, and then capabilities. The host still
+//! owner, group and mode decide, and then capabilities, for the file and
+//! for every folder on the way to it. The host still
 //! checks what passes. Without one, guest users are host users, and the
 //! host's checks are the right ones.
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 
 use super::file::{OpenFlags, host_stat};
 use super::ids::IdMap;
-use super::owner::{chown_path, guest_owner};
+use super::owner::{self, chown_path, guest_owner};
+use super::xattr;
 use crate::creds::{Credentials, cap};
 use crate::errno::Errno;
 use crate::platform::{XattrTarget, stat_fields};
@@ -26,10 +29,21 @@ pub(crate) const WRITE: u32 = 2;
 /// To read (`R_OK`).
 pub(crate) const READ: u32 = 4;
 
+/// The ID that leaves an owner unchanged in `chown`.
+const UNCHANGED: u32 = u32::MAX;
+/// The set-user-ID, set-group-ID and sticky bits of a mode.
+const SET_UID: u32 = 0o4000;
+const SET_GID: u32 = 0o2000;
+const STICKY: u32 = 0o1000;
+/// The bit that lets a file's group run it.
+const GROUP_EXEC: u32 = 0o010;
+
 /// The bits of a mode that give a file's type (`S_IFMT`).
 const FILE_TYPE: u32 = 0o170_000;
 /// A directory's (`S_IFDIR`).
 const DIRECTORY: u32 = 0o040_000;
+/// A regular file's (`S_IFREG`).
+const REGULAR: u32 = 0o100_000;
 
 /// The guest owner of the host file at `host`, which `st` describes.
 fn owner_of(ids: IdMap, host: &Path, st: &libc::stat) -> Result<(u32, u32), Errno> {
@@ -138,6 +152,243 @@ fn open_wants(flags: OpenFlags) -> u32 {
     }
 }
 
+/// Checks that `who` may look a name up in the directory at `host`, which
+/// `meta` describes (`may_lookup`).
+pub(crate) fn check_search(
+    ids: IdMap,
+    who: &Credentials,
+    host: &Path,
+    meta: &std::fs::Metadata,
+) -> Result<(), Errno> {
+    let mode = meta.mode();
+    // Every lookup passes here, several times over. Whose the directory is
+    // takes another call to the host, and mostly does not matter.
+    if mode & 0o111 == 0o111 || who.capable(cap::DAC_OVERRIDE) || who.capable(cap::DAC_READ_SEARCH)
+    {
+        return Ok(());
+    }
+    let path = CString::new(host.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
+    let owner = guest_owner(ids, XattrTarget::Path(&path), (meta.uid(), meta.gid()));
+    if permits(who, owner, mode, EXEC) {
+        Ok(())
+    } else {
+        Err(Errno::EACCES)
+    }
+}
+
+/// A file's guest owner, and its mode with its type.
+type Attributes = ((u32, u32), u32);
+
+/// The [`Attributes`] of the host file `target`.
+fn attributes(ids: IdMap, target: XattrTarget<'_>) -> Result<Attributes, Errno> {
+    let st = owner::stat(target)?;
+    let owner = guest_owner(ids, target, (st.st_uid, st.st_gid));
+    Ok((owner, stat_fields(&st).1))
+}
+
+/// [`attributes`] of what is at `host` itself: `None` if nothing is.
+fn attributes_at(ids: IdMap, host: &Path) -> Result<Option<Attributes>, Errno> {
+    let path = CString::new(host.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
+    match attributes(ids, XattrTarget::Path(&path)) {
+        Ok(found) => Ok(Some(found)),
+        Err(Errno::ENOENT) => Ok(None),
+        Err(errno) => Err(errno),
+    }
+}
+
+/// Whether `who` may do what a file's owner may (`inode_owner_or_capable`).
+fn acts_as_owner(who: &Credentials, owner: (u32, u32)) -> bool {
+    who.uid.fs == owner.0 || who.capable(cap::FOWNER)
+}
+
+/// Checks that `who` may change what the directory of `host` holds, and
+/// gives that directory's owner and mode.
+fn check_directory(ids: IdMap, who: &Credentials, host: &Path) -> Result<Attributes, Errno> {
+    let parent = host.parent().ok_or(Errno::ENOENT)?;
+    let (owner, mode) = attributes_at(ids, parent)?.ok_or(Errno::ENOENT)?;
+    if permits(who, owner, mode, WRITE | EXEC) {
+        Ok((owner, mode))
+    } else {
+        Err(Errno::EACCES)
+    }
+}
+
+/// Checks that `who` may make something at `host` (`may_create`). If it is
+/// there already this passes, for the host to say so.
+pub(crate) fn check_create(ids: IdMap, who: &Credentials, host: &Path) -> Result<(), Errno> {
+    if ids == IdMap::Identity || host.symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    check_directory(ids, who, host).map(|_| ())
+}
+
+/// Checks that `who` may take away what is at `host` (`may_delete`): in a
+/// sticky directory, only its owner or the directory's may. If nothing is
+/// there this passes, for the host to say so.
+pub(crate) fn check_remove(ids: IdMap, who: &Credentials, host: &Path) -> Result<(), Errno> {
+    if ids == IdMap::Identity {
+        return Ok(());
+    }
+    let Some((owner, _)) = attributes_at(ids, host)? else {
+        return Ok(());
+    };
+    let (directory, mode) = check_directory(ids, who, host)?;
+    if mode & STICKY != 0 && who.uid.fs != directory.0 && !acts_as_owner(who, owner) {
+        return Err(Errno::EPERM);
+    }
+    Ok(())
+}
+
+/// Checks that `who` may move what is at `from` to `to`, or, if `exchange`,
+/// each to the other's place (`vfs_rename`). A directory that gets another
+/// parent changes too, so it must be writable.
+pub(crate) fn check_rename(
+    ids: IdMap,
+    who: &Credentials,
+    from: &Path,
+    to: &Path,
+    exchange: bool,
+) -> Result<(), Errno> {
+    if ids == IdMap::Identity {
+        return Ok(());
+    }
+    let (moved, replaced) = (attributes_at(ids, from)?, attributes_at(ids, to)?);
+    if moved.is_none() || exchange && replaced.is_none() {
+        // The host says that it is missing.
+        return Ok(());
+    }
+    check_remove(ids, who, from)?;
+    if replaced.is_some() {
+        check_remove(ids, who, to)?;
+    } else {
+        check_create(ids, who, to)?;
+    }
+    if from.parent() != to.parent() {
+        let reparented = [moved, replaced.filter(|_| exchange)];
+        for (owner, mode) in reparented.into_iter().flatten() {
+            if mode & FILE_TYPE == DIRECTORY && !permits(who, owner, mode, WRITE) {
+                return Err(Errno::EACCES);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks that `who` may give `target` the mode `mode`, and returns the
+/// mode it gets: only a member of its group keeps the set-group-ID bit
+/// (`setattr_prepare`).
+pub(crate) fn check_chmod(
+    ids: IdMap,
+    who: &Credentials,
+    target: XattrTarget<'_>,
+    mode: u32,
+) -> Result<u32, Errno> {
+    if ids == IdMap::Identity {
+        return Ok(mode);
+    }
+    let (owner, _) = attributes(ids, target)?;
+    if !acts_as_owner(who, owner) {
+        return Err(Errno::EPERM);
+    }
+    Ok(if who.in_group(owner.1) || who.capable(cap::FSETID) {
+        mode
+    } else {
+        mode & !SET_GID
+    })
+}
+
+/// Checks that `who` may give `target` to `uid` and `gid` (either
+/// [`UNCHANGED`]): only root's capability gives a file away, but an owner
+/// may choose among its own groups (`chown_ok`, `chgrp_ok`). Returns the
+/// mode to give it after, if that changes: a program does not keep its
+/// set-ID bits.
+pub(crate) fn check_chown(
+    ids: IdMap,
+    who: &Credentials,
+    target: XattrTarget<'_>,
+    uid: u32,
+    gid: u32,
+) -> Result<Option<u32>, Errno> {
+    if ids == IdMap::Identity {
+        return Ok(None);
+    }
+    let (owner, mode) = attributes(ids, target)?;
+    let owns = who.uid.fs == owner.0;
+    let user = uid == UNCHANGED || owns && uid == owner.0;
+    let group = gid == UNCHANGED || owns && (gid == owner.1 || who.in_group(gid));
+    if !(user && group || who.capable(cap::CHOWN)) {
+        return Err(Errno::EPERM);
+    }
+    if mode & FILE_TYPE == DIRECTORY {
+        return Ok(None);
+    }
+    let mut kept = mode & !SET_UID;
+    // Without the group's right to run it, the bit meant mandatory locks.
+    if mode & GROUP_EXEC != 0 || !who.in_group(owner.1) && !who.capable(cap::FSETID) {
+        kept &= !SET_GID;
+    }
+    Ok((kept != mode).then_some(kept & 0o7777))
+}
+
+/// Gives `target` the mode [`check_chown`] returned.
+pub(crate) fn drop_set_ids(target: XattrTarget<'_>, mode: Option<u32>) -> Result<(), Errno> {
+    mode.map_or(Ok(()), |mode| owner::set_mode(target, mode))
+}
+
+/// Checks that `who` may read `target`'s attribute `name`, or, if `write`,
+/// set or remove it (`xattr_permission`, and SELinux's rule for its label).
+pub(crate) fn check_xattr(
+    ids: IdMap,
+    who: &Credentials,
+    target: XattrTarget<'_>,
+    name: &[u8],
+    write: bool,
+) -> Result<(), Errno> {
+    if ids == IdMap::Identity {
+        return Ok(());
+    }
+    // A name no attribute can have says so first.
+    xattr::host_name(name)?;
+    let refused = if write { Errno::EPERM } else { Errno::ENODATA };
+    let ok_or = |allowed: bool, errno| if allowed { Ok(()) } else { Err(errno) };
+    if name.starts_with(b"trusted.") {
+        return ok_or(who.capable(cap::SYS_ADMIN), refused);
+    }
+    if name.starts_with(b"security.") {
+        return match name {
+            _ if !write => Ok(()),
+            xattr::SELINUX => ok_or(acts_as_owner(who, attributes(ids, target)?.0), refused),
+            b"security.capability" => ok_or(who.capable(cap::SETFCAP), refused),
+            _ => ok_or(who.capable(cap::SYS_ADMIN), refused),
+        };
+    }
+    let (owner, mode) = attributes(ids, target)?;
+    let directory = mode & FILE_TYPE == DIRECTORY;
+    if !directory && mode & FILE_TYPE != REGULAR {
+        return Err(refused);
+    }
+    if write && directory && mode & STICKY != 0 && !acts_as_owner(who, owner) {
+        return Err(Errno::EPERM);
+    }
+    let want = if write { WRITE } else { READ };
+    ok_or(permits(who, owner, mode, want), Errno::EACCES)
+}
+
+/// Gives `who` the unnamed file open at `fd`, which it just made.
+pub(crate) fn own_unnamed(
+    ids: IdMap,
+    who: &Credentials,
+    fd: std::os::fd::RawFd,
+) -> Result<(), Errno> {
+    if ids == IdMap::Identity {
+        return Ok(());
+    }
+    let target = XattrTarget::Fd(fd);
+    let st = owner::stat(target)?;
+    let host = (st.st_uid, st.st_gid);
+    owner::chown(ids, target, host, who.uid.fs, who.gid.fs)
+}
+
 /// Gives what `who` just made at `host` its owner: `who`, or the group of
 /// its directory where that is set-group-ID, which a new directory is then
 /// too (`inode_init_owner`).
@@ -178,8 +429,8 @@ pub(crate) fn give(ids: IdMap, host: &Path, owner: (u32, u32)) -> Result<(), Err
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::Root;
     use crate::fs::testing::TempDir;
+    use crate::fs::{Follow, Root};
     use crate::kernel::Kernel;
     use crate::process::Process;
     use crate::syscall::SyscallResult;
@@ -372,6 +623,7 @@ mod tests {
     #[test]
     fn what_a_process_makes_is_its_own() {
         let mut g = Guest::new();
+        g.chmod("", 0o777);
         g.p.set_ids_for_test(APP);
         let fd = g.at(nr::OPENAT, "/f", u64::from(CREAT), 0o400);
         assert!(matches!(fd, SyscallResult::Return(fd) if fd < 1024));
@@ -428,5 +680,440 @@ mod tests {
             check(IdMap::Identity, &user(APP, APP, &[]), &host, EXEC),
             Ok(())
         );
+    }
+
+    const EPERM: SyscallResult = SyscallResult::Return((-1i64).cast_unsigned());
+    const OK: SyscallResult = SyscallResult::Return(0);
+
+    impl Guest {
+        /// A directory with `mode` that is `owner`'s.
+        fn directory(&self, name: &str, mode: u32, owner: (u32, u32)) {
+            let path = self.dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            give(self.ids, &path, owner).unwrap();
+            self.chmod(name, mode);
+        }
+
+        /// Makes the process user and group `uid`.
+        fn become_user(&mut self, uid: u32) {
+            self.p.set_ids_for_test(uid);
+        }
+
+        fn chdir(&mut self, path: &str) -> SyscallResult {
+            let path = [path.as_bytes(), b"\0"].concat();
+            self.p.mm.write_user(self.scratch, &path).unwrap();
+            let args = [self.scratch, 0, 0, 0, 0, 0];
+            self.p.syscall(nr::CHDIR, args).unwrap()
+        }
+
+        fn mkdir(&mut self, path: &str) -> SyscallResult {
+            self.at(nr::MKDIRAT, path, 0o755, 0)
+        }
+
+        fn unlink(&mut self, path: &str) -> SyscallResult {
+            self.at(nr::UNLINKAT, path, 0, 0)
+        }
+
+        fn rename(&mut self, from: &str, to: &str, flags: u64) -> SyscallResult {
+            let second = self.scratch + 512;
+            let to = [to.as_bytes(), b"\0"].concat();
+            self.p.mm.write_user(second, &to).unwrap();
+            let from = [from.as_bytes(), b"\0"].concat();
+            self.p.mm.write_user(self.scratch, &from).unwrap();
+            let args = [CWD, self.scratch, CWD, second, flags, 0];
+            self.p.syscall(nr::RENAMEAT2, args).unwrap()
+        }
+
+        fn chown(&mut self, path: &str, uid: u32, gid: u32) -> SyscallResult {
+            self.at(nr::FCHOWNAT, path, uid.into(), gid.into())
+        }
+
+        /// Sets, reads or removes attribute `name` of `path`.
+        fn xattr(&mut self, n: u64, path: &str, name: &str) -> SyscallResult {
+            let (path, name) = ([path, "\0"].concat(), [name, "\0"].concat());
+            let (at, value) = (self.scratch + 256, self.scratch + 512);
+            self.p.mm.write_user(self.scratch, path.as_bytes()).unwrap();
+            self.p.mm.write_user(at, name.as_bytes()).unwrap();
+            self.p.mm.write_user(value, b"v").unwrap();
+            let args = [self.scratch, at, value, 1, 0, 0];
+            self.p.syscall(n, args).unwrap()
+        }
+    }
+
+    #[test]
+    fn lookups_need_search_permission_on_the_way() {
+        let mut g = Guest::new();
+        g.directory("root", 0o700, (0, 0));
+        g.file("root/f", 0o666, (0, 0));
+        g.directory("root/in", 0o755, (0, 0));
+        g.directory("own", 0o700, (APP, APP));
+        g.file("own/f", 0o600, (APP, APP));
+        g.directory("listed", 0o744, (0, 0));
+        std::os::unix::fs::symlink("/root/f", g.dir.path().join("own/l")).unwrap();
+        g.become_user(APP);
+        assert_eq!(g.open("/root/f", OpenFlags::RDONLY, 0), EACCES);
+        assert_eq!(g.open("/root/nothing", OpenFlags::RDONLY, 0), EACCES);
+        assert_eq!(g.open("/root/../own/f", OpenFlags::RDONLY, 0), EACCES);
+        assert_eq!(g.open("/listed/.", OpenFlags::RDONLY, 0), EACCES);
+        assert_eq!(g.open("/listed", OpenFlags::RDONLY, 0), OK);
+        assert_eq!(g.open("/own/f", OpenFlags::RDONLY, 0), OK);
+        assert_eq!(g.open("/own/../own/./f", OpenFlags::RDONLY, 0), OK);
+        assert_eq!(g.open("/own/l", OpenFlags::RDONLY, 0), EACCES);
+        // Into a directory, but only one that may be searched, and by a
+        // relative path from one, whatever is above it.
+        assert_eq!(g.chdir("/root"), EACCES);
+        assert_eq!(g.chdir("/own"), OK);
+        g.chmod("", 0o700);
+        assert_eq!(g.open("f", OpenFlags::RDONLY, 0), OK);
+        assert_eq!(g.open("/own/f", OpenFlags::RDONLY, 0), EACCES);
+        g.chmod("", 0o755);
+        // From one that no longer may be, though, nothing is found.
+        give(g.ids, &g.dir.path().join("own"), (0, 0)).unwrap();
+        assert_eq!(g.open("f", OpenFlags::RDONLY, 0), EACCES);
+        // Either capability passes, and so does everyone without a root.
+        let host = g.dir.path().join("root");
+        let meta = host.metadata().unwrap();
+        for (caps, result) in [
+            (&[cap::DAC_OVERRIDE][..], Ok(())),
+            (&[cap::DAC_READ_SEARCH], Ok(())),
+            (&[cap::FOWNER], Err(Errno::EACCES)),
+        ] {
+            let who = user(APP, APP, caps);
+            assert_eq!(check_search(g.ids, &who, &host, &meta), result, "{caps:?}");
+        }
+        let plain = Root::new(g.dir.path());
+        let app = user(APP, APP, &[]);
+        assert!(
+            plain
+                .resolve_for(&app, b"/", b"/root/f", Follow::Yes)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn descriptors_lead_only_into_directories_that_may_be_searched() {
+        let mut g = Guest::new();
+        g.directory("d", 0o744, (0, 0));
+        g.file("d/f", 0o644, (0, 0));
+        g.become_user(APP);
+        let fd = g.at(nr::OPENAT, "/d", 0, 0);
+        let SyscallResult::Return(fd) = fd else {
+            panic!("{fd:?}");
+        };
+        assert_eq!(
+            g.p.syscall(nr::FCHDIR, [fd, 0, 0, 0, 0, 0]).unwrap(),
+            EACCES
+        );
+        g.p.mm.write_user(g.scratch, b"f\0").unwrap();
+        let open = [fd, g.scratch, 0, 0, 0, 0];
+        assert_eq!(g.p.syscall(nr::OPENAT, open).unwrap(), EACCES);
+        g.chmod("d", 0o755);
+        assert_eq!(g.p.syscall(nr::FCHDIR, [fd, 0, 0, 0, 0, 0]).unwrap(), OK);
+    }
+
+    #[test]
+    fn access_searches_as_the_real_user() {
+        let mut g = Guest::new();
+        g.directory("root", 0o700, (0, 0));
+        g.file("root/f", 0o666, (0, 0));
+        g.become_user(0);
+        let ids = [u64::from(APP), 0, 0, 0, 0, 0];
+        assert_eq!(g.p.syscall(nr::SETRESUID, ids), ret(0));
+        assert_eq!(g.at(nr::FACCESSAT2, "/root/f", 4, 0), EACCES);
+        assert_eq!(g.at(nr::FACCESSAT2, "/root/f", 4, 0x200), OK);
+    }
+
+    #[test]
+    fn a_directory_changes_for_those_who_may_write_and_search_it() {
+        let mut g = Guest::new();
+        g.directory("root", 0o755, (0, 0));
+        g.file("root/f", 0o666, (APP, APP));
+        g.directory("unsearched", 0o766, (0, 0));
+        g.directory("own", 0o700, (APP, APP));
+        g.become_user(APP);
+        let eexist = SyscallResult::Return((-17i64).cast_unsigned());
+        let enoent = SyscallResult::Return((-2i64).cast_unsigned());
+        assert_eq!(g.mkdir("/root/d"), EACCES);
+        assert_eq!(g.mkdir("/unsearched/d"), EACCES);
+        assert_eq!(g.mkdir("/root/f"), eexist, "which comes first");
+        assert_eq!(g.open("/root/new", CREAT, 0o600), EACCES);
+        assert_eq!(g.open("/root/f", CREAT, 0o600), OK, "nothing to make");
+        assert_eq!(g.unlink("/root/f"), EACCES);
+        assert_eq!(g.unlink("/root/nothing"), enoent);
+        assert_eq!(g.at(nr::UNLINKAT, "/own", 0x200, 0), EACCES);
+        assert_eq!(g.mkdir("/own/d"), OK);
+        assert_eq!(g.open("/own/f", CREAT, 0o600), OK);
+        assert_eq!(g.unlink("/own/f"), OK);
+        assert_eq!(g.at(nr::UNLINKAT, "/own/d", 0x200, 0), OK);
+        // A link, and a socket's file, are made in a directory too.
+        g.p.mm.write_user(g.scratch, b"/root/l\0").unwrap();
+        let link = [g.scratch, CWD, g.scratch, 0, 0, 0];
+        assert_eq!(g.p.syscall(nr::SYMLINKAT, link).unwrap(), EACCES);
+        let socket = g.p.syscall(nr::SOCKET, [1, 1, 0, 0, 0, 0]).unwrap();
+        let SyscallResult::Return(socket) = socket else {
+            panic!("{socket:?}");
+        };
+        for (path, result) in [("/root/s", EACCES), ("/own/s", OK)] {
+            let address = [&[1, 0], path.as_bytes(), b"\0"].concat();
+            g.p.mm.write_user(g.scratch, &address).unwrap();
+            let bind = [socket, g.scratch, address.len() as u64, 0, 0, 0];
+            assert_eq!(g.p.syscall(nr::BIND, bind).unwrap(), result, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_sticky_directory_keeps_each_users_files() {
+        let mut g = Guest::new();
+        g.directory("tmp", 0o1777, (0, 0));
+        g.directory("mine", 0o1777, (APP, APP));
+        for name in ["tmp/own", "tmp/other", "mine/other"] {
+            let uid = if name == "tmp/own" { APP } else { 1000 };
+            g.file(name, 0o666, (uid, uid));
+        }
+        let other = g.dir.path().join("tmp/other");
+        let fowner = user(APP, APP, &[cap::FOWNER]);
+        assert_eq!(check_remove(g.ids, &fowner, &other), Ok(()));
+        g.become_user(APP);
+        assert_eq!(g.unlink("/tmp/other"), EPERM);
+        assert_eq!(g.rename("/tmp/other", "/tmp/taken", 0), EPERM);
+        assert_eq!(g.rename("/tmp/own", "/tmp/other", 0), EPERM);
+        assert_eq!(g.unlink("/tmp/own"), OK);
+        assert_eq!(g.unlink("/mine/other"), OK, "the directory's owner");
+    }
+
+    #[test]
+    fn a_rename_changes_both_directories() {
+        const NOREPLACE: u64 = 1;
+        const EXCHANGE: u64 = 2;
+        let mut g = Guest::new();
+        g.directory("root", 0o755, (0, 0));
+        g.file("root/f", 0o666, (APP, APP));
+        g.directory("own", 0o755, (APP, APP));
+        g.directory("own/in", 0o755, (APP, APP));
+        g.file("own/f", 0o600, (APP, APP));
+        g.directory("own/fixed", 0o555, (APP, APP));
+        g.directory("own/in/open", 0o755, (APP, APP));
+        g.become_user(APP);
+        let errno = |n: i64| SyscallResult::Return((-n).cast_unsigned());
+        assert_eq!(g.rename("/root/f", "/own/g", 0), EACCES);
+        assert_eq!(g.rename("/own/f", "/root/g", 0), EACCES);
+        assert_eq!(g.rename("/own/f", "/root/f", 0), EACCES);
+        assert_eq!(g.rename("/own/f", "/root/f", NOREPLACE), errno(17));
+        assert_eq!(g.rename("/own/f", "/root/g", NOREPLACE), EACCES);
+        assert_eq!(g.rename("/own/none", "/root/g", 0), errno(2));
+        assert_eq!(g.rename("/own/f", "/root/g", EXCHANGE), errno(2));
+        assert_eq!(g.rename("/own/f", "/own/in/f", 0), OK);
+        // One that may not be written stays where it is, by either name.
+        assert_eq!(g.rename("/own/fixed", "/own/in/fixed", 0), EACCES);
+        assert_eq!(g.rename("/own/in/open", "/own/fixed", EXCHANGE), EACCES);
+        assert_eq!(g.rename("/own/fixed", "/own/still", 0), OK);
+        assert_eq!(g.rename("/own/in/open", "/own/open", 0), OK);
+        let own = g.dir.path().join("own");
+        let same = check_rename(
+            IdMap::Identity,
+            &user(1, 1, &[]),
+            &own,
+            &g.dir.path().join("x"),
+            false,
+        );
+        assert_eq!(same, Ok(()), "the host's to check");
+    }
+
+    #[test]
+    fn only_an_owner_changes_a_files_mode() {
+        let mut g = Guest::new();
+        g.file("root", 0o666, (0, 0));
+        g.file("own", 0o600, (APP, APP));
+        g.file("shared", 0o600, (APP, 1000));
+        g.become_user(APP);
+        assert_eq!(g.at(nr::FCHMODAT, "/root", 0o777, 0), EPERM);
+        assert_eq!(g.at(nr::FCHMODAT, "/own", 0o640, 0), OK);
+        assert_eq!(g.owned("own").2, 0o640);
+        for (path, result, mode) in [("/root", EPERM, 0o666), ("/own", OK, 0o604)] {
+            let SyscallResult::Return(fd) = g.at(nr::OPENAT, path, 2, 0) else {
+                panic!("{path}");
+            };
+            let chmod = [fd, 0o604, 0, 0, 0, 0];
+            assert_eq!(g.p.syscall(nr::FCHMOD, chmod).unwrap(), result);
+            assert_eq!(g.owned(&path[1..]).2, mode);
+        }
+        // Only a group's own member gives it the set-group-ID bit.
+        let path =
+            |name: &str| CString::new(g.dir.path().join(name).as_os_str().as_bytes()).unwrap();
+        let (root, shared) = (path("root"), path("shared"));
+        let asks =
+            |who: &Credentials, path| check_chmod(g.ids, who, XattrTarget::Path(path), 0o2755);
+        assert_eq!(asks(&user(APP, APP, &[]), &shared), Ok(0o755));
+        assert_eq!(asks(&user(APP, 1000, &[]), &shared), Ok(0o2755));
+        assert_eq!(asks(&user(APP, APP, &[cap::FSETID]), &shared), Ok(0o2755));
+        assert_eq!(asks(&user(APP, 0, &[cap::FOWNER]), &root), Ok(0o2755));
+        let target = XattrTarget::Path(&root);
+        let other = check_chmod(IdMap::Identity, &user(APP, 1, &[]), target, 0o2755);
+        assert_eq!(other, Ok(0o2755), "the host's to check");
+    }
+
+    #[test]
+    fn files_are_given_away_by_root_alone() {
+        let mut g = Guest::new();
+        g.file("root", 0o666, (0, 0));
+        g.file("own", 0o600, (APP, 1000));
+        let host = |g: &Guest, name: &str| {
+            CString::new(g.dir.path().join(name).as_os_str().as_bytes()).unwrap()
+        };
+        let (root, own) = (host(&g, "root"), host(&g, "own"));
+        let ask = |who: &Credentials, path, uid, gid| {
+            check_chown(g.ids, who, XattrTarget::Path(path), uid, gid)
+        };
+        let app = user(APP, APP, &[]);
+        assert_eq!(ask(&app, &root, UNCHANGED, UNCHANGED), Ok(None));
+        assert_eq!(ask(&app, &root, APP, UNCHANGED), Err(Errno::EPERM));
+        assert_eq!(ask(&app, &root, 0, UNCHANGED), Err(Errno::EPERM));
+        assert_eq!(ask(&app, &root, UNCHANGED, APP), Err(Errno::EPERM));
+        // An owner: to itself, and to its groups or the file's.
+        for (uid, gid, allowed) in [
+            (APP, UNCHANGED, true),
+            (APP, 1000, true),
+            (UNCHANGED, APP, true),
+            (UNCHANGED, 3003, true),
+            (UNCHANGED, 2000, false),
+            (0, UNCHANGED, false),
+            (0, APP, false),
+        ] {
+            let result = ask(&app, &own, uid, gid);
+            assert_eq!(result.is_ok(), allowed, "{uid} {gid}");
+        }
+        let chowner = user(1, 1, &[cap::CHOWN]);
+        assert_eq!(ask(&chowner, &root, 5, 6), Ok(None));
+        g.become_user(APP);
+        assert_eq!(g.chown("/root", APP, APP), EPERM);
+        assert_eq!(g.chown("/own", UNCHANGED, APP), OK);
+        assert_eq!(g.owned("own"), (APP, APP, 0o600));
+        let SyscallResult::Return(fd) = g.at(nr::OPENAT, "/root", 2, 0) else {
+            panic!("anyone may write it");
+        };
+        let chown = [fd, APP.into(), APP.into(), 0, 0, 0];
+        assert_eq!(g.p.syscall(nr::FCHOWN, chown).unwrap(), EPERM);
+    }
+
+    #[test]
+    fn a_program_given_away_loses_its_set_ids() {
+        let mut g = Guest::new();
+        // A group the host lets its user set the bit for.
+        // SAFETY: getgid has no preconditions.
+        let gid = unsafe { libc::getgid() };
+        let kept = |g: &Guest, name: &str, mode, who: &Credentials| {
+            let path = g.dir.path().join(name);
+            let _ = std::fs::remove_file(&path);
+            std::fs::write(&path, b"x").unwrap();
+            std::os::unix::fs::chown(&path, None, Some(gid)).unwrap();
+            give(g.ids, &path, (APP, 1000)).unwrap();
+            g.chmod(name, mode);
+            let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+            let target = XattrTarget::Path(&path);
+            check_chown(g.ids, who, target, UNCHANGED, UNCHANGED).unwrap()
+        };
+        let (app, member) = (user(APP, APP, &[]), user(APP, 1000, &[]));
+        let privileged = user(APP, APP, &[cap::FSETID]);
+        assert_eq!(kept(&g, "f", 0o4755, &app), Some(0o755));
+        assert_eq!(kept(&g, "f", 0o2755, &member), Some(0o755));
+        assert_eq!(kept(&g, "f", 0o2745, &member), None, "for locks");
+        assert_eq!(kept(&g, "f", 0o2745, &privileged), None);
+        assert_eq!(kept(&g, "f", 0o2745, &app), Some(0o745));
+        assert_eq!(kept(&g, "f", 0o755, &app), None);
+        g.directory("d", 0o1777, (APP, APP));
+        assert_eq!(g.chown("/d", 5, 5), EPERM);
+        g.become_user(0);
+        g.chmod("f", 0o4755);
+        assert_eq!(g.chown("/f", 5, 5), OK);
+        assert_eq!(g.owned("f"), (5, 5, 0o755));
+        g.chmod("f", 0o4755);
+        let SyscallResult::Return(fd) = g.at(nr::OPENAT, "/f", 0, 0) else {
+            panic!("root may read it");
+        };
+        assert_eq!(g.p.syscall(nr::FCHOWN, [fd, 6, 6, 0, 0, 0]).unwrap(), OK);
+        assert_eq!(g.owned("f"), (6, 6, 0o755));
+        assert_eq!(g.chown("/d", 5, 5), OK);
+        assert_eq!(g.owned("d"), (5, 5, 0o1777), "a directory keeps its bits");
+    }
+
+    #[test]
+    fn attributes_follow_their_namespaces_rules() {
+        let mut g = Guest::new();
+        g.file("root", 0o644, (0, 0));
+        g.file("own", 0o200, (APP, APP));
+        g.directory("tmp", 0o1777, (0, 0));
+        std::os::unix::net::UnixListener::bind(g.dir.path().join("socket")).unwrap();
+        g.chmod("socket", 0o777);
+        let path =
+            |name: &str| CString::new(g.dir.path().join(name).as_os_str().as_bytes()).unwrap();
+        let ask = |caps: &[u64], file: &str, name: &str, write| {
+            let (who, path) = (user(APP, APP, caps), path(file));
+            let target = XattrTarget::Path(&path);
+            check_xattr(g.ids, &who, target, name.as_bytes(), write).err()
+        };
+        let (eacces, eperm) = (Some(Errno::EACCES), Some(Errno::EPERM));
+        let enodata = Some(Errno::ENODATA);
+        for (file, name, read, write) in [
+            ("root", "user.a", None, eacces),
+            ("own", "user.a", eacces, None),
+            ("tmp", "user.a", None, eperm),
+            ("socket", "user.a", enodata, eperm),
+            ("root", "trusted.a", enodata, eperm),
+            ("root", "security.selinux", None, eperm),
+            ("own", "security.selinux", None, None),
+            ("own", "security.capability", None, eperm),
+            ("own", "security.other", None, eperm),
+            (
+                "own",
+                "other.a",
+                Some(Errno::EOPNOTSUPP),
+                Some(Errno::EOPNOTSUPP),
+            ),
+        ] {
+            assert_eq!(ask(&[], file, name, false), read, "read {file} {name}");
+            assert_eq!(ask(&[], file, name, true), write, "write {file} {name}");
+        }
+        for (cap, file, name) in [
+            (cap::FOWNER, "root", "security.selinux"),
+            (cap::FOWNER, "tmp", "user.a"),
+            (cap::SETFCAP, "root", "security.capability"),
+            (cap::SYS_ADMIN, "root", "security.other"),
+            (cap::SYS_ADMIN, "root", "trusted.a"),
+        ] {
+            assert_eq!(ask(&[cap], file, name, true), None, "{file} {name}");
+        }
+        assert_eq!(ask(&[cap::SYS_ADMIN], "root", "trusted.a", false), None);
+        let root = path("root");
+        let target = XattrTarget::Path(&root);
+        let app = user(APP, APP, &[]);
+        let plain = check_xattr(IdMap::Identity, &app, target, b"trusted.a", true);
+        assert_eq!(plain, Ok(()), "the host's to check");
+        // And through the calls.
+        g.file("dropbox", 0o622, (0, 0));
+        g.become_user(APP);
+        assert_eq!(g.xattr(nr::SETXATTR, "/root", "user.a"), EACCES);
+        assert_eq!(g.xattr(nr::REMOVEXATTR, "/root", "user.a"), EACCES);
+        assert_eq!(g.xattr(nr::SETXATTR, "/dropbox", "user.a"), OK);
+        assert_eq!(g.xattr(nr::GETXATTR, "/dropbox", "user.a"), EACCES);
+        assert_eq!(g.xattr(nr::REMOVEXATTR, "/dropbox", "user.a"), OK);
+    }
+
+    #[test]
+    fn a_memfd_is_its_makers() {
+        let mut g = Guest::new();
+        g.become_user(APP);
+        g.p.mm.write_user(g.scratch, b"m\0").unwrap();
+        let made = g.p.syscall(nr::MEMFD_CREATE, [g.scratch, 0, 0, 0, 0, 0]);
+        let Ok(SyscallResult::Return(fd)) = made else {
+            panic!("{made:?}");
+        };
+        let stat = g.scratch + 512;
+        assert_eq!(g.p.syscall(nr::FSTAT, [fd, stat, 0, 0, 0, 0]).unwrap(), OK);
+        let mut owner = [0u8; 8];
+        g.p.mm.read_user(stat + 24, &mut owner).unwrap();
+        let app = APP.to_le_bytes();
+        assert_eq!(owner, *[app, app].concat());
+        let chmod = [fd, 0o600, 0, 0, 0, 0];
+        assert_eq!(g.p.syscall(nr::FCHMOD, chmod).unwrap(), OK);
     }
 }

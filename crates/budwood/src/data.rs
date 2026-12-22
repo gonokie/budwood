@@ -6,13 +6,14 @@
 //! installd and system_server expect all of it. budwood plays that part of
 //! init's: it makes, in a root's `/data`, what the image's own `.rc` files
 //! make there in `post-fs-data`, in their order, and then what vold makes
-//! for user 0. A directory that is there already is left as it is. And it
-//! gives what init mounts there: `/data/user/0`, and `/data_mirror`.
+//! for user 0. As init does, it gives a directory that is there already the
+//! mode and owner it should have, and leaves what is in it. And it gives what init mounts there: `/data/user/0`, and `/data_mirror`.
 //!
 //! Owners are Android's users, by name in the `.rc` files: [`aid`] has
 //! every one the image's bionic knows. A name it does not know leaves the
 //! directory root's.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -279,32 +280,46 @@ pub(crate) fn rc_in(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Makes `mkdirs` in the root at `root`, its owners kept as `owners` maps
-/// them: each that is absent and whose parent is there, as init's `mkdir`
-/// makes one. Modes are set once all are made, deepest first, so that a
-/// directory that takes no new entries (`/data/user`, 0511) still gets the
-/// ones made in it. Gives the directories made.
+/// them, as init's `mkdir` does: each whose parent is there is made if it is
+/// absent, and has its owner and mode corrected if not. Modes are set once
+/// all are made, deepest first, so that a directory that takes no new
+/// entries (`/data/user`, 0511) still gets the ones made in it. Of two for
+/// one path, the later has its way. Gives the directories made.
 ///
 /// # Errors
 ///
-/// A directory cannot be made, or its owner or mode set.
+/// A directory cannot be made or looked at, or its owner or mode set.
 pub fn make(root: &Path, owners: IdMap, mkdirs: &[Mkdir]) -> io::Result<Vec<String>> {
+    let from_errno = |errno: lx::errno::Errno| io::Error::from_raw_os_error(errno.get());
     let mut made = Vec::new();
+    let mut wanted = BTreeMap::new();
     for mkdir in mkdirs {
         let host = root.join(mkdir.path.trim_start_matches('/'));
-        if host.symlink_metadata().is_ok() || !host.parent().is_some_and(Path::exists) {
-            continue;
+        match host.symlink_metadata() {
+            Ok(there) if there.is_dir() => {}
+            // init leaves what is not a directory, and complains.
+            Ok(_) => continue,
+            Err(_) if host.parent().is_some_and(Path::exists) => {
+                std::fs::create_dir(&host)?;
+                made.push(mkdir.path.clone());
+            }
+            Err(_) => continue,
         }
-        std::fs::create_dir(&host)?;
-        let uid = aid(&mkdir.user).unwrap_or(0);
-        let gid = aid(&mkdir.group).unwrap_or(0);
-        lx::fs::chown_path(owners, &host, uid, gid)
-            .map_err(|errno| io::Error::from_raw_os_error(errno.get()))?;
-        made.push((host, mkdir));
+        wanted.insert(host, mkdir);
     }
-    for (host, mkdir) in made.iter().rev() {
-        std::fs::set_permissions(host, std::fs::Permissions::from_mode(mkdir.mode))?;
+    // In reverse, what is in a directory comes before it.
+    for (host, mkdir) in wanted.iter().rev() {
+        let want = [&mkdir.user, &mkdir.group].map(|name| aid(name).unwrap_or(0));
+        let stat = lx::fs::stat_path(host, false, owners).map_err(from_errno)?;
+        let word = |at: usize| u32::from_le_bytes(stat[at..at + 4].try_into().expect("four"));
+        if [word(24), word(28)] != want {
+            lx::fs::chown_path(owners, host, want[0], want[1]).map_err(from_errno)?;
+        }
+        if word(16) & 0o7777 != mkdir.mode {
+            std::fs::set_permissions(host, std::fs::Permissions::from_mode(mkdir.mode))?;
+        }
     }
-    Ok(made.into_iter().map(|(_, m)| m.path.clone()).collect())
+    Ok(made)
 }
 
 /// What to mount for an Android root's data, in order.
@@ -505,11 +520,15 @@ on post-fs-data
         let scratch = Scratch::new("make");
         let root = &scratch.0;
         std::fs::create_dir(root.join("data/kept")).unwrap();
+        std::fs::write(root.join("data/kept/inside"), b"").unwrap();
+        std::fs::write(root.join("data/file"), b"").unwrap();
         let owners = IdMap::current_user_as(0, 0);
         let mkdirs = [
             Mkdir::new("/data/user", 0o511, "system", "system"),
             Mkdir::new("/data/user/0", 0o771, "system", "system"),
+            Mkdir::new("/data/kept", 0o755, "root", "root"),
             Mkdir::new("/data/kept", 0o700, "system", "system"),
+            Mkdir::new("/data/file", 0o700, "system", "system"),
             Mkdir::new("/data/no/parent", 0o700, "root", "root"),
             Mkdir::new("/data/unknown", 0o750, "no_such_user", "misc"),
         ];
@@ -518,13 +537,16 @@ on post-fs-data
         let mode = |path: &str| std::fs::metadata(root.join(path)).unwrap().mode() & 0o7777;
         assert_eq!(mode("data/user"), 0o511, "set after what is made in it");
         assert_eq!(mode("data/user/0"), 0o771);
-        assert_ne!(mode("data/kept"), 0o700, "what is there stays");
+        assert_eq!(mode("data/kept"), 0o700, "what is there is corrected");
+        assert!(root.join("data/file").is_file(), "but not made a directory");
         let owner = |path: &str| {
             let stat = lx::fs::stat_path(&root.join(path), false, owners).unwrap();
             let word = |at: usize| u32::from_le_bytes(stat[at..at + 4].try_into().unwrap());
             (word(24), word(28))
         };
         assert_eq!(owner("data/user/0"), (1000, 1000));
+        assert_eq!(owner("data/kept"), (1000, 1000));
+        assert_eq!(owner("data/kept/inside"), (0, 0), "only the directory");
         assert_eq!(owner("data/unknown"), (0, 9998), "an unknown user is root");
         // Made again, nothing changes.
         assert!(make(root, owners, &mkdirs).unwrap().is_empty());

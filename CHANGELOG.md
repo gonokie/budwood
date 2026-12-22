@@ -222,6 +222,12 @@ then beta.
   muted, and what needs a device is refused. system_server's audio
   services start, and it reaches `systemReady`
   ([#237](https://github.com/gonokie/budwood/issues/237)).
+- `PF_KEY` sockets: `socket(AF_KEY, SOCK_RAW, PF_KEY_V2)` makes one for a
+  network administrator, and closing it is all it does, since lx's BPF
+  maps have no RCU grace period to wait for. Its key management messages
+  are refused. Android's `synchronizeKernelRCU` succeeds, so
+  NetworkStatsService reads its stats
+  ([#240](https://github.com/gonokie/budwood/issues/240)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

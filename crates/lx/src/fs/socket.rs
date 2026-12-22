@@ -506,14 +506,19 @@ pub enum Shutdown {
     Both,
 }
 
+/// A new socket's inode number, each socket's its own.
+pub(super) fn next_ino() -> u64 {
+    static NEXT_INO: AtomicU64 = AtomicU64::new(1);
+    NEXT_INO.fetch_add(1, Ordering::Relaxed)
+}
+
 impl UnixSocket {
     /// An unbound, unconnected socket owned by `creds`.
     pub fn new(kind: SocketType, creds: Ucred) -> Arc<Self> {
-        static NEXT_INO: AtomicU64 = AtomicU64::new(1);
         Arc::new(Self {
             kind,
             creds,
-            ino: NEXT_INO.fetch_add(1, Ordering::Relaxed),
+            ino: next_ino(),
             in_flight: AtomicUsize::new(0),
             state: Mutex::new(State::default()),
         })

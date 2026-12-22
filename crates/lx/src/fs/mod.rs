@@ -6,6 +6,7 @@ mod eventfd;
 mod file;
 mod ids;
 pub(crate) mod inotify;
+mod key_socket;
 mod owner;
 mod path;
 mod pipe;
@@ -33,6 +34,7 @@ pub use file::{
     DirEntry, Listing, Lock, OpenFile, OpenFlags, STAT_SIZE, host_stat, linux_stat, stat_path,
 };
 pub use ids::{IdMap, OVERFLOW_ID};
+pub use key_socket::KeySocket;
 pub use owner::chown_path;
 pub use path::{Follow, PATH_MAX, Resolved, Root, Tmpfs};
 pub use pipe::{PIPE_BUF, PipeEnd, pipe};

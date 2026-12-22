@@ -13,6 +13,7 @@ exclude_re = [
     # An access mode and `O_NONBLOCK`, which have no bits in common.
     'replace \| with \^ in Description::binder$',
     'replace \| with \^ in Description::inotify$',
+    'replace \| with \^ in Description::key_socket$',
     # An inotify event and `IN_ISDIR`, which have no bits in common.
     'replace \| with \^ in Process::notify_name$',
     # Work saved without a visible result: with nothing watched, a change

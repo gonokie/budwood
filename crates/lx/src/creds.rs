@@ -44,6 +44,8 @@ pub mod cap {
     pub const LINUX_IMMUTABLE: u64 = 9;
     /// Administer the system: mounts and namespaces.
     pub const SYS_ADMIN: u64 = 21;
+    /// Administer the network: interfaces, routes and IPsec.
+    pub const NET_ADMIN: u64 = 12;
     /// Raise priorities.
     pub const SYS_NICE: u64 = 23;
     /// Raise resource limits.

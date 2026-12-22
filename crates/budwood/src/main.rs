@@ -169,7 +169,7 @@ fn run(
         (ids.uid, ids.gid) = (0, 0);
         owners = IdMap::current_user_as(0, 0);
         if android::is_android_root(&root) {
-            let mut properties = android::load_properties(&root);
+            let mut properties = android::load_properties(&root, config.ram_size);
             if let Some(library) = vulkan {
                 match budwood::vulkan::Host::open(library) {
                     Ok(host) => vendor = Some(Arc::new(host)),

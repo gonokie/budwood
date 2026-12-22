@@ -43,22 +43,39 @@ const PROPERTY_FILES: &[&str] = &[
 /// GPU, so Zygote does not preload graphics drivers. Its memfds answer
 /// ashmem's ioctls, as Android's kernels' do, and it has no `/dev/ashmem`,
 /// so libcutils makes shared memory regions from memfds.
-///
-/// Its heaps have the sizes Android gives phones with 6 GB of memory or
-/// more, in `phone-xhdpi-6144-dalvik-heap.mk`. With none set, a program's
-/// heap grows to 16 MB at most, too little for `system_server`.
 const DEVICE_PROPERTIES: &[(&str, &str)] = &[
-    ("dalvik.vm.heapgrowthlimit", "256m"),
-    ("dalvik.vm.heapmaxfree", "32m"),
-    ("dalvik.vm.heapminfree", "8m"),
-    ("dalvik.vm.heapsize", "512m"),
-    ("dalvik.vm.heapstartsize", "16m"),
-    ("dalvik.vm.heaptargetutilization", "0.5"),
     ("ro.dalvik.vm.enable_uffd_gc", "true"),
     ("ro.property_service.version", "2"),
     ("ro.zygote.disable_gl_preload", "true"),
     ("sys.use_memfd", "true"),
 ];
+
+/// The sizes of programs' heaps.
+const HEAP_PROPERTIES: [&str; 6] = [
+    "dalvik.vm.heapstartsize",
+    "dalvik.vm.heapgrowthlimit",
+    "dalvik.vm.heapsize",
+    "dalvik.vm.heaptargetutilization",
+    "dalvik.vm.heapminfree",
+    "dalvik.vm.heapmaxfree",
+];
+
+/// The sizes Android gives phones with so many MiB of memory or more, in its
+/// `phone-xhdpi-*-dalvik-heap.mk`. With none set, a program's heap grows to
+/// 16 MB at most, too little for `system_server`.
+const HEAPS: [(u64, [&str; 6]); 4] = [
+    (6144, ["16m", "256m", "512m", "0.5", "8m", "32m"]),
+    (4096, ["8m", "192m", "512m", "0.6", "8m", "16m"]),
+    (2048, ["8m", "192m", "512m", "0.75", "512k", "8m"]),
+    (0, ["8m", "96m", "256m", "0.75", "512k", "8m"]),
+];
+
+/// The sizes of heaps for programs that may use `memory` bytes in all.
+fn heap_properties(memory: u64) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let sizes = HEAPS.iter().find(|(least, _)| memory >> 20 >= *least);
+    let sizes = sizes.map(|(_, sizes)| *sizes);
+    HEAP_PROPERTIES.into_iter().zip(sizes.into_iter().flatten())
+}
 
 /// Where apexd lists the active APEXes.
 pub const APEX_INFO_LIST_PATH: &[u8] = b"/apex/apex-info-list.xml";
@@ -271,10 +288,12 @@ pub fn hidden_apps(root: &Path) -> std::io::Result<Vec<(Vec<u8>, Arc<Tmpfs>)>> {
 
 /// The properties init would load from the image at `root`, on the device
 /// budwood presents.
-pub fn load_properties(root: &Path) -> BTreeMap<String, String> {
+pub fn load_properties(root: &Path, memory: u64) -> BTreeMap<String, String> {
     let mut properties: BTreeMap<String, String> = DEVICE_PROPERTIES
         .iter()
-        .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+        .copied()
+        .chain(heap_properties(memory))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect();
     for file in PROPERTY_FILES {
         if let Ok(text) = std::fs::read_to_string(root.join(file)) {
@@ -1414,11 +1433,27 @@ mod tests {
         let root = std::env::temp_dir().join(format!("budwood-heap-{}", std::process::id()));
         std::fs::create_dir_all(root.join("vendor")).unwrap();
         std::fs::write(root.join("vendor/build.prop"), "dalvik.vm.heapsize=1g\n").unwrap();
-        let props = load_properties(&root);
+        let props = load_properties(&root, 6 << 30);
         std::fs::remove_dir_all(&root).unwrap();
         let get = |name: &str| props.get(name).map(String::as_str);
         assert_eq!(get("dalvik.vm.heapgrowthlimit"), Some("256m"));
         assert_eq!(get("dalvik.vm.heapsize"), Some("1g"));
+        for (mib, growth, utilization) in [
+            (16384, "256m", "0.5"),
+            (6144, "256m", "0.5"),
+            (6143, "192m", "0.6"),
+            (4096, "192m", "0.6"),
+            (2048, "192m", "0.75"),
+            (2047, "96m", "0.75"),
+            (0, "96m", "0.75"),
+        ] {
+            let heap: BTreeMap<_, _> = heap_properties(mib << 20).collect();
+            assert_eq!(heap["dalvik.vm.heapgrowthlimit"], growth, "{mib}");
+            assert_eq!(
+                heap["dalvik.vm.heaptargetutilization"], utilization,
+                "{mib}"
+            );
+        }
     }
 
     #[test]
@@ -1426,7 +1461,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("budwood-props-{}", std::process::id()));
         std::fs::create_dir_all(root.join("system")).unwrap();
         std::fs::write(root.join("system/build.prop"), "ro.x=1\n").unwrap();
-        let props = load_properties(&root);
+        let props = load_properties(&root, 6 << 30);
         assert_eq!(
             props.get("ro.dalvik.vm.enable_uffd_gc").map(String::as_str),
             Some("true")
@@ -1438,7 +1473,7 @@ mod tests {
             "ro.dalvik.vm.enable_uffd_gc=false\n",
         )
         .unwrap();
-        let props = load_properties(&root);
+        let props = load_properties(&root, 6 << 30);
         assert_eq!(
             props.get("ro.dalvik.vm.enable_uffd_gc").map(String::as_str),
             Some("false")

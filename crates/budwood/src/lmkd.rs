@@ -8,6 +8,9 @@
 //! macOS says that the Mac runs short, ends apps kept only to start faster
 //! next time.
 //!
+//! Programs may also use up the memory budwood lets them have. For that,
+//! system_server says how much must stay free, and what may end when less is.
+//!
 //! Each message is big-endian 32-bit words: a command, then its arguments,
 //! as `lmkd.h` lays them out. Only a few have an answer, which starts with
 //! the command again.
@@ -17,10 +20,14 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lx::fs::{SocketType, StreamConnection, StreamService, Ucred};
+use lx::layout::PAGE_SIZE;
 
 /// Where system_server connects.
 pub const SOCKET_PATH: &[u8] = b"/dev/socket/lmkd";
 
+/// `LMK_TARGET`: pairs of how many pages must stay free, and the least score
+/// of the processes that may end when fewer are, the most urgent first.
+const LEVELS: u32 = 0;
 /// `LMK_PROCPRIO`: how important a process is now.
 const RANK: u32 = 1;
 /// `LMK_PROCREMOVE`: a process is gone.
@@ -71,7 +78,7 @@ impl Pressure {
     }
 
     /// The least score of the processes that may end for it.
-    fn expendable(self) -> Option<i32> {
+    pub fn expendable(self) -> Option<i32> {
         match self {
             Self::Normal => None,
             Self::Warning => Some(CACHED),
@@ -101,6 +108,9 @@ struct App {
 #[derive(Debug, Default)]
 struct Ranking {
     apps: BTreeMap<u32, App>,
+    /// How many bytes must stay free, each with the least score of those that
+    /// may end when fewer are.
+    levels: Vec<(u64, i32)>,
     messages: u64,
     /// The scores of those chosen to end.
     ended: Vec<i32>,
@@ -116,10 +126,17 @@ impl Apps {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The least important process that may end for `pressure`, if any: of
-    /// several, the one longest as unimportant. It is chosen only once.
-    pub fn choose(&self, pressure: Pressure) -> Option<Victim> {
-        let least = pressure.expendable()?;
+    /// The least score of the processes that may end when programs can take
+    /// only `free` more bytes.
+    pub fn expendable(&self, free: u64) -> Option<i32> {
+        let ranking = self.lock();
+        let level = ranking.levels.iter().find(|(needed, _)| free < *needed);
+        level.map(|(_, score)| *score)
+    }
+
+    /// The least important process with a score of `least` or more, if any:
+    /// of several, the one longest as unimportant. It is chosen only once.
+    pub fn choose(&self, least: i32) -> Option<Victim> {
         let mut ranking = self.lock();
         let apps = ranking.apps.iter().filter(|(_, app)| app.score >= least);
         let (&pid, &app) = apps.max_by_key(|(_, app)| (app.score, Reverse(app.since)))?;
@@ -167,6 +184,13 @@ impl StreamConnection for Lmkd {
             .collect();
         let mut ranking = self.apps.lock();
         let answer = match words[..] {
+            [LEVELS, ref all @ ..] => {
+                let level = |&[pages, score]: &[u32; 2]| {
+                    (u64::from(pages) * PAGE_SIZE, score.cast_signed())
+                };
+                ranking.levels = all.as_chunks().0.iter().map(level).collect();
+                None
+            }
             [RANK, pid, uid, score] | [RANK, pid, uid, score, _] => {
                 ranking.rank(pid, uid, score.cast_signed());
                 None
@@ -232,7 +256,7 @@ mod tests {
 
     /// Everything chosen for `pressure`, in order.
     fn chosen(lmkd: &Lmkd, pressure: Pressure) -> Vec<u32> {
-        std::iter::from_fn(|| lmkd.apps.choose(pressure))
+        std::iter::from_fn(|| lmkd.apps.choose(pressure.expendable()?))
             .map(|victim| victim.pid)
             .collect()
     }
@@ -250,7 +274,7 @@ mod tests {
         tell(&lmkd, &[1, 9, 1000, -900, 0]);
         tell(&lmkd, &[1, 16, 10016, 899]);
         assert_eq!(chosen(&lmkd, Pressure::Normal), []);
-        let first = lmkd.apps.choose(Pressure::Warning);
+        let first = lmkd.apps.choose(Pressure::Warning.expendable().unwrap());
         assert_eq!(
             first,
             Some(Victim {
@@ -281,11 +305,34 @@ mod tests {
         // Another user's process with the ID of one that was.
         tell(&lmkd, &[1, 4, 10004, 905, 0]);
         tell(&lmkd, &[1, 4, 10005, 905, 0]);
-        let victim = lmkd.apps.choose(Pressure::Warning);
+        let victim = lmkd.apps.choose(Pressure::Warning.expendable().unwrap());
         assert_eq!(victim, Some(Victim { pid: 4, uid: 10005 }));
         tell(&lmkd, &[1, 5, 10005, 905, 0]);
         tell(&lmkd, &[3]);
         assert_eq!(chosen(&lmkd, Pressure::Critical), []);
+    }
+
+    #[test]
+    fn the_less_is_free_the_more_may_end() {
+        let lmkd = Lmkd::default();
+        assert_eq!(lmkd.apps.expendable(0), None, "before it is told");
+        // As system_server says it.
+        let levels = [0, 18432, 0, 27648, 200, 55296, 900, 80640, 950];
+        assert_eq!(tell(&lmkd, &levels), []);
+        for (pages, least) in [
+            (80640, None),
+            (80639, Some(950)),
+            (55296, Some(950)),
+            (55295, Some(900)),
+            (18432, Some(200)),
+            (18431, Some(0)),
+            (0, Some(0)),
+        ] {
+            assert_eq!(lmkd.apps.expendable(pages * 4096), least, "{pages}");
+        }
+        // The new ones take the place of the old.
+        tell(&lmkd, &[0, 10, 900]);
+        assert_eq!(lmkd.apps.expendable(11 * 4096), None);
     }
 
     #[test]

@@ -215,7 +215,7 @@ impl Reading<'_> {
             let (size, files) = (self.count()?, self.count()?);
             self.skip(28)?;
             let (high, low) = (self.i32()?, self.i32()?);
-            id = Some(i64::from(high) << 32 | i64::from(low.cast_unsigned()));
+            id = Some((i64::from(high) << 32) + i64::from(low.cast_unsigned()));
             self.skip(size.checked_sub(36)?)?;
             self.skip_files(files)?;
         }
@@ -814,7 +814,7 @@ mod tests {
         /// A `SurfaceControl`, present.
         fn surface(&mut self) -> &mut Self {
             self.i32(1).binder(Some(90)).binder(None).i32(3);
-            self.string("a surface").words(4)
+            self.string("a longer name").words(4)
         }
 
         fn buffer(&mut self, buffer: &Buffer, new: Option<&Arc<Description>>) -> &mut Self {
@@ -1088,6 +1088,9 @@ mod tests {
         let (calls, _) = refresh(&mut state, vec![with(vec![shows(buffer(7, 2))])]);
         assert_eq!(calls, [(20, 2)]);
         assert_eq!(state.layers[&1].buffer, Some(buffer(6, 3)));
+        // One with the same number is not late either.
+        refresh(&mut state, vec![with(vec![shows(buffer(9, 3))])]);
+        assert_eq!(state.layers[&1].buffer, Some(buffer(9, 3)));
         let other = Buffer {
             producer: 5,
             listener: None,

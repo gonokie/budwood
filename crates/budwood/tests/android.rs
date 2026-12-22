@@ -594,6 +594,28 @@ fn control_messages_start_inits_services_when_asked() {
 }
 
 #[test]
+fn lmkds_own_client_gets_budwoods_answers() {
+    let Some(root) = android_root() else { return };
+    // Run with an option, lmkd asks the one running to do something.
+    let r = android(
+        &root,
+        environment(&root),
+        "/system/bin/sh",
+        &[
+            "-c",
+            "/system/bin/lmkd --reinit; echo $?; /system/bin/lmkd --boot_completed; echo $?",
+        ],
+    )
+    .success();
+    assert_eq!(r.stdout, "0\n0\n");
+    assert!(
+        r.stderr.contains("lmkd updated properties successfully"),
+        "{}",
+        r.stderr
+    );
+}
+
+#[test]
 fn keystore2_starts_with_zygote_and_makes_keys() {
     let Some(root) = android_root() else { return };
     if !root.join("vendor/bin/hw").is_dir() {

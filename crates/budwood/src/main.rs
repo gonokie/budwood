@@ -20,6 +20,7 @@ use budwood::dnsresolver;
 use budwood::gatekeeper;
 use budwood::health;
 use budwood::init;
+use budwood::lmkd;
 use budwood::logd;
 use budwood::machine::{self, Launch, Outcome};
 use budwood::netd;
@@ -243,6 +244,7 @@ fn run(
             logd::SOCKET_PATH.to_vec(),
             Arc::new(logd::Logd::new(std::io::stderr())),
         )],
+        connection_services: vec![(lmkd::SOCKET_PATH.to_vec(), Arc::new(lmkd::Lmkd))],
         sockets,
         tmpfs,
         binds,

@@ -39,6 +39,9 @@ then beta.
   init binds it. Apps that may install others, like Settings, stopped as
   they started without them
   ([#274](https://github.com/gonokie/budwood/issues/274)).
+- budwood declares the device's features, such as widgets and a touchscreen,
+  as a vendor partition would. The launcher needs them
+  ([#307](https://github.com/gonokie/budwood/issues/307)).
 - An Android root's bpffs also has the maps and programs that the
   platform's `bpfloader` pins from `/system/etc/bpf`. system_server
   stopped without the one for GPU memory

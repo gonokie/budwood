@@ -210,6 +210,12 @@ fn run(
                 }
                 Err(e) => return fail(format!("cannot lay out /data: {e}")),
             }
+            match android::features(&root) {
+                Ok(features) => {
+                    tmpfs.extend(features.map(|f| (android::FEATURES_PATH.to_vec(), f)));
+                }
+                Err(e) => return fail(format!("cannot declare the device's features: {e}")),
+            }
             match android::mnt_tmpfs() {
                 Ok(mnt) => {
                     binds.extend(android::mnt_binds(&mnt));

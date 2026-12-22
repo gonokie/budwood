@@ -53,12 +53,23 @@ pub const BOOT: &[&str] = &[
 /// The property system_server sets once Android has started.
 pub const STARTED: &str = "sys.boot_completed";
 /// The services started then, in order, which are budwood's own.
-pub const ONCE_STARTED: &[&str] = &["budwood-set-up-device", "budwood-set-up-user"];
+pub const ONCE_STARTED: &[&str] = &[
+    // First, as a device that is set up locks its screen.
+    "budwood-no-lock-screen",
+    "budwood-set-up-device",
+    "budwood-set-up-user",
+];
 
 /// What a device's own `.rc` file would have: the device and its user are
 /// marked as set up, which a setup app does, and budwood has none. Until
-/// then, Settings does not open and the home button does nothing.
+/// then, Settings does not open and the home button does nothing. From then
+/// on Android starts at its lock screen, which a window on a Mac has no use
+/// for: it is turned off, though a PIN or password still locks.
 pub(crate) const DEVICE_RC: &str = "
+service budwood-no-lock-screen /system/bin/cmd lock_settings set-disabled true
+    user root
+    disabled
+    oneshot
 service budwood-set-up-device /system/bin/cmd settings put global device_provisioned 1
     user root
     disabled
@@ -734,12 +745,16 @@ service thing /system/bin/thing
         let services = Services::load(Path::new("/nowhere"));
         services.started_up();
         let wait = Duration::from_millis(1);
-        for setting in ["global device_provisioned", "secure user_setup_complete"] {
+        for asked in [
+            "lock_settings set-disabled true",
+            "settings put global device_provisioned 1",
+            "settings put secure user_setup_complete 1",
+        ] {
             let Some(Request::Start(index)) = services.next(wait) else {
-                panic!("one for {setting}");
+                panic!("one for {asked}");
             };
             let service = services.get(index);
-            let command = format!("/system/bin/cmd settings put {setting} 1");
+            let command = format!("/system/bin/cmd {asked}");
             let args: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
             assert_eq!(service.args, args);
             assert_eq!((service.uid, service.gid), (0, 0));

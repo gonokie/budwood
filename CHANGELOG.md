@@ -410,7 +410,8 @@ then beta.
 
 - The navigation bar's buttons are dark over light apps, where they were white
   on white ([#330](https://github.com/gonokie/budwood/issues/330)).
-- Settings opens: a started device is marked as set up, which nothing did
+- Settings opens: a started device is marked as set up, which nothing did,
+  and its lock screen is off
   ([#334](https://github.com/gonokie/budwood/issues/334)).
 - The window never shows a half-drawn row, such as an app without the
   navigation bar in front of it, and leaves alone what only changes behind an

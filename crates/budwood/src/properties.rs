@@ -476,8 +476,10 @@ mod tests {
         for value in ["0", "1"] {
             assert_eq!(service.set("sys.boot_completed", value), PROP_SUCCESS);
         }
-        assert_eq!(services.next(wait), Some(crate::init::Request::Start(1)));
-        assert_eq!(services.next(wait), Some(crate::init::Request::Start(2)));
+        for index in 1..=3 {
+            let start = Some(crate::init::Request::Start(index));
+            assert_eq!(services.next(wait), start);
+        }
         assert_eq!(services.next(wait), None);
         assert!(
             !file(&service).windows(5).any(|w| w == b"adbd\0"),

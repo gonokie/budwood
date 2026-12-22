@@ -30,7 +30,7 @@ use lx::binder::host::HostService;
 use lx::creds::Credentials;
 use lx::errno::Errno;
 use lx::exception::{self, SignalAddress, Trap};
-use lx::fs::{DatagramService, Follow, IdMap, Root, SocketType, Tmpfs};
+use lx::fs::{DatagramService, Follow, IdMap, Root, SocketType, StreamService, Tmpfs};
 use lx::kernel::{ExitNotice, ExitStatus, Kernel, PidInUse};
 use lx::layout::{HOST_PAGE_SIZE, KERNEL_BASE, KERNEL_SIZE, RAM_IPA_BASE};
 use lx::loader::LoadError;
@@ -125,6 +125,8 @@ pub struct Launch<'a> {
     pub provided: Vec<(Vec<u8>, Arc<[u8]>)>,
     /// Services taking the datagrams sent to these socket paths.
     pub services: Vec<(Vec<u8>, Arc<dyn DatagramService>)>,
+    /// Services taking the connections made to these socket paths.
+    pub connection_services: Vec<(Vec<u8>, Arc<dyn StreamService>)>,
     /// Sockets to make for the program, as init would.
     pub sockets: Vec<InitSocket>,
     /// File systems to mount before the program starts, at guest paths.
@@ -293,6 +295,9 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     }
     for (path, service) in &launch.services {
         kernel.serve_datagrams(path, Arc::clone(service));
+    }
+    for (path, service) in &launch.connection_services {
+        kernel.serve_streams(path, Arc::clone(service));
     }
     for (name, service) in &launch.binder_services {
         kernel.serve_binder(name, Arc::clone(service));

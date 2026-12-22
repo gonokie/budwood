@@ -10,6 +10,9 @@ then beta.
 
 ### Added
 
+- budwood answers for lmkd, Android's low-memory daemon. system_server
+  tried to connect to it every second, and waited up to 3 seconds for it as
+  it started apps ([#278](https://github.com/gonokie/budwood/issues/278)).
 - The compositor tells apps what buffers its display can show: 8-bit sRGB
   ones. Apps that draw crashed without an answer
   ([#269](https://github.com/gonokie/budwood/issues/269)).

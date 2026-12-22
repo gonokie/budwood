@@ -962,8 +962,7 @@ impl Kernel {
             .serve(name, service);
     }
 
-    /// Makes `service` take the stream connections made to the socket path
-    /// `path` (canonical in the guest), as Android's init takes requests to
+    /// Makes `service` take the connections made to the socket path `path` (canonical in the guest), as Android's init takes requests to
     /// set properties at `/dev/socket/property_service`.
     pub fn serve_streams(&self, path: &[u8], service: Arc<dyn StreamService>) {
         self.names()

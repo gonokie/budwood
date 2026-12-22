@@ -58,6 +58,8 @@ pub mod cap {
     pub const SETFCAP: u64 = 31;
     /// Override mandatory access control.
     pub const MAC_OVERRIDE: u64 = 32;
+    /// Set timers that wake the system.
+    pub const WAKE_ALARM: u64 = 35;
     /// Make BPF maps and programs.
     pub const BPF: u64 = 39;
 }

@@ -8,4 +8,4 @@ record.
 | Record | Status |
 |---|---|
 | [1. Multiple processes](0001-multiple-processes.md) | Accepted: one VM for every guest process (design B) |
-| [2. Drawing: a Vulkan driver whose calls run on the Mac](0002-vulkan.md) | Proposed |
+| [2. Drawing: a Vulkan driver whose calls run on the Mac](0002-vulkan.md) | Accepted: MoltenVK, through a driver of budwood's own |

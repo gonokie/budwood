@@ -17,6 +17,7 @@ use super::signal::Target;
 use super::thread::{Block, Resume};
 use super::{SysError, SysResult, SyscallResult};
 use crate::clock::Deadline;
+use crate::creds::cap;
 use crate::errno::Errno;
 use crate::fs::{
     AF_UNIX, Address, Description, Follow, Lookup, Name, OVERFLOW_ID, OpenFlags, Peer, Received,
@@ -33,12 +34,20 @@ const AF_UNSPEC: u16 = 0;
 /// Address families budwood does not have yet.
 const AF_INET: u64 = 2;
 const AF_INET6: u64 = 10;
+/// `AF_KEY`, IPsec's key management.
+const AF_KEY: u64 = 15;
 const AF_NETLINK: u64 = 16;
+/// `SOCK_RAW`, the only type of a `PF_KEY` socket.
+const SOCK_RAW: u64 = 3;
+/// `PF_KEY_V2`, its only protocol.
+const PF_KEY_V2: u64 = 2;
 /// The largest `struct sockaddr_un`.
 const SOCKADDR_UN_SIZE: u64 = 110;
 /// `SOCK_NONBLOCK` and `SOCK_CLOEXEC`, which `socket`'s type may carry.
 const SOCK_NONBLOCK: u64 = OpenFlags::NONBLOCK as u64;
 const SOCK_CLOEXEC: u64 = OpenFlags::CLOEXEC as u64;
+/// The flags a socket's type may carry.
+const SOCK_FLAGS: u64 = SOCK_NONBLOCK | SOCK_CLOEXEC;
 /// `SOL_SOCKET`, and the control message types at that level.
 const SOL_SOCKET: u64 = 1;
 const SCM_RIGHTS: i32 = 1;
@@ -159,10 +168,14 @@ impl Process {
         }
     }
 
-    /// The description and socket behind `fd`: `ENOTSOCK` for anything
-    /// else.
+    /// The description and socket behind `fd`: `EOPNOTSUPP` for a
+    /// `PF_KEY` socket, whose messages are refused, and `ENOTSOCK` for
+    /// anything else.
     fn socket_of(&self, fd: u64) -> Result<(Arc<Description>, Arc<UnixSocket>), Errno> {
         let file = Arc::clone(self.fds.get(fd_arg(fd)?)?);
+        if let Some(crate::fs::Object::KeySocket(_)) = file.object_ref() {
+            return Err(Errno::EOPNOTSUPP);
+        }
         let socket = Arc::clone(file.as_socket().ok_or(Errno::ENOTSOCK)?);
         Ok((file, socket))
     }
@@ -193,16 +206,42 @@ impl Process {
     }
 
     fn install_socket(&mut self, socket: Arc<UnixSocket>, flags: u64) -> Result<u64, Errno> {
+        self.install(|status| Description::socket(socket, status), flags)
+    }
+
+    /// Installs the description `make` makes, with `O_NONBLOCK` and the
+    /// descriptor's `FD_CLOEXEC` from `flags`.
+    fn install(&mut self, make: impl FnOnce(u32) -> Description, flags: u64) -> Result<u64, Errno> {
         let status = u32::try_from(flags & SOCK_NONBLOCK).expect("one flag");
-        let file = Arc::new(Description::socket(socket, status));
-        Ok(self.fds.insert(file, flags & SOCK_CLOEXEC != 0)? as u64)
+        Ok(self
+            .fds
+            .insert(Arc::new(make(status)), flags & SOCK_CLOEXEC != 0)? as u64)
     }
 
     /// `socket(domain, type, protocol)`.
     pub(super) fn sys_socket(&mut self, domain: u64, kind: u64, protocol: u64) -> SysResult {
+        if domain & 0xffff_ffff == AF_KEY {
+            return self.key_socket(kind, protocol);
+        }
         let (kind, flags) = Self::socket_args(domain, kind, protocol)?;
         let socket = UnixSocket::new(kind, self.ucred());
         Ok(self.install_socket(socket, flags)?)
+    }
+
+    /// `socket(AF_KEY, kind, protocol)`, which Linux lets only a network
+    /// administrator make.
+    fn key_socket(&mut self, kind: u64, protocol: u64) -> SysResult {
+        let flags = kind & SOCK_FLAGS;
+        if kind & 0xffff_ffff & !SOCK_FLAGS != SOCK_RAW {
+            return Err(Errno::ESOCKTNOSUPPORT.into());
+        }
+        if protocol & 0xffff_ffff != PF_KEY_V2 {
+            return Err(Errno::EPROTONOSUPPORT.into());
+        }
+        if !self.credentials().capable(cap::NET_ADMIN) {
+            return Err(Errno::EPERM.into());
+        }
+        Ok(self.install(Description::key_socket, flags)?)
     }
 
     /// `socketpair(domain, type, protocol, sv)`.
@@ -1289,6 +1328,18 @@ mod tests {
     const DGRAM: u64 = 2;
     const SEQPACKET: u64 = 5;
 
+    /// `AF_KEY` and `SOCK_RAW`.
+    const KEY: u64 = 15;
+    const KEY_RAW: u64 = 3;
+
+    /// A new `PF_KEY` socket of `kind`.
+    fn key_socket(p: &mut Process, kind: u64) -> usize {
+        let Ok(SyscallResult::Return(fd)) = p.syscall(nr::SOCKET, [KEY, kind, 2, 0, 0, 0]) else {
+            panic!("key socket");
+        };
+        fd_arg(fd).unwrap()
+    }
+
     fn socket(p: &mut Process, kind: u64) -> u64 {
         let Ok(SyscallResult::Return(fd)) = p.syscall(nr::SOCKET, [1, kind, 0, 0, 0, 0]) else {
             panic!("socket");
@@ -1421,6 +1472,80 @@ mod tests {
             b"/dev/socket/logdw"
         );
         assert_eq!(lexical_path(b"/", b"../.."), b"/");
+    }
+
+    #[test]
+    fn a_key_socket_is_made_and_closed_and_refuses_its_messages() {
+        let (mut p, scratch) = process();
+        p.set_ids_for_test(0);
+        let fd = key_socket(&mut p, KEY_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK);
+        let file = Arc::clone(p.fds.get(fd).unwrap());
+        assert!(file.is_nonblocking());
+        assert!(file.is_readable() && file.is_writable());
+        assert!(p.fds.cloexec(fd).unwrap());
+        let fd = fd as u64;
+        // Its messages, by any call.
+        assert_eq!(
+            p.syscall(nr::WRITE, [fd, scratch, 4, 0, 0, 0]),
+            err(Errno::EOPNOTSUPP)
+        );
+        assert_eq!(
+            p.syscall(nr::READ, [fd, scratch, 4, 0, 0, 0]),
+            err(Errno::EOPNOTSUPP)
+        );
+        assert_eq!(
+            p.syscall(nr::SENDTO, [fd, scratch, 4, 0, 0, 0]),
+            err(Errno::EOPNOTSUPP)
+        );
+        assert_eq!(p.syscall(nr::CLOSE, [fd, 0, 0, 0, 0, 0]), ret(0));
+        // Its type, protocol and the right to make one.
+        let made =
+            |p: &mut Process, kind, protocol| p.syscall(nr::SOCKET, [KEY, kind, protocol, 0, 0, 0]);
+        assert_eq!(made(&mut p, 2, 2), err(Errno::ESOCKTNOSUPPORT));
+        assert_eq!(
+            made(&mut p, KEY_RAW | 1 << 20, 2),
+            err(Errno::ESOCKTNOSUPPORT)
+        );
+        assert_eq!(made(&mut p, KEY_RAW, 1), err(Errno::EPROTONOSUPPORT));
+        assert!(
+            matches!(
+                made(&mut p, KEY_RAW, 2 | 1 << 32),
+                Ok(SyscallResult::Return(_))
+            ),
+            "the low 32 bits"
+        );
+        p.set_ids_for_test(1000);
+        assert_eq!(
+            made(&mut p, KEY_RAW, 2),
+            err(Errno::EPERM),
+            "not a network administrator"
+        );
+    }
+
+    #[test]
+    fn key_sockets_are_sockets_each_with_its_own_inode() {
+        let (mut p, _) = process();
+        p.set_ids_for_test(0);
+        let unix = fd_arg(socket(&mut p, STREAM)).unwrap();
+        let unix = Arc::clone(p.fds.get(unix).unwrap());
+        let fds = [key_socket(&mut p, KEY_RAW), key_socket(&mut p, KEY_RAW)];
+        assert!(!p.fds.cloexec(fds[0]).unwrap());
+        let keys = fds.map(|fd| Arc::clone(p.fds.get(fd).unwrap()));
+        let key = &keys[0];
+        assert!(!key.is_nonblocking());
+        let inode = |file: &Description| {
+            let st = file.stat(crate::fs::IdMap::default()).unwrap();
+            let mode = u32::from_le_bytes(st[16..20].try_into().unwrap());
+            (mode, u64::from_le_bytes(st[8..16].try_into().unwrap()))
+        };
+        let (mode, ino) = inode(key);
+        assert_eq!(mode, 0o140_777, "a socket");
+        assert_eq!(key.path(), format!("socket:[{ino}]").into_bytes());
+        let inodes = [inode(&unix).1, ino, inode(&keys[1]).1];
+        assert!(
+            inodes[0] != inodes[1] && inodes[1] != inodes[2] && inodes[0] != inodes[2],
+            "each its own: {inodes:?}"
+        );
     }
 
     #[test]

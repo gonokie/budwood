@@ -767,6 +767,44 @@ mod tests {
     }
 
     #[test]
+    fn files_and_shared_memory_are_resident_apart() {
+        let (mut p, scratch, fd, _dir) = process_with_file(&[1; 3 * 4096]);
+        let before = p.mm.resident_set();
+        let map = |p: &mut Process, pages, flags, fd| {
+            let len = pages * PAGE_SIZE;
+            let at = mapped(p.syscall(nr::MMAP, [0, len, R, flags, fd, 0]));
+            let mut byte = [0];
+            for page in 0..pages {
+                p.mm.read_user(at + page * PAGE_SIZE, &mut byte).unwrap();
+            }
+        };
+        // A file's pages are its own, mapped either way.
+        map(&mut p, 1, MAP_PRIVATE, fd);
+        map(&mut p, 2, MAP_SHARED, fd);
+        let mut expected = before;
+        expected.file += 3 * PAGE_SIZE;
+        assert_eq!(p.mm.resident_set(), expected);
+        // Shared memory is shared memory, a memfd's or with no name at all.
+        map(&mut p, 3, MAP_SHARED | MAP_ANONYMOUS, u64::MAX);
+        expected.shared_memory += 3 * PAGE_SIZE;
+        assert_eq!(p.mm.resident_set(), expected);
+        p.mm.write_user(scratch, b"m\0").unwrap();
+        let SyscallResult::Return(memfd) = p
+            .syscall(nr::MEMFD_CREATE, [scratch, 0, 0, 0, 0, 0])
+            .unwrap()
+        else {
+            panic!("memfd_create returns");
+        };
+        assert_eq!(p.syscall(nr::FTRUNCATE, [memfd, 4096, 0, 0, 0, 0]), ret(0));
+        map(&mut p, 1, MAP_SHARED, memfd);
+        let set = p.mm.resident_set();
+        assert_eq!(set.shared_memory, expected.shared_memory + PAGE_SIZE);
+        assert_eq!(set.file, expected.file);
+        assert_eq!(set.total(), set.anonymous + set.file + set.shared_memory);
+        assert_eq!(set.total(), p.mm.resident_bytes());
+    }
+
+    #[test]
     fn missing_features_are_reported() {
         let (mut p, _) = process();
         let unsupported = |what: &str| Err(SyscallError::Unsupported(what.into()));

@@ -407,6 +407,11 @@ impl Process {
         self.blocked.remove(&self.current);
     }
 
+    /// Whether thread `tid` sleeps in a call.
+    pub(crate) fn is_blocked(&self, tid: Tid) -> bool {
+        self.blocked.contains_key(&tid)
+    }
+
     /// Interrupts thread `tid`'s sleep, if it sleeps: returns whether it did.
     pub(crate) fn interrupt(&self, tid: Tid) -> bool {
         self.blocked
@@ -491,7 +496,7 @@ impl Process {
         self.hwcap = exec.hwcap;
         let (loaded, resolved_guest, cmdline) =
             load_into(&self.root, &self.cwd, &mut self.mm, &self.creds, path, exec)?;
-        self.apply_exec_metadata(loaded, resolved_guest, cmdline);
+        self.apply_exec_metadata(path, loaded, resolved_guest, cmdline);
         Ok(loaded)
     }
 
@@ -553,11 +558,13 @@ impl Process {
         })
     }
 
-    /// Replaces the running program in place, leaving the caller untouched if
+    /// Replaces the running program in place with the one at `path`, named
+    /// after the last component of `named`, leaving the caller untouched if
     /// loading fails.
     pub(crate) fn exec_in_place(
         &mut self,
         path: &[u8],
+        named: &[u8],
         args: &[Vec<u8>],
         env: &[Vec<u8>],
     ) -> Result<Loaded, Errno> {
@@ -615,19 +622,23 @@ impl Process {
             self.drop_record_locks(&file);
         }
         self.signals.reset_for_exec();
-        self.apply_exec_metadata(loaded, resolved_guest, cmdline);
+        self.apply_exec_metadata(named, loaded, resolved_guest, cmdline);
         self.kernel.mark_exec(self.ids.pid);
         Ok(loaded)
     }
 
-    fn apply_exec_metadata(&mut self, loaded: Loaded, resolved_guest: Vec<u8>, cmdline: Vec<u8>) {
+    fn apply_exec_metadata(
+        &mut self,
+        named: &[u8],
+        loaded: Loaded,
+        resolved_guest: Vec<u8>,
+        cmdline: Vec<u8>,
+    ) {
         self.creds.exec();
         self.thread().security.lock().exec();
-        // Linux names the thread after the file's last path component.
-        let base = resolved_guest
-            .rsplit(|&b| b == b'/')
-            .next()
-            .unwrap_or_default();
+        // Linux names the thread after the last component of the path it was
+        // given, even a link's: toybox run as `cat` is `cat`.
+        let base = named.rsplit(|&b| b == b'/').next().unwrap_or_default();
         let len = base.len().min(15);
         let mut name = [0; 16];
         name[..len].copy_from_slice(&base[..len]);

@@ -372,6 +372,9 @@ fn host_result(n: isize) -> Result<usize, Errno> {
     usize::try_from(n).map_err(|_| Errno::last_host())
 }
 
+/// The name of the file behind a shared anonymous mapping, as Linux's is.
+const SHARED_ANONYMOUS: &[u8] = b"/dev/zero (deleted)";
+
 /// State shared by every open file description of one memfd across processes.
 #[derive(Debug)]
 struct MemfdState {
@@ -500,12 +503,7 @@ impl OpenFile {
         if unsafe { libc::ftruncate(host.as_raw_fd(), len) } != 0 {
             return Err(Errno::last_host());
         }
-        Ok(Self::unnamed(
-            host,
-            b"/dev/zero (deleted)",
-            OpenFlags::RDWR,
-            None,
-        ))
+        Ok(Self::unnamed(host, SHARED_ANONYMOUS, OpenFlags::RDWR, None))
     }
 
     fn unnamed(host: OwnedFd, path: &[u8], access: u32, seals: Option<u32>) -> Self {
@@ -1016,6 +1014,10 @@ const LOCK_EXCLUSIVE: libc::c_int = libc::LOCK_EX | libc::LOCK_NB;
 const ZERO_CHUNK: u64 = 65_536;
 
 impl SharedFile for OpenFile {
+    fn is_memory(&self) -> bool {
+        self.memfd.is_some() || self.path == SHARED_ANONYMOUS
+    }
+
     fn map_host(&self, offset: u64, len: u64, writable: bool) -> Result<HostMapping, Errno> {
         let prot = if writable {
             libc::PROT_READ | libc::PROT_WRITE

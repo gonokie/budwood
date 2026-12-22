@@ -370,6 +370,32 @@ fn properties_set_in_one_process_are_seen_in_another() {
 }
 
 #[test]
+fn programs_read_their_own_status() {
+    let Some(root) = android_root() else { return };
+    let r = android(
+        &root,
+        environment(&root),
+        "/system/bin/cat",
+        &["/proc/self/status"],
+    )
+    .success();
+    let value = |label: &str| {
+        let found = r.stdout.lines().find_map(|l| l.strip_prefix(label));
+        found.unwrap_or_else(|| panic!("no {label}: {}", r.stdout))
+    };
+    assert_eq!(value("Name:\t"), "cat");
+    let kb = |label| -> u64 {
+        value(label)
+            .trim_matches(['\t', ' ', 'k', 'B'])
+            .parse()
+            .unwrap()
+    };
+    let resident = kb("VmRSS:");
+    assert!(kb("RssAnon:") > 0 && kb("RssFile:") > 0, "{}", r.stdout);
+    assert!(kb("VmHWM:") >= resident && kb("VmSize:") > resident);
+}
+
+#[test]
 fn installd_runs_in_the_data_budwood_lays_out() {
     let Some(root) = android_root() else { return };
     // installd makes /data/misc/user/0 as it starts, and registers once it

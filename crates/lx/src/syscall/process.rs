@@ -125,7 +125,7 @@ impl Process {
         let path = self.read_path(pathname)?;
         let args = self.read_str_array(argv)?;
         let env = self.read_str_array(envp)?;
-        let loaded = self.exec_in_place(&path, &args, &env)?;
+        let loaded = self.exec_in_place(&path, &path, &args, &env)?;
         Ok(SyscallResult::Exec(loaded))
     }
 
@@ -167,7 +167,9 @@ impl Process {
             }
             resolved.guest
         };
-        let loaded = self.exec_in_place(&target_path, &args, &env)?;
+        // An open file run by its descriptor alone goes by its own name.
+        let named = if path.is_empty() { &target_path } else { &path };
+        let loaded = self.exec_in_place(&target_path, named, &args, &env)?;
         Ok(SyscallResult::Exec(loaded))
     }
 
@@ -932,7 +934,7 @@ mod tests {
         };
         assert_eq!(loaded.entry, 0x40_0000);
         assert_eq!(p.exe(), b"/prog");
-        assert_eq!(&p.leader().name[..5], b"prog\0");
+        assert_eq!(&p.leader().name[..7], b"script\0", "not its interpreter");
         assert_eq!(p.cmdline(), b"/prog\0-v\0/script\0arg1\0");
         assert_eq!(p.thread_count(), 1);
         assert_eq!(p.current_tid(), IDS.pid);
@@ -964,6 +966,7 @@ mod tests {
             Ok(SyscallResult::Exec(loaded)) => loaded,
             other => panic!("expected Exec via AT_EMPTY_PATH, got {other:?}"),
         };
+        assert_eq!(&p.leader().name[..5], b"prog\0");
         assert_eq!(loaded2.entry, 0x40_0000);
 
         let sp2 = loaded2.stack_pointer - 0x200;
@@ -972,6 +975,8 @@ mod tests {
             Ok(SyscallResult::Exec(loaded)) => loaded,
             other => panic!("expected Exec following symlink, got {other:?}"),
         };
+        assert_eq!(p.exe(), b"/prog");
+        assert_eq!(&p.leader().name[..5], b"link\0", "not its target");
         let sp3 = loaded3.stack_pointer - 0x200;
         write_cstr(&mut p, sp3, b"/prog");
         let loaded4 = match p.syscall(

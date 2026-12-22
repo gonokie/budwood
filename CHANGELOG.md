@@ -231,6 +231,12 @@ then beta.
   vendor `build.prop` has the system's patch level for its vendor's.
   system_server finishes starting its services
   ([#245](https://github.com/gonokie/budwood/issues/245)).
+- `/proc/self/status`, and each thread's under `/proc/self/task/`: names
+  and IDs, credentials and capabilities, signals, and memory, with the
+  resident set by kind and its peak. `/proc/self/stat` has its `rss`.
+  Android reads its memory use there after a garbage collection. A
+  program is named after the path it was run as, even a link's
+  ([#247](https://github.com/gonokie/budwood/issues/247)).
 - `mlock` and `munlock`, counted against `RLIMIT_MEMLOCK`; `MADV_DONTNEED`
   and `MADV_FREE` refuse locked memory
   ([#245](https://github.com/gonokie/budwood/issues/245)).

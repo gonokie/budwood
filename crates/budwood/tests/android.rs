@@ -44,6 +44,9 @@ fn environment(root: &Path) -> &'static [(String, String)] {
     })
 }
 
+/// Held by a test that has zygote's socket: a root has one.
+static ZYGOTE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The `export NAME VALUE` lines of an init script or environment file.
 fn exports(file: &Path) -> Vec<(String, String)> {
     let text =
@@ -625,6 +628,9 @@ fn programs_share_graphics_buffers() {
         "apex/com.android.runtime/lib64/bionic/libc.so",
     ];
     support::android_guest(&root, "buffers", &libraries, &dir.join("buffers"));
+    let _held = ZYGOTE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Zygote's socket has servicemanager start, whatever then runs.
     let r = android_with(
         &root,
@@ -648,6 +654,9 @@ fn keystore2_starts_with_zygote_and_makes_keys() {
         eprintln!("the root has no KeyMint; build it again with android-rootfs.py; skipping");
         return;
     }
+    let _held = ZYGOTE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Zygote's socket has the boot services start, whatever then runs.
     let r = android_with(
         &root,

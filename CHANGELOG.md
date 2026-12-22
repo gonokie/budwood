@@ -396,6 +396,9 @@ then beta.
   replies to the call that had the place before. The next one overwrote it,
   so services crashed or misread what they were sent
   ([#270](https://github.com/gonokie/budwood/issues/270)).
+- `timerfd_create` gives alarm timers to a program with `CAP_WAKE_ALARM`.
+  Without them Android's alarm service took a path that crashes, and the whole
+  system with it ([#318](https://github.com/gonokie/budwood/issues/318)).
 - Android's programs may use as much heap as on a phone. The limit was 16 MB,
   and system_server sometimes ran out while Android started
   ([#284](https://github.com/gonokie/budwood/issues/284)).

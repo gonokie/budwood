@@ -345,9 +345,7 @@ pub fn make(root: &Path, owners: IdMap, mkdirs: &[Mkdir]) -> io::Result<Vec<Stri
         if [word(24), word(28)] != want {
             lx::fs::chown_path(owners, host, want[0], want[1]).map_err(from_errno)?;
         }
-        if word(16) & 0o7777 != mkdir.mode {
-            std::fs::set_permissions(host, std::fs::Permissions::from_mode(mkdir.mode))?;
-        }
+        std::fs::set_permissions(host, std::fs::Permissions::from_mode(mkdir.mode))?;
     }
     Ok(made)
 }
@@ -592,6 +590,7 @@ on post-fs-data
         assert_eq!(mode("data/user/0"), 0o771);
         assert_eq!(mode("data/kept"), 0o700, "what is there is corrected");
         assert!(root.join("data/file").is_file(), "but not made a directory");
+        assert_ne!(mode("data/file"), 0o700);
         let owner = |path: &str| {
             let stat = lx::fs::stat_path(&root.join(path), false, owners).unwrap();
             let word = |at: usize| u32::from_le_bytes(stat[at..at + 4].try_into().unwrap());

@@ -206,7 +206,7 @@ fn acts_as_owner(who: &Credentials, owner: (u32, u32)) -> bool {
 fn check_directory(ids: IdMap, who: &Credentials, host: &Path) -> Result<Attributes, Errno> {
     let parent = host.parent().ok_or(Errno::ENOENT)?;
     let (owner, mode) = attributes_at(ids, parent)?.ok_or(Errno::ENOENT)?;
-    if permits(who, owner, mode, WRITE | EXEC) {
+    if permits(who, owner, mode, WRITE + EXEC) {
         Ok((owner, mode))
     } else {
         Err(Errno::EACCES)
@@ -781,8 +781,19 @@ mod tests {
             let who = user(APP, APP, caps);
             assert_eq!(check_search(g.ids, &who, &host, &meta), result, "{caps:?}");
         }
-        let plain = Root::new(g.dir.path());
+        // Whose it is matters to neither, nor to anyone if all may search it,
+        // so it is not asked: here that would fail.
+        let nowhere = Path::new("\0");
+        for cap in [cap::DAC_OVERRIDE, cap::DAC_READ_SEARCH] {
+            let who = user(APP, APP, &[cap]);
+            assert_eq!(check_search(g.ids, &who, nowhere, &meta), Ok(()));
+        }
         let app = user(APP, APP, &[]);
+        let open = g.dir.path().join("root/in").metadata().unwrap();
+        assert_eq!(check_search(g.ids, &app, nowhere, &open), Ok(()));
+        let asked = check_search(g.ids, &app, nowhere, &meta);
+        assert_eq!(asked, Err(Errno::EINVAL));
+        let plain = Root::new(g.dir.path());
         assert!(
             plain
                 .resolve_for(&app, b"/", b"/root/f", Follow::Yes)
@@ -879,6 +890,9 @@ mod tests {
         assert_eq!(g.rename("/tmp/own", "/tmp/other", 0), EPERM);
         assert_eq!(g.unlink("/tmp/own"), OK);
         assert_eq!(g.unlink("/mine/other"), OK, "the directory's owner");
+        g.directory("open", 0o777, (0, 0));
+        g.file("open/other", 0o600, (1000, 1000));
+        assert_eq!(g.unlink("/open/other"), OK, "not a sticky one");
     }
 
     #[test]
@@ -902,7 +916,8 @@ mod tests {
         assert_eq!(g.rename("/own/f", "/root/g", NOREPLACE), EACCES);
         assert_eq!(g.rename("/own/none", "/root/g", 0), errno(2));
         assert_eq!(g.rename("/own/f", "/root/g", EXCHANGE), errno(2));
-        assert_eq!(g.rename("/own/f", "/own/in/f", 0), OK);
+        g.chmod("own/f", 0o400);
+        assert_eq!(g.rename("/own/f", "/own/in/f", 0), OK, "a file's own mode");
         // One that may not be written stays where it is, by either name.
         assert_eq!(g.rename("/own/fixed", "/own/in/fixed", 0), EACCES);
         assert_eq!(g.rename("/own/in/open", "/own/fixed", EXCHANGE), EACCES);
@@ -1020,7 +1035,7 @@ mod tests {
         assert_eq!(kept(&g, "f", 0o2745, &privileged), None);
         assert_eq!(kept(&g, "f", 0o2745, &app), Some(0o745));
         assert_eq!(kept(&g, "f", 0o755, &app), None);
-        g.directory("d", 0o1777, (APP, APP));
+        g.directory("d", 0o4755, (APP, APP));
         assert_eq!(g.chown("/d", 5, 5), EPERM);
         g.become_user(0);
         g.chmod("f", 0o4755);
@@ -1033,7 +1048,7 @@ mod tests {
         assert_eq!(g.p.syscall(nr::FCHOWN, [fd, 6, 6, 0, 0, 0]).unwrap(), OK);
         assert_eq!(g.owned("f"), (6, 6, 0o755));
         assert_eq!(g.chown("/d", 5, 5), OK);
-        assert_eq!(g.owned("d"), (5, 5, 0o1777), "a directory keeps its bits");
+        assert_eq!(g.owned("d"), (5, 5, 0o4755), "a directory keeps its bits");
     }
 
     #[test]
@@ -1042,6 +1057,7 @@ mod tests {
         g.file("root", 0o644, (0, 0));
         g.file("own", 0o200, (APP, APP));
         g.directory("tmp", 0o1777, (0, 0));
+        g.directory("open", 0o777, (0, 0));
         std::os::unix::net::UnixListener::bind(g.dir.path().join("socket")).unwrap();
         g.chmod("socket", 0o777);
         let path =
@@ -1057,6 +1073,7 @@ mod tests {
             ("root", "user.a", None, eacces),
             ("own", "user.a", eacces, None),
             ("tmp", "user.a", None, eperm),
+            ("open", "user.a", None, None),
             ("socket", "user.a", enodata, eperm),
             ("root", "trusted.a", enodata, eperm),
             ("root", "security.selinux", None, eperm),
@@ -1096,6 +1113,29 @@ mod tests {
         assert_eq!(g.xattr(nr::SETXATTR, "/dropbox", "user.a"), OK);
         assert_eq!(g.xattr(nr::GETXATTR, "/dropbox", "user.a"), EACCES);
         assert_eq!(g.xattr(nr::REMOVEXATTR, "/dropbox", "user.a"), OK);
+    }
+
+    #[test]
+    fn a_scripts_interpreter_is_looked_up_by_its_user() {
+        let mut g = Guest::new();
+        g.directory("root", 0o700, (0, 0));
+        for (name, script) in [("hidden", "#!/root/sh\n"), ("shown", "#!/sh\n")] {
+            std::fs::write(g.dir.path().join(name), script).unwrap();
+            g.chmod(name, 0o755);
+        }
+        // Not programs, which is found out only once they are read.
+        g.file("root/sh", 0o755, (0, 0));
+        g.file("sh", 0o755, (0, 0));
+        g.become_user(APP);
+        let enoexec = SyscallResult::Return((-8i64).cast_unsigned());
+        for (path, result) in [("/hidden", EACCES), ("/shown", enoexec)] {
+            let none = g.scratch + 1024;
+            g.p.mm.write_user(none, &[0; 8]).unwrap();
+            let path = [path, "\0"].concat();
+            g.p.mm.write_user(g.scratch, path.as_bytes()).unwrap();
+            let args = [g.scratch, none, none, 0, 0, 0];
+            assert_eq!(g.p.syscall(nr::EXECVE, args).unwrap(), result, "{path}");
+        }
     }
 
     #[test]

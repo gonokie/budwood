@@ -16,7 +16,7 @@ use std::ptr::null_mut;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::input::Inputs;
-use crate::scene::{Frame, Screen};
+use crate::scene::{Frame, Rows, Screen};
 
 /// An Objective-C object, class or selector, or a Core Foundation object.
 type Id = *mut c_void;
@@ -130,6 +130,13 @@ fn pooled<T>(body: impl FnOnce() -> T) -> T {
 #[derive(Debug)]
 struct Surface(Id);
 
+/// A surface, and the rows of it that are not as they are to be.
+#[derive(Debug)]
+struct Buffer {
+    surface: Surface,
+    stale: Rows,
+}
+
 impl Surface {
     fn new(width: usize, height: usize) -> Option<Self> {
         let number =
@@ -164,11 +171,12 @@ impl Surface {
         unsafe { IOSurfaceIsInUse(self.0) }
     }
 
-    /// Draws `frame` in it, `width` by `height`.
-    fn draw(&self, frame: &Frame, width: usize, height: usize) {
+    /// Draws the rows `which` of `frame` in it, `width` by `height`. Whether
+    /// it could.
+    fn draw(&self, frame: &Frame, (width, height): (usize, usize), which: &Rows) -> bool {
         // SAFETY: a surface; the CPU has it until it is unlocked.
         if unsafe { IOSurfaceLock(self.0, 0, null_mut()) } != 0 {
-            return;
+            return false;
         }
         // SAFETY: as above.
         let row = unsafe { IOSurfaceGetBytesPerRow(self.0) } / 4;
@@ -177,9 +185,10 @@ impl Surface {
         // SAFETY: the surface has `height` rows of `row` pixels, which nobody
         // else touches while it is locked and not shown.
         let pixels = unsafe { std::slice::from_raw_parts_mut(base, row * height) };
-        frame.draw(width, pixels.chunks_exact_mut(row));
+        frame.draw(width, pixels, row, which);
         // SAFETY: locked above.
         unsafe { IOSurfaceUnlock(self.0, 0, null_mut()) };
+        true
     }
 }
 
@@ -187,8 +196,10 @@ impl Surface {
 #[derive(Debug)]
 struct Shown {
     layer: Id,
-    frames: Vec<Surface>,
+    frames: Vec<Buffer>,
     next: usize,
+    /// The frame shown last.
+    last: Frame,
 }
 
 // SAFETY: a `CALayer` may be changed from any thread within a transaction,
@@ -203,22 +214,34 @@ struct Window {
 }
 
 impl Screen for Window {
-    fn show(&self, frame: &Frame) {
+    fn show(&self, frame: Frame) {
         // Every update leaves the frames consistent.
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        let changes = frame.changes(&shown.last, self.size.1);
+        if changes.is_empty() {
+            return;
+        }
+        for buffer in &mut shown.frames {
+            buffer.stale.join(&changes);
+        }
+        shown.last = frame;
+        let shown = &mut *shown;
         pooled(|| {
             let count = shown.frames.len();
             let free = (0..count)
                 .map(|i| (shown.next + i) % count)
-                .find(|&i| !shown.frames[i].is_in_use());
+                .find(|&i| !shown.frames[i].surface.is_in_use());
             let i = free.unwrap_or(shown.next);
-            let surface = &shown.frames[i];
-            surface.draw(frame, self.size.0, self.size.1);
+            let buffer = &mut shown.frames[i];
+            if !buffer.surface.draw(&shown.last, self.size, &buffer.stale) {
+                return;
+            }
+            buffer.stale = Rows::none(self.size.1);
             let transaction = class(c"CATransaction");
             send!(transaction, c"begin"; ());
             // At once, not faded in.
             send!(transaction, c"setDisableActions:", true => bool; ());
-            send!(shown.layer, c"setContents:", surface.0 => Id; ());
+            send!(shown.layer, c"setContents:", buffer.surface.0 => Id; ());
             send!(transaction, c"commit"; ());
             // No event loop runs on this thread to do it.
             send!(transaction, c"flush"; ());
@@ -377,7 +400,13 @@ fn on_display(at: Point, bounds: Rect, size: (u16, u16)) -> (i32, i32) {
 fn open(app: Id, width: u16, height: u16) -> Option<(Window, Id)> {
     send!(app, c"setActivationPolicy:", REGULAR => i64; bool);
     let size = (usize::from(width), usize::from(height));
-    let frames: Option<Vec<_>> = (0..FRAMES).map(|_| Surface::new(size.0, size.1)).collect();
+    let buffer = |_| {
+        Some(Buffer {
+            surface: Surface::new(size.0, size.1)?,
+            stale: Rows::all(size.1),
+        })
+    };
+    let frames: Option<Vec<_>> = (0..FRAMES).map(buffer).collect();
     // As large as its pixels, or as fits the screen.
     let (width, height) = (f64::from(width), f64::from(height));
     let screen = send!(class(c"NSScreen"), c"mainScreen"; Id);
@@ -441,6 +470,7 @@ fn open(app: Id, width: u16, height: u16) -> Option<(Window, Id)> {
             layer,
             frames: frames?,
             next: 0,
+            last: Frame::default(),
         }),
     };
     Some((window, view))

@@ -10,6 +10,9 @@ then beta.
 
 ### Added
 
+- The compositor tells programs of the display's refreshes, 60 a second, when
+  they ask. Android draws its windows in step with them
+  ([#296](https://github.com/gonokie/budwood/issues/296)).
 - With `--vulkan` and a Vulkan library for the Mac, such as MoltenVK, Android
   programs draw in their windows' buffers with OpenGL ES, and SystemUI draws
   the wallpaper. budwood makes the Vulkan driver that Android loads, and passes

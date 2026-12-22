@@ -12,9 +12,10 @@
 //!   (one mode), and the mode specs DisplayManager wants before it takes a
 //!   display as its default.
 //! - Its stats: the time between refreshes, which Vulkan's loader needs for
-//!   a swapchain. There has been no vsync, so the last one's time is 0.
+//!   a swapchain, and when the last one was.
 //! - Display event connections, whose channel is a socket pair, as on a
-//!   device. No vsync or hotplug event is sent on it yet.
+//!   device. Each is told of the display's refreshes when it asks
+//!   ([`crate::vsync`]). No other event is sent on it yet.
 //! - Client connections (`ISurfaceComposerClient`), which make layers:
 //!   each has a handle and its own ID, and nothing is drawn on it yet.
 //! - Transactions, which libgui sends to the older `ISurfaceComposer`
@@ -44,6 +45,8 @@ use lx::binder::Sender;
 use lx::binder::host::{BAD_VALUE, HostService, UNKNOWN_TRANSACTION};
 use lx::binder::parcel::{EX_UNSUPPORTED_OPERATION, Parcel, Reader};
 use lx::fs::{Description, SocketType, Ucred, UnixSocket};
+
+use crate::vsync::{Connection, Vsync};
 
 /// The compositor's name in servicemanager.
 pub const NAME: &str = "SurfaceFlingerAIDL";
@@ -89,6 +92,7 @@ const SET_TRANSACTION_STATE: u32 = 8;
 const STEAL_RECEIVE_CHANNEL: u32 = 1;
 const SET_VSYNC_RATE: u32 = 2;
 const REQUEST_NEXT_VSYNC: u32 = 3;
+const GET_LATEST_VSYNC_EVENT_DATA: u32 = 4;
 /// Its last call: `getSchedulingPolicy`.
 const LAST_EVENT_CALL: u32 = 5;
 
@@ -187,8 +191,8 @@ impl Display {
     }
 
     /// Its `DisplayStatInfo`: the last vsync's time, and the period.
-    fn write_stats(self, p: &mut Parcel) {
-        p.i64(0).i64(self.period());
+    fn write_stats(self, vsync: &Vsync, p: &mut Parcel) {
+        p.i64(vsync.last_time().cast_signed()).i64(self.period());
     }
 
     /// Its `DisplayModeSpecs`: its mode, at its rate.
@@ -264,6 +268,7 @@ pub struct Compositor {
     token: Arc<dyn HostService>,
     /// The layers made, through every client.
     layers: Arc<Layers>,
+    vsync: Arc<Vsync>,
 }
 
 impl Compositor {
@@ -273,6 +278,7 @@ impl Compositor {
             display,
             token: Arc::new(Token),
             layers: Arc::default(),
+            vsync: Vsync::new(DISPLAY_ID, display.period().unsigned_abs()),
         }
     }
 }
@@ -286,7 +292,10 @@ impl HostService for Compositor {
         let display = self.display;
         match code {
             CREATE_DISPLAY_EVENT_CONNECTION => Parcel::ok(|r| {
-                r.service(Arc::new(EventConnection));
+                r.service(Arc::new(EventConnection {
+                    vsync: Arc::clone(&self.vsync),
+                    connection: Arc::default(),
+                }));
             }),
             CREATE_CONNECTION => Parcel::ok(|r| {
                 r.service(Arc::new(Client {
@@ -299,7 +308,7 @@ impl HostService for Compositor {
             GET_PHYSICAL_DISPLAY_TOKEN => Parcel::ok(|r| {
                 r.service(Arc::clone(&self.token));
             }),
-            GET_DISPLAY_STATS => present(|p| display.write_stats(p)),
+            GET_DISPLAY_STATS => present(|p| display.write_stats(&self.vsync, p)),
             GET_STATIC_DISPLAY_INFO => present(|p| display.write_static(p)),
             GET_DYNAMIC_DISPLAY_INFO_FROM_ID | GET_DYNAMIC_DISPLAY_INFO_FROM_TOKEN => {
                 present(|p| display.write_dynamic(p))
@@ -405,14 +414,17 @@ impl HostService for Token {
 
 /// An `IDisplayEventConnection`.
 #[derive(Debug)]
-struct EventConnection;
+struct EventConnection {
+    vsync: Arc<Vsync>,
+    connection: Arc<Connection>,
+}
 
 impl HostService for EventConnection {
     fn descriptor(&self) -> &str {
         "android.gui.IDisplayEventConnection"
     }
 
-    fn call(&self, code: u32, _data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
+    fn call(&self, code: u32, data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
         match code {
             // A `BitTube`, present: its receiving end, then its sending
             // end, as SurfaceFlinger sends both.
@@ -423,12 +435,29 @@ impl HostService for EventConnection {
                     gid: AID_SYSTEM,
                 };
                 let (receive, send) = UnixSocket::pair(SocketType::SeqPacket, creds);
+                let send = Arc::new(Description::socket(send, 0));
+                self.connection.tell_on(Arc::clone(&send));
                 r.i32(1)
                     .file(Arc::new(Description::socket(receive, 0)))
-                    .file(Arc::new(Description::socket(send, 0)));
+                    .file(send);
             }),
-            // There are no events to pace or ask for.
-            SET_VSYNC_RATE | REQUEST_NEXT_VSYNC => Parcel::ok(|_| {}),
+            SET_VSYNC_RATE => {
+                let mut args = Reader::new(data);
+                args.interface_token().ok_or(BAD_VALUE)?;
+                let every = args.i32().ok_or(BAD_VALUE)?;
+                let every = u32::try_from(every).map_err(|_| BAD_VALUE)?;
+                self.vsync.every(&self.connection, every);
+                Parcel::ok(|_| {})
+            }
+            REQUEST_NEXT_VSYNC => {
+                self.vsync.next(&self.connection);
+                Parcel::ok(|_| {})
+            }
+            // `ParcelableVsyncEventData`, present: it gives no size.
+            GET_LATEST_VSYNC_EVENT_DATA => Parcel::ok(|r| {
+                r.i32(1);
+                self.vsync.write_latest(r);
+            }),
             _ => unsupported(code, LAST_EVENT_CALL),
         }
     }
@@ -523,8 +552,13 @@ mod tests {
     #[test]
     fn the_display_refreshes_at_its_rate() {
         let compositor = Compositor::new(HEADLESS);
-        let stats = [0, 1, 4 * 5, 0, 0, 16_666_666, 0];
-        assert_eq!(call(&compositor, 10), Ok(words(&stats)));
+        let stats = words_of(&call(&compositor, 10).unwrap());
+        assert_eq!(
+            [&stats[..3], &stats[5..]],
+            [&[0, 1, 4 * 5][..], &[16_666_666, 0]]
+        );
+        let last = u64::from(stats[3]) | u64::from(stats[4]) << 32;
+        assert!(last > 0 && last.is_multiple_of(16_666_666));
     }
 
     #[test]
@@ -650,7 +684,10 @@ mod tests {
         let compositor = Compositor::new(HEADLESS);
         let connection = compositor.call(2, &[], SENDER).unwrap();
         assert_eq!(connection.into_parts().1, [4]);
-        let events = EventConnection;
+        let events = EventConnection {
+            vsync: Arc::clone(&compositor.vsync),
+            connection: Arc::default(),
+        };
         assert_eq!(events.descriptor(), "android.gui.IDisplayEventConnection");
         let channel = events.call(1, &[], SENDER).unwrap();
         let [receive, send] = channel.files() else {
@@ -666,15 +703,42 @@ mod tests {
         let mut event = [0; 8];
         assert_eq!(receive.read(&mut event), Ok(5));
         assert_eq!(&event[..5], b"vsync");
+        // Asked, it tells of the next refresh there.
+        let told = || {
+            let mut event = [0; 256];
+            (0..1000).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                receive.read(&mut event) == Ok(224)
+            })
+        };
+        assert_eq!(call(&events, 3), Ok(words(&[0])));
+        assert!(told());
+        let rate = |every| {
+            let mut args = Parcel::new();
+            args.interface_token("android.gui.IDisplayEventConnection")
+                .i32(every);
+            let done = events.call(2, &args.into_data(), SENDER);
+            done.map(Parcel::into_data)
+        };
+        assert_eq!(rate(1), Ok(words(&[0])));
+        assert!(told() && told());
         // No exception, present, then the two ends.
         let (data, objects) = channel.into_parts();
         assert_eq!(&data[..8], &words(&[0, 1])[..]);
         assert_eq!(objects, [8, 32]);
-        for code in [2, 3] {
-            assert_eq!(call(&events, code), Ok(words(&[0])));
-        }
+        assert_eq!(rate(0), Ok(words(&[0])));
+        assert_eq!(rate(-1), Err(BAD_VALUE));
+        assert_eq!(call(&events, 2), Err(BAD_VALUE));
+        // The last refresh: present, the period, the first of 7 timelines,
+        // each its number, its end and when it shows.
+        let latest = words_of(&call(&events, 4).unwrap());
+        assert_eq!(latest[..6], [0, 1, 16_666_666, 0, 0, 7]);
+        assert_eq!(latest.len(), 6 + 7 * 6);
+        let long = |at: usize| u64::from(latest[at]) | u64::from(latest[at + 1]) << 32;
+        assert_eq!(long(8), long(6) * 16_666_666);
+        assert_eq!([long(10), long(12)], [long(8) + 16_666_666, long(6) + 1]);
         assert!(
-            call(&events, 4)
+            call(&events, 5)
                 .is_ok_and(|r| r[..4] == words(&[EX_UNSUPPORTED_OPERATION.cast_unsigned()])[..])
         );
         assert_eq!(call(&events, 6), Err(UNKNOWN_TRANSACTION));

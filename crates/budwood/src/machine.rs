@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::Scope;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hvf::{MemFlags, Reg, Stage2, SysReg, Vcpu, VcpuExit, Vm};
 use lx::arch::{esr, sysreg};
@@ -48,6 +48,7 @@ use lx::vendor::Vendor;
 use lx::wait::Waiter;
 
 use crate::init::{Request, Services};
+use crate::lmkd::{Apps, Pressure, Victim};
 use crate::properties::PropertyService;
 use crate::scheduler::{Ready, Scheduler, ThreadContext};
 use crate::shim;
@@ -154,6 +155,9 @@ pub struct Launch<'a> {
     /// Init's services, which control messages start and stop, if the
     /// system has them.
     pub init_services: Option<Arc<Services>>,
+    /// How important Android says its apps are, to end some when the Mac runs
+    /// short of memory.
+    pub apps: Arc<Apps>,
 }
 
 /// Mounts the control groups in `root`, where and with the owner and mode
@@ -435,6 +439,7 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
         warned: Mutex::new(HashSet::new()),
         init: Init {
             services: launch.init_services.as_deref(),
+            apps: &launch.apps,
             properties: launch.properties.as_ref(),
             ram: &ram,
             root,
@@ -629,6 +634,7 @@ struct Shared<'a> {
 /// mounts and environment, and where the services' state is kept.
 struct Init<'a> {
     services: Option<&'a Services>,
+    apps: &'a Apps,
     properties: Option<&'a PropertyService>,
     ram: &'a Arc<GuestRam>,
     root: Root,
@@ -2100,20 +2106,35 @@ fn address_space(kernel: &Kernel, ram: &Arc<GuestRam>) -> Result<AddressSpace, R
 /// requests.
 const INIT_POLL: Duration = Duration::from_millis(100);
 
+/// How often init's thread looks whether the Mac is short of memory, and so
+/// how long an app that ends has to give back its own before the next must.
+const MEMORY_POLL: Duration = Duration::from_millis(500);
+
 /// Does what control messages ask of init's `services` until the VM stops,
-/// as init's main loop would.
+/// as init's main loop would, and ends apps while the Mac is short of memory,
+/// as `lmkd` would.
 fn serve_services<'scope, 'env>(
     shared: &'env Shared<'env>,
     scope: &'scope Scope<'scope, 'env>,
     services: &Services,
 ) {
+    let mut looked = Instant::now();
     while !shared.stopping() {
-        let Some(request) = services.next(INIT_POLL) else {
+        let request = services.next(INIT_POLL);
+        let result = if let Some(request) = request {
+            match request {
+                Request::Start(index) => shared.start_service(scope, services, index),
+                Request::Stop(index) => shared.stop_service(services, index),
+            }
+        } else if looked.elapsed() >= MEMORY_POLL
+            && let Some(victim) = {
+                looked = Instant::now();
+                shared.init.apps.choose(Pressure::now())
+            }
+        {
+            shared.end_app(victim)
+        } else {
             continue;
-        };
-        let result = match request {
-            Request::Start(index) => shared.start_service(scope, services, index),
-            Request::Stop(index) => shared.stop_service(services, index),
         };
         match result {
             Ok(None) => {}
@@ -2254,6 +2275,27 @@ impl<'env> Shared<'env> {
             return Ok(None);
         };
         self.deliver_external_signal(&ExternalSignal::from_outside(vec![pid], Signal::SIGKILL))
+    }
+
+    /// Ends the app `victim`, if it is still the same one. Android starts it
+    /// again if it is opened.
+    fn end_app(&self, victim: Victim) -> Result<Option<Outcome>, RunError> {
+        let Some(process) = self.kernel.process(victim.pid) else {
+            return Ok(None);
+        };
+        let name = {
+            let process = lock(&process);
+            if process.credentials().uid.real != victim.uid {
+                return Ok(None);
+            }
+            process.name()
+        };
+        let pid = victim.pid;
+        self.warn(&format!(
+            "the Mac is short of memory: ending {name} ({pid}), which is not in use"
+        ));
+        let kill = ExternalSignal::from_outside(vec![pid], Signal::SIGKILL);
+        self.deliver_external_signal(&kill)
     }
 
     /// Says `message` on budwood's standard error.

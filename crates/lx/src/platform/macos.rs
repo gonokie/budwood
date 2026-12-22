@@ -170,8 +170,8 @@ pub(crate) fn pwrite_at(fd: RawFd, data: &[u8], offset: i64) -> libc::ssize_t {
     unsafe { libc::pwrite(fd, data.as_ptr().cast(), data.len(), offset) }
 }
 
-/// A number macOS has by `name`.
-fn system_number(name: &CStr) -> Option<u64> {
+/// The number macOS has by `name`, a `sysctl`.
+pub fn system_number(name: &CStr) -> Option<u64> {
     // Little-endian, so a 32-bit one fills the lower half.
     let mut value = 0u64;
     let mut len = size_of::<u64>();

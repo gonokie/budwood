@@ -315,7 +315,9 @@ fn run(
             binder_services.push((compositor::NAME.to_owned(), Arc::new(compositor)));
         }
     }
+    let lmkd = lmkd::Lmkd::default();
     let launch = Launch {
+        apps: Arc::clone(&lmkd.apps),
         root: &root,
         cwd: &cwd,
         program: program.as_bytes(),
@@ -330,7 +332,7 @@ fn run(
             logd::SOCKET_PATH.to_vec(),
             Arc::new(logd::Logd::new(std::io::stderr())),
         )],
-        connection_services: vec![(lmkd::SOCKET_PATH.to_vec(), Arc::new(lmkd::Lmkd))],
+        connection_services: vec![(lmkd::SOCKET_PATH.to_vec(), Arc::new(lmkd))],
         sockets,
         tmpfs,
         binds,

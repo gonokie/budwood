@@ -89,20 +89,7 @@ fn default_memory(memory: u64) -> u64 {
 
 /// The Mac's memory in bytes, or 0 if macOS does not say.
 fn mac_memory() -> u64 {
-    let mut memory = 0u64;
-    let mut len = size_of::<u64>();
-    // SAFETY: the name is NUL-terminated, `memory` has room for `len` bytes,
-    // and nothing is set.
-    let result = unsafe {
-        libc::sysctlbyname(
-            c"hw.memsize".as_ptr(),
-            (&raw mut memory).cast(),
-            &raw mut len,
-            core::ptr::null_mut(),
-            0,
-        )
-    };
-    if result == 0 { memory } else { 0 }
+    lx::system_number(c"hw.memsize").unwrap_or(0)
 }
 
 /// Parses arguments (without the executable name). Options end at the first

@@ -616,6 +616,32 @@ fn lmkds_own_client_gets_budwoods_answers() {
 }
 
 #[test]
+fn programs_share_graphics_buffers() {
+    let Some(root) = android_root() else { return };
+    let dir = root.join("data/local/tmp/budwood-tests");
+    std::fs::create_dir_all(&dir).expect("create the test directory in the root");
+    let libraries = [
+        "system/lib64/libnativewindow.so",
+        "apex/com.android.runtime/lib64/bionic/libc.so",
+    ];
+    support::android_guest(&root, "buffers", &libraries, &dir.join("buffers"));
+    // Zygote's socket has servicemanager start, whatever then runs.
+    let r = android_with(
+        &root,
+        &["--socket", "zygote"],
+        environment(&root),
+        "/system/bin/sh",
+        &[
+            "-c",
+            "until [ \"$(getprop servicemanager.ready)\" = true ]; do sleep 0.1; done; \
+             /data/local/tmp/budwood-tests/buffers; echo $?",
+        ],
+    )
+    .success();
+    assert_eq!(r.stdout, "0\n", "{}", r.stderr);
+}
+
+#[test]
 fn keystore2_starts_with_zygote_and_makes_keys() {
     let Some(root) = android_root() else { return };
     if !root.join("vendor/bin/hw").is_dir() {

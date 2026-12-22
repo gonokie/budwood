@@ -116,6 +116,31 @@ pub fn guest(name: &str, link: Link) -> PathBuf {
     exe
 }
 
+/// Compiles `tests/guest/<name>.c` and links it to the Android libraries
+/// at `libraries` in `root`, as the NDK would, into the file `exe`.
+pub fn android_guest(root: &Path, name: &str, libraries: &[&str], exe: &Path) {
+    let object = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.android.o"));
+    let source = Path::new(GUEST_DIR).join(format!("{name}.c"));
+    let compile = Command::new(tool("BUDWOOD_GUEST_CC", DEFAULT_CC))
+        .args(["--target=aarch64-linux-android36", "-std=c11", "-O2"])
+        .args(["-Wall", "-Wextra", "-Werror", "-ffreestanding", "-nostdlib"])
+        .args(["-fno-stack-protector", "-fPIE", "-c", "-o"])
+        .arg(&object)
+        .arg(&source)
+        .output()
+        .expect("run the guest C compiler");
+    check(&format!("compiling {}", source.display()), &compile);
+    let linked = Command::new(tool("BUDWOOD_GUEST_LD", DEFAULT_LD))
+        .args(["-pie", "--dynamic-linker", "/system/bin/linker64"])
+        .args(["--allow-shlib-undefined", "-e", "_start", "-o"])
+        .arg(exe)
+        .arg(&object)
+        .args(libraries.iter().map(|library| root.join(library)))
+        .output()
+        .expect("run the guest linker");
+    check(&format!("linking {name}"), &linked);
+}
+
 /// The `budwood` binary, ad-hoc signed with the hypervisor entitlement.
 pub fn budwood() -> &'static Path {
     static SIGNED: OnceLock<PathBuf> = OnceLock::new();

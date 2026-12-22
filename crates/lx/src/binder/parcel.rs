@@ -19,6 +19,8 @@ pub const STABILITY_SYSTEM: i32 = 0b00_1100;
 /// `EX_UNSUPPORTED_OPERATION`: the exception a call a service does not
 /// offer gives.
 pub const EX_UNSUPPORTED_OPERATION: i32 = -7;
+/// `EX_SERVICE_SPECIFIC`: an error of the interface's own.
+pub const EX_SERVICE_SPECIFIC: i32 = -8;
 
 /// A parcel being written.
 #[derive(Debug, Default, Clone)]
@@ -218,6 +220,14 @@ impl Parcel {
         Ok(reply)
     }
 
+    /// A reply that failed with `error`, one the service's own interface
+    /// names, for `reason`: `ServiceSpecificException`.
+    pub fn service_specific(error: i32, reason: &str) -> Result<Self, i32> {
+        let mut reply = Self::new();
+        reply.exception(EX_SERVICE_SPECIFIC, reason).i32(error);
+        Ok(reply)
+    }
+
     /// The header of an AIDL reply that succeeded: no exception.
     pub fn no_exception(&mut self) -> &mut Self {
         self.i32(0)
@@ -254,6 +264,19 @@ impl<'a> Reader<'a> {
     pub fn i32(&mut self) -> Option<i32> {
         let bytes = self.take(4)?;
         Some(i32::from_le_bytes(bytes.try_into().ok()?))
+    }
+
+    /// A 64-bit integer.
+    pub fn i64(&mut self) -> Option<i64> {
+        let bytes = self.take(8)?;
+        Some(i64::from_le_bytes(bytes.try_into().ok()?))
+    }
+
+    /// An array of bytes (`readByteArray`), or `None` if null too.
+    pub fn bytes(&mut self) -> Option<&'a [u8]> {
+        let len = usize::try_from(self.i32()?).ok()?;
+        let padded = self.take(len.checked_next_multiple_of(4)?)?;
+        Some(&padded[..len])
     }
 
     /// A string (`readString16`), `Some(None)` if null.
@@ -325,6 +348,30 @@ mod tests {
             p.into_data(),
             [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0]
         );
+    }
+
+    #[test]
+    fn long_and_byte_arrays_are_read() {
+        let mut p = Parcel::new();
+        p.i64(-(1 << 40)).i32(5).i64(0x7f06_0504_0302_0100).i32(-1);
+        let data = p.into_data();
+        let mut r = Reader::new(&data);
+        assert_eq!(r.i64(), Some(-(1 << 40)));
+        // Padded to a word.
+        assert_eq!(r.bytes(), Some(&[0, 1, 2, 3, 4][..]));
+        assert_eq!(r.bytes(), None, "null");
+        assert_eq!(Reader::new(&[9, 0, 0, 0, 1]).bytes(), None);
+        assert_eq!(Reader::new(&[0; 7]).i64(), None);
+    }
+
+    #[test]
+    fn an_interfaces_own_error_follows_the_message() {
+        let data = Parcel::service_specific(2, "").unwrap().into_data();
+        let mut r = Reader::new(&data);
+        assert_eq!(r.i32(), Some(EX_SERVICE_SPECIFIC));
+        assert_eq!(r.string(), Some(Some(String::new())));
+        assert_eq!((r.i32(), r.i32()), (Some(0), Some(2)));
+        assert_eq!(r.i32(), None);
     }
 
     #[test]

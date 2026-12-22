@@ -215,6 +215,13 @@ then beta.
   runs. servicemanager's lazy services, such as artd, start when waited
   for, so a fresh root's first boot gets through its dexopt
   ([#232](https://github.com/gonokie/budwood/issues/232)).
+- budwood answers AudioFlinger (`media.audio_flinger`) and the audio
+  policy service (`media.audio_policy`) for an Android root, as an
+  audioserver with no audio devices would: settings are accepted, no
+  device plays any sound, nothing captures and the microphone is not
+  muted, and what needs a device is refused. system_server's audio
+  services start, and it reaches `systemReady`
+  ([#237](https://github.com/gonokie/budwood/issues/237)).
 - Capabilities: the permitted, effective, inheritable, bounding and
   ambient sets, following the user IDs and `execve` as on Linux, with
   `capget`, `capset` and `prctl`'s capability options; privilege checks

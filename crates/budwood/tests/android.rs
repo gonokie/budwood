@@ -279,13 +279,16 @@ fn mnt_is_a_tmpfs_filled_as_init_fills_it() {
         &[
             "-c",
             "/system/bin/toybox stat -c '%A %n' /mnt/user/0/emulated/0 /mnt/pass_through/0 && \
-             /system/bin/toybox readlink /mnt/sdcard",
+             /system/bin/toybox readlink /mnt/sdcard && \
+             echo app > /mnt/user/0/self/file && \
+             /system/bin/toybox cat /mnt/installer/0/self/file /mnt/androidwritable/0/self/file",
         ],
     )
     .success();
     assert_eq!(
         r.stdout,
-        "drwxr-xr-x /mnt/user/0/emulated/0\ndrwx--x--- /mnt/pass_through/0\n/storage/self/primary\n"
+        "drwxr-xr-x /mnt/user/0/emulated/0\ndrwx--x--- /mnt/pass_through/0\n/storage/self/primary\n\
+         app\napp\n"
     );
     assert!(
         !root.join("mnt/user").exists(),

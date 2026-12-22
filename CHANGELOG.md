@@ -10,6 +10,10 @@ then beta.
 
 ### Added
 
+- `/mnt/user` is also at `/mnt/installer` and `/mnt/androidwritable`, where
+  init binds it. Apps that may install others, like Settings, stopped as
+  they started without them
+  ([#274](https://github.com/gonokie/budwood/issues/274)).
 - An Android root's bpffs also has the maps and programs that the
   platform's `bpfloader` pins from `/system/etc/bpf`. system_server
   stopped without the one for GPU memory

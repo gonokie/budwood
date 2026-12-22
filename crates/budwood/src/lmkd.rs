@@ -12,6 +12,7 @@
 //! as `lmkd.h` lays them out. Only a few have an answer, which starts with
 //! the command again.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -121,7 +122,7 @@ impl Apps {
         let least = pressure.expendable()?;
         let mut ranking = self.lock();
         let apps = ranking.apps.iter().filter(|(_, app)| app.score >= least);
-        let (&pid, &app) = apps.max_by_key(|(_, app)| (app.score, u64::MAX - app.since))?;
+        let (&pid, &app) = apps.max_by_key(|(_, app)| (app.score, Reverse(app.since)))?;
         ranking.apps.remove(&pid);
         ranking.ended.push(app.score);
         Some(Victim { pid, uid: app.uid })

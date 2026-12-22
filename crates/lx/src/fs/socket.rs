@@ -139,10 +139,16 @@ pub trait DatagramService: Send + Sync + fmt::Debug {
     fn receive(&self, data: &[u8], sender: Ucred);
 }
 
-/// A stream endpoint the runtime implements, reached by connecting a
-/// stream socket to its name. It answers what a client writes at once,
+/// A connected endpoint the runtime implements, reached by connecting a
+/// socket of its kind to its name. It answers what a client writes at once,
 /// within the write.
 pub trait StreamService: Send + Sync + fmt::Debug {
+    /// What sockets connect to it: streams, or sequenced packets, which
+    /// give it each message whole and take each answer as one.
+    fn kind(&self) -> SocketType {
+        SocketType::Stream
+    }
+
     /// A new connection from a socket whose owner is `client`.
     fn connect(&self, client: Ucred) -> Box<dyn StreamConnection>;
 }
@@ -690,7 +696,7 @@ impl UnixSocket {
         }
         let listener = match target {
             Peer::Socket(listener) => listener,
-            Peer::Stream(service) if self.kind == SocketType::Stream => {
+            Peer::Stream(service) if self.kind == service.kind() => {
                 let connection = service.connect(self.creds);
                 let mut state = self.lock();
                 state.service = Some(connection);
@@ -701,7 +707,7 @@ impl UnixSocket {
                 state.connected = true;
                 return Ok(());
             }
-            // The others take datagrams, or streams alone.
+            // The others take datagrams, or another kind of connection.
             Peer::Service(_) | Peer::Stream(_) => return Err(Errno::EPROTOTYPE),
         };
         if listener.kind != self.kind {
@@ -1613,6 +1619,41 @@ mod tests {
         assert_eq!(normal.ended(), Some(WaitEnd::Woken));
         assert_ne!(client.poll() & events::IN, 0);
         assert_eq!(recv(&client, 10), Ok(b"HEY".to_vec()));
+    }
+
+    #[test]
+    fn packet_services_answer_message_by_message() {
+        #[derive(Debug)]
+        struct Echo;
+        impl StreamService for Echo {
+            fn kind(&self) -> SocketType {
+                SocketType::SeqPacket
+            }
+            fn connect(&self, _: Ucred) -> Box<dyn StreamConnection> {
+                Box::new(Echo)
+            }
+        }
+        impl StreamConnection for Echo {
+            fn receive(&mut self, data: &[u8]) -> Vec<u8> {
+                data.to_vec()
+            }
+        }
+        let address = Address {
+            name: Name::Path(b"/dev/socket/lmkd".to_vec()),
+            sun_path: b"/dev/socket/lmkd\0".to_vec(),
+        };
+        let connect = |kind| {
+            let client = SocketHandle::new(UnixSocket::new(kind, CREDS));
+            let peer = Peer::Stream(Arc::new(Echo));
+            client.socket().connect(peer, address.clone())?;
+            Ok(client)
+        };
+        assert_eq!(connect(SocketType::Stream).err(), Some(Errno::EPROTOTYPE));
+        let client = connect(SocketType::SeqPacket).unwrap();
+        assert_eq!(send(&client, b"one"), Ok(3));
+        assert_eq!(send(&client, b"two"), Ok(3));
+        assert_eq!(recv(&client, 10), Ok(b"one".to_vec()));
+        assert_eq!(recv(&client, 10), Ok(b"two".to_vec()));
     }
 
     #[test]

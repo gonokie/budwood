@@ -65,6 +65,12 @@ fn unlinked_temp_file() -> Result<OwnedFd, Errno> {
 pub struct OpenFlags(pub u32);
 
 impl OpenFlags {
+    /// These and `flags`.
+    #[must_use]
+    pub fn with(self, flags: u32) -> Self {
+        Self(self.0 | flags)
+    }
+
     /// Mask of the access mode bits.
     pub const ACCMODE: u32 = 0o3;
     /// Read-only access.
@@ -358,7 +364,7 @@ pub fn host_stat(path: &Path, follow: bool) -> Result<libc::stat, Errno> {
 
 /// Converts a host call's `ssize_t` result.
 /// `fstat` on a host descriptor.
-fn host_fd_stat(fd: RawFd) -> Result<libc::stat, Errno> {
+pub(super) fn host_fd_stat(fd: RawFd) -> Result<libc::stat, Errno> {
     // SAFETY: an all-zero `stat` is a valid value of this plain C struct.
     let mut st: libc::stat = unsafe { core::mem::zeroed() };
     // SAFETY: `st` is a valid out-pointer.
@@ -1104,6 +1110,13 @@ mod tests {
             guest: format!("/{name}").into_bytes(),
             host: dir.path().join(name),
         }
+    }
+
+    #[test]
+    fn flags_are_added_once() {
+        let excl = OpenFlags(OpenFlags::WRONLY).with(OpenFlags::EXCL);
+        assert_eq!(excl.0, OpenFlags::WRONLY | OpenFlags::EXCL);
+        assert_eq!(excl.with(OpenFlags::EXCL), excl);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use crate::creds::Credentials;
 use crate::errno::Errno;
-use crate::fs::{FdTable, Follow, OpenFile, Root};
+use crate::fs::{FdTable, Follow, OpenFile, Root, access};
 use crate::kernel::Kernel;
 use crate::loader::{self, AuxInfo, Exec, LoadError, Loaded};
 use crate::mm::AddressSpace;
@@ -719,7 +719,7 @@ fn load_into(
         let resolved = root
             .resolve(cwd, &cur_path, Follow::Yes)
             .map_err(LoadError::Read)?;
-        let image = read_executable(&resolved.host).map_err(LoadError::Read)?;
+        let image = read_executable(root, creds, &resolved.host).map_err(LoadError::Read)?;
         if let Some((interp, opt_arg)) = parse_shebang(&image) {
             if depth == MAX_SHEBANG_DEPTH {
                 return Err(LoadError::Read(Errno::ELOOP));
@@ -736,7 +736,7 @@ fn load_into(
         }
         let mut read_interpreter = |interpreter: &str| {
             let resolved = root.resolve(b"/", interpreter.as_bytes(), Follow::Yes)?;
-            read_executable(&resolved.host)
+            read_executable(root, creds, &resolved.host)
         };
         let loaded = loader::load(
             mm,
@@ -765,11 +765,16 @@ fn load_into(
     Err(LoadError::Read(Errno::ELOOP))
 }
 
-/// Reads an executable file, which must be a regular file.
-fn read_executable(host: &std::path::Path) -> Result<Vec<u8>, Errno> {
+/// Reads an executable file, which must be a regular file `creds` may run.
+fn read_executable(
+    root: &Root,
+    creds: &Credentials,
+    host: &std::path::Path,
+) -> Result<Vec<u8>, Errno> {
     let metadata = std::fs::metadata(host).map_err(|e| Errno::from_io(&e))?;
     if !metadata.is_file() {
         return Err(Errno::EACCES);
     }
+    access::check(root.ids(), creds, host, access::EXEC)?;
     std::fs::read(host).map_err(|e| Errno::from_io(&e))
 }

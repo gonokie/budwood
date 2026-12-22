@@ -70,6 +70,8 @@ pub struct Socket {
     pub kind: SocketType,
     /// Its permissions.
     pub mode: u32,
+    /// Its user and group: root's unless named.
+    pub owner: (u32, u32),
     /// Whether what it receives comes with the sender's credentials
     /// (`+passcred`).
     pub pass_credentials: bool,
@@ -257,12 +259,14 @@ fn option(service: &mut Service, words: &[&str]) -> bool {
             service.capabilities = Some(set);
         }
         ["rlimit", resource, soft, hard] => service.rlimits.extend(rlimit(resource, soft, hard)),
-        ["socket", name, options, mode, ..] => {
+        ["socket", name, options, mode, owner @ ..] => {
+            let id = |name: Option<&&str>| name.and_then(|n| aid(n)).unwrap_or(0);
             if let (Some(kind), Ok(mode)) = (socket_type(options), u32::from_str_radix(mode, 8)) {
                 service.sockets.push(Socket {
                     name: (*name).to_owned(),
                     kind,
                     mode,
+                    owner: (id(owner.first()), id(owner.get(1))),
                     pass_credentials: options.split('+').any(|o| o == "passcred"),
                 });
             }
@@ -553,12 +557,14 @@ service statsd /apex/com.android.os.statsd/bin/statsd
                     name: "statsdw".into(),
                     kind: SocketType::Datagram,
                     mode: 0o222,
+                    owner: (1066, 1066),
                     pass_credentials: true,
                 },
                 Socket {
                     name: "plain".into(),
                     kind: SocketType::Stream,
                     mode: 0o660,
+                    owner: (0, 0),
                     pass_credentials: false,
                 },
             ]

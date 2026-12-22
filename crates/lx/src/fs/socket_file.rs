@@ -39,8 +39,8 @@ impl Node {
 /// to it. A link there is not followed: the guest's links are the
 /// resolver's to follow, as their targets are guest paths.
 ///
-/// Connecting needs write permission on the file, as on Linux; like every
-/// permission budwood checks, the host decides it.
+/// Connecting needs write permission on the file, as on Linux: the host's
+/// here, and the caller checks the guest's (`access::check`).
 pub fn socket_at(path: &Path) -> Result<Option<Node>, Errno> {
     let st = host_stat(path, false)?;
     if st.st_mode & libc::S_IFMT != libc::S_IFSOCK {

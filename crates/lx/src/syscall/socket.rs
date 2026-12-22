@@ -21,7 +21,8 @@ use crate::creds::cap;
 use crate::errno::Errno;
 use crate::fs::{
     AF_UNIX, Address, Description, Follow, Lookup, Name, OVERFLOW_ID, OpenFlags, Peer, Received,
-    SCM_MAX_FD, Shutdown, SocketType, Ucred, UnixSocket, create_socket_file, fd_arg, socket_at,
+    SCM_MAX_FD, Shutdown, SocketType, Ucred, UnixSocket, access, create_socket_file, fd_arg,
+    socket_at,
 };
 use crate::layout::to_usize;
 use crate::process::Process;
@@ -332,6 +333,8 @@ impl Process {
                     ));
                 }
                 let resolved = self.root().resolve(self.cwd(), path, Follow::Yes)?;
+                let ids = self.root().ids();
+                access::check(ids, self.credentials(), &resolved.host, access::WRITE)?;
                 let node = socket_at(&resolved.host)?.ok_or(Errno::ECONNREFUSED)?;
                 (Name::Node(node), sun_path)
             }
@@ -370,6 +373,7 @@ impl Process {
     fn bind_path(&self, socket: &Arc<UnixSocket>, path: Vec<u8>, mode: u32) -> Result<(), Errno> {
         let resolved = self.root().resolve(self.cwd(), &path, Follow::No)?;
         let node = create_socket_file(&resolved.host, mode)?;
+        access::own_new(self.root().ids(), self.credentials(), &resolved.host)?;
         self.notify_created(&resolved.host);
         let mut sun_path = path;
         sun_path.push(0);
@@ -385,7 +389,7 @@ impl Process {
     }
 
     /// Makes a `kind` socket bound at the guest path `path` with
-    /// permissions `mode`, open as a descriptor without close-on-exec, as
+    /// permissions `mode` and `owner`, open as a descriptor without close-on-exec, as
     /// Android's init makes a service's sockets before starting it, and
     /// returns the descriptor. With `pass_credentials`, what it receives
     /// comes with the sender's (`SO_PASSCRED`). A socket file at the path
@@ -395,6 +399,7 @@ impl Process {
         path: &[u8],
         kind: SocketType,
         mode: u32,
+        owner: (u32, u32),
         pass_credentials: bool,
     ) -> Result<u64, Errno> {
         let resolved = self.root().resolve(b"/", path, Follow::No)?;
@@ -409,6 +414,7 @@ impl Process {
         // Before anything can send to it.
         socket.set_pass_credentials(pass_credentials);
         self.bind_path(&socket, path.to_vec(), mode)?;
+        access::give(self.root().ids(), &resolved.host, owner)?;
         self.install_socket(socket, 0)
     }
 
@@ -1442,7 +1448,13 @@ mod tests {
         assert_eq!(p.syscall(nr::BIND, [stale, scratch, len, 0, 0, 0]), ret(0));
         assert_eq!(p.syscall(nr::CLOSE, [stale, 0, 0, 0, 0, 0]), ret(0));
         let zygote = p
-            .bind_init_socket(b"/dev/socket/zygote", SocketType::Stream, 0o660, false)
+            .bind_init_socket(
+                b"/dev/socket/zygote",
+                SocketType::Stream,
+                0o660,
+                (0, 1000),
+                false,
+            )
             .unwrap();
         assert_eq!(p.fds.cloexec(to_usize(zygote)), Ok(false));
         let file = dir.path().join("dev/socket/zygote");
@@ -1460,6 +1472,7 @@ mod tests {
                 b"/dev/socket/usap_pool_primary",
                 SocketType::SeqPacket,
                 0o660,
+                (0, 1000),
                 true,
             )
             .unwrap();
@@ -1477,13 +1490,25 @@ mod tests {
         }
         // A path that can't be made is the program's to know of.
         assert_eq!(
-            p.bind_init_socket(b"/missing/sock", SocketType::Stream, 0o660, false),
+            p.bind_init_socket(
+                b"/missing/sock",
+                SocketType::Stream,
+                0o660,
+                (0, 1000),
+                false
+            ),
             Err(Errno::ENOENT)
         );
         // A file that isn't a socket is not taken away.
         std::fs::write(dir.path().join("dev/socket/file"), b"x").unwrap();
         assert_eq!(
-            p.bind_init_socket(b"/dev/socket/file", SocketType::Stream, 0o660, false),
+            p.bind_init_socket(
+                b"/dev/socket/file",
+                SocketType::Stream,
+                0o660,
+                (0, 1000),
+                false
+            ),
             Err(Errno::EADDRINUSE)
         );
         assert!(dir.path().join("dev/socket/file").exists());

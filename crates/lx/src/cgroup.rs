@@ -113,12 +113,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Makes the control files `controls` in the host directory `dir`.
-fn make_controls(dir: &Path, controls: &[Control]) -> Result<(), Errno> {
-    for control in controls {
-        std::fs::write(dir.join(control.name()), b"").map_err(|e| Errno::from_io(&e))?;
-    }
-    Ok(())
+/// Makes the control files `controls` in the host directory `dir`, and
+/// gives their paths.
+fn make_controls(dir: &Path, controls: &[Control]) -> Result<Vec<PathBuf>, Errno> {
+    let make = |control: &Control| {
+        let path = dir.join(control.name());
+        std::fs::write(&path, b"").map_err(|e| Errno::from_io(&e))?;
+        Ok(path)
+    };
+    controls.iter().map(make).collect()
 }
 
 impl Cgroups {
@@ -158,19 +161,18 @@ impl Cgroups {
     }
 
     /// Makes the new host directory `host` a group, if it is in the file
-    /// system.
+    /// system, and gives the host paths of the control files made in it.
     ///
     /// # Errors
     ///
     /// Its control files cannot be made: the directory is gone again.
-    pub fn made_directory(&self, host: &Path) -> Result<(), Errno> {
+    pub fn made_directory(&self, host: &Path) -> Result<Vec<PathBuf>, Errno> {
         let Some(path) = self.within(host) else {
-            return Ok(());
+            return Ok(Vec::new());
         };
-        if let Err(errno) = make_controls(host, &Control::ALL) {
+        let controls = make_controls(host, &Control::ALL).inspect_err(|_| {
             let _ = std::fs::remove_dir_all(host);
-            return Err(errno);
-        }
+        })?;
         let mut state = lock(&self.state);
         let id = state.next_id;
         state.next_id += 1;
@@ -179,7 +181,7 @@ impl Cgroups {
             ..Group::default()
         };
         state.groups.insert(path, group);
-        Ok(())
+        Ok(controls)
     }
 
     /// Takes away the group whose host directory is `host`, leaving the

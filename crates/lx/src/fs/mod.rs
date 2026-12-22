@@ -1,5 +1,6 @@
 //! Files: guest path resolution, open files and the descriptor table.
 
+pub(crate) mod access;
 mod description;
 mod epoll;
 mod eventfd;

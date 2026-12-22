@@ -15,7 +15,9 @@ use super::fs::CWD;
 use super::{SysError, SysResult};
 use crate::bpf::{self, Map, MapSpec, Object};
 use crate::errno::Errno;
-use crate::fs::{Description, Follow, Object as FileObject, OpenFlags, fd_arg, file_id, host_stat};
+use crate::fs::{
+    Description, Follow, Object as FileObject, OpenFlags, access, fd_arg, file_id, host_stat,
+};
 use crate::layout::{PAGE_SIZE, to_usize};
 use crate::process::Process;
 
@@ -217,6 +219,7 @@ impl Process {
         }
         let mode = PIN_MODE & !self.umask;
         self.kernel().pin_bpf(&resolved.host, object, mode)?;
+        access::own_new(self.root().ids(), self.credentials(), &resolved.host)?;
         self.notify_created(&resolved.host);
         Ok(0)
     }
@@ -234,9 +237,16 @@ impl Process {
             .kernel()
             .pinned_bpf(file_id(&st))
             .ok_or(Errno::EACCES)?;
-        let access = match (&object, flags & F_ACCESS) {
-            (Object::Map(_), F_RDONLY) => OpenFlags::RDONLY,
-            (Object::Map(_), F_WRONLY) => OpenFlags::WRONLY,
+        let asked = match flags & F_ACCESS {
+            F_RDONLY => OpenFlags::RDONLY,
+            F_WRONLY => OpenFlags::WRONLY,
+            _ => OpenFlags::RDWR,
+        };
+        let (ids, asks) = (self.root().ids(), OpenFlags(asked));
+        access::check_open(ids, self.credentials(), &resolved.host, asks)?;
+        // Only a map's descriptor is less than read-write.
+        let access = match &object {
+            Object::Map(_) => asked,
             _ => OpenFlags::RDWR,
         };
         self.bpf_fd(object, access)
@@ -537,6 +547,40 @@ mod tests {
         let attr = g.obj("/sys/fs/bpf/stats", fd, 0);
         assert_eq!(g.bpf(OBJ_PIN, &attr), ret(0));
         drop(g.dir);
+    }
+
+    #[test]
+    fn a_pin_opens_for_whom_its_mode_lets() {
+        let dir = TempDir::new();
+        std::fs::create_dir_all(dir.path().join("sys/fs/bpf")).unwrap();
+        let ids = crate::fs::IdMap::current_user_as(0, 0);
+        let root = crate::fs::Root::new(dir.path()).with_ids(ids);
+        let kernel = crate::kernel::Kernel::new();
+        let (p, scratch) =
+            crate::syscall::testing::process_rooted(&kernel, crate::syscall::testing::IDS, root);
+        let mut g = Guest { p, scratch, dir };
+        let bpffs = Tmpfs::bpf().unwrap();
+        let host = bpffs.host().to_path_buf();
+        g.p.root().mount(b"/sys/fs/bpf", host.clone(), Some(bpffs));
+        let program = bpf::Program::new(3, bpf::name(b"clat").unwrap());
+        for (name, mode, gid) in [("read", 0o440, 10001), ("others", 0o440, 0)] {
+            let pin = host.join(name);
+            let object = Object::Program(Arc::clone(&program));
+            kernel.pin_bpf(&pin, object, mode).unwrap();
+            access::give(ids, &pin, (0, gid)).unwrap();
+        }
+        g.p.set_ids_for_test(10001);
+        let attr = g.obj("/sys/fs/bpf/read", 0, F_RDONLY);
+        g.fd(OBJ_GET, &attr);
+        // Read-write unless it says otherwise.
+        for (path, flags) in [
+            ("/sys/fs/bpf/read", 0),
+            ("/sys/fs/bpf/read", F_WRONLY),
+            ("/sys/fs/bpf/others", F_RDONLY),
+        ] {
+            let attr = g.obj(path, 0, flags);
+            assert_eq!(g.bpf(OBJ_GET, &attr), err(Errno::EACCES), "{path} {flags}");
+        }
     }
 
     #[test]

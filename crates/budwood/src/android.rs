@@ -43,7 +43,17 @@ const PROPERTY_FILES: &[&str] = &[
 /// GPU, so Zygote does not preload graphics drivers. Its memfds answer
 /// ashmem's ioctls, as Android's kernels' do, and it has no `/dev/ashmem`,
 /// so libcutils makes shared memory regions from memfds.
+///
+/// Its heaps have the sizes Android gives phones with 6 GB of memory or
+/// more, in `phone-xhdpi-6144-dalvik-heap.mk`. With none set, a program's
+/// heap grows to 16 MB at most, too little for `system_server`.
 const DEVICE_PROPERTIES: &[(&str, &str)] = &[
+    ("dalvik.vm.heapgrowthlimit", "256m"),
+    ("dalvik.vm.heapmaxfree", "32m"),
+    ("dalvik.vm.heapminfree", "8m"),
+    ("dalvik.vm.heapsize", "512m"),
+    ("dalvik.vm.heapstartsize", "16m"),
+    ("dalvik.vm.heaptargetutilization", "0.5"),
     ("ro.dalvik.vm.enable_uffd_gc", "true"),
     ("ro.property_service.version", "2"),
     ("ro.zygote.disable_gl_preload", "true"),
@@ -1280,6 +1290,18 @@ mod tests {
                 .map(|(k, v)| (k.to_owned(), v.to_owned()))
                 .collect();
         assert_eq!(props, expect);
+    }
+
+    #[test]
+    fn heaps_have_a_phones_sizes_unless_the_image_says() {
+        let root = std::env::temp_dir().join(format!("budwood-heap-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("vendor")).unwrap();
+        std::fs::write(root.join("vendor/build.prop"), "dalvik.vm.heapsize=1g\n").unwrap();
+        let props = load_properties(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        let get = |name: &str| props.get(name).map(String::as_str);
+        assert_eq!(get("dalvik.vm.heapgrowthlimit"), Some("256m"));
+        assert_eq!(get("dalvik.vm.heapsize"), Some("1g"));
     }
 
     #[test]

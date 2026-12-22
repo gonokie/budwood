@@ -5,12 +5,14 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::sync::Arc;
 
 use super::{SysError, SysResult, SyscallResult};
+use crate::creds::Credentials;
 use crate::errno::Errno;
 use crate::fs::{
     Description, Follow, Name, Node, Object, OpenFile, OpenFlags, PATH_MAX, Resolved, STAT_SIZE,
     access, fd_arg, host_stat, stat_path,
 };
 use crate::layout::{PAGE_SIZE, align_down, to_usize};
+use crate::platform::XattrTarget;
 use crate::process::Process;
 use crate::selinux::ContextQuery;
 
@@ -67,13 +69,6 @@ fn host_ok(result: libc::c_int) -> Result<(), Errno> {
     } else {
         Err(Errno::last_host())
     }
-}
-
-/// Sets the mode of a host path without following a final host link (the
-/// guest's links were resolved already).
-fn chmod_host(path: &std::path::Path, mode: u32) -> Result<(), Errno> {
-    let path = c_path(path)?;
-    host_ok(crate::platform::chmod_nofollow(&path, mode))
 }
 
 /// The flags `fchownat` takes.
@@ -233,6 +228,17 @@ impl Process {
         path: &[u8],
         follow: Follow,
     ) -> Result<Resolved, Errno> {
+        self.resolve_as(self.credentials(), dirfd, path, follow)
+    }
+
+    /// [`Self::resolve_at`] with `who`'s rights to the directories on the way.
+    fn resolve_as(
+        &self,
+        who: &Credentials,
+        dirfd: u64,
+        path: &[u8],
+        follow: Follow,
+    ) -> Result<Resolved, Errno> {
         let base = self.at_base(dirfd, path)?;
         if follow == Follow::Yes
             && let Some(entry) = self.proc_entry(path)
@@ -250,7 +256,7 @@ impl Process {
                 }
             };
         }
-        self.root().resolve(&base, path, follow)
+        self.root().resolve_for(who, &base, path, follow)
     }
 
     /// The SELinux file at guest path `path`, which opens writable, if it
@@ -348,6 +354,7 @@ impl Process {
         while flags.has(OpenFlags::CREAT)
             && host_stat(&resolved.host, false).err() == Some(Errno::ENOENT)
         {
+            access::check_create(ids, self.credentials(), &resolved.host)?;
             // Exclusively, so as to know that it is new.
             match OpenFile::open(resolved, flags.with(OpenFlags::EXCL), mode) {
                 // Made by another meanwhile, for this open to find.
@@ -398,7 +405,11 @@ impl Process {
     pub(super) fn sys_fchown(&mut self, fd: u64, uid: u64, gid: u64) -> SysResult {
         let file = self.host_file(fd, "fchown")?;
         let (uid, gid) = Self::owner_args(uid, gid);
-        file.chown(self.root().ids(), uid, gid)?;
+        let ids = self.root().ids();
+        let target = XattrTarget::Fd(file.host_fd());
+        let mode = access::check_chown(ids, self.credentials(), target, uid, gid)?;
+        file.chown(ids, uid, gid)?;
+        access::drop_set_ids(target, mode)?;
         Ok(0)
     }
 
@@ -429,14 +440,30 @@ impl Process {
             self.resolve_at(dirfd, &path, follow)?.host
         };
         let (uid, gid) = Self::owner_args(uid, gid);
-        crate::fs::chown_path(self.root().ids(), &host, uid, gid)?;
+        let (ids, path) = (self.root().ids(), c_path(&host)?);
+        let target = XattrTarget::Path(&path);
+        let mode = access::check_chown(ids, self.credentials(), target, uid, gid)?;
+        crate::fs::chown_path(ids, &host, uid, gid)?;
+        access::drop_set_ids(target, mode)?;
         Ok(0)
     }
 
     pub(super) fn sys_fchmod(&mut self, fd: u64, mode: u64) -> SysResult {
         let mode = u32::try_from(mode & 0o7777).expect("masked");
-        self.host_file(fd, "fchmod")?.chmod(mode)?;
+        let file = self.host_file(fd, "fchmod")?;
+        let (ids, target) = (self.root().ids(), XattrTarget::Fd(file.host_fd()));
+        let mode = access::check_chmod(ids, self.credentials(), target, mode)?;
+        file.chmod(mode)?;
         Ok(0)
+    }
+
+    /// Sets the mode of a host path, if this process may, without following
+    /// a final host link (the guest's links were resolved already).
+    fn chmod_host(&self, host: &std::path::Path, mode: u32) -> Result<(), Errno> {
+        let path = c_path(host)?;
+        let (ids, target) = (self.root().ids(), XattrTarget::Path(&path));
+        let mode = access::check_chmod(ids, self.credentials(), target, mode)?;
+        host_ok(crate::platform::chmod_nofollow(&path, mode))
     }
 
     /// Resolves `dirfd` itself for `*at` calls with `AT_EMPTY_PATH` and an
@@ -465,7 +492,7 @@ impl Process {
             // The descriptor's file itself, which works even through an
             // O_PATH descriptor (unlike fchmod).
             let host = self.empty_path_host(dirfd, "fchmodat")?;
-            chmod_host(&host, mode)?;
+            self.chmod_host(&host, mode)?;
             return Ok(0);
         }
         let follow = if flags & AT_SYMLINK_NOFOLLOW == 0 {
@@ -479,7 +506,7 @@ impl Process {
             // Linux cannot change a link's own mode.
             return Err(Errno::EOPNOTSUPP.into());
         }
-        chmod_host(&resolved.host, mode)?;
+        self.chmod_host(&resolved.host, mode)?;
         Ok(0)
     }
 
@@ -487,9 +514,10 @@ impl Process {
         let path = self.read_path(path)?;
         let resolved = self.resolve_at(dirfd, &path, Follow::No)?;
         let mode = libc::mode_t::try_from(mode & 0o7777 & !u64::from(self.umask)).expect("masked");
+        let (ids, creds) = (self.root().ids(), self.credentials());
+        access::check_create(ids, creds, &resolved.host)?;
         // SAFETY: the path is NUL-terminated.
         host_ok(unsafe { libc::mkdir(c_path(&resolved.host)?.as_ptr(), mode) })?;
-        let (ids, creds) = (self.root().ids(), self.credentials());
         access::own_new(ids, creds, &resolved.host)?;
         for control in self.kernel().cgroups().made_directory(&resolved.host)? {
             access::own_new(ids, creds, &control)?;
@@ -515,6 +543,7 @@ impl Process {
             return Err(Errno::ENOENT.into());
         }
         self.kernel().cgroups().check_names_change(&resolved.host)?;
+        access::check_create(self.root().ids(), self.credentials(), &resolved.host)?;
         let target = CString::new(target).expect("read up to a NUL");
         // SAFETY: both paths are NUL-terminated.
         host_ok(unsafe { libc::symlink(target.as_ptr(), c_path(&resolved.host)?.as_ptr()) })?;
@@ -529,6 +558,7 @@ impl Process {
         }
         let path = self.read_path(path)?;
         let resolved = self.resolve_at(dirfd, &path, Follow::No)?;
+        access::check_remove(self.root().ids(), self.credentials(), &resolved.host)?;
         let host = c_path(&resolved.host)?;
         let watched = self.watched_entry(&resolved.host);
         if flags & AT_REMOVEDIR != 0 {
@@ -578,6 +608,16 @@ impl Process {
         let to_host = self.resolve_at(new_dirfd, &new, Follow::No)?.host;
         for host in [&from_host, &to_host] {
             self.kernel().cgroups().check_names_change(host)?;
+        }
+        // One that may not replace anything says so first.
+        if flags & RENAME_NOREPLACE == 0 || to_host.symlink_metadata().is_err() {
+            access::check_rename(
+                self.root().ids(),
+                self.credentials(),
+                &from_host,
+                &to_host,
+                flags & RENAME_EXCHANGE != 0,
+            )?;
         }
         let (from, to) = (c_path(&from_host)?, c_path(&to_host)?);
         let moved = self.watched_entry(&from_host);
@@ -706,6 +746,13 @@ impl Process {
                 Err(Errno::EACCES.into())
             };
         }
+        let real;
+        let who = if flags & AT_EACCESS == 0 {
+            real = self.credentials().for_access();
+            &real
+        } else {
+            self.credentials()
+        };
         let host = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
             self.empty_path_host(dirfd, "faccessat")?
         } else {
@@ -714,14 +761,7 @@ impl Process {
             } else {
                 Follow::No
             };
-            self.resolve_at(dirfd, &path, follow)?.host
-        };
-        let real;
-        let who = if flags & AT_EACCESS == 0 {
-            real = self.credentials().for_access();
-            &real
-        } else {
-            self.credentials()
+            self.resolve_as(who, dirfd, &path, follow)?.host
         };
         let want = u32::try_from(mode).expect("masked");
         access::check(self.root().ids(), who, &host, want)?;
@@ -932,13 +972,17 @@ impl Process {
         if !metadata.is_dir() {
             return Err(Errno::ENOTDIR.into());
         }
+        let ids = self.root().ids();
+        access::check(ids, self.credentials(), &resolved.host, access::EXEC)?;
         self.set_cwd(resolved.guest);
         Ok(0)
     }
 
     pub(super) fn sys_fchdir(&mut self, fd: u64) -> SysResult {
-        let path = directory(self.fds.get(fd_arg(fd)?)?)?.path().to_vec();
-        self.set_cwd(path);
+        let file = Arc::clone(directory(self.fds.get(fd_arg(fd)?)?)?);
+        let ids = self.root().ids();
+        access::check(ids, self.credentials(), file.host_path(), access::EXEC)?;
+        self.set_cwd(file.path().to_vec());
         Ok(0)
     }
 }
@@ -1840,6 +1884,8 @@ mod tests {
     #[test]
     fn chown_to_root_is_the_host_user_under_a_root() {
         let mut g = rooted_guest();
+        // Only root gives files away.
+        g.p.set_ids_for_test(0);
         let hosts = g.string(0, "/etc/hosts");
         for (owner, group) in [
             (0, 0),

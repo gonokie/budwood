@@ -94,7 +94,7 @@ fn with_mode<T>(
 }
 
 /// The host `stat` of `target`, not following a link.
-fn stat(target: XattrTarget<'_>) -> Result<libc::stat, Errno> {
+pub(super) fn stat(target: XattrTarget<'_>) -> Result<libc::stat, Errno> {
     match target {
         XattrTarget::Path(path) => {
             use std::os::unix::ffi::OsStrExt as _;
@@ -106,7 +106,7 @@ fn stat(target: XattrTarget<'_>) -> Result<libc::stat, Errno> {
 }
 
 /// Sets `target`'s mode on the host.
-fn set_mode(target: XattrTarget<'_>, mode: u32) -> Result<(), Errno> {
+pub(super) fn set_mode(target: XattrTarget<'_>, mode: u32) -> Result<(), Errno> {
     let result = match target {
         XattrTarget::Path(path) => crate::platform::chmod_nofollow(path, mode),
         XattrTarget::Fd(fd) => {

@@ -351,6 +351,10 @@ then beta.
 
 ### Fixed
 
+- A Binder call keeps its place in the receiver's buffer when the receiver
+  replies to the call that had the place before. The next one overwrote it,
+  so services crashed or misread what they were sent
+  ([#270](https://github.com/gonokie/budwood/issues/270)).
 - Android's programs may use as much heap as on a phone. The limit was 16 MB,
   and system_server sometimes ran out while Android started
   ([#284](https://github.com/gonokie/budwood/issues/284)).

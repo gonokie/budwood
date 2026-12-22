@@ -378,6 +378,7 @@ impl State {
                 to_thread: Some(sender.tid),
                 to_parent: None,
                 reply: true,
+                received: false,
                 data: copied.data,
                 security_ctx: None,
                 files: copied.files,

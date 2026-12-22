@@ -254,6 +254,8 @@ impl Process {
                 b"stat" => Some(self.stat_line(None).into_bytes()),
                 b"status" => Some(self.status(self.ids().pid).into_bytes()),
                 b"cmdline" => Some(self.cmdline().to_vec()),
+                b"cgroup" => self.kernel().cgroups().membership(self.ids().pid),
+                b"mounts" => Some(self.root().list_mounts()),
                 _ => match task_file(rest) {
                     Some((tid, b"stat")) if self.has_thread(tid) => {
                         Some(self.stat_line(Some(tid)).into_bytes())
@@ -268,7 +270,24 @@ impl Process {
         if let Some(contents) = crate::selinux::selinuxfs_file(path) {
             return Some(contents);
         }
+        // Any process's: the kernel knows it without asking the process.
+        if let Some(pid) = path
+            .strip_prefix(b"/proc/")
+            .and_then(|rest| rest.strip_suffix(b"/cgroup"))
+            .and_then(|pid| std::str::from_utf8(pid).ok()?.parse().ok())
+        {
+            // A thread is in its process's.
+            let pid = if self.has_thread(pid) {
+                self.ids().pid
+            } else {
+                pid
+            };
+            return self.kernel().cgroups().membership(pid);
+        }
         match path {
+            b"/proc/mounts" => Some(self.root().list_mounts()),
+            // One line for each controller.
+            b"/proc/cgroups" => Some(b"#subsys_name\thierarchy\tnum_cgroups\tenabled\n".to_vec()),
             b"/proc/meminfo" => Some(meminfo(self.mm.ram()).into_bytes()),
             b"/sys/devices/system/cpu/possible"
             | b"/sys/devices/system/cpu/present"

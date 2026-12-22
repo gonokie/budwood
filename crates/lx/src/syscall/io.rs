@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use super::{SysError, SyscallResult};
 use crate::errno::Errno;
-use crate::fs::{Description, OpenFile, PIPE_BUF, fd_arg};
+use crate::fs::{Description, Object, OpenFile, PIPE_BUF, fd_arg};
 use crate::layout::{PAGE_SIZE, to_usize};
 use crate::process::Process;
 use crate::signal::Signal;
@@ -150,8 +150,21 @@ impl Process {
         count: u64,
         offset: u64,
     ) -> Result<u64, SysError> {
+        let vectors = cap(vec![(buf, count)]);
+        let file = self.file(fd)?;
+        if let Some(Object::Cgroup(control)) = file.object_ref() {
+            if !file.is_readable() {
+                return Err(Errno::EBADF.into());
+            }
+            if offset.cast_signed() < 0 {
+                return Err(Errno::EINVAL.into());
+            }
+            return Ok(self.read_into(&vectors, |chunk, at| {
+                control.read_at(offset.saturating_add(at), chunk)
+            })?);
+        }
         let file = self.positioned(fd, offset, false)?;
-        Ok(self.read_at(&file, &cap(vec![(buf, count)]), offset)?)
+        Ok(self.read_at(&file, &vectors, offset)?)
     }
 
     pub(super) fn sys_pwrite64(

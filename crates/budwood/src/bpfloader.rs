@@ -696,6 +696,7 @@ pub fn bpffs(root: &Path, build: &str) -> io::Result<(Arc<Tmpfs>, Arc<Tmpfs>, Ve
     // An empty directory where file systems mount, as sysfs has.
     let sys_fs = tmpfs(Tmpfs::new(0o755))?;
     std::fs::create_dir(sys_fs.host().join("bpf"))?;
+    std::fs::create_dir(sys_fs.host().join("cgroup"))?;
     let bpffs = tmpfs(Tmpfs::bpf())?;
     let kernel = kernel_version(lx::syscall::KERNEL_RELEASE);
     let (dirs, pins) = plan(root, LOADER_VERSION, kernel, build)?;

@@ -70,11 +70,32 @@ struct Mount {
 }
 
 /// A tmpfs's contents: an empty host directory, removed with its last mount.
-/// A bpffs is one too, where BPF objects may also be pinned.
+/// The other file systems kept in memory are made of one too.
 #[derive(Debug)]
 pub struct Tmpfs {
     dir: PathBuf,
-    bpf: bool,
+    kind: Kind,
+}
+
+/// What file system a [`Tmpfs`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Tmpfs,
+    /// A bpffs, where BPF objects may also be pinned.
+    Bpf,
+    /// The cgroup v2 hierarchy (see [`crate::cgroup`]).
+    Cgroup,
+}
+
+impl Kind {
+    /// Its name, as `/proc/mounts` gives it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Tmpfs => "tmpfs",
+            Self::Bpf => "bpf",
+            Self::Cgroup => "cgroup2",
+        }
+    }
 }
 
 /// A bpffs's permissions, as Linux makes its root: sticky, and anyone's.
@@ -83,21 +104,26 @@ const BPFFS_MODE: u32 = 0o1777;
 impl Tmpfs {
     /// A new, empty file system with permissions `mode`.
     pub fn new(mode: u32) -> Result<Arc<Self>, Errno> {
-        Self::make(mode, false)
+        Self::make(mode, Kind::Tmpfs)
     }
 
     /// A new, empty bpffs, as `mount -t bpf` makes one.
     pub fn bpf() -> Result<Arc<Self>, Errno> {
-        Self::make(BPFFS_MODE, true)
+        Self::make(BPFFS_MODE, Kind::Bpf)
     }
 
-    fn make(mode: u32, bpf: bool) -> Result<Arc<Self>, Errno> {
+    /// An empty file system for [`crate::cgroup`] to fill.
+    pub(crate) fn cgroup() -> Result<Arc<Self>, Errno> {
+        Self::make(0o755, Kind::Cgroup)
+    }
+
+    fn make(mode: u32, kind: Kind) -> Result<Arc<Self>, Errno> {
         use std::os::unix::fs::PermissionsExt as _;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let prefix = format!("budwood-tmpfs-{}-", std::process::id());
         let dir = create_numbered(&std::env::temp_dir(), &prefix, &NEXT)
             .map_err(|e| Errno::from_io(&e))?;
-        let tmpfs = Arc::new(Self { dir, bpf });
+        let tmpfs = Arc::new(Self { dir, kind });
         let permissions = std::fs::Permissions::from_mode(mode & 0o7777);
         std::fs::set_permissions(&tmpfs.dir, permissions).map_err(|e| Errno::from_io(&e))?;
         Ok(tmpfs)
@@ -110,7 +136,7 @@ impl Tmpfs {
 
     /// Whether it is a bpffs.
     pub fn is_bpf(&self) -> bool {
-        self.bpf
+        self.kind == Kind::Bpf
     }
 }
 
@@ -255,6 +281,32 @@ impl Root {
         let at = components(at);
         let mounts = self.mounts.read().unwrap_or_else(PoisonError::into_inner);
         at.is_empty() || covering(&mounts, &at).is_some_and(|m| m.at == at)
+    }
+
+    /// The mounts, as `/proc/mounts` lists them. What is not kept in memory
+    /// is on the root's own file system.
+    pub(crate) fn list_mounts(&self) -> Vec<u8> {
+        let mounts = self.mounts.read().unwrap_or_else(PoisonError::into_inner);
+        let mut out = b"rootfs / rootfs rw 0 0\n".to_vec();
+        for mount in mounts.iter() {
+            // A bind is of the file system its source is in.
+            let kind = mounts
+                .iter()
+                .filter_map(|m| m.tmpfs.as_ref())
+                .find(|tmpfs| mount.host.starts_with(&tmpfs.dir))
+                .map_or("rootfs", |tmpfs| tmpfs.kind.name());
+            out.extend_from_slice(kind.as_bytes());
+            out.push(b' ');
+            for &byte in &join(&mount.at) {
+                if matches!(byte, b' ' | b'\t' | b'\n' | b'\\') {
+                    out.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+                } else {
+                    out.push(byte);
+                }
+            }
+            out.extend_from_slice(format!(" {kind} rw 0 0\n").as_bytes());
+        }
+        out
     }
 
     /// Takes away the latest mount at the canonical guest path `at`, and

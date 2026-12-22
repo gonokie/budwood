@@ -130,6 +130,8 @@ pub struct Launch<'a> {
     /// Host directories to bind at guest paths before the program starts,
     /// after the file systems, as `mount --bind` does.
     pub binds: Vec<(Vec<u8>, PathBuf)>,
+    /// Whether to mount the control groups, as Android's init does.
+    pub cgroups: bool,
     /// Binder services budwood answers, by the name servicemanager gives
     /// them.
     pub binder_services: Vec<(String, Arc<dyn HostService>)>,
@@ -143,6 +145,28 @@ pub struct Launch<'a> {
     /// Init's services, which control messages start and stop, if the
     /// system has them.
     pub init_services: Option<Arc<Services>>,
+}
+
+/// Mounts the control groups in `root`, where and with the owner and mode
+/// Android's `cgroups.json` has them, and makes the two groups init makes
+/// there for the system's processes and the apps'.
+fn mount_cgroups(kernel: &Kernel, root: &Root, owners: IdMap) -> Result<(), Errno> {
+    use std::os::unix::fs::PermissionsExt as _;
+    const AT: &[u8] = b"/sys/fs/cgroup";
+    const SYSTEM: u32 = 1000;
+    let fs = kernel.cgroups().file_system()?;
+    for group in ["", "system", "apps"] {
+        let host = fs.host().join(group);
+        if !group.is_empty() {
+            std::fs::create_dir(&host).map_err(|e| Errno::from_io(&e))?;
+            kernel.cgroups().made_directory(&host)?;
+        }
+        lx::fs::chown_path(owners, &host, SYSTEM, SYSTEM)?;
+        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o775))
+            .map_err(|e| Errno::from_io(&e))?;
+    }
+    root.mount(AT, fs.host().to_path_buf(), Some(fs));
+    Ok(())
 }
 
 /// How the program ended.
@@ -279,6 +303,10 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     let root = Root::new(launch.root).with_ids(launch.owners);
     for (at, tmpfs) in &launch.tmpfs {
         root.mount(at, tmpfs.host().to_path_buf(), Some(Arc::clone(tmpfs)));
+    }
+    if launch.cgroups {
+        mount_cgroups(&kernel, &root, launch.owners)
+            .map_err(|errno| RunError::Internal(format!("cannot make the cgroups: {errno:?}")))?;
     }
     for (at, host) in &launch.binds {
         root.mount(at, host.clone(), None);

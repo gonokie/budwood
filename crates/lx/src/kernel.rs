@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
 use crate::binder;
 use crate::bpf;
+use crate::cgroup::Cgroups;
 use crate::errno::Errno;
 use crate::fs::record_lock::RecordLocks;
 use crate::fs::{DatagramService, Name, Namespace, OpenFile, StreamService};
@@ -301,6 +302,8 @@ pub struct Kernel {
     /// The BPF objects pinned in a bpffs, by the identity of the host file
     /// that names each.
     bpf_pins: Mutex<BTreeMap<FileId, bpf::Object>>,
+    /// The control groups, and which each process is in.
+    cgroups: Arc<Cgroups>,
 }
 
 /// A file the runtime provides and changes: the host file each open opens,
@@ -379,6 +382,8 @@ impl Kernel {
                 waiters: Vec::new(),
             },
         );
+        drop(tree);
+        self.cgroups.enter(pid, ids.ppid);
         Ok(process)
     }
 
@@ -448,6 +453,7 @@ impl Kernel {
             }
         };
         if release {
+            self.cgroups.leave(pid);
             lock(&self.processes).remove(&pid);
             lock(&self.ids).release(pid);
         }
@@ -459,6 +465,7 @@ impl Kernel {
     /// parent should receive an exit signal (such as `SIGCHLD`).
     pub fn record_exit(&self, pid: u32, status: ExitStatus) -> Option<ExitNotice> {
         lock(&self.processes).remove(&pid);
+        self.cgroups.leave(pid);
         let mut released_id = None;
         let notice = {
             let mut tree = lock(&self.tree);
@@ -915,6 +922,11 @@ impl Kernel {
     pub(crate) fn move_cookie(&self) -> u32 {
         let order = std::sync::atomic::Ordering::Relaxed;
         self.move_cookie.fetch_add(1, order).wrapping_add(1)
+    }
+
+    /// The control groups.
+    pub fn cgroups(&self) -> &Arc<Cgroups> {
+        &self.cgroups
     }
 
     /// The record locks, locked.

@@ -747,7 +747,7 @@ impl Composer {
         callbacks.send(news.calls, &news.done);
         // Before the next refresh, so before a buffer in it is given back.
         if let Some((screen, frame)) = frame {
-            screen.show(&frame);
+            screen.show(frame);
         }
     }
 }
@@ -1447,7 +1447,7 @@ mod tests {
     struct Seen(Mutex<usize>);
 
     impl Screen for Seen {
-        fn show(&self, _: &Frame) {
+        fn show(&self, _: Frame) {
             *lock(&self.0) += 1;
         }
     }

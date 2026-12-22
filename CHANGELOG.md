@@ -25,6 +25,9 @@ then beta.
   the wallpaper. budwood makes the Vulkan driver that Android loads, and passes
   its calls to the Mac's library. Nothing is shown on the Mac yet
   ([#286](https://github.com/gonokie/budwood/issues/286)).
+- Files mapped shared may take the address space above guest RAM too, so
+  Android can run more than 20 processes
+  ([#306](https://github.com/gonokie/budwood/issues/306)).
 - With an Android root, programs allocate graphics buffers and draw in them
   with the CPU, and share them with each other. budwood answers for the
   allocator, and makes the library that Android loads to map its buffers

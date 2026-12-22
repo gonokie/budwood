@@ -386,6 +386,7 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     let vm = Vm::new()?;
     map_guest_memory(&vm, lock(&process).mm.ram(), &shim_memory)?;
     let window_space = WindowSpace::new(Box::new(Windows(vm.stage2())));
+    window_space.use_above_ram(config.ram_size);
     lock(&process)
         .mm
         .set_window_space(Arc::clone(&window_space));

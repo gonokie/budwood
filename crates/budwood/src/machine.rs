@@ -16,6 +16,7 @@ use core::fmt;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write as _};
 use std::num::NonZeroUsize;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -286,7 +287,7 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
         pin.pin(&kernel, launch.owners)
             .map_err(|e| RunError::Internal(format!("cannot pin a BPF object: {e}")))?;
     }
-    clean_dev_socket(launch.root, &root);
+    let _in_use = claim_root(launch.root, &root);
     if let (Some(properties), Some(services)) = (&launch.properties, &launch.init_services) {
         properties.control(Arc::clone(services));
     }
@@ -431,6 +432,27 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
         *abort_message = lock(&process).abort_message();
     }
     Ok(outcome)
+}
+
+/// `flock`'s exclusive lock, if no one else holds the file's.
+const TRY_EXCLUSIVE: libc::c_int = libc::LOCK_EX | libc::LOCK_NB;
+
+/// Says that this budwood uses the root at `root_path`, until what it gives
+/// is dropped, and has `/dev/socket` start afresh if no other uses it now:
+/// another's sockets there are not stale.
+fn claim_root(root_path: &Path, root: &Root) -> Option<std::fs::File> {
+    let claim = std::fs::File::open(root_path).ok()?;
+    let lock = |operation| {
+        // SAFETY: flock has no memory-safety preconditions.
+        unsafe { libc::flock(claim.as_raw_fd(), operation) == 0 }
+    };
+    // Each user of the root holds the lock shared, so only one alone there
+    // gets it to itself. Others then wait here until it has cleaned.
+    if lock(TRY_EXCLUSIVE) {
+        clean_dev_socket(root_path, root);
+    }
+    lock(libc::LOCK_SH);
+    Some(claim)
 }
 
 /// Removes stale Unix socket files left under `/dev/socket` by earlier runs
@@ -2207,6 +2229,32 @@ fn trace(thread: Option<Tid>, call: &str, result: &Result<SyscallResult, Syscall
 mod tests {
     use super::*;
     use lx::syscall::table::nr;
+
+    #[test]
+    fn dev_socket_is_cleaned_only_when_no_other_budwood_uses_the_root() {
+        let dir = std::env::temp_dir().join(format!("budwood-claim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dev/socket")).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let root = Root::new(&dir);
+        let socket = dir.join("dev/socket/s");
+        let bind = || drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        bind();
+        let first = claim_root(&dir, &root);
+        assert!(!socket.exists(), "left by an earlier run");
+        bind();
+        let second = claim_root(&dir, &root);
+        assert!(socket.exists(), "the first may be using it");
+        // The second still uses the root.
+        drop(first);
+        let third = claim_root(&dir, &root);
+        assert!(socket.exists());
+        drop((second, third));
+        assert!(claim_root(&dir, &root).is_some());
+        assert!(!socket.exists(), "no one is left");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(claim_root(&dir, &root).is_none());
+    }
 
     #[test]
     fn trace_formats_results() {

@@ -10,6 +10,9 @@ then beta.
 
 ### Added
 
+- Android finishes booting: the compositor takes WindowManager's word that it
+  has. The launcher and other apps start
+  ([#305](https://github.com/gonokie/budwood/issues/305)).
 - `--window` shows Android's display in a macOS window: the compositor draws
   the layers of every program together at each refresh. There is no touch or
   keyboard yet ([#300](https://github.com/gonokie/budwood/issues/300)).

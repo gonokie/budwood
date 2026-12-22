@@ -55,6 +55,7 @@ pub const NAME: &str = "SurfaceFlingerAIDL";
 pub const TRANSACTIONS_NAME: &str = "SurfaceFlinger";
 
 /// `ISurfaceComposer`'s calls budwood answers.
+const BOOT_FINISHED: u32 = 1;
 const CREATE_DISPLAY_EVENT_CONNECTION: u32 = 2;
 const CREATE_CONNECTION: u32 = 3;
 const GET_PHYSICAL_DISPLAY_IDS: u32 = 6;
@@ -303,6 +304,9 @@ impl HostService for Compositor {
     fn call(&self, code: u32, _data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
         let display = self.display;
         match code {
+            // There is no boot animation to end. WindowManager asks again and
+            // again until this succeeds, and Android boots no further.
+            BOOT_FINISHED => Parcel::ok(|_| {}),
             CREATE_DISPLAY_EVENT_CONNECTION => Parcel::ok(|r| {
                 r.service(Arc::new(EventConnection {
                     vsync: Arc::clone(&self.vsync),
@@ -611,6 +615,7 @@ mod tests {
     #[test]
     fn the_display_refreshes_at_its_rate() {
         let compositor = Compositor::new(HEADLESS);
+        assert_eq!(call(&compositor, 1), Ok(words(&[0])), "booted");
         let stats = words_of(&call(&compositor, 10).unwrap());
         assert_eq!(
             [&stats[..3], &stats[5..]],
@@ -636,7 +641,7 @@ mod tests {
             EX_UNSUPPORTED_OPERATION,
             "budwood's display has no such feature",
         );
-        for code in [1, 9, 11, 33, 35, 67, 69, 76] {
+        for code in [4, 9, 11, 33, 35, 67, 69, 76] {
             assert_ne!(code, CREATE_CONNECTION);
             assert_eq!(
                 call(&compositor, code),

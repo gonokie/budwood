@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use crate::errno::Errno;
-use crate::fs::{Description, FdTable, OpenFile, seal};
+use crate::fs::{Description, FdTable, OpenFile};
 use crate::gralloc::{
     Buffer, CPU_USAGE, HEADER_LEN, HEADER_SIZE, MAX_ENCODED, STANDARD_METADATA, Slot, decode,
     encode,
@@ -350,9 +350,10 @@ impl Process {
     }
 }
 
-/// The buffer `file` holds, if all of it is there to map.
+/// The buffer `file` holds, if all of it is there to map. A program's own
+/// memfd is none, whatever it says: on the host it is a file.
 fn buffer_in(file: &OpenFile) -> Option<Buffer> {
-    if !file.is_memory() || !file.is_writable() || !file.may_write_shared() {
+    if !file.is_memory_object() {
         return None;
     }
     let mut header = [0; HEADER_LEN];
@@ -373,18 +374,18 @@ pub fn pixels(file: &Description) -> Option<(Buffer, HostMapping)> {
 }
 
 /// The file of a new buffer: what `buffer` describes, its pixels 0. Its
-/// size is sealed, so no program can take pages from under another.
+/// size cannot change, so no program can take pages from under another, and
+/// it is no file on a disk, which the GPU must not be given.
 pub fn buffer_file(buffer: &Buffer) -> Result<OpenFile, Errno> {
-    let file = OpenFile::memfd(&buffer.descriptor.name, 0o600, 0)?;
-    file.truncate(buffer.file_size())?;
+    let file = OpenFile::memory_object(&buffer.descriptor.name, buffer.file_size())?;
     file.pwrite(&buffer.header(), 0)?;
-    file.add_seals(seal::SHRINK + seal::GROW + seal::SEAL)?;
     Ok(file)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::seal;
     use crate::gralloc::{Descriptor, format, metadata};
     use crate::layout::HOST_PAGE_SIZE;
     use crate::syscall::SyscallResult;
@@ -426,6 +427,11 @@ mod tests {
         // SAFETY: the mapping is that long, and nobody writes to it.
         let read = unsafe { std::slice::from_raw_parts(host.base().as_ptr(), 5) };
         assert_eq!(read, b"pixel");
+        // A program's own file is none, even with a buffer's header.
+        let forged = OpenFile::memfd(b"x", 0o600, 0).unwrap();
+        forged.truncate(made.file_size()).unwrap();
+        forged.pwrite(&made.header(), 0).unwrap();
+        assert!(pixels(&Description::Host(Arc::new(forged))).is_none());
         let other = OpenFile::memfd(b"x", 0o600, 0).unwrap();
         assert!(pixels(&Description::Host(Arc::new(other))).is_none());
     }

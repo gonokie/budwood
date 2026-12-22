@@ -5,7 +5,7 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::{DirEntryExt as _, FileTypeExt as _, MetadataExt as _};
 use std::path::Path;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::ids::IdMap;
@@ -55,6 +55,34 @@ fn unlinked_temp_file() -> Result<OwnedFd, Errno> {
     }
     // SAFETY: F_SETFD has no memory-safety preconditions.
     if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        return Err(Errno::last_host());
+    }
+    Ok(host)
+}
+
+/// A shared memory object of `len` bytes with no name, all 0.
+fn unlinked_memory_object(len: u64) -> Result<OwnedFd, Errno> {
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    let len = libc::off_t::try_from(len).map_err(|_| Errno::ENOMEM)?;
+    // The name lives only until `shm_unlink` below, and macOS allows 31
+    // bytes.
+    let n = MADE.fetch_add(1, Ordering::Relaxed);
+    let name = format!("/budwood-{}-{n:x}", std::process::id());
+    let name = std::ffi::CString::new(name).expect("no NUL in it");
+    let flags = [libc::O_RDWR, libc::O_CREAT, libc::O_EXCL].iter().sum();
+    // SAFETY: `name` is NUL-terminated. The descriptor closes on exec.
+    let fd = unsafe { libc::shm_open(name.as_ptr(), flags, 0o600) };
+    if fd.is_negative() {
+        return Err(Errno::last_host());
+    }
+    // SAFETY: `fd` was just created and is owned by nothing else.
+    let host = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: `name` is NUL-terminated.
+    if unsafe { libc::shm_unlink(name.as_ptr()) } != 0 {
+        return Err(Errno::last_host());
+    }
+    // SAFETY: ftruncate has no memory-safety preconditions.
+    if unsafe { libc::ftruncate(fd, len) } != 0 {
         return Err(Errno::last_host());
     }
     Ok(host)
@@ -437,7 +465,22 @@ pub struct OpenFile {
     /// A memfd's seals and writable-mapping count, shared by every description
     /// of it across processes; `None` for other files.
     memfd: Option<Arc<MemfdState>>,
+    /// Its number and size, if it is a shared memory object of the host's,
+    /// and no file of a file system.
+    object: Option<MemoryObject>,
 }
+
+/// A shared memory object, as its [`OpenFile`] tells of it: the host can
+/// neither tell one from another, nor give the size it was made with.
+#[derive(Debug, Clone, Copy)]
+struct MemoryObject {
+    number: u64,
+    size: u64,
+}
+
+/// The device number shared memory objects have for the guest: none of the
+/// host's file systems.
+const OBJECT_DEVICE: libc::dev_t = libc::dev_t::MAX;
 
 impl OpenFile {
     /// Opens a resolved path. `mode` is the permission for a created file.
@@ -468,6 +511,7 @@ impl OpenFile {
             directory: Mutex::new(Directory::default()),
             listing: None,
             memfd: None,
+            object: None,
         })
     }
 
@@ -534,6 +578,80 @@ impl OpenFile {
         Ok(Self::unnamed(host, &path, OpenFlags::RDWR, Some(seals)))
     }
 
+    /// A memfd named `name` of `len` bytes, all 0, whose size cannot change,
+    /// for memory the GPU uses too. On the host it is a shared memory object,
+    /// and never a file on a disk: macOS deadlocks when it writes a file back
+    /// just as the GPU's driver faults in pages of it, and nothing but a
+    /// restart ends that.
+    ///
+    /// It is there to be mapped. `read(2)`, `write(2)` and `lseek(2)` at its
+    /// offset fail, as the host has none for such an object.
+    pub fn memory_object(name: &[u8], len: u64) -> Result<Self, Errno> {
+        static MADE: AtomicU64 = AtomicU64::new(1);
+        let host = unlinked_memory_object(len)?;
+        let path = [b"/memfd:", name, b" (deleted)"].concat();
+        let seals = seal::SHRINK + seal::GROW + seal::SEAL;
+        let mut file = Self::unnamed(host, &path, OpenFlags::RDWR, Some(seals));
+        file.object = Some(MemoryObject {
+            number: MADE.fetch_add(1, Ordering::Relaxed),
+            size: len,
+        });
+        Ok(file)
+    }
+
+    /// Whether it is a [`Self::memory_object`].
+    pub fn is_memory_object(&self) -> bool {
+        self.object.is_some()
+    }
+
+    /// The host's mapping of `object`, for the runtime to read or write the
+    /// `len` bytes at `offset`; and where in it those that are in the object
+    /// start, and how many they are.
+    fn map_part(
+        &self,
+        object: MemoryObject,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<(HostMapping, usize, usize)>, Errno> {
+        let len = object.size.saturating_sub(offset).min(len as u64);
+        if len == 0 {
+            return Ok(None);
+        }
+        // All of it: only the pages that are used cost anything.
+        let mapping = self.map_host(0, object.size, true)?;
+        let small = |n: u64| usize::try_from(n).map_err(|_| Errno::EINVAL);
+        Ok(Some((mapping, small(offset)?, small(len)?)))
+    }
+
+    fn read_object(
+        &self,
+        object: MemoryObject,
+        buf: &mut [u8],
+        offset: u64,
+    ) -> Result<usize, Errno> {
+        let Some((mapping, at, len)) = self.map_part(object, offset, buf.len())? else {
+            return Ok(0);
+        };
+        // SAFETY: `at` is in the mapping.
+        let from = unsafe { mapping.base().add(at) };
+        // SAFETY: `len` bytes from there are in the mapping, and `buf` has
+        // them too and is the host's own. The guest may write meanwhile, as
+        // with any shared memory.
+        unsafe { from.copy_to_nonoverlapping(NonNull::from(buf).cast(), len) };
+        Ok(len)
+    }
+
+    fn write_object(&self, object: MemoryObject, data: &[u8], offset: u64) -> Result<usize, Errno> {
+        let Some((mapping, at, len)) = self.map_part(object, offset, data.len())? else {
+            return Ok(0);
+        };
+        // SAFETY: `at` is in the mapping.
+        let to = unsafe { mapping.base().add(at) };
+        // SAFETY: as for reading.
+        unsafe { to.copy_from_nonoverlapping(NonNull::from(data).cast(), len) };
+        Ok(len)
+    }
+
     /// `len` bytes of zeros to map shared, as a shared anonymous mapping
     /// is: Linux backs one with an unnamed file too.
     pub fn shared_anonymous(len: u64) -> Result<Self, Errno> {
@@ -560,6 +678,7 @@ impl OpenFile {
                     writable_mappings: Arc::new(AtomicUsize::new(0)),
                 })
             }),
+            object: None,
         }
     }
 
@@ -600,6 +719,7 @@ impl OpenFile {
             directory: Mutex::new(Directory::default()),
             listing: None,
             memfd: None,
+            object: None,
         })
     }
 
@@ -690,6 +810,9 @@ impl OpenFile {
     /// waiting. Regular files are always ready.
     pub fn poll(&self) -> u32 {
         use crate::wait::events;
+        if self.object.is_some() {
+            return events::IN + events::OUT + events::RDNORM + events::WRNORM;
+        }
         let mut pollfd = libc::pollfd {
             fd: self.host_fd(),
             events: libc::POLLIN | libc::POLLPRI | libc::POLLOUT,
@@ -732,6 +855,9 @@ impl OpenFile {
     /// Reads at `offset` without moving the file offset.
     pub fn pread(&self, buf: &mut [u8], offset: u64) -> Result<usize, Errno> {
         self.check_access(false)?;
+        if let Some(object) = self.object {
+            return self.read_object(object, buf, offset);
+        }
         let offset = i64::try_from(offset).map_err(|_| Errno::EINVAL)?;
         // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
         host_result(unsafe {
@@ -772,6 +898,9 @@ impl OpenFile {
     fn write_exactly_at(&self, data: &[u8], offset: u64) -> Result<usize, Errno> {
         self.check_access(true)?;
         self.check_write_seals(offset, data.len())?;
+        if let Some(object) = self.object {
+            return self.write_object(object, data, offset);
+        }
         let at = i64::try_from(offset).map_err(|_| Errno::EINVAL)?;
         host_result(crate::platform::pwrite_at(self.host_fd(), data, at))
     }
@@ -797,6 +926,10 @@ impl OpenFile {
         if (len < size && self.sealed(seal::SHRINK)) || (len > size && self.sealed(seal::GROW)) {
             return Err(Errno::EPERM);
         }
+        if self.object.is_some() {
+            // As it is: the host sets such an object's size once.
+            return Ok(());
+        }
         let len = libc::off_t::try_from(len).map_err(|_| Errno::EINVAL)?;
         // SAFETY: ftruncate has no memory-safety preconditions.
         if unsafe { libc::ftruncate(self.host_fd(), len) } != 0 {
@@ -816,6 +949,10 @@ impl OpenFile {
         }
         if !self.is_regular_or_directory() {
             return Err(Errno::EINVAL);
+        }
+        if self.object.is_some() {
+            // Nothing to flush it to.
+            return Ok(());
         }
         if crate::platform::sync_fd(self.host_fd()) != 0 {
             return Err(Errno::last_host());
@@ -940,7 +1077,15 @@ impl OpenFile {
     }
 
     fn host_stat(&self) -> Result<libc::stat, Errno> {
-        host_fd_stat(self.host_fd())
+        let mut st = host_fd_stat(self.host_fd())?;
+        if let Some(object) = self.object {
+            // A regular file, as Linux has a memfd, unlike any other.
+            st.st_mode = libc::S_IFREG + 0o600;
+            st.st_dev = OBJECT_DEVICE;
+            st.st_ino = object.number;
+            st.st_size = libc::off_t::try_from(object.size).map_err(|_| Errno::EOVERFLOW)?;
+        }
+        Ok(st)
     }
 
     /// Whether this is a regular file.
@@ -1120,6 +1265,10 @@ impl SharedFile for OpenFile {
 
 impl FileContents for OpenFile {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(object) = self.object {
+            let read = self.read_object(object, buf, offset);
+            return read.map_err(|_| std::io::Error::from_raw_os_error(libc::EIO));
+        }
         let offset =
             i64::try_from(offset).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
         // SAFETY: `buf` is valid for writes of `buf.len()` bytes. Mappings
@@ -1138,12 +1287,98 @@ impl FileContents for OpenFile {
 mod tests {
     use super::*;
     use crate::fs::testing::TempDir;
+    use crate::layout::HOST_PAGE_SIZE;
 
     fn resolved(dir: &TempDir, name: &str) -> Resolved {
         Resolved {
             guest: format!("/{name}").into_bytes(),
             host: dir.path().join(name),
         }
+    }
+
+    /// Whether the host has the memory at `base` in a file of a file system,
+    /// as `proc_pidinfo` tells.
+    #[cfg(target_os = "macos")]
+    fn is_in_a_file(base: NonNull<u8>) -> bool {
+        const PROC_PIDREGIONPATHINFO: libc::c_int = 8;
+        /// `proc_regioninfo`'s size, and in the `vinfo_stat` after it the
+        /// inode's place.
+        const INODE: usize = 96 + 8;
+        let mut info = [0u8; 4096];
+        let pid = libc::c_int::try_from(std::process::id()).unwrap();
+        // SAFETY: `info` is a valid out-buffer of its size, more than
+        // `proc_regionwithpathinfo` takes.
+        let len = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                PROC_PIDREGIONPATHINFO,
+                base.as_ptr() as u64,
+                info.as_mut_ptr().cast(),
+                1272,
+            )
+        };
+        assert_eq!(len, 1272, "{}", std::io::Error::last_os_error());
+        info[INODE..INODE + 8] != [0; 8]
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn memory_objects_are_in_no_file() {
+        // The kernel may write a file back at any time, and deadlock with
+        // the GPU's driver.
+        let map = |file: OpenFile| file.map_host(0, HOST_PAGE_SIZE, true).unwrap();
+        let object = map(OpenFile::memory_object(b"x", HOST_PAGE_SIZE).unwrap());
+        let file = map(OpenFile::shared_anonymous(HOST_PAGE_SIZE).unwrap());
+        for mapping in [&object, &file] {
+            // SAFETY: the mapping has a byte, and nobody else uses it.
+            unsafe { mapping.base().write_volatile(1) };
+        }
+        assert!(is_in_a_file(file.base()), "how a file looks");
+        assert!(!is_in_a_file(object.base()));
+    }
+
+    #[test]
+    fn memory_objects_are_files_to_the_guest() {
+        let size = 2 * HOST_PAGE_SIZE + 5;
+        let make = || OpenFile::memory_object(b"name", size).unwrap();
+        let (file, other) = (make(), make());
+        assert!(file.is_memory_object() && file.is_memory() && file.is_regular());
+        assert!(
+            !OpenFile::memfd(b"name", 0o600, 0)
+                .unwrap()
+                .is_memory_object()
+        );
+        assert_eq!(file.path(), b"/memfd:name (deleted)");
+        assert_eq!(SharedFile::size(&file), Ok(size));
+        assert_eq!(file.identity(), file.identity());
+        assert_ne!(file.identity(), other.identity());
+        // Read and written across pages, and no further than its end.
+        let at = HOST_PAGE_SIZE - 2;
+        assert_eq!(file.pwrite(b"across", at), Ok(6));
+        let mut read = [9; 8];
+        assert_eq!(file.pread(&mut read, at - 1), Ok(8));
+        assert_eq!(&read, b"\0across\0");
+        assert_eq!(file.read_at(at, &mut read).unwrap(), 8);
+        assert_eq!(&read, b"across\0\0");
+        assert_eq!(file.pread(&mut read, size - 3), Ok(3));
+        assert_eq!(file.pread(&mut read, size), Ok(0));
+        assert_eq!(file.pread(&mut read, u64::MAX), Ok(0));
+        assert_eq!(file.pwrite(b"four", size - 3), Err(Errno::EPERM), "grow");
+        // Every mapping of it is the same memory.
+        let mapping = file.map_host(0, HOST_PAGE_SIZE, false).unwrap();
+        file.pwrite(b"z", 3).unwrap();
+        // SAFETY: the byte is in the mapping.
+        let byte = unsafe { mapping.base().add(3) };
+        // SAFETY: as above, and nobody writes it now.
+        assert_eq!(unsafe { byte.read_volatile() }, b'z');
+        // Its size stays, and there is nothing to flush it to.
+        assert_eq!(file.truncate(size), Ok(()));
+        assert_eq!(file.truncate(size + 1), Err(Errno::EPERM));
+        assert_eq!(file.truncate(0), Err(Errno::EPERM));
+        assert_eq!(file.sync(), Ok(()));
+        use crate::wait::events;
+        let ready = events::IN | events::OUT | events::RDNORM | events::WRNORM;
+        assert_eq!(file.poll(), ready);
     }
 
     #[test]
@@ -1247,7 +1482,7 @@ mod tests {
         std::fs::write(dir.path().join("f"), b"before").unwrap();
         let rw = OpenFile::open(&resolved(&dir, "f"), OpenFlags(OpenFlags::RDWR), 0).unwrap();
         let ro = OpenFile::open(&resolved(&dir, "f"), OpenFlags(OpenFlags::RDONLY), 0).unwrap();
-        let page = usize::try_from(crate::layout::HOST_PAGE_SIZE).unwrap();
+        let page = usize::try_from(HOST_PAGE_SIZE).unwrap();
         let shared = rw.map_host(0, page as u64, true).unwrap();
         let read_only = ro.map_host(0, page as u64, false).unwrap();
         assert_eq!(shared.len(), page);
@@ -1279,9 +1514,7 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
         let ro = OpenFile::open(&resolved(&dir, "f"), OpenFlags(OpenFlags::RDONLY), 0).unwrap();
         assert!(ro.reopen_read_write().is_none());
-        let mapping = ro
-            .map_host(0, crate::layout::HOST_PAGE_SIZE, false)
-            .unwrap();
+        let mapping = ro.map_host(0, HOST_PAGE_SIZE, false).unwrap();
         assert_eq!(mapped(&mapping, 4), b"kept");
         // Nor is another file at its path taken for it.
         std::fs::write(dir.path().join("g"), b"other").unwrap();

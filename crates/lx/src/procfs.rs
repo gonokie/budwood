@@ -605,6 +605,8 @@ impl Process {
             ("CapBnd", mask(caps.bounding)),
             ("CapAmb", mask(caps.ambient)),
             ("NoNewPrivs", u8::from(thread.no_new_privs).to_string()),
+            ("Seccomp", thread.filters.mode().to_string()),
+            ("Seccomp_filters", thread.filters.count().to_string()),
         ];
         lines
             .iter()

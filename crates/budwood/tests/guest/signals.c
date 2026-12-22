@@ -15,11 +15,15 @@
 #define NR_nanosleep 101
 #define NR_clone 220
 #define NR_wait4 260
+#define NR_prctl 167
+#define NR_getuid 174
+#define NR_getgid 176
 
 #define SIGUSR1 10
 #define SIGSEGV 11
 #define SIGUSR2 12
 #define SIGCHLD 17
+#define SIGSYS 31
 #define SIGWINCH 28
 #define EINTR 4
 #define SA_SIGINFO 4
@@ -257,6 +261,60 @@ static int sigsuspend(void) {
     return 0;
 }
 
+/* A seccomp filter fails one call, traps another, whose handler gives the
+ * result, and ends a child that makes a third. */
+
+struct sock_filter {
+    unsigned short code;
+    u8 jt, jf;
+    u32 k;
+};
+
+static u64 trapped_at;
+
+static void on_sigsys(int sig, void *info, void *uc) {
+    CHECK(sig == SIGSYS);
+    CHECK(((i32 *)info)[1] == 7);
+    CHECK(SI_CODE(info) == 1);
+    CHECK(((i32 *)info)[6] == NR_getuid);
+    CHECK(((u32 *)info)[7] == 0xc00000b7);
+    CHECK(UC_X(uc, 0) == 0x1234 && UC_X(uc, 8) == NR_getuid);
+    trapped_at = SI_ADDR(info);
+    CHECK(UC_PC(uc) == trapped_at);
+    UC_X(uc, 0) = 0x5eed;
+}
+
+static int seccomp(void) {
+    static const struct sock_filter code[] = {
+        {0x20, 0, 0, 0},           /* the call's number */
+        {0x15, 0, 1, NR_getppid},  {0x06, 0, 0, 0x0005000d}, /* EACCES */
+        {0x15, 0, 1, NR_getuid},   {0x06, 0, 0, 0x00030007}, /* trap */
+        {0x15, 0, 1, NR_getgid},   {0x06, 0, 0, 0x80000000}, /* kill */
+        {0x06, 0, 0, 0x7fff0000},
+    };
+    struct {
+        unsigned short count;
+        const struct sock_filter *code;
+    } program = {sizeof code / sizeof *code, code};
+    install(SIGSYS, on_sigsys, 0);
+    CHECK(syscall5(NR_prctl, 38, 1, 0, 0, 0) == 0); /* no new privileges */
+    CHECK(syscall5(NR_prctl, 22, 2, &program, 0, 0) == 0);
+    CHECK(syscall0(NR_getpid) > 0);
+    CHECK(syscall0(NR_getppid) == -13);
+    CHECK(syscall1(NR_getuid, 0x1234) == 0x5eed);
+    CHECK(*(u32 *)(trapped_at - 4) == 0xd4000001); /* svc #0 */
+    i64 child = syscall6(NR_clone, SIGCHLD, 0, 0, 0, 0, 0);
+    if (child == 0) {
+        syscall0(NR_getgid);
+        exit_group(0);
+    }
+    int status = -1;
+    CHECK(syscall4(NR_wait4, child, (i64)&status, 0, 0) == child);
+    CHECK((status & 0x7f) == SIGSYS);
+    put("filtered\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc == 2);
@@ -266,6 +324,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "stack-overflow")) return stack_overflow();
     if (str_eq(what, "bad-return")) return bad_return();
     if (str_eq(what, "sigsuspend")) return sigsuspend();
+    if (str_eq(what, "seccomp")) return seccomp();
     put_fd(2, "unknown scenario\n");
     return 2;
 }

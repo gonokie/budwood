@@ -294,7 +294,7 @@ fn mnt_is_a_tmpfs_filled_as_init_fills_it() {
 }
 
 #[test]
-fn the_bpffs_holds_what_netbpfload_would_have_pinned() {
+fn the_bpffs_holds_what_the_bpf_loaders_would_have_pinned() {
     let Some(root) = android_root() else { return };
     // What the Connectivity module checks before system_server goes on.
     let r = android(
@@ -306,7 +306,9 @@ fn the_bpffs_holds_what_netbpfload_would_have_pinned() {
             "cd /sys/fs/bpf && /system/bin/toybox stat -c '%A %u %g %C %n' . net_shared \
              net_shared/map_clatd_clat_egress4_map \
              net_shared/prog_clatd_schedcls_ingress6_clat_ether \
-             netd_shared/map_netd_uid_owner_map",
+             netd_shared/map_netd_uid_owner_map \
+             map_gpuMem_gpu_mem_total_map memevents/map_bpfMemEvents_ams_rb && \
+             ! test -e map_timeInState_uid_time_in_state_map",
         ],
     )
     .success();
@@ -317,7 +319,9 @@ fn the_bpffs_holds_what_netbpfload_would_have_pinned() {
          -rw-rw---- 0 1000 u:object_r:fs_bpf_net_shared:s0 net_shared/map_clatd_clat_egress4_map\n\
          -r--r----- 0 1000 u:object_r:fs_bpf_net_shared:s0 \
          net_shared/prog_clatd_schedcls_ingress6_clat_ether\n\
-         -r--rw---- 0 3007 u:object_r:fs_bpf_netd_readonly:s0 netd_shared/map_netd_uid_owner_map\n"
+         -r--rw---- 0 3007 u:object_r:fs_bpf_netd_readonly:s0 netd_shared/map_netd_uid_owner_map\n\
+         -rw-r----- 0 1003 u:object_r:fs_bpf:s0 map_gpuMem_gpu_mem_total_map\n\
+         -rw-rw---- 0 1000 u:object_r:fs_bpf_memevents:s0 memevents/map_bpfMemEvents_ams_rb\n"
     );
     assert!(
         !root.join("sys/fs").exists(),

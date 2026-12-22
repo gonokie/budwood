@@ -67,11 +67,14 @@ const VMALLOC_TOTAL_KB: u64 = 133_141_626_880;
 /// that parsers find what they look for. The frames handed out are the
 /// programs' anonymous memory; host files are mapped as windows, outside
 /// RAM, so there is no page cache, and there is no swap.
-fn meminfo(ram: &GuestRam) -> String {
+///
+/// No more is free than the host has `available`, if it says: guest RAM is
+/// taken from it page by page.
+fn meminfo(ram: &GuestRam, available: Option<u64>) -> String {
     let kb = |bytes: u64| bytes / 1024;
     let total = kb(ram.len());
     let used = kb(ram.allocated_frames() * PAGE_SIZE).min(total);
-    let free = total - used;
+    let free = (total - used).min(available.map_or(u64::MAX, kb));
     let mut text = String::new();
     let mut line = |label: &str, value: u64, unit: &str| {
         text.push_str(&format!("{:<16}{value:>8}{unit}\n", format!("{label}:")));
@@ -289,7 +292,10 @@ impl Process {
             b"/proc/config.gz" => Some(crate::kconfig::config_gz()),
             // One line for each controller.
             b"/proc/cgroups" => Some(b"#subsys_name\thierarchy\tnum_cgroups\tenabled\n".to_vec()),
-            b"/proc/meminfo" => Some(meminfo(self.mm.ram()).into_bytes()),
+            b"/proc/meminfo" => {
+                let available = crate::platform::available_memory();
+                Some(meminfo(self.mm.ram(), available).into_bytes())
+            }
             b"/sys/devices/system/cpu/possible"
             | b"/sys/devices/system/cpu/present"
             | b"/sys/devices/system/cpu/online" => {
@@ -871,10 +877,22 @@ mod tests {
         assert_eq!(get(&fields, "SwapTotal"), 0);
         // Frames handed out and given back.
         let frame = p.mm.ram().alloc_frame().unwrap();
-        let after = meminfo_fields(&meminfo(p.mm.ram()));
+        let after = meminfo_fields(&meminfo(p.mm.ram(), None));
         assert_eq!(get(&after, "MemFree"), total - used - 4);
         assert_eq!(get(&after, "AnonPages"), used + 4);
         p.mm.ram().free_frame(frame);
-        assert_eq!(meminfo_fields(&meminfo(p.mm.ram())), fields);
+        assert_eq!(meminfo_fields(&meminfo(p.mm.ram(), None)), fields);
+        if cfg!(target_os = "macos") {
+            let spare = crate::platform::available_memory().expect("macOS says");
+            assert!((64 << 20..1 << 40).contains(&spare), "{spare}");
+        }
+        // A host with less to spare is what limits them.
+        let short = meminfo_fields(&meminfo(p.mm.ram(), Some(40 << 10)));
+        assert_eq!(get(&short, "MemFree"), 40);
+        assert_eq!(get(&short, "MemAvailable"), 40);
+        assert_eq!(get(&short, "MemTotal"), total);
+        assert_eq!(get(&short, "AnonPages"), used);
+        let plenty = meminfo(p.mm.ram(), Some(1 << 40));
+        assert_eq!(meminfo_fields(&plenty), fields);
     }
 }

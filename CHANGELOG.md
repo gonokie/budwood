@@ -350,6 +350,10 @@ then beta.
 
 ### Changed
 
+- Programs may use half the Mac's memory, up to 16 GiB, instead of 4 GiB.
+  budwood still takes it only as they use it, and `/proc/meminfo` says no more
+  is available than the Mac has to spare
+  ([#317](https://github.com/gonokie/budwood/issues/317)).
 - The window draws only the parts of Android's display that changed, on several
   cores when much of it did, and nothing when nothing did
   ([#312](https://github.com/gonokie/budwood/issues/312)).

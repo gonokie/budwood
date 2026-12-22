@@ -375,11 +375,14 @@ impl Process {
     }
 
     /// The main thread, or, once it has exited, the current one: what
-    /// `/proc/self` describes.
+    /// `/proc/self` describes. Another process may ask when the current one
+    /// has exited too, and gets any that lives.
     pub(crate) fn leader(&self) -> &Thread {
-        self.threads
-            .get(&self.ids.pid)
-            .unwrap_or_else(|| self.thread())
+        [self.ids.pid, self.current]
+            .iter()
+            .find_map(|tid| self.threads.get(tid))
+            .or_else(|| self.threads.values().next())
+            .expect("a process keeps its last thread")
     }
 
     /// Adds a thread that starts with a copy of the current thread's

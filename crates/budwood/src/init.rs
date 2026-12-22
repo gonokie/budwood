@@ -50,6 +50,25 @@ pub const BOOT: &[&str] = &[
     "statsd",
 ];
 
+/// The property system_server sets once Android has started.
+pub const STARTED: &str = "sys.boot_completed";
+/// The services started then, in order: those of [`DEVICE_RC`].
+pub const ONCE_STARTED: &[&str] = &["budwood-set-up-device", "budwood-set-up-user"];
+
+/// What a device's own `.rc` file would have: the device and its user are
+/// marked as set up, which a setup app does, and budwood has none. Until
+/// then, Settings does not open and the home button does nothing.
+pub(crate) const DEVICE_RC: &str = "
+service budwood-set-up-device /system/bin/cmd settings put global device_provisioned 1
+    user root
+    disabled
+    oneshot
+service budwood-set-up-user /system/bin/cmd settings put secure user_setup_complete 1
+    user root
+    disabled
+    oneshot
+";
+
 /// A resource limit a service is given, as its `rlimit` option names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rlimit {
@@ -394,11 +413,12 @@ impl Services {
         }
     }
 
-    /// The services the image at `root` defines.
+    /// The services the image at `root` defines, and the device's own.
     pub fn load(root: &Path) -> Self {
         let rcs: Vec<String> = rc_files(root)
             .iter()
             .filter_map(|f| std::fs::read_to_string(f).ok())
+            .chain([DEVICE_RC.to_owned()])
             .collect();
         Self::new(&rcs)
     }
@@ -456,6 +476,14 @@ impl Services {
     /// image lacks are left out, as init leaves out what it cannot find.
     pub fn boot(&self) {
         for name in BOOT {
+            self.control("start", name);
+        }
+    }
+
+    /// Asks for the services that start once Android has
+    /// ([`ONCE_STARTED`]).
+    pub fn started_up(&self) {
+        for name in ONCE_STARTED {
             self.control("start", name);
         }
     }
@@ -698,6 +726,24 @@ service thing /system/bin/thing
         let wait = Duration::from_millis(1);
         assert_eq!(services.next(wait), Some(Request::Start(1)));
         assert_eq!(services.next(wait), Some(Request::Start(0)));
+        assert_eq!(services.next(wait), None);
+    }
+
+    #[test]
+    fn the_device_and_its_user_are_set_up_once_android_has_started() {
+        let services = Services::load(Path::new("/nowhere"));
+        services.started_up();
+        let wait = Duration::from_millis(1);
+        for setting in ["global device_provisioned", "secure user_setup_complete"] {
+            let Some(Request::Start(index)) = services.next(wait) else {
+                panic!("one for {setting}");
+            };
+            let service = services.get(index);
+            let command = format!("/system/bin/cmd settings put {setting} 1");
+            let args: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
+            assert_eq!(service.args, args);
+            assert_eq!((service.uid, service.gid), (0, 0));
+        }
         assert_eq!(services.next(wait), None);
     }
 

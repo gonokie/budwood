@@ -23,7 +23,7 @@ use crate::android::{
     AREA_SERIAL, AREA_SIZE, Change, DIRTY_BACKUP, HEADER_SIZE, PROPERTY_AREA_PATH, PropertyArea,
     RECORD_SERIAL, RECORD_VALUE, VALUE_MAX,
 };
-use crate::init::Services;
+use crate::init::{STARTED, Services};
 
 /// Where init serves requests to set properties.
 pub const SOCKET_PATH: &[u8] = b"/dev/socket/property_service";
@@ -149,6 +149,9 @@ impl Shared {
             for offset in woken {
                 kernel.wake_live_file(PROPERTY_AREA_PATH, offset);
             }
+        }
+        if let (STARTED, "1", Some(services)) = (name, value, self.services.get()) {
+            services.started_up();
         }
         PROP_SUCCESS
     }
@@ -456,6 +459,7 @@ mod tests {
         // With services to ask, those they have take control messages.
         let services = Arc::new(Services::new(&[
             "service adbd /system/bin/adbd\n    interface aidl adb\n".into(),
+            crate::init::DEVICE_RC.into(),
         ]));
         service.control(Arc::clone(&services));
         assert_eq!(service.set("ctl.start", "adbd"), PROP_SUCCESS);
@@ -467,6 +471,13 @@ mod tests {
         let wait = std::time::Duration::from_millis(1);
         assert_eq!(services.next(wait), Some(crate::init::Request::Start(0)));
         assert_eq!(services.next(wait), Some(crate::init::Request::Stop(0)));
+        assert_eq!(services.next(wait), None);
+        // Once Android has started, so does what waits for that.
+        for value in ["0", "1"] {
+            assert_eq!(service.set("sys.boot_completed", value), PROP_SUCCESS);
+        }
+        assert_eq!(services.next(wait), Some(crate::init::Request::Start(1)));
+        assert_eq!(services.next(wait), Some(crate::init::Request::Start(2)));
         assert_eq!(services.next(wait), None);
         assert!(
             !file(&service).windows(5).any(|w| w == b"adbd\0"),

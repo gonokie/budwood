@@ -107,6 +107,42 @@ pub fn vendor_manifest(root: &Path, hals: &[DeclaredHal], mapper: &str) -> Optio
     Some(xml)
 }
 
+/// Where a device's vendor partition declares its features, for programs to
+/// ask for.
+pub const FEATURES_PATH: &[u8] = b"/vendor/etc/permissions";
+
+/// What the device budwood presents has, of what Android lists for phones
+/// (`handheld_core_hardware.xml`). Android starts the services of these alone:
+/// the launcher crashes with no widgets.
+const FEATURES: [&str; 8] = [
+    "android.hardware.screen.landscape",
+    "android.hardware.screen.portrait",
+    "android.hardware.touchscreen",
+    "android.software.activities_on_secondary_displays",
+    "android.software.app_widgets",
+    "android.software.home_screen",
+    "android.software.input_methods",
+    "android.software.picture_in_picture",
+];
+
+/// A file system for [`FEATURES_PATH`] which declares the device's features.
+/// `None` if the root's vendor partition has declarations of its own, which
+/// stay.
+pub fn features(root: &Path) -> std::io::Result<Option<Arc<Tmpfs>>> {
+    let own = std::str::from_utf8(FEATURES_PATH).expect("ASCII");
+    if root.join(own.trim_start_matches('/')).exists() {
+        return Ok(None);
+    }
+    let tmpfs = Tmpfs::new(0o755).map_err(|errno| std::io::Error::other(format!("{errno:?}")))?;
+    let mut xml = String::from("<permissions>\n");
+    for feature in FEATURES {
+        let _ = writeln!(xml, "    <feature name=\"{feature}\" />");
+    }
+    xml.push_str("</permissions>\n");
+    std::fs::write(tmpfs.host().join("budwood.xml"), xml)?;
+    Ok(Some(tmpfs))
+}
+
 /// The directories Android's `init.rc` makes in `/mnt`, with their
 /// permissions, in the order it makes them: the storage tree Zygote binds
 /// for each app (`/mnt/user/<user>`, `/mnt/pass_through/<user>`) and the
@@ -819,6 +855,20 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::lookup;
     use super::*;
+
+    #[test]
+    fn the_device_has_features_unless_the_root_declares_its_own() {
+        let root = Tmpfs::new(0o755).unwrap();
+        let features = features(root.host()).unwrap().expect("budwood's");
+        let xml = std::fs::read_to_string(features.host().join("budwood.xml")).unwrap();
+        let lines: Vec<&str> = xml.lines().collect();
+        assert_eq!(lines.len(), 2 + FEATURES.len());
+        assert_eq!((lines[0], lines[9]), ("<permissions>", "</permissions>"));
+        let widgets = "    <feature name=\"android.software.app_widgets\" />";
+        assert!(lines.contains(&widgets));
+        std::fs::create_dir_all(root.host().join("vendor/etc/permissions")).unwrap();
+        assert!(super::features(root.host()).unwrap().is_none());
+    }
 
     #[test]
     fn the_vendor_manifest_declares_budwoods_hals_unless_the_root_has_one() {

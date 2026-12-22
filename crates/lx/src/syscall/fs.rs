@@ -307,6 +307,17 @@ impl Process {
             return Ok(fd);
         }
         let resolved = self.resolve_at(dirfd, &path, follow)?;
+        if let Some(file) = self
+            .kernel()
+            .cgroups()
+            .open(&resolved, flags, self.ids().pid)?
+        {
+            let file = Description::special(Object::Cgroup(file), flags.0);
+            let fd = self
+                .fds
+                .insert(Arc::new(file), flags.has(OpenFlags::CLOEXEC))?;
+            return Ok(fd as u64);
+        }
         // The host applies its own umask too; it is normally no stricter.
         let mode = u32::try_from(mode & 0o7777).expect("masked") & !self.umask;
         let creates = if flags.has(OpenFlags::CREAT) {
@@ -457,6 +468,7 @@ impl Process {
         let mode = libc::mode_t::try_from(mode & 0o7777 & !u64::from(self.umask)).expect("masked");
         // SAFETY: the path is NUL-terminated.
         host_ok(unsafe { libc::mkdir(c_path(&resolved.host)?.as_ptr(), mode) })?;
+        self.kernel().cgroups().made_directory(&resolved.host)?;
         self.notify_created(&resolved.host);
         Ok(0)
     }
@@ -477,6 +489,7 @@ impl Process {
         if name.len() < path.len() && resolved.host.symlink_metadata().is_err() {
             return Err(Errno::ENOENT.into());
         }
+        self.kernel().cgroups().check_names_change(&resolved.host)?;
         let target = CString::new(target).expect("read up to a NUL");
         // SAFETY: both paths are NUL-terminated.
         host_ok(unsafe { libc::symlink(target.as_ptr(), c_path(&resolved.host)?.as_ptr()) })?;
@@ -493,6 +506,7 @@ impl Process {
         let host = c_path(&resolved.host)?;
         let watched = self.watched_entry(&resolved.host);
         if flags & AT_REMOVEDIR != 0 {
+            self.kernel().cgroups().remove(&resolved.host)?;
             // SAFETY: the path is NUL-terminated.
             host_ok(unsafe { libc::rmdir(host.as_ptr()) })?;
         } else {
@@ -501,6 +515,7 @@ impl Process {
             if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
                 return Err(Errno::EISDIR.into());
             }
+            self.kernel().cgroups().check_names_change(&resolved.host)?;
             // SAFETY: the path is NUL-terminated.
             host_ok(unsafe { libc::unlink(host.as_ptr()) })?;
             if st.st_mode & libc::S_IFMT == libc::S_IFSOCK {
@@ -535,6 +550,9 @@ impl Process {
         let new = self.read_path(new)?;
         let from_host = self.resolve_at(old_dirfd, &old, Follow::No)?.host;
         let to_host = self.resolve_at(new_dirfd, &new, Follow::No)?.host;
+        for host in [&from_host, &to_host] {
+            self.kernel().cgroups().check_names_change(host)?;
+        }
         let (from, to) = (c_path(&from_host)?, c_path(&to_host)?);
         let moved = self.watched_entry(&from_host);
         let replaced = moved.and(super::inotify::Entry::at(&to_host));

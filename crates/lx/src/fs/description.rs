@@ -18,6 +18,7 @@ use super::pipe::PipeEnd;
 use super::socket::{SocketHandle, UnixSocket};
 use super::timerfd::TimerFd;
 use crate::binder::Binder;
+use crate::cgroup::ControlFile;
 use crate::errno::Errno;
 use crate::selinux::{AttrFile, ContextQuery};
 use crate::userfaultfd::Userfaultfd;
@@ -65,6 +66,8 @@ pub enum Object {
     Bpf(crate::bpf::Object),
     /// A `PF_KEY` socket.
     KeySocket(super::KeySocket),
+    /// A control group's file.
+    Cgroup(ControlFile),
 }
 
 /// `S_IFIFO`.
@@ -80,7 +83,7 @@ const S_IFREG: u32 = 0o100_000;
 const SPECIAL_FLAGS: u32 = OpenFlags::ACCMODE | OpenFlags::NONBLOCK;
 
 /// `DEFAULT_POLLMASK`: a file that is always ready, as Linux's are.
-const DEFAULT_POLLMASK: u32 = {
+pub(crate) const DEFAULT_POLLMASK: u32 = {
     use crate::wait::events;
     events::IN | events::OUT | events::RDNORM | events::WRNORM
 };
@@ -229,6 +232,7 @@ impl Description {
                 Object::Socket(socket) => format!("socket:[{}]", socket.ino()).into_bytes(),
                 Object::Binder(binder) => binder.path().to_vec(),
                 Object::Attr(attr) => attr.path().to_vec(),
+                Object::Cgroup(file) => file.path().to_vec(),
                 Object::Context(_) => b"/sys/fs/selinux/context".to_vec(),
                 Object::Bpf(object) => object.path().to_vec(),
                 Object::KeySocket(socket) => format!("socket:[{}]", socket.ino()).into_bytes(),
@@ -291,6 +295,7 @@ impl Description {
             // Android's `/dev/binder` is open to everyone.
             Object::Binder(_) => (to_mode(S_IFCHR + 0o666), 0),
             Object::Attr(_) | Object::Context(_) => (to_mode(S_IFREG + 0o666), 0),
+            Object::Cgroup(_) => (to_mode(S_IFREG + 0o644), 0),
         };
         st.st_nlink = 1;
         // SAFETY: getuid cannot fail.
@@ -315,6 +320,7 @@ impl Description {
                 Object::Epoll(_) | Object::Binder(_) | Object::Bpf(_) => Err(Errno::EINVAL),
                 Object::KeySocket(socket) => socket.message(),
                 Object::Attr(attr) => Ok(attr.read(buf)),
+                Object::Cgroup(file) => file.read(buf),
                 Object::Context(query) => Ok(query.read(buf)),
                 Object::Socket(socket) => {
                     // Descriptors that came with the bytes are dropped.
@@ -344,6 +350,7 @@ impl Description {
                 Object::Socket(socket) => socket.socket().send(data, Vec::new(), None),
                 Object::KeySocket(socket) => socket.message(),
                 Object::Attr(attr) => attr.write(data),
+                Object::Cgroup(file) => file.write(data),
                 Object::Context(query) => query.write(data),
             },
         }
@@ -392,6 +399,7 @@ impl Description {
                 Object::Socket(socket) => socket.poll(),
                 Object::Userfaultfd(uffd) => uffd.poll(self.is_nonblocking()),
                 Object::Binder(binder) => binder.poll(),
+                Object::Cgroup(file) => file.poll(),
                 Object::Attr(_) | Object::Context(_) | Object::Bpf(_) | Object::KeySocket(_) => {
                     DEFAULT_POLLMASK
                 }
@@ -414,6 +422,7 @@ impl Description {
             Some(Object::Socket(socket)) => socket.wait(waiter, events),
             Some(Object::Userfaultfd(uffd)) => uffd.wait(waiter, events),
             Some(Object::Binder(binder)) => binder.wait(waiter, events),
+            Some(Object::Cgroup(file)) => file.wait(waiter, events),
             Some(Object::Epoll(_) | Object::Attr(_) | Object::Context(_))
             | Some(Object::Bpf(_) | Object::KeySocket(_))
             | None => {}
@@ -434,6 +443,7 @@ impl Description {
             }
             Some(Object::Userfaultfd(uffd)) => uffd.watch(waiter, events),
             Some(Object::Binder(binder)) => binder.watch(waiter, events),
+            Some(Object::Cgroup(file)) => file.watch(waiter, events),
             // Nothing it watches changes.
             None
             | Some(Object::KeySocket(_) | Object::Bpf(_) | Object::Context(_))

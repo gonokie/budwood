@@ -126,15 +126,15 @@ impl Process {
         }
         match fs_type.as_deref() {
             None => Err(Errno::EINVAL.into()),
-            Some(kind @ (b"tmpfs" | b"bpf")) => {
+            Some(kind @ (b"tmpfs" | b"bpf" | b"cgroup2")) => {
                 if !target.host.is_dir() {
                     return Err(Errno::ENOTDIR.into());
                 }
                 // A bpffs's options (`mode=`, `delegate_*=`) are not kept.
-                let tmpfs = if kind == b"bpf" {
-                    Tmpfs::bpf()?
-                } else {
-                    Tmpfs::new(tmpfs_mode(&data)?)?
+                let tmpfs = match kind {
+                    b"bpf" => Tmpfs::bpf()?,
+                    b"cgroup2" => self.kernel().cgroups().file_system()?,
+                    _ => Tmpfs::new(tmpfs_mode(&data)?)?,
                 };
                 let host = tmpfs.host().to_path_buf();
                 self.root().mount(&target.guest, host, Some(tmpfs));

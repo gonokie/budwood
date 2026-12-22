@@ -396,6 +396,35 @@ fn programs_read_their_own_status() {
 }
 
 #[test]
+fn cgroups_hold_the_processes_put_in_them() {
+    let Some(root) = android_root() else { return };
+    // As libprocessgroup makes an app's group and later finds what is in it.
+    let r = android(
+        &root,
+        environment(&root),
+        "/system/bin/sh",
+        &[
+            "-c",
+            "cd /sys/fs/cgroup; stat -c '%a %u %g %n' . apps system; grep cgroup2 /proc/mounts; \
+             mkdir -p apps/uid_10001/pid_7; cd apps/uid_10001/pid_7; ls; \
+             sleep 100 & app=$!; echo $app > cgroup.procs; \
+             [ $(cat cgroup.procs) = $app ] && cat /proc/$app/cgroup ../cgroup.events; \
+             rmdir . ../pid_7 2>/dev/null || echo busy; \
+             kill $(cat cgroup.procs); wait; cat cgroup.events; \
+             cd ..; rmdir pid_7 && ls -d pid_7 2>/dev/null; cd ..; rmdir uid_10001 && echo gone",
+        ],
+    )
+    .success();
+    assert_eq!(
+        r.stdout,
+        "775 1000 1000 .\n775 1000 1000 apps\n775 1000 1000 system\n\
+         cgroup2 /sys/fs/cgroup cgroup2 rw 0 0\n\
+         cgroup.controllers\ncgroup.events\ncgroup.procs\ncgroup.subtree_control\n\
+         0::/apps/uid_10001/pid_7\npopulated 1\nbusy\npopulated 0\ngone\n"
+    );
+}
+
+#[test]
 fn an_app_gets_its_own_data_back_from_the_mirror() {
     let Some(root) = android_root() else { return };
     // As Zygote does for an app: it hides everyone's data under an empty

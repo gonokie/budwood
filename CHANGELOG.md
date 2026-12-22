@@ -10,6 +10,10 @@ then beta.
 
 ### Added
 
+- Control groups: a cgroup v2 hierarchy at `/sys/fs/cgroup`, which keeps
+  track of the processes in each group and limits nothing, with
+  `/proc/<pid>/cgroup`, `/proc/cgroups` and `/proc/mounts`. Android puts
+  each app in one ([#262](https://github.com/gonokie/budwood/issues/262)).
 - `/data_mirror`, mounted as the image's `init.rc` mounts it, which Zygote
   binds each app's own data from
   ([#259](https://github.com/gonokie/budwood/issues/259)).

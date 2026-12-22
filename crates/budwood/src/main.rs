@@ -243,6 +243,7 @@ fn run(
         sockets,
         tmpfs,
         binds,
+        cgroups: init_services.is_some(),
         binder_services,
         properties: property_service,
         bpf,

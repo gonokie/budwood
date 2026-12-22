@@ -17,6 +17,7 @@ mod table;
 mod timerfd;
 pub(crate) mod xattr;
 
+pub(crate) use description::DEFAULT_POLLMASK;
 pub use description::{Description, Object};
 pub use epoll::{EPOLLET, EPOLLONESHOT, Epoll, earliest};
 pub use eventfd::EventFd;

@@ -243,7 +243,7 @@ fn run(
             }
             match android::hidden_apps(&root) {
                 Ok(hidden) => tmpfs.extend(hidden),
-                Err(e) => return fail(format!("cannot hide another device's apps: {e}")),
+                Err(e) => return fail(format!("cannot leave out apps: {e}")),
             }
             let apexes = android::installed_apexes(&root);
             provided.push((

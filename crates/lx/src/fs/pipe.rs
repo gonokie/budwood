@@ -82,6 +82,11 @@ impl PipeEnd {
         self.pipe.ino
     }
 
+    /// How many bytes are waiting to be read, seen from either end.
+    pub fn available(&self) -> usize {
+        self.pipe.lock().buffer.len()
+    }
+
     /// Reads into `buf`: some bytes, 0 at end of file, or `EAGAIN` if the
     /// pipe is empty but has writers.
     pub fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {

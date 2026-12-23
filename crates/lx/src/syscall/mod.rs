@@ -339,6 +339,7 @@ impl Process {
             nr::UMOUNT2 => self.sys_umount2(a0, a1),
             nr::GETPPID => Ok(ids.ppid.into()),
             nr::UNAME => self.sys_uname(a0),
+            nr::SYSINFO => self.sys_sysinfo(a0),
             nr::CLOCK_GETTIME => self.sys_clock_gettime(a0, a1),
             nr::NANOSLEEP => return outcome(self.sys_nanosleep(a0, a1)),
             nr::RESTART_SYSCALL => return outcome(self.sys_restart_syscall()),

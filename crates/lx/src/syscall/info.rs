@@ -1,4 +1,4 @@
-//! `uname`, `clock_gettime` and `getrandom`.
+//! `uname`, `sysinfo`, `clock_gettime` and `getrandom`.
 
 use super::{SysError, SysResult};
 use crate::clock::host_clock;
@@ -34,6 +34,25 @@ impl Process {
             slot[..value.len()].copy_from_slice(value);
         }
         self.mm.write_user(buf, &uts)?;
+        Ok(0)
+    }
+
+    /// `sysinfo(info)`, with the memory `/proc/meminfo` shows and no swap.
+    /// The load averages are 0, and the only tasks counted are the
+    /// caller's threads.
+    pub(super) fn sys_sysinfo(&mut self, info: u64) -> SysResult {
+        let available = crate::platform::available_memory();
+        let [total, _, free] = crate::procfs::ram_in_kb(self.mm.ram(), available);
+        let uptime = crate::clock::now(crate::clock::CLOCK_BOOTTIME).as_secs();
+        let threads = u16::try_from(self.thread_count()).unwrap_or(u16::MAX);
+        let mut out = [0u8; 112];
+        out[..8].copy_from_slice(&uptime.to_le_bytes());
+        out[32..40].copy_from_slice(&(total * 1024).to_le_bytes());
+        out[40..48].copy_from_slice(&(free * 1024).to_le_bytes());
+        out[80..82].copy_from_slice(&threads.to_le_bytes());
+        // Memory is counted in units of this many bytes.
+        out[104..108].copy_from_slice(&1u32.to_le_bytes());
+        self.mm.write_user(info, &out)?;
         Ok(0)
     }
 
@@ -131,6 +150,32 @@ mod tests {
         assert_eq!(&uts[4 * 65..4 * 65 + 8], b"aarch64\0");
         assert_eq!(
             ok(p.syscall(nr::UNAME, [0x10, 0, 0, 0, 0, 0])),
+            Errno::EFAULT.as_syscall_return()
+        );
+    }
+
+    #[test]
+    fn sysinfo_gives_memory_and_uptime() {
+        let (mut p, scratch) = process();
+        p.add_thread(0);
+        // So that the answer takes no memory of its own.
+        p.mm.write_user(scratch, &[0xff; 112]).unwrap();
+        let uptime = || crate::clock::now(crate::clock::CLOCK_BOOTTIME).as_secs();
+        let before = uptime();
+        assert_eq!(ok(p.syscall(nr::SYSINFO, [scratch, 0, 0, 0, 0, 0])), 0);
+        let mut info = [0u8; 112];
+        p.mm.read_user(scratch, &mut info).unwrap();
+        let words = info.as_chunks::<8>().0;
+        let words: Vec<u64> = words.iter().map(|w| u64::from_le_bytes(*w)).collect();
+        assert!((before..=uptime()).contains(&words[0]));
+        let total = p.mm.ram().len();
+        let used = p.mm.ram().allocated_frames() * crate::layout::PAGE_SIZE;
+        // The test's few MiB are fewer than the host has to spare.
+        assert_eq!(words[1..4], [0; 3]);
+        assert_eq!(words[4..6], [total, total - used]);
+        assert_eq!(words[6..], [0, 0, 0, 0, 2, 0, 0, 1]);
+        assert_eq!(
+            ok(p.syscall(nr::SYSINFO, [0x10, 0, 0, 0, 0, 0])),
             Errno::EFAULT.as_syscall_return()
         );
     }

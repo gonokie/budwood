@@ -70,6 +70,8 @@ pub enum Object {
     Cgroup(ControlFile),
     /// An open input device.
     Input(crate::input::Handle),
+    /// The `/dev/fuse` of a program that keeps a file system.
+    Fuse(crate::fuse::Device),
 }
 
 /// `S_IFIFO`.
@@ -152,6 +154,16 @@ impl Description {
     /// An open input device, as `flags` says.
     pub fn input(device: crate::input::Handle, flags: u32) -> Self {
         Self::object(Object::Input(device), flags & SPECIAL_FLAGS)
+    }
+
+    /// The open `/dev/fuse` of a program that keeps a file system.
+    pub fn fuse(device: crate::fuse::Device) -> Self {
+        Self::object(Object::Fuse(device), OpenFlags::RDWR)
+    }
+
+    /// Whether each write to it is a message, which must come whole.
+    pub(crate) fn takes_messages(&self) -> bool {
+        matches!(self.object_ref(), Some(Object::Fuse(_)))
     }
 
     /// A file the runtime makes on the fly, such as a thread's SELinux
@@ -239,6 +251,7 @@ impl Description {
                 Object::Socket(socket) => format!("socket:[{}]", socket.ino()).into_bytes(),
                 Object::Binder(binder) => binder.path().to_vec(),
                 Object::Input(device) => device.path().to_vec(),
+                Object::Fuse(_) => b"/dev/fuse".to_vec(),
                 Object::Attr(attr) => attr.path().to_vec(),
                 Object::Cgroup(file) => file.path().to_vec(),
                 Object::Context(_) => b"/sys/fs/selinux/context".to_vec(),
@@ -300,8 +313,8 @@ impl Description {
             | Object::Bpf(_) => (0o600, 0),
             Object::Socket(socket) => (to_mode(S_IFSOCK + 0o777), socket.ino()),
             Object::KeySocket(socket) => (to_mode(S_IFSOCK + 0o777), socket.ino()),
-            // Android's `/dev/binder` is open to everyone.
-            Object::Binder(_) => (to_mode(S_IFCHR + 0o666), 0),
+            // Android's `/dev/binder` and `/dev/fuse` are open to everyone.
+            Object::Binder(_) | Object::Fuse(_) => (to_mode(S_IFCHR + 0o666), 0),
             Object::Input(_) => (to_mode(S_IFCHR + 0o660), 0),
             Object::Attr(_) | Object::Context(_) => (to_mode(S_IFREG + 0o666), 0),
             Object::Cgroup(_) => (to_mode(S_IFREG + 0o644), 0),
@@ -326,6 +339,7 @@ impl Description {
                 Object::Inotify(inotify) => inotify.read(buf),
                 Object::Timer(timer) => timer.read(buf),
                 Object::Input(device) => device.read(buf),
+                Object::Fuse(device) => device.read(buf),
                 Object::Userfaultfd(uffd) => uffd.read(buf),
                 Object::Epoll(_) | Object::Binder(_) | Object::Bpf(_) => Err(Errno::EINVAL),
                 Object::KeySocket(socket) => socket.message(),
@@ -352,6 +366,7 @@ impl Description {
                 Object::Pipe(end) => end.write(data, atomic),
                 Object::EventFd(eventfd) => eventfd.write(data),
                 Object::Input(device) => device.write(data),
+                Object::Fuse(device) => device.write(data),
                 Object::Timer(_)
                 | Object::Inotify(_)
                 | Object::Epoll(_)
@@ -411,6 +426,7 @@ impl Description {
                 Object::Userfaultfd(uffd) => uffd.poll(self.is_nonblocking()),
                 Object::Binder(binder) => binder.poll(),
                 Object::Input(device) => device.poll(),
+                Object::Fuse(device) => device.poll(),
                 Object::Cgroup(file) => file.poll(),
                 Object::Attr(_) | Object::Context(_) | Object::Bpf(_) | Object::KeySocket(_) => {
                     DEFAULT_POLLMASK
@@ -435,6 +451,7 @@ impl Description {
             Some(Object::Userfaultfd(uffd)) => uffd.wait(waiter, events),
             Some(Object::Binder(binder)) => binder.wait(waiter, events),
             Some(Object::Input(device)) => device.wait(waiter, events),
+            Some(Object::Fuse(device)) => device.wait(waiter, events),
             Some(Object::Cgroup(file)) => file.wait(waiter, events),
             Some(Object::Epoll(_) | Object::Attr(_) | Object::Context(_))
             | Some(Object::Bpf(_) | Object::KeySocket(_))
@@ -457,6 +474,7 @@ impl Description {
             Some(Object::Userfaultfd(uffd)) => uffd.watch(waiter, events),
             Some(Object::Binder(binder)) => binder.watch(waiter, events),
             Some(Object::Input(device)) => device.watch(waiter, events),
+            Some(Object::Fuse(device)) => device.watch(waiter, events),
             Some(Object::Cgroup(file)) => file.watch(waiter, events),
             // Nothing it watches changes.
             None

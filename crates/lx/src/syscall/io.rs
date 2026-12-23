@@ -27,6 +27,8 @@ pub(super) const MAX_RW_COUNT: u64 = 0x7fff_f000;
 const UIO_MAXIOV: u64 = 1024;
 /// Bytes moved per host call.
 const CHUNK: usize = 64 * 1024;
+/// The longest message written: more than any reader of a file asks for.
+const MAX_MESSAGE: u64 = 4_194_304;
 
 /// A `read`, `readv`, `write` or `writev` in progress, which a sleep may
 /// interrupt: retried when woken, it goes on where it stopped.
@@ -361,10 +363,14 @@ impl Process {
     /// Returns how many more were written, and the error that stopped it
     /// early, if one did (else it stopped at the end, or at a short write).
     /// A write of at most `PIPE_BUF` bytes in all goes to a pipe whole or
-    /// not at all, so it is gathered into one piece first.
+    /// not at all, so it is gathered into one piece first. So is a message.
     fn write_vectors(&mut self, io: &Io) -> (u64, Option<Errno>) {
         let total = io.total();
-        if total <= PIPE_BUF as u64 {
+        let message = io.file.takes_messages();
+        if message && total > MAX_MESSAGE {
+            return (0, Some(Errno::EINVAL));
+        }
+        if total <= PIPE_BUF as u64 || message {
             // Gathered up to the first byte that cannot be read; a write cut
             // short by a fault is no longer atomic, as on Linux.
             let mut data = Vec::with_capacity(to_usize(total));

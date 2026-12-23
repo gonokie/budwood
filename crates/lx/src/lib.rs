@@ -19,6 +19,7 @@ pub mod elf;
 pub mod errno;
 pub mod exception;
 pub mod fs;
+pub mod fuse;
 pub mod gralloc;
 #[cfg(target_os = "macos")]
 pub use platform::system_number;

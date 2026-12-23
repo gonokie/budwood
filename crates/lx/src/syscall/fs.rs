@@ -534,9 +534,9 @@ impl Process {
     pub(super) fn sys_mkdirat(&mut self, dirfd: u64, path: u64, mode: u64) -> SysResult {
         let path = self.read_path(path)?;
         let resolved = self.resolve_at(dirfd, &path, Follow::No)?;
-        let mode = libc::mode_t::try_from(mode & 0o7777 & !u64::from(self.umask)).expect("masked");
+        let mode = u32::try_from(mode & 0o7777).expect("masked") & !self.umask;
         if let Some(kept) = &resolved.kept {
-            let made = self.ask_keeper(kept, Want::MakeDir(mode.into()));
+            let made = self.ask_keeper(kept, Want::MakeDir(mode));
             if made.is_err() && resolved.host.symlink_metadata().is_ok() {
                 // It need not be asked.
                 self.keeper.asked = None;
@@ -547,6 +547,7 @@ impl Process {
         }
         let (ids, creds) = (self.root().ids(), self.credentials());
         access::check_create(ids, creds, &resolved.host)?;
+        let mode = libc::mode_t::try_from(mode).expect("masked");
         // SAFETY: the path is NUL-terminated.
         host_ok(unsafe { libc::mkdir(c_path(&resolved.host)?.as_ptr(), mode) })?;
         access::own_new(ids, creds, &resolved.host)?;

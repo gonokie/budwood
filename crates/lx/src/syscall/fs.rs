@@ -2378,9 +2378,14 @@ mod tests {
             assert_eq!(g.read_bytes(at, 4), 4i32.to_le_bytes());
         }
         // Not known of other files yet, which is said.
-        let event = g.value(nr::EVENTFD2, [0; 6]);
-        let unknown = SyscallError::Unsupported("ioctl request 0x541b".into());
-        assert_eq!(g.call(nr::IOCTL, ask(event)), Err(unknown));
+        let fifo = CString::new(g._dir.path().join("fifo").as_os_str().as_bytes());
+        // SAFETY: the path is NUL-terminated.
+        assert_eq!(unsafe { libc::mkfifo(fifo.unwrap().as_ptr(), 0o600) }, 0);
+        let others = [g.open("/fifo", 2), g.value(nr::EVENTFD2, [0; 6])];
+        for other in others {
+            let unknown = SyscallError::Unsupported("ioctl request 0x541b".into());
+            assert_eq!(g.call(nr::IOCTL, ask(other)), Err(unknown));
+        }
     }
 
     #[test]

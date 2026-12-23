@@ -141,6 +141,8 @@ const TIOCGWINSZ: u64 = 0x5413;
 const F2FS_IOC_GET_FEATURES: u64 = 0x8004_f50c;
 const FIONCLEX: u64 = 0x5450;
 const FIOCLEX: u64 = 0x5451;
+/// `FIONREAD`: how many bytes there are to read.
+const FIONREAD: u64 = 0x541b;
 
 /// A `dirfd` argument: a C `int`.
 pub(super) fn dirfd_arg(arg: u64) -> i32 {
@@ -958,6 +960,27 @@ impl Process {
         }
     }
 
+    /// `FIONREAD`: writes how many bytes `file` has to read, in the 32 bits
+    /// Linux has for them.
+    fn bytes_to_read(&mut self, file: &Description, arg: u64) -> SysResult {
+        let bytes = match (file.object_ref(), file.host()) {
+            (Some(Object::Pipe(end)), _) => Some(end.available() as u64),
+            (Some(Object::Inotify(inotify)), _) => Some(inotify.available() as u64),
+            (_, Some(host)) => match host.left()? {
+                None if !host.is_fifo() => return Err(Errno::ENOTTY.into()),
+                left => left.map(i64::cast_unsigned),
+            },
+            _ => None,
+        };
+        let Some(bytes) = bytes else {
+            return Err(SysError::Unsupported(format!(
+                "ioctl request {FIONREAD:#x}"
+            )));
+        };
+        self.mm.write_user(arg, &bytes.to_le_bytes()[..4])?;
+        Ok(0)
+    }
+
     pub(super) fn sys_ioctl(
         &mut self,
         fd: u64,
@@ -979,11 +1002,6 @@ impl Process {
                     let done = self.input_ioctl(device, request, arg);
                     return done.map(SyscallResult::Return);
                 }
-                Some(Object::Inotify(inotify)) if request == super::inotify::FIONREAD => {
-                    return self
-                        .inotify_fionread(inotify, arg)
-                        .map(SyscallResult::Return);
-                }
                 _ => {}
             }
             if let Some(host) = file.host()
@@ -1000,6 +1018,7 @@ impl Process {
             // every program must handle.
             // And no file system here is F2FS.
             TCGETS | TIOCGWINSZ | F2FS_IOC_GET_FEATURES => Err(Errno::ENOTTY.into()),
+            FIONREAD => self.bytes_to_read(&file, arg),
             FIOCLEX | FIONCLEX => {
                 self.fds.set_cloexec(fd, request == FIOCLEX)?;
                 Ok(0)
@@ -2328,6 +2347,40 @@ mod tests {
             err(Errno::EACCES)
         );
         assert_eq!(g.call(nr::FACCESSAT, [CWD, x, 4, 0, 0, 0]), ret(0));
+    }
+
+    #[test]
+    fn a_file_tells_how_much_is_left_to_read() {
+        let mut g = Guest::new();
+        let fd = g.open("/f", 0o102);
+        let text = g.string(1, "hello");
+        assert_eq!(g.value(nr::WRITE, [fd, text, 5, 0, 0, 0]), 5);
+        let at = g.string(2, "-------");
+        let ask = |fd: u64| [fd, FIONREAD, at, 0, 0, 0];
+        for (offset, bytes) in [(0, 5i32), (3, 2), (5, 0), (8, -3)] {
+            g.value(nr::LSEEK, [fd, offset, 0, 0, 0, 0]);
+            assert_eq!(g.call(nr::IOCTL, ask(fd)), ret(0));
+            assert_eq!(g.read_bytes(at, 4), bytes.to_le_bytes(), "from {offset}");
+        }
+        assert_eq!(g.read_bytes(at + 4, 4), b"---\0", "32 bits");
+        let unwritable = g.call(nr::IOCTL, [fd, FIONREAD, 8, 0, 0, 0]);
+        assert_eq!(unwritable, err(Errno::EFAULT));
+        let dir = g.open("/etc", 0);
+        assert_eq!(g.call(nr::IOCTL, ask(dir)), err(Errno::ENOTTY));
+        // A pipe, from either end.
+        let fds = g.string(3, "-------");
+        g.value(nr::PIPE2, [fds, 0, 0, 0, 0, 0]);
+        let ends = g.read_bytes(fds, 8);
+        let [reader, writer] = [0, 4].map(|n| u64::from(ends[n]));
+        g.value(nr::WRITE, [writer, text, 4, 0, 0, 0]);
+        for end in [reader, writer] {
+            assert_eq!(g.call(nr::IOCTL, ask(end)), ret(0));
+            assert_eq!(g.read_bytes(at, 4), 4i32.to_le_bytes());
+        }
+        // Not known of other files yet, which is said.
+        let event = g.value(nr::EVENTFD2, [0; 6]);
+        let unknown = SyscallError::Unsupported("ioctl request 0x541b".into());
+        assert_eq!(g.call(nr::IOCTL, ask(event)), Err(unknown));
     }
 
     #[test]

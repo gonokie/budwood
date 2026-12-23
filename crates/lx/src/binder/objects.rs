@@ -302,7 +302,7 @@ pub(super) struct Node {
     internal_strong: u32,
     /// References from its own process: for objects in buffers it
     /// received, and for what it was told and has yet to answer.
-    local_strong: u32,
+    pub(super) local_strong: u32,
     local_weak: u32,
     /// What its process was told it has.
     has_strong: bool,

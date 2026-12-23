@@ -604,8 +604,15 @@ impl State {
             return Err((BR_FAILED_REPLY, errno));
         }
         let allocation = buffer.used.get_mut(&offset).expect("just allocated");
-        allocation.holds = translated.holds;
         allocation.node = node;
+        // A call keeps the node it goes to until its buffer is freed: the
+        // caller may let go of it at once, as after a one-way call.
+        if let Some(node) = node {
+            let hold = objects::Hold::Node { node, strong: true };
+            allocation.holds.push(hold);
+            self.nodes.get_mut(&node).expect("called").local_strong += 1;
+        }
+        allocation.holds.extend(translated.holds);
         let at = buffer.guest + offset;
         Ok(Copied {
             data: TransactionData {
@@ -2375,9 +2382,11 @@ mod tests {
             client.object(&tr, 0),
             [kind(BINDER_TYPE_WEAK_BINDER, 0), 0xc0de, 0]
         );
-        // The weak object back with its owner holds it weakly, besides
-        // what the client was told and has not answered.
-        assert_eq!(manager.binder.node_info(1), Ok((3, 2)));
+        // The weak object back with its owner holds it weakly and the call
+        // strongly, besides what the client was told and has not answered.
+        assert_eq!(manager.binder.node_info(1), Ok((4, 2)));
+        client.binder.free_buffer(20, tr.buffer);
+        assert_eq!(manager.binder.node_info(1), Ok((3, 1)));
     }
 
     #[test]
@@ -2862,6 +2871,9 @@ mod tests {
         manager.send_objects(10, &to_b, false, &[fd], &files);
         let read = client.binder.read(20, 1024, true, None).unwrap();
         assert_eq!(read.files.len(), 1);
+        let at = read.bytes.len() - 64;
+        let taken = TransactionData::from_bytes(read.bytes[at..].try_into().unwrap());
+        client.binder.free_buffer(20, taken.buffer);
 
         // A strong count on the weak one is news of that alone.
         manager.binder.update_ref(1, RefChange::IncStrong);
@@ -2882,6 +2894,37 @@ mod tests {
         assert_eq!(client.read(20), Some(vec![Ret::Node(BR_RELEASE, 0xa, 1)]));
         manager.binder.update_ref(1, RefChange::DecWeak);
         assert_eq!(client.read(20), Some(vec![Ret::Node(BR_DECREFS, 0xa, 1)]));
+        assert!(client.binder.lock().proc(client.binder.id).nodes.is_empty());
+    }
+
+    #[test]
+    fn a_call_keeps_its_object_until_its_buffer_is_freed() {
+        let (_context, manager, client) = manager_and_client();
+        client.looper(20);
+        let object = [kind(BINDER_TYPE_BINDER, 0), 0xa, 1];
+        client.send_objects(20, &call(1, TF_ONE_WAY), false, &[object], &no_files);
+        client.read(20).unwrap();
+        client.binder.node_done(0xa, 1, false);
+        client.binder.node_done(0xa, 1, true);
+        let given = received(manager.read(10), &[]);
+        // Called back once, and let go of before the call is read.
+        let mut back = call(2, TF_ONE_WAY);
+        back.target = 1;
+        manager.send(10, &back, false, b"news");
+        manager.binder.free_buffer(10, given.buffer);
+        assert_eq!(manager.binder.node_info(1), Err(Errno::EINVAL));
+        // The client has the call, and is told to let go only after it.
+        let tr = received(client.read(20), &[]);
+        assert_eq!((tr.target, tr.code), (0xa, 2));
+        assert_eq!(client.read(20), None);
+        client.binder.free_buffer(20, tr.buffer);
+        assert_eq!(
+            client.read(20),
+            Some(vec![
+                Ret::Node(BR_RELEASE, 0xa, 1),
+                Ret::Node(BR_DECREFS, 0xa, 1),
+            ])
+        );
         assert!(client.binder.lock().proc(client.binder.id).nodes.is_empty());
     }
 

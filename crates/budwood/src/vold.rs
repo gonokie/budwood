@@ -270,9 +270,7 @@ fn prepare(owners: IdMap, host: &Path, mode: u32, owner: [u32; 2]) -> io::Result
 /// Gives what is at `host`, no link, to `owner`, with `mode`.
 fn give(owners: IdMap, host: &Path, mode: u32, owner: [u32; 2]) -> io::Result<()> {
     crate::data::own(owners, host, owner)?;
-    let set = |mode| std::fs::set_permissions(host, std::fs::Permissions::from_mode(mode));
-    // The Mac refuses the set-group-ID bit for a group its user is not in.
-    set(mode).or_else(|_| set(mode & 0o777))
+    std::fs::set_permissions(host, std::fs::Permissions::from_mode(mode))
 }
 
 /// `IVold`, whose volumes are users' shared storage.
@@ -747,6 +745,19 @@ mod tests {
             assert!(!ask(23, &[wrong], APP), "{wrong}");
         }
         assert!(!ask(23, &obb, 1_010_087), "another user's app");
+        let link = media.join("Android/obb/a.b/up");
+        let refused = prepare(owners, &link, APP_MODE, [10_087, 1079]);
+        assert_eq!(
+            refused.unwrap_err().kind(),
+            io::ErrorKind::NotADirectory,
+            "nor through a link"
+        );
+        let mut call = Parcel::new();
+        call.interface_token("android.os.IVold");
+        call.string(Some("/data/a.b")).i32(APP);
+        let refused = vold.call(23, call.data(), SENDER).unwrap();
+        let invalid = Parcel::service_specific(-22, "/data/a.b").unwrap();
+        assert_eq!(refused.data(), invalid.data());
     }
 
     #[test]

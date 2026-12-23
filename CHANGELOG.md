@@ -408,6 +408,8 @@ then beta.
 
 ### Fixed
 
+- Gallery opens. It waited without end for a camera service, which the device
+  now says it has none of ([#336](https://github.com/gonokie/budwood/issues/336)).
 - The navigation bar's buttons are dark over light apps, where they were white
   on white ([#330](https://github.com/gonokie/budwood/issues/330)).
 - Settings opens: a started device is marked as set up, which nothing did,

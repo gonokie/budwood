@@ -1754,7 +1754,16 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             .trace
             .then(|| process.describe_call(number, &args));
         let sp = self.slot.sp_el0();
-        let mut result = process.syscall_at(sp, number, args);
+        let filtered = if process.has_filters() {
+            let pc = self.vcpu.sys_reg(SysReg::ELR_EL1)?;
+            process.filter_call(pc, number, args)
+        } else {
+            None
+        };
+        let mut result = match filtered {
+            Some(instead) => Ok(instead),
+            None => process.syscall_at(sp, number, args),
+        };
         while let Ok(SyscallResult::ProcessFile(file)) = result {
             // The other process is read with this one unlocked, and not
             // counted as running, as for a signal below.

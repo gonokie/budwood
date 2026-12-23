@@ -14,6 +14,9 @@ then beta.
   which the mouse touches, and a keyboard, on which Escape is Back; and it is
   told where its windows are, so that touches and keys reach them
   ([#304](https://github.com/gonokie/budwood/issues/304)).
+- `seccomp` filters: a program can limit the system calls it makes, which
+  Android's media services do before they start
+  ([#335](https://github.com/gonokie/budwood/issues/335)).
 - Android finishes booting: the compositor takes WindowManager's word that it
   has. The launcher and other apps start
   ([#305](https://github.com/gonokie/budwood/issues/305)).
@@ -408,10 +411,15 @@ then beta.
 
 ### Fixed
 
+- Gallery opens. It waited without end for a camera service, which the device
+  now says it has none of ([#336](https://github.com/gonokie/budwood/issues/336)).
 - The navigation bar's buttons are dark over light apps, where they were white
   on white ([#330](https://github.com/gonokie/budwood/issues/330)).
 - A signal from another process no longer ends Android if the thread that last
   made a call has exited ([#342](https://github.com/gonokie/budwood/issues/342)).
+- Settings opens: a started device is marked as set up, which nothing did,
+  and its lock screen is off
+  ([#334](https://github.com/gonokie/budwood/issues/334)).
 - The window never shows a half-drawn row, such as an app without the
   navigation bar in front of it, and leaves alone what only changes behind an
   app ([#327](https://github.com/gonokie/budwood/issues/327)).

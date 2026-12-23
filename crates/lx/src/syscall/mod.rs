@@ -25,6 +25,7 @@ mod pending;
 mod poll;
 mod process;
 mod record_lock;
+mod seccomp;
 mod signal;
 mod socket;
 mod storage;
@@ -285,6 +286,7 @@ impl Process {
             nr::RT_SIGSUSPEND => return outcome(self.sys_rt_sigsuspend(a0, a1)),
             nr::SIGALTSTACK => self.sys_sigaltstack(a0, a1, sp),
             nr::RT_SIGRETURN => return Ok(SyscallResult::SigReturn),
+            nr::SECCOMP => self.sys_seccomp(a0, a1, a2),
             nr::PRCTL => self.sys_prctl(a0, a1, a2, a3, a4),
             nr::SCHED_GETSCHEDULER => self.sys_sched_getscheduler(a0),
             nr::SCHED_GETPARAM => self.sys_sched_getparam(a0, a1),

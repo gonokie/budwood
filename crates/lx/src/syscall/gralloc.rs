@@ -27,7 +27,7 @@ use crate::shared::{HostMapping, SharedFile as _};
 use crate::vma::{Prot, VmaKind};
 
 /// The first call's number: past every one of Linux's.
-const FIRST: u32 = 0x6277_0000;
+pub(super) const FIRST: u32 = 0x6277_0000;
 
 /// A function of the mapper's that budwood does, as `AIMapperV5` has them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

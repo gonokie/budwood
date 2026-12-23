@@ -380,6 +380,9 @@ then beta.
   important, as Android asks, where all of Android ended. Programs' heaps are
   smaller with less memory
   ([#317](https://github.com/gonokie/budwood/issues/317)).
+- With a window, macOS is told that the user waits for what Android does, so
+  apps start in little more than half the time when the Mac is busy
+  ([#317](https://github.com/gonokie/budwood/issues/317)).
 - Programs may use half the Mac's memory, up to 16 GiB, instead of 4 GiB.
   budwood still takes it only as they use it, and `/proc/meminfo` says no more
   is available than the Mac has to spare

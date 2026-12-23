@@ -16,6 +16,7 @@ use std::ptr::null_mut;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::input::Inputs;
+use crate::priority;
 use crate::scene::{Frame, Rows, Screen};
 
 /// An Objective-C object, class or selector, or a Core Foundation object.
@@ -291,6 +292,7 @@ pub fn run(
         // As much as a process's first thread has.
         .stack_size(8 << 20)
         .spawn(move || {
+            priority::user_waits();
             let status = guest(window, inputs);
             std::process::exit(status.into());
         });

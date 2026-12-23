@@ -17,6 +17,8 @@ use lx::binder::parcel::Parcel;
 use lx::clock;
 use lx::fs::Description;
 
+use crate::priority;
+
 /// `DISPLAY_EVENT_VSYNC`: `'vsyn'`.
 const VSYNC: u32 = u32::from_be_bytes(*b"vsyn");
 /// How many frames' timelines an event has: the most it may.
@@ -215,7 +217,7 @@ impl Vsync {
             let this = Arc::clone(self);
             std::thread::Builder::new()
                 .name("budwood-vsync".into())
-                .spawn(move || this.run())
+                .spawn(priority::kept(move || this.run()))
                 .expect("a thread for the display");
             Waiting::default()
         });

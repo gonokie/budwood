@@ -17,6 +17,7 @@ use std::sync::Arc;
 use lx::fs::Description;
 use lx::shared::HostMapping;
 
+use crate::priority;
 use crate::windows::{Site, WindowInfo};
 
 /// `layer_state_t`'s changes to a layer's place, as bits of `what`.
@@ -116,7 +117,7 @@ impl Frame {
         let first = parts.next();
         std::thread::scope(|scope| {
             for part in parts {
-                scope.spawn(|| compose(&self.0, width, part));
+                scope.spawn(priority::kept(|| compose(&self.0, width, part)));
             }
             if let Some(part) = first {
                 compose(&self.0, width, part);

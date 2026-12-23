@@ -159,6 +159,7 @@ fn run(
     let mut tmpfs = Vec::new();
     let mut binds = Vec::new();
     let mut shared_storage = Vec::new();
+    let shared_system = Arc::default();
     let mut bpf = Vec::new();
     let mut init_services = None;
     let mut input_devices = Vec::new();
@@ -261,7 +262,7 @@ fn run(
             binder_services.push(health::service());
             binder_services.push(power::service());
             // Nor are its disks anything but macOS's.
-            binder_services.extend(vold::services(&root, owners));
+            binder_services.extend(vold::services(&root, owners, Arc::clone(&shared_system)));
             // And its network macOS's.
             binder_services.push(netd::service());
             // And its names macOS's to resolve.
@@ -343,6 +344,7 @@ fn run(
         tmpfs,
         binds,
         shared_storage,
+        shared_system,
         cgroups: init_services.is_some(),
         binder_services,
         properties: property_service,

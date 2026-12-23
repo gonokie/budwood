@@ -7,32 +7,43 @@
 //! file one name at a time, as Linux does, and then does what was wanted.
 //!
 //! The runtime reads and writes the files themselves, as Android's own
-//! kernel does ("passthrough"): the service only says who may.
+//! kernel does ("passthrough"): the service only says who may. It reads out
+//! only what the app may not see all of: which names a directory has, and
+//! what is in a photo but where it was taken.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::os::unix::fs::FileExt as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::errno::Errno;
-use crate::fs::{Description, OpenFlags};
+use crate::fs::{Description, OpenFlags, unlinked_temp_file};
 use crate::wait::{WaitQueue, Waiter, events};
 
 /// The protocol's version. The service leaves out what is newer.
 const MAJOR: u32 = 7;
 const MINOR: u32 = 31;
 /// What the runtime does (`FUSE_*`): asks for a file to be emptied as it is
-/// opened, and opens files itself, as Android's kernels do.
+/// opened, hears what the names in a directory are with them, and opens
+/// files itself, as Android's kernels do.
 const ATOMIC_O_TRUNC: u32 = 0x8;
+const DO_READDIRPLUS: u32 = 0x2000;
 const PASSTHROUGH: u32 = 0x8000_0000;
 
 /// `FUSE_ROOT_ID`: the file system's root.
-const ROOT: u64 = 1;
+pub(crate) const ROOT: u64 = 1;
 /// The sizes of a question's header and an answer's.
 const IN_HEADER: usize = 40;
 const OUT_HEADER: usize = 16;
 /// The size of a `struct fuse_entry_out`, and of a `struct fuse_open_out`.
 const ENTRY: usize = 128;
 const OPEN: usize = 16;
+/// The size of a `struct fuse_dirent` without its name.
+const DIRENT: usize = 24;
+/// How much is asked for at a time of a file, and of a directory.
+const FILE_PART: u32 = 131_072;
+const DIRECTORY_PART: u32 = 32_768;
 /// The least that a read must have room for: every question fits.
 const MIN_READ: usize = 8192;
 /// Readiness to be read (`POLLIN` and `POLLRDNORM`), and to be written.
@@ -51,25 +62,28 @@ const S_IFDIR: u32 = 0o040_000;
 pub const PASSTHROUGH_OPEN: u64 = 0x4004_e57e;
 
 /// The questions (`FUSE_*`).
-mod opcode {
-    pub(super) const LOOKUP: u32 = 1;
-    pub(super) const FORGET: u32 = 2;
-    pub(super) const MKDIR: u32 = 9;
-    pub(super) const UNLINK: u32 = 10;
-    pub(super) const RMDIR: u32 = 11;
-    pub(super) const OPEN: u32 = 14;
-    pub(super) const RELEASE: u32 = 18;
-    pub(super) const INIT: u32 = 26;
-    pub(super) const OPENDIR: u32 = 27;
-    pub(super) const RELEASEDIR: u32 = 29;
-    pub(super) const CREATE: u32 = 35;
-    pub(super) const RENAME2: u32 = 45;
+pub(crate) mod opcode {
+    pub(crate) const LOOKUP: u32 = 1;
+    pub(crate) const FORGET: u32 = 2;
+    pub(crate) const MKDIR: u32 = 9;
+    pub(crate) const UNLINK: u32 = 10;
+    pub(crate) const RMDIR: u32 = 11;
+    pub(crate) const OPEN: u32 = 14;
+    pub(crate) const READ: u32 = 15;
+    pub(crate) const RELEASE: u32 = 18;
+    pub(crate) const INIT: u32 = 26;
+    pub(crate) const OPENDIR: u32 = 27;
+    pub(crate) const RELEASEDIR: u32 = 29;
+    pub(crate) const ACCESS: u32 = 34;
+    pub(crate) const CREATE: u32 = 35;
+    pub(crate) const READDIRPLUS: u32 = 44;
+    pub(crate) const RENAME2: u32 = 45;
 }
 
 /// What the service says of its own accord (`FUSE_NOTIFY_*`).
 mod notice {
-    pub(super) const INVAL_INODE: i32 = 2;
-    pub(super) const INVAL_ENTRY: i32 = 3;
+    pub(crate) const INVAL_INODE: i32 = 2;
+    pub(crate) const INVAL_ENTRY: i32 = 3;
 }
 
 /// Who asks.
@@ -91,6 +105,8 @@ pub type Names = Vec<Vec<u8>>;
 pub enum Want {
     /// To know that it is there.
     Find,
+    /// To know whether these uses of it are allowed (`R_OK` and so on).
+    Access(u32),
     /// To open it, as `flags` say, or to make it, with `mode`.
     Open {
         /// How (`O_*`).
@@ -98,6 +114,10 @@ pub enum Want {
         /// The permissions of what it makes.
         mode: u32,
     },
+    /// To have what is in this open file read out. It is asked of the root.
+    Read(Arc<Opened>),
+    /// To have the names in this open directory. It is asked of the root.
+    List(Arc<Opened>),
     /// To make a directory of it, with this mode.
     MakeDir(u32),
     /// To remove it, a file.
@@ -114,12 +134,16 @@ pub enum Want {
 }
 
 /// What came of a question.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Answer {
     /// It is done, or there.
     Done,
     /// It is open.
-    Open(Opened),
+    Open(Arc<Opened>),
+    /// What is in the file, in one without a name.
+    Contents(Arc<File>),
+    /// The names in the directory.
+    Names(Arc<HashSet<Vec<u8>>>),
 }
 
 /// A file or directory that is open in the service, until this is dropped.
@@ -139,7 +163,28 @@ impl Opened {
     pub fn direct(&self) -> Option<&Arc<Description>> {
         self.direct.as_ref()
     }
+
+    /// Whether it is a directory.
+    pub fn is_directory(&self) -> bool {
+        self.directory
+    }
+
+    /// Where to ask for what is in it: `None` if nobody answers any more.
+    pub fn kept(&self) -> Option<Kept> {
+        let keeper = self.connection.upgrade()?;
+        let names = Names::new();
+        Some(Kept { keeper, names })
+    }
 }
+
+impl PartialEq for Opened {
+    /// Each opening is its own.
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for Opened {}
 
 impl Drop for Opened {
     fn drop(&mut self) {
@@ -205,6 +250,10 @@ struct Walk {
     directory: bool,
     /// For a move, the directory it is from, held, and the name in it.
     from: Option<(u64, Vec<u8>)>,
+    /// How far something is read out, as the service counts, and what was.
+    offset: u64,
+    contents: Option<File>,
+    names: HashSet<Vec<u8>>,
 }
 
 /// What an answer is to.
@@ -265,8 +314,9 @@ struct State {
     /// The files for coming answers to open, by their number.
     files: HashMap<u32, Arc<Description>>,
     last_file: u32,
-    /// Answers to give once the lock is released: dropping one takes it.
-    ended: Vec<(Arc<Question>, Result<Answer, Errno>)>,
+    /// Answers to give once the lock is released: dropping one takes it, as
+    /// dropping what was asked for may.
+    ended: Vec<(Walk, Result<Answer, Errno>)>,
 }
 
 /// A FUSE file system's connection to the program that keeps it.
@@ -330,7 +380,12 @@ impl Connection {
         });
         connection.update(|state| {
             let mut body = Vec::new();
-            for value in [MAJOR, MINOR, 0, ATOMIC_O_TRUNC + PASSTHROUGH] {
+            for value in [
+                MAJOR,
+                MINOR,
+                0,
+                ATOMIC_O_TRUNC + DO_READDIRPLUS + PASSTHROUGH,
+            ] {
                 body.extend_from_slice(&value.to_le_bytes());
             }
             state.send(opcode::INIT, 0, Caller::default(), &body, Asked::Init);
@@ -363,6 +418,9 @@ impl Connection {
             node: ROOT,
             directory: true,
             from: None,
+            offset: 0,
+            contents: None,
+            names: HashSet::new(),
         };
         self.update(|state| {
             let refused = walk.refused();
@@ -405,8 +463,8 @@ impl Connection {
         let result = change(&mut state);
         let ended = std::mem::take(&mut state.ended);
         drop(state);
-        for (question, answer) in ended {
-            question.answer(answer);
+        for (walk, answer) in ended {
+            walk.question.answer(answer);
         }
         result
     }
@@ -454,7 +512,39 @@ impl Connection {
     }
 }
 
+impl Opened {
+    /// Asks for `size` bytes of it from `offset` (`struct fuse_read_in`).
+    fn part(&self, offset: u64, size: u32) -> Vec<u8> {
+        let mut body = Vec::with_capacity(40);
+        for value in [self.handle, offset, size.into(), 0, self.flags.into()] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        body
+    }
+}
+
 impl Walk {
+    /// Takes the part `body` of what is in a file, and gives all of it once
+    /// there is no more: a part is short only at the end.
+    fn read_part(&mut self, body: &[u8]) -> Result<Option<Answer>, Errno> {
+        if body.len() > FILE_PART as usize {
+            return Err(Errno::EIO);
+        }
+        let contents = match self.contents.take() {
+            Some(contents) => contents,
+            None => unlinked_temp_file()?.into(),
+        };
+        contents
+            .write_all_at(body, self.offset)
+            .map_err(|e| Errno::from_io(&e))?;
+        self.offset += body.len() as u64;
+        if body.len() < FILE_PART as usize {
+            return Ok(Some(Answer::Contents(Arc::new(contents))));
+        }
+        self.contents = Some(contents);
+        Ok(None)
+    }
+
     /// Why it cannot be asked, if it cannot.
     fn refused(&self) -> Option<Errno> {
         let to: &[Vec<u8>] = match &self.want {
@@ -466,7 +556,7 @@ impl Walk {
             return Some(Errno::ENAMETOOLONG);
         }
         // The root is nobody's to change.
-        let changes = !matches!(self.want, Want::Find | Want::Open { .. });
+        let changes = self.leaves_last_name();
         let moves = matches!(self.want, Want::Rename { .. });
         (changes && (self.path.is_empty() || moves && to.is_empty())).then_some(Errno::EBUSY)
     }
@@ -474,7 +564,10 @@ impl Walk {
     /// Whether the last name is for the last step to use, and not to be
     /// looked up.
     fn leaves_last_name(&self) -> bool {
-        !matches!(self.want, Want::Find | Want::Open { .. })
+        matches!(
+            self.want,
+            Want::MakeDir(_) | Want::Unlink | Want::RemoveDir | Want::Rename { .. }
+        )
     }
 }
 
@@ -572,7 +665,7 @@ impl State {
         if let Some((node, _)) = walk.from {
             self.let_go(node);
         }
-        self.ended.push((walk.question, answer));
+        self.ended.push((walk, answer));
     }
 
     /// Takes `walk` on: past the names that are known, to the next question.
@@ -651,6 +744,15 @@ impl State {
         let name = name.unwrap_or_default();
         let (opcode, body) = match &walk.want {
             Want::Find => return self.end(walk, Ok(Answer::Done)),
+            Want::Read(opened) => {
+                let (node, body) = (opened.node, opened.part(walk.offset, FILE_PART));
+                return self.send(opcode::READ, node, caller, &body, Asked::Last(walk));
+            }
+            Want::List(opened) => {
+                let (node, body) = (opened.node, opened.part(walk.offset, DIRECTORY_PART));
+                return self.send(opcode::READDIRPLUS, node, caller, &body, Asked::Last(walk));
+            }
+            Want::Access(uses) => (opcode::ACCESS, [uses.to_le_bytes(), [0; 4]].concat()),
             &Want::Open { flags, .. } => {
                 if [OpenFlags::CREAT, OpenFlags::EXCL]
                     .iter()
@@ -696,23 +798,63 @@ impl State {
     /// Ends `walk` with the answer to its last step.
     fn did_last(
         &mut self,
-        walk: Walk,
+        mut walk: Walk,
         failed: Option<Errno>,
         body: &[u8],
         this: &Weak<Connection>,
     ) {
-        let answer = match failed {
-            Some(errno) => Err(errno),
-            None => self.done(&walk, body, this),
+        let part = match (failed, &walk.want) {
+            (Some(errno), _) => Err(errno),
+            (None, Want::Read(_)) => walk.read_part(body),
+            (None, Want::List(opened)) => {
+                let node = opened.node;
+                self.list_part(node, &mut walk, body)
+            }
+            (None, _) => self.done(&walk, body, this).map(Some),
         };
-        self.end(walk, answer);
+        match part.transpose() {
+            Some(answer) => self.end(walk, answer),
+            None => self.last_step(walk),
+        }
+    }
+
+    /// Takes the part `body` of what is in the directory `node`, which
+    /// `walk` is to list, and gives the names once there are no more.
+    fn list_part(
+        &mut self,
+        node: u64,
+        walk: &mut Walk,
+        body: &[u8],
+    ) -> Result<Option<Answer>, Errno> {
+        if body.is_empty() {
+            let names = std::mem::take(&mut walk.names);
+            return Ok(Some(Answer::Names(Arc::new(names))));
+        }
+        let mut left = body;
+        while !left.is_empty() {
+            let entry = left.get(ENTRY..ENTRY + DIRENT).ok_or(Errno::EIO)?;
+            let (offset, length) = (u64_at(entry, 8), u32_at(entry, 16) as usize);
+            let end = ENTRY + DIRENT + length;
+            let name = left.get(ENTRY + DIRENT..end).ok_or(Errno::EIO)?;
+            // The service does not count that it told of these.
+            if ![&b"."[..], b".."].contains(&name) {
+                // What the name is comes with it, unless that is not known.
+                if let Ok((node, _)) = self.learn(node, name, left) {
+                    self.let_go(node);
+                }
+                walk.names.insert(name.to_vec());
+            }
+            walk.offset = offset;
+            left = left.get(end.next_multiple_of(8)..).unwrap_or_default();
+        }
+        Ok(None)
     }
 
     /// What `walk` has, now that its last step is done.
     fn done(&mut self, walk: &Walk, body: &[u8], this: &Weak<Connection>) -> Result<Answer, Errno> {
         let name = walk.path.last().map_or(&[][..], Vec::as_slice);
         match walk.want {
-            Want::Find => {}
+            Want::Find | Want::Access(_) | Want::Read(_) | Want::List(_) => {}
             Want::Open { flags, .. } => {
                 // A new file: the answer says first what it is.
                 let made = walk.done < walk.path.len();
@@ -727,14 +869,14 @@ impl State {
                     self.let_go(node);
                     return Err(Errno::EIO);
                 }
-                return Ok(Answer::Open(Opened {
+                return Ok(Answer::Open(Arc::new(Opened {
                     connection: Weak::clone(this),
                     node,
                     handle: u64_at(open, 0),
                     flags,
                     directory,
                     direct: self.files.remove(&u32_at(open, 12)),
-                }));
+                })));
             }
             Want::MakeDir(_) => {
                 let (node, _) = self.learn(walk.node, name, body)?;
@@ -767,6 +909,52 @@ impl State {
         }
     }
 }
+
+/// A file system that programs see, whether or not one keeps it now.
+#[derive(Debug, Default)]
+pub struct FileSystem(Mutex<Option<Arc<Connection>>>);
+
+impl FileSystem {
+    /// Starts it anew: its connection, and the open `/dev/fuse` for the
+    /// program that is to keep it.
+    pub fn mount(&self) -> (Arc<Connection>, Device) {
+        self.unmount();
+        let (connection, device) = Connection::new();
+        *lock(&self.0) = Some(Arc::clone(&connection));
+        (connection, device)
+    }
+
+    /// Ends it.
+    pub fn unmount(&self) {
+        let connection = lock(&self.0).take();
+        if let Some(connection) = connection {
+            connection.close();
+        }
+    }
+
+    /// Its connection, if a program answers there.
+    pub fn keeper(&self) -> Option<Arc<Connection>> {
+        let connection = lock(&self.0).clone();
+        connection.filter(|connection| connection.is_ready())
+    }
+}
+
+/// A file that another program says who may use.
+#[derive(Debug, Clone)]
+pub struct Kept {
+    /// Where to ask.
+    pub keeper: Arc<Connection>,
+    /// Its path there.
+    pub names: Names,
+}
+
+impl PartialEq for Kept {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.keeper, &other.keeper) && self.names == other.names
+    }
+}
+
+impl Eq for Kept {}
 
 /// The open `/dev/fuse` of the program that keeps a file system.
 #[derive(Debug)]
@@ -840,11 +1028,11 @@ impl Device {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::wait::WaitEnd;
 
-    const APP: Caller = Caller {
+    pub(crate) const APP: Caller = Caller {
         uid: 10_057,
         gid: 10_057,
         pid: 321,
@@ -852,15 +1040,15 @@ mod tests {
 
     /// A question, as the service reads it.
     #[derive(Debug, PartialEq, Eq)]
-    struct Read {
-        opcode: u32,
+    pub(crate) struct Read {
+        pub(crate) opcode: u32,
         number: u64,
         node: u64,
         caller: Caller,
         body: Vec<u8>,
     }
 
-    fn read(device: &Device) -> Option<Read> {
+    pub(crate) fn read(device: &Device) -> Option<Read> {
         let mut buf = [0; MIN_READ];
         let length = match device.read(&mut buf) {
             Err(Errno::EAGAIN) => return None,
@@ -892,7 +1080,13 @@ mod tests {
 
     /// Reads the next question, which must be `opcode` about `node` with
     /// `body`, for the app, and answers it.
-    fn serve(device: &Device, opcode: u32, node: u64, body: &[u8], answer: Result<&[u8], i32>) {
+    pub(crate) fn serve(
+        device: &Device,
+        opcode: u32,
+        node: u64,
+        body: &[u8],
+        answer: Result<&[u8], i32>,
+    ) {
         let read = read(device).expect("a question");
         assert_eq!((read.opcode, read.node), (opcode, node));
         assert_eq!(read.body, body);
@@ -913,31 +1107,31 @@ mod tests {
     }
 
     /// A directory and a file, known for as long as they can be.
-    fn folder(node: u64) -> Vec<u8> {
+    pub(crate) fn folder(node: u64) -> Vec<u8> {
         entry(node, u64::MAX, S_IFDIR | 0o771)
     }
 
-    fn file(node: u64) -> Vec<u8> {
+    pub(crate) fn file(node: u64) -> Vec<u8> {
         entry(node, u64::MAX, 0o100_660)
     }
 
-    fn open_answer(handle: u64, number: u32) -> Vec<u8> {
+    pub(crate) fn open_answer(handle: u64, number: u32) -> Vec<u8> {
         let mut answer = handle.to_le_bytes().to_vec();
         answer.extend_from_slice(&[0; 4]);
         answer.extend_from_slice(&number.to_le_bytes());
         answer
     }
 
-    fn names(path: &str) -> Names {
+    pub(crate) fn names(path: &str) -> Names {
         let names = path.split('/').filter(|name| !name.is_empty());
         names.map(|name| name.as_bytes().to_vec()).collect()
     }
 
-    fn start(device: &Device) {
+    pub(crate) fn start(device: &Device) {
         let init = read(device).unwrap();
         assert_eq!((init.opcode, init.node), (opcode::INIT, 0));
         // Its version, no reading ahead, and what it does.
-        let says = [7u32, 31, 0, 1 << 31 | 1 << 3].map(u32::to_le_bytes);
+        let says = [7u32, 31, 0, 1 << 31 | 1 << 13 | 1 << 3].map(u32::to_le_bytes);
         assert_eq!(init.body, says.concat());
         let mut body = [0; 64];
         body[..4].copy_from_slice(&MAJOR.to_le_bytes());
@@ -960,7 +1154,7 @@ mod tests {
         assert!(matches!(answer, Ok(Answer::Done)), "{answer:?}");
     }
 
-    fn opened(question: &Question) -> Opened {
+    fn opened(question: &Question) -> Arc<Opened> {
         match question.take().expect("answered") {
             Ok(Answer::Open(opened)) => opened,
             other => panic!("{other:?}"),
@@ -1011,11 +1205,145 @@ mod tests {
         let question = connection.ask(APP, names("0"), RDONLY);
         serve(&device, opcode::LOOKUP, ROOT, b"0\0", Ok(&folder(5)));
         serve(&device, opcode::OPENDIR, 5, &[0; 8], Ok(&open_answer(1, 0)));
-        drop(opened(&question));
+        let first = opened(&question);
+        let question = connection.ask(APP, names("0"), RDONLY);
+        serve(&device, opcode::OPENDIR, 5, &[0; 8], Ok(&open_answer(1, 0)));
+        // Each opening is its own.
+        assert!(Opened::eq(&first, &first) && first != opened(&question));
+        assert_eq!(read(&device).unwrap().opcode, opcode::RELEASEDIR);
+        drop(first);
         assert_eq!(read(&device).unwrap().opcode, opcode::RELEASEDIR);
         let _root = connection.ask(APP, names(""), RDONLY);
         let root = read(&device).unwrap();
         assert_eq!((root.opcode, root.node), (opcode::OPENDIR, ROOT));
+    }
+
+    /// A `struct fuse_read_in` for file 77.
+    pub(crate) fn part(offset: u64, size: u64) -> Vec<u8> {
+        [77, offset, size, 0, 0].map(u64::to_le_bytes).concat()
+    }
+
+    /// A `struct fuse_direntplus`: `entry` with its place and its name.
+    pub(crate) fn listed(entry: &[u8], offset: u64, name: &str) -> Vec<u8> {
+        let mut listed = entry.to_vec();
+        listed.extend_from_slice(&[0; 8]);
+        listed.extend_from_slice(&offset.to_le_bytes());
+        listed.extend_from_slice(&u32::try_from(name.len()).unwrap().to_le_bytes());
+        listed.extend_from_slice(&[0; 4]);
+        listed.extend_from_slice(name.as_bytes());
+        listed.resize(listed.len().next_multiple_of(8), 0);
+        listed
+    }
+
+    /// `path`, open in the service as 77.
+    fn open_as_77(
+        connection: &Connection,
+        device: &Device,
+        path: &str,
+        (opcode, answer): (u32, &[u8]),
+    ) -> Arc<Opened> {
+        let question = connection.ask(APP, names(path), RDONLY);
+        let name = [path.as_bytes(), b"\0"].concat();
+        serve(device, opcode::LOOKUP, ROOT, &name, Ok(answer));
+        serve(device, opcode, 5, &[0; 8], Ok(&open_answer(77, 0)));
+        opened(&question)
+    }
+
+    #[test]
+    fn a_file_is_read_out_to_its_end() {
+        let (connection, device) = started();
+        let open = open_as_77(&connection, &device, "a.jpg", (opcode::OPEN, &file(5)));
+        assert!(!open.is_directory());
+        let want = Want::Read(Arc::clone(&open));
+        let question = connection.ask(APP, names(""), want.clone());
+        let first = vec![7; 131_072];
+        serve(&device, opcode::READ, 5, &part(0, 131_072), Ok(&first));
+        assert!(question.take().is_none(), "there may be more");
+        serve(
+            &device,
+            opcode::READ,
+            5,
+            &part(131_072, 131_072),
+            Ok(b"end"),
+        );
+        let Some(Ok(Answer::Contents(contents))) = question.take() else {
+            panic!("read out");
+        };
+        let mut all = vec![0; 131_076];
+        assert_eq!(contents.read_at(&mut all, 0).unwrap(), 131_075);
+        assert_eq!(all[..131_072], first);
+        assert_eq!(all[131_072..], *b"end\0");
+        // More than was asked for, and an error.
+        let question = connection.ask(APP, names(""), want.clone());
+        serve(
+            &device,
+            opcode::READ,
+            5,
+            &part(0, 131_072),
+            Ok(&[0; 131_073]),
+        );
+        assert_eq!(failed(&question), Errno::EIO);
+        let question = connection.ask(APP, names(""), want.clone());
+        // Closed only once nobody asks for it either.
+        drop((open, want));
+        serve(&device, opcode::READ, 5, &part(0, 131_072), Err(5));
+        assert_eq!(failed(&question), Errno::EIO);
+        assert_eq!(read(&device).unwrap().opcode, opcode::RELEASE);
+        assert!(read(&device).is_none());
+    }
+
+    #[test]
+    fn a_directory_is_listed_with_what_the_names_are() {
+        let (connection, device) = started();
+        let open = open_as_77(&connection, &device, "0", (opcode::OPENDIR, &folder(5)));
+        assert!(open.is_directory());
+        assert!(Arc::ptr_eq(&open.kept().unwrap().keeper, &connection));
+        let list = || connection.ask(APP, names(""), Want::List(Arc::clone(&open)));
+        let serve_part = |offset: u64, answer: &[u8]| {
+            serve(
+                &device,
+                opcode::READDIRPLUS,
+                5,
+                &part(offset, 32_768),
+                Ok(answer),
+            );
+        };
+        let question = list();
+        let first = [
+            listed(&folder(5), 1, "."),
+            listed(&folder(1), 2, ".."),
+            listed(&file(6), 3, "a.jpg"),
+        ];
+        serve_part(0, &first.concat());
+        assert!(question.take().is_none(), "there may be more");
+        serve_part(3, &listed(&entry(0, 0, 0), 9, "unknown"));
+        serve_part(9, b"");
+        let Some(Ok(Answer::Names(found))) = question.take() else {
+            panic!("listed");
+        };
+        assert_eq!(
+            *found,
+            HashSet::from(["a.jpg", "unknown"].map(|n| n.as_bytes().to_vec()))
+        );
+        // What was listed need not be looked up, but the other does.
+        done(&connection.ask(APP, names("0/a.jpg"), Want::Find));
+        let _question = connection.ask(APP, names("0/unknown"), Want::Find);
+        serve(&device, opcode::LOOKUP, 5, b"unknown\0", Err(2));
+        // Entries cut short.
+        let whole = listed(&file(6), 3, "a.jpg");
+        for length in [1, 151, 156] {
+            let question = list();
+            serve_part(0, &whole[..length]);
+            assert_eq!(failed(&question), Errno::EIO, "{length}");
+        }
+        let question = list();
+        serve_part(0, &whole[..157]);
+        assert!(question.take().is_none(), "only its padding is missing");
+        // Nobody keeps it any more.
+        drop(device);
+        assert_eq!(failed(&question), Errno::ENOTCONN);
+        drop(connection);
+        assert!(open.kept().is_none());
     }
 
     #[test]
@@ -1056,6 +1384,45 @@ mod tests {
             assert_eq!(failed(&question), Errno::ENOENT);
             assert_eq!(read(&device), None);
         }
+    }
+
+    #[test]
+    fn who_may_use_a_file_is_asked_each_time() {
+        let (connection, device) = started();
+        for (answer, first) in [(Ok(&[][..]), true), (Err(13), false)] {
+            let question = connection.ask(APP, names("a"), Want::Access(6));
+            if first {
+                serve(&device, opcode::LOOKUP, ROOT, b"a\0", Ok(&file(2)));
+            }
+            let body = [6, 0, 0, 0, 0, 0, 0, 0];
+            serve(&device, opcode::ACCESS, 2, &body, answer);
+            if first {
+                done(&question);
+            } else {
+                assert_eq!(failed(&question), Errno::EACCES);
+            }
+        }
+        let _root = connection.ask(APP, names(""), Want::Access(1));
+        assert_eq!(read(&device).unwrap().opcode, opcode::ACCESS);
+    }
+
+    #[test]
+    fn a_file_system_is_kept_by_one_program_at_a_time() {
+        let system = FileSystem::default();
+        assert!(system.keeper().is_none());
+        let (first, device) = system.mount();
+        assert!(system.keeper().is_none(), "not started");
+        start(&device);
+        assert!(Arc::ptr_eq(&system.keeper().unwrap(), &first));
+        let (_second, next) = system.mount();
+        assert_eq!(device.poll(), events::ERR, "closed");
+        assert!(system.keeper().is_none());
+        start(&next);
+        assert!(system.keeper().is_some());
+        system.unmount();
+        assert!(system.keeper().is_none());
+        assert_eq!(next.poll(), events::ERR);
+        system.unmount();
     }
 
     #[test]

@@ -18,9 +18,11 @@ then beta.
   Android's media services do before they start
   ([#335](https://github.com/gonokie/budwood/issues/335)).
 - The `sysinfo` call, which Android's media services make.
-- The FUSE protocol, in which Android's media service says which app may use
-  which shared file. Nothing asks it yet
-  ([#336](https://github.com/gonokie/budwood/issues/336)).
+- Apps open the shared files Android lets them, such as photos in Gallery:
+  budwood asks Android's media service, over the FUSE device it answers, before
+  an app opens, makes, renames or removes one. The file itself is then read
+  straight from the Mac, but for what the app may not see: other apps' files in
+  a folder, and where a photo was taken ([#336](https://github.com/gonokie/budwood/issues/336)).
 - Android finishes booting: the compositor takes WindowManager's word that it
   has. The launcher and other apps start
   ([#305](https://github.com/gonokie/budwood/issues/305)).
@@ -434,8 +436,15 @@ then beta.
 - A program that closes its Binder device exits, as Android's `content` command
   does: threads waiting in the device hear of it
   ([#346](https://github.com/gonokie/budwood/issues/346)).
+- A one-way Binder call reaches its object even if the caller lets go of it at
+  once, as budwood's own answers to Android do: the call now holds the object
+  until it is read ([#336](https://github.com/gonokie/budwood/issues/336)).
 - What an app draws in a surface of its own, with OpenGL as Gallery does, shows:
   its black backdrop was in front of it
+  ([#336](https://github.com/gonokie/budwood/issues/336)).
+- A program can ask how much is left to read in a file or pipe, as Java's
+  `available()` does. Without it Android found nothing in a photo to hide from
+  apps that may not know where it was taken
   ([#336](https://github.com/gonokie/budwood/issues/336)).
 - The navigation bar's buttons are dark over light apps, where they were white
   on white ([#330](https://github.com/gonokie/budwood/issues/330)).

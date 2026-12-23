@@ -155,6 +155,7 @@ mod tests {
         let resolved = Resolved {
             guest: b"/f".to_vec(),
             host: dir.path().join("f"),
+            kept: None,
         };
         Arc::new(
             OpenFile::open(&resolved, OpenFlags(OpenFlags::RDONLY), 0)

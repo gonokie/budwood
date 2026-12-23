@@ -16,6 +16,7 @@ pub mod gralloc;
 mod info;
 mod inotify;
 mod io;
+mod kept;
 mod limits;
 mod memfd;
 mod memory;
@@ -51,6 +52,7 @@ use table::nr;
 
 pub use deliver::{Delivery, Fault};
 pub use info::KERNEL_RELEASE;
+pub(crate) use kept::Asking;
 pub(crate) use limits::Limits;
 pub(crate) use pending::SigInfo;
 pub use process::NewProcess;
@@ -156,6 +158,9 @@ impl Process {
     ) -> Result<SyscallResult, SyscallError> {
         let result = self.perform(sp, number, args);
         self.others.answer = None;
+        if let Some(result) = self.go_on_with_keeper((sp, number, args)) {
+            return result;
+        }
         // Without the file it found nothing at that path, and did nothing.
         match self.others.asked.take() {
             Some(file) => Ok(SyscallResult::ProcessFile(file)),
@@ -475,6 +480,7 @@ pub(crate) mod testing {
         let resolved = Resolved {
             guest: b"/data".to_vec(),
             host: dir.path().join("data"),
+            kept: None,
         };
         let file = OpenFile::open(&resolved, OpenFlags(OpenFlags::RDONLY), 0).unwrap();
         let fd = p.fds.insert(Arc::new(file.into()), false).unwrap();

@@ -76,6 +76,9 @@ then beta.
   them. Files that services made in an existing Android root before this
   are root's: rebuild it, or programs may be refused their own
   ([#256](https://github.com/gonokie/budwood/issues/256)).
+- The image's search app is left out, and its widget with it: it crashed at each
+  start, by a fault of its own
+  ([#337](https://github.com/gonokie/budwood/issues/337)).
 - The setup app of Google's emulator is left out: it is for another device, and
   crashed without that device's Wi-Fi ([#285](https://github.com/gonokie/budwood/issues/285)).
 - Control groups: a cgroup v2 hierarchy at `/sys/fs/cgroup`, which keeps

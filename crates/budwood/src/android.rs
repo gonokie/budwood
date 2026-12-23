@@ -282,15 +282,22 @@ pub fn is_android_root(root: &Path) -> bool {
     root.join("system/build.prop").is_file()
 }
 
-/// Apps of the image that are for the device it was made for, Google's
-/// emulator. Its setup turns on that device's Wi-Fi, and crashes with none.
-/// As the first home app it is started again each time, and no other is.
-const OTHER_DEVICES_APPS: [&str; 1] = ["/system_ext/priv-app/SdkSetup"];
+/// Apps of the image that budwood leaves out:
+///
+/// - The setup of the device it was made for, Google's emulator. It turns on
+///   that device's Wi-Fi, and crashes with none. As the first home app it is
+///   started again each time, and no other is.
+/// - The search widget, which crashes at each start, on any device: it makes
+///   a `PendingIntent` as Android has refused since version 12.
+const LEFT_OUT_APPS: [&str; 2] = [
+    "/product/app/QuickSearchBox",
+    "/system_ext/priv-app/SdkSetup",
+];
 
-/// Empty file systems for the directories of the apps in `root` that are for
-/// another device, so that Android does not find them.
+/// Empty file systems for the directories of the apps in `root` that are
+/// left out, so that Android does not find them.
 pub fn hidden_apps(root: &Path) -> std::io::Result<Vec<(Vec<u8>, Arc<Tmpfs>)>> {
-    OTHER_DEVICES_APPS
+    LEFT_OUT_APPS
         .iter()
         .filter(|app| root.join(app.trim_start_matches('/')).is_dir())
         .map(|app| {
@@ -1511,7 +1518,7 @@ mod tests {
     }
 
     #[test]
-    fn apps_for_another_device_are_hidden_where_they_are() {
+    fn apps_left_out_are_hidden_where_they_are() {
         let root = Tmpfs::new(0o755).unwrap();
         assert!(hidden_apps(root.host()).unwrap().is_empty());
         let app = "system_ext/priv-app/SdkSetup";

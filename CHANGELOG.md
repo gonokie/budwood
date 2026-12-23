@@ -21,7 +21,8 @@ then beta.
 - Apps open the shared files Android lets them, such as photos in Gallery:
   budwood asks Android's media service, over the FUSE device it answers, before
   an app opens, makes, renames or removes one. The file itself is then read
-  straight from the Mac ([#336](https://github.com/gonokie/budwood/issues/336)).
+  straight from the Mac, but for what the app may not see: other apps' files in
+  a folder, and where a photo was taken ([#336](https://github.com/gonokie/budwood/issues/336)).
 - Android finishes booting: the compositor takes WindowManager's word that it
   has. The launcher and other apps start
   ([#305](https://github.com/gonokie/budwood/issues/305)).

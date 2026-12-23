@@ -5,6 +5,7 @@
 //! the call is made again with it. The program does itself what changes
 //! names; the runtime opens the files.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::thread::{Block, Resume};
@@ -20,8 +21,8 @@ use crate::wait::Waiter;
 pub(crate) struct Asking {
     /// What the call could not go on without.
     pub(crate) asked: Option<(Kept, Want)>,
-    /// What it asked, with the answer.
-    answer: Option<(Kept, Want, Answer)>,
+    /// What it asked so far, with the answers.
+    answers: Vec<(Kept, Want, Answer)>,
 }
 
 /// A call to make again: the caller's stack pointer, the call's number and
@@ -31,15 +32,14 @@ type Call = (u64, u64, [u64; 6]);
 impl Process {
     /// What the program that keeps `kept` says to `want`. The first time,
     /// it has yet to be asked: the call must end with this error, and is
-    /// made again with the answer.
+    /// made again with the answer, and those before it.
     pub(super) fn ask_keeper(&mut self, kept: &Kept, want: Want) -> Result<Answer, Errno> {
-        match self.keeper.answer.take() {
-            Some((of, to, answer)) if of == *kept && to == want => Ok(answer),
-            _ => {
-                self.keeper.asked = Some((kept.clone(), want));
-                Err(Errno::EAGAIN)
-            }
+        let mut answers = self.keeper.answers.iter();
+        if let Some((_, _, answer)) = answers.find(|(of, to, _)| of == kept && *to == want) {
+            return Ok(answer.clone());
         }
+        self.keeper.asked = Some((kept.clone(), want));
+        Err(Errno::EAGAIN)
     }
 
     /// Asks what `call` needs to know, if it does, and makes it again once
@@ -48,8 +48,10 @@ impl Process {
         &mut self,
         call: Call,
     ) -> Option<Result<SyscallResult, SyscallError>> {
-        self.keeper.answer = None;
-        let (kept, want) = self.keeper.asked.take()?;
+        let Some((kept, want)) = self.keeper.asked.take() else {
+            self.keeper.answers.clear();
+            return None;
+        };
         let ids = self.ids();
         let creds = self.credentials();
         let caller = Caller {
@@ -70,11 +72,14 @@ impl Process {
     ) -> Result<SyscallResult, SyscallError> {
         match question.take() {
             Some(Ok(answer)) => {
-                self.keeper.answer = Some((kept, want, answer));
+                self.keeper.answers.push((kept, want, answer));
                 let (sp, number, args) = call;
                 self.syscall_at(sp, number, args)
             }
-            Some(Err(errno)) => Ok(SyscallResult::Return(errno.as_syscall_return())),
+            Some(Err(errno)) => {
+                self.keeper.answers.clear();
+                Ok(SyscallResult::Return(errno.as_syscall_return()))
+            }
             None => {
                 let waiter = Arc::new(Waiter::new());
                 question.wait(&waiter);
@@ -113,16 +118,36 @@ impl Process {
         let Answer::Open(opened) = self.ask_keeper(kept, want)? else {
             return Err(Errno::EIO);
         };
-        if opened.direct().is_none() && flags.access() == OpenFlags::RDONLY {
-            // It is not to see all that is there: the places in a photo, or
-            // the names in a directory. Nothing reads out the rest yet.
-            return Err(Errno::EACCES);
+        let whole = opened.direct().is_some() || opened.is_directory();
+        if !whole && flags.access() == OpenFlags::RDONLY {
+            // It is not to see all that is there, such as where a photo was
+            // taken: the program reads out the rest.
+            let Answer::Contents(contents) = self.ask_keeper(kept, Want::Read(opened))? else {
+                return Err(Errno::EIO);
+            };
+            return OpenFile::read_out(&resolved.guest, &contents);
         }
         // The program made or emptied it already.
         let done = OpenFlags::CREAT + OpenFlags::EXCL + OpenFlags::TRUNC;
         let mut file = OpenFile::open(resolved, OpenFlags(flags.0 & !done), 0)?;
         file.keep(opened);
         Ok(file)
+    }
+
+    /// The names the reader of the directory `file` is to see, if a program
+    /// says and has to: not all that are there.
+    pub(super) fn names_shown(
+        &mut self,
+        file: &OpenFile,
+    ) -> Result<Option<Arc<HashSet<Vec<u8>>>>, Errno> {
+        let Some(opened) = file.unlisted() else {
+            return Ok(None);
+        };
+        let kept = opened.kept().ok_or(Errno::ENOTCONN)?;
+        match self.ask_keeper(&kept, Want::List(Arc::clone(opened)))? {
+            Answer::Names(names) => Ok(Some(names)),
+            _ => Err(Errno::EIO),
+        }
     }
 }
 
@@ -132,7 +157,7 @@ mod tests {
     use crate::creds::Credentials;
     use crate::fs::Root;
     use crate::fs::testing::TempDir;
-    use crate::fuse::tests::{APP, file, folder, open_answer, read, serve, start};
+    use crate::fuse::tests::{APP, file, folder, listed, open_answer, part, read, serve, start};
     use crate::fuse::{Device, FileSystem, ROOT, opcode};
     use crate::kernel::Kernel;
     use crate::process::Identity;
@@ -188,15 +213,15 @@ mod tests {
             at
         }
 
-        /// Makes a call, which `answers` answer once it sleeps.
+        /// Makes a call, which `answers` answer each time it sleeps.
         fn call(
             &mut self,
             number: u64,
             args: [u64; 6],
-            answers: impl FnOnce(&Device),
+            mut answers: impl FnMut(&Device),
         ) -> Result<u64, Errno> {
             let mut result = self.p.syscall(number, args);
-            if let Ok(SyscallResult::Block(block)) = &result {
+            while let Ok(SyscallResult::Block(block)) = &result {
                 assert_eq!(block.waiter().ended(), None);
                 // A signal does not end the wait.
                 let again = self.p.finish_block(block, WaitEnd::Interrupted);
@@ -229,7 +254,7 @@ mod tests {
             &mut self,
             path: &str,
             flags: u32,
-            answers: impl FnOnce(&Device),
+            answers: impl FnMut(&Device),
         ) -> Result<u64, Errno> {
             let at = self.path(0, path);
             let args = [AT_FDCWD, at, flags.into(), 0o600, 0, 0];
@@ -267,12 +292,21 @@ mod tests {
         assert!(read(&app.device).is_none(), "read from the Mac");
         app.call(nr::CLOSE, [fd, 0, 0, 0, 0, 0], |_| {}).unwrap();
         assert_eq!(read(&app.device).unwrap().opcode, opcode::RELEASE);
-        // What it is not to see all of, it may write but not read.
+        // What it is not to see all of, the service reads out.
+        let mut opened = false;
         let partly = app.open("/shared/0/a.jpg", 0, |device| {
-            serve(device, opcode::OPEN, 3, &[0; 8], Ok(&open_answer(9, 0)));
+            if std::mem::replace(&mut opened, true) {
+                serve(device, opcode::READ, 3, &part(0, 131_072), Ok(b"pic\0ure"));
+            } else {
+                serve(device, opcode::OPEN, 3, &[0; 8], Ok(&open_answer(77, 0)));
+            }
         });
-        assert_eq!(partly, Err(Errno::EACCES));
         assert_eq!(read(&app.device).unwrap().opcode, opcode::RELEASE);
+        let read_out = app.call(nr::READ, [partly.unwrap(), at, 100, 0, 0, 0], |_| {});
+        assert_eq!(read_out, Ok(7));
+        let mut picture = [0; 7];
+        app.p.mm.read_user(at, &mut picture).unwrap();
+        assert_eq!(&picture, b"pic\0ure");
         let written = app.open("/shared/0/a.jpg", OpenFlags::RDWR, |device| {
             let body = [2, 0, 0, 0, 0, 0, 0, 0];
             serve(device, opcode::OPEN, 3, &body, Ok(&open_answer(9, 0)));
@@ -281,6 +315,41 @@ mod tests {
         // Nobody is asked to open it as a path alone, nor elsewhere.
         assert!(app.open("/shared/0/a.jpg", OpenFlags::PATH, |_| {}).is_ok());
         assert!(app.open("/own/0/a.jpg", 0, |_| unreachable!()).is_ok());
+    }
+
+    #[test]
+    fn a_directory_shows_what_the_service_lists() {
+        let mut app = App::new();
+        app.known();
+        std::fs::write(app.dir.path().join("media/0/hidden"), b"").unwrap();
+        let fd = app.open("/shared/0", OpenFlags::DIRECTORY, |device| {
+            let body = [&OpenFlags::DIRECTORY.to_le_bytes()[..], &[0; 4]].concat();
+            serve(device, opcode::OPENDIR, 2, &body, Ok(&open_answer(77, 0)));
+        });
+        let (fd, at) = (fd.unwrap(), app.scratch + 1024);
+        let flags = u64::from(OpenFlags::DIRECTORY);
+        let ask = |offset: u64| {
+            [77, offset, 32_768, 0, flags]
+                .map(u64::to_le_bytes)
+                .concat()
+        };
+        let list = [fd, at, 1024, 0, 0, 0];
+        for _ in 0..2 {
+            let length = app.call(nr::GETDENTS64, list, |device| {
+                let there = [listed(&file(3), 1, "a.jpg"), listed(&file(4), 2, "gone")];
+                serve(device, opcode::READDIRPLUS, 2, &ask(0), Ok(&there.concat()));
+                serve(device, opcode::READDIRPLUS, 2, &ask(2), Ok(&[]));
+            });
+            let mut records = vec![0; usize::try_from(length.unwrap()).unwrap()];
+            app.p.mm.read_user(at, &mut records).unwrap();
+            let has = |name: &[u8]| records.windows(name.len()).any(|w| w == name);
+            assert!(has(b"a.jpg\0") && has(b"..\0"));
+            assert!(!has(b"hidden\0") && !has(b"gone\0"));
+            // The end, of which nobody is asked.
+            assert_eq!(app.call(nr::GETDENTS64, list, |_| unreachable!()), Ok(0));
+            // From the start, it is asked again.
+            assert_eq!(app.call(nr::LSEEK, [fd, 0, 0, 0, 0, 0], |_| {}), Ok(0));
+        }
     }
 
     #[test]
@@ -401,7 +470,7 @@ mod tests {
             (kept(0, "b"), Want::Find, false),
             (kept(1, "a"), Want::Find, false),
         ] {
-            app.p.keeper.answer = Some((kept(0, "a"), Want::Find, Answer::Done));
+            app.p.keeper.answers = vec![(kept(0, "a"), Want::Find, Answer::Done)];
             let answer = app.p.ask_keeper(&of, want.clone());
             assert_eq!(answer.is_ok(), right, "{of:?} {want:?}");
             assert_eq!(app.p.keeper.asked.take().is_none(), right);

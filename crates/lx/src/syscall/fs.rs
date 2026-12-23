@@ -951,7 +951,10 @@ impl Process {
             .check_user(buf, capacity as u64, crate::vma::Access::Write)?;
         let records = match file.listed() {
             Some(listing) => file.read_listing(capacity, || self.list(listing))?,
-            None => file.read_directory(capacity)?,
+            None => {
+                let shown = self.names_shown(&file)?;
+                file.read_directory(capacity, shown.as_deref())?
+            }
         };
         self.mm.write_user(buf, &records)?;
         Ok(records.len() as u64)

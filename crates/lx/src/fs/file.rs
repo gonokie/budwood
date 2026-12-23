@@ -1,5 +1,6 @@
 //! Open files.
 
+use std::collections::HashSet;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::{DirEntryExt as _, FileTypeExt as _, MetadataExt as _};
@@ -11,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use super::ids::IdMap;
 use super::path::Resolved;
 use crate::errno::Errno;
+use crate::fuse::Opened;
 use crate::shared::{HostMapping, SharedFile, WriteMapGuard};
 use crate::vma::FileContents;
 
@@ -35,7 +37,7 @@ pub(crate) mod seal {
 
 /// Makes a host file with no name, readable and writable, for contents that
 /// live only as long as their descriptors.
-fn unlinked_temp_file() -> Result<OwnedFd, Errno> {
+pub(crate) fn unlinked_temp_file() -> Result<OwnedFd, Errno> {
     let mut template = std::env::temp_dir()
         .join("budwood-XXXXXX")
         .into_os_string()
@@ -469,7 +471,7 @@ pub struct OpenFile {
     /// and no file of a file system.
     object: Option<MemoryObject>,
     /// That it is open, for the program that keeps it, if one does.
-    opened: Option<crate::fuse::Opened>,
+    opened: Option<Arc<Opened>>,
 }
 
 /// A shared memory object, as its [`OpenFile`] tells of it: the host can
@@ -603,8 +605,22 @@ impl OpenFile {
     }
 
     /// Says it is closed, once it is, to the program that `opened` it.
-    pub(crate) fn keep(&mut self, opened: crate::fuse::Opened) {
+    pub(crate) fn keep(&mut self, opened: Arc<Opened>) {
         self.opened = Some(opened);
+    }
+
+    /// The directory that is open in the program that keeps it, if one does
+    /// and has to say what is in it before the next read.
+    pub(crate) fn unlisted(&self) -> Option<&Arc<Opened>> {
+        let opened = self.opened.as_ref().filter(|o| o.is_directory())?;
+        let loaded = self.directory.lock().expect("not poisoned").loaded;
+        (!loaded).then_some(opened)
+    }
+
+    /// A file at `path` that holds `contents`, to read.
+    pub(crate) fn read_out(path: &[u8], contents: &std::fs::File) -> Result<Self, Errno> {
+        let host = contents.try_clone().map_err(|e| Errno::from_io(&e))?;
+        Ok(Self::unnamed(host.into(), path, OpenFlags::RDONLY, None))
     }
 
     /// Whether it is a [`Self::memory_object`].
@@ -1161,8 +1177,12 @@ impl OpenFile {
     }
 
     /// The next directory entries as `linux_dirent64` records, at most
-    /// `capacity` bytes.
-    pub fn read_directory(&self, capacity: usize) -> Result<Vec<u8>, Errno> {
+    /// `capacity` bytes: those in `shown`, if given, are all there are.
+    pub fn read_directory(
+        &self,
+        capacity: usize,
+        shown: Option<&HashSet<Vec<u8>>>,
+    ) -> Result<Vec<u8>, Errno> {
         if self.is_path_only() {
             return Err(Errno::EBADF);
         }
@@ -1172,7 +1192,14 @@ impl OpenFile {
         self.directory
             .lock()
             .expect("not poisoned")
-            .read(capacity, || host_entries(&self.host_path))
+            .read(capacity, || {
+                let mut entries = host_entries(&self.host_path)?;
+                if let Some(shown) = shown {
+                    let links = [&b"."[..], b".."];
+                    entries.retain(|e| links.contains(&&*e.name) || shown.contains(&e.name));
+                }
+                Ok(entries)
+            })
     }
 
     /// [`OpenFile::read_directory`] for a directory the runtime lists,
@@ -1639,10 +1666,10 @@ mod tests {
             names
         };
         // One record at a time, then a too-small buffer.
-        let first = d.read_directory(24).unwrap();
+        let first = d.read_directory(24, None).unwrap();
         assert_eq!(parse(&first), [(".".to_string(), libc::DT_DIR)]);
-        assert_eq!(d.read_directory(8), Err(Errno::EINVAL));
-        let mut rest = parse(&d.read_directory(4096).unwrap());
+        assert_eq!(d.read_directory(8, None), Err(Errno::EINVAL));
+        let mut rest = parse(&d.read_directory(4096, None).unwrap());
         rest.sort();
         assert_eq!(
             rest,
@@ -1653,16 +1680,20 @@ mod tests {
             ]
         );
         assert!(
-            d.read_directory(4096).unwrap().is_empty(),
+            d.read_directory(4096, None).unwrap().is_empty(),
             "end of directory"
         );
         assert_eq!(d.seek(0, 0), Ok(0));
-        assert_eq!(parse(&d.read_directory(4096).unwrap()).len(), 4, "rewound");
+        assert_eq!(
+            parse(&d.read_directory(4096, None).unwrap()).len(),
+            4,
+            "rewound"
+        );
         assert_eq!(d.seek(0, 1), Err(Errno::EINVAL));
 
         let file =
             OpenFile::open(&resolved(&dir, "file"), OpenFlags(OpenFlags::RDONLY), 0).unwrap();
-        assert_eq!(file.read_directory(4096), Err(Errno::ENOTDIR));
+        assert_eq!(file.read_directory(4096, None), Err(Errno::ENOTDIR));
         assert_eq!(dirent_size(1), 24);
         assert_eq!(dirent_size(4), 24);
         assert_eq!(dirent_size(5), 32);

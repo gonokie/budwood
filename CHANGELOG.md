@@ -410,6 +410,8 @@ then beta.
 
 - The navigation bar's buttons are dark over light apps, where they were white
   on white ([#330](https://github.com/gonokie/budwood/issues/330)).
+- A signal from another process no longer ends Android if the thread that last
+  made a call has exited ([#342](https://github.com/gonokie/budwood/issues/342)).
 - The window never shows a half-drawn row, such as an app without the
   navigation bar in front of it, and leaves alone what only changes behind an
   app ([#327](https://github.com/gonokie/budwood/issues/327)).

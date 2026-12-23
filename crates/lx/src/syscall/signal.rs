@@ -530,14 +530,14 @@ impl Process {
             }
             Target::Process => {
                 self.signals.pending.add(info);
-                if self.thread().signals.mask & bit == 0 {
-                    self.current_tid()
-                } else {
-                    self.threads_with_ids()
-                        .find(|(_, t)| t.signals.mask & bit == 0)
-                        .map(|(tid, _)| tid)
-                        .expect("queue_if_blocked found a thread not blocking it")
-                }
+                let current = self.current_tid();
+                // The current thread may have exited, if the signal comes
+                // from another process.
+                self.threads_with_ids()
+                    .filter(|(_, t)| t.signals.mask & bit == 0)
+                    .map(|(tid, _)| tid)
+                    .min_by_key(|&tid| tid != current)
+                    .expect("queue_if_blocked found a thread not blocking it")
             }
         };
         self.notify(tid, origin);
@@ -929,5 +929,28 @@ mod tests {
             .unwrap();
         assert_eq!(p.syscall(nr::SIGALTSTACK, [scratch, 0, 0, 0, 0, 0]), ret(0));
         assert_eq!(p.thread().signals.altstack, AltStack::default());
+    }
+
+    /// The thread that last made a call may be gone when another process
+    /// sends a signal.
+    #[test]
+    fn a_signal_from_outside_finds_a_thread_that_is_left() {
+        let (mut p, scratch) = process();
+        let mut action = [0; 32];
+        action[..8].copy_from_slice(&0x7000u64.to_le_bytes());
+        p.mm.write_user(scratch, &action).unwrap();
+        let sigchld = u64::from(Signal::SIGCHLD.number());
+        let set = [sigchld, scratch, 0, 8, 0, 0];
+        assert_eq!(p.syscall(nr::RT_SIGACTION, set), ret(0));
+        let leader = p.current_tid();
+        let gone = p.add_thread(0);
+        p.switch_to(gone);
+        let info = SigInfo::sent(Signal::SIGCHLD, 0, 7, 0);
+        assert_eq!(p.receive_signal(info.clone()), SignalOutcome::Delivered);
+        assert_eq!(p.take_kicks(), [gone], "while it is there");
+        p.signals.pending.discard(u64::MAX);
+        assert_eq!(p.syscall(nr::EXIT, [0; 6]), Ok(SyscallResult::ThreadExit));
+        assert_eq!(p.receive_signal(info), SignalOutcome::Delivered);
+        assert_eq!(p.take_kicks(), [leader]);
     }
 }

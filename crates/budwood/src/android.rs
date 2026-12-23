@@ -233,6 +233,9 @@ const MNT_DIRECTORIES: &[(&str, u32)] = &[
 const MNT_LINKS: &[(&str, &str)] = &[
     ("sdcard", "/storage/self/primary"),
     ("runtime/default/self/primary", "/mnt/user/0/primary"),
+    // What vold makes for a started user.
+    ("user/0/self/primary", "/storage/emulated/0"),
+    ("pass_through/0/self/primary", "/storage/emulated/0"),
 ];
 
 /// The views of `/mnt/user` in `/mnt`: Zygote binds each user's directory
@@ -258,13 +261,20 @@ pub fn mnt_tmpfs() -> std::io::Result<Arc<Tmpfs>> {
     Ok(tmpfs)
 }
 
-/// What init binds in `/mnt`, the file system [`mnt_tmpfs`] made: the
-/// views of `/mnt/user`, as guest paths and the host directory each shows.
-pub fn mnt_binds(mnt: &Tmpfs) -> Vec<(Vec<u8>, PathBuf)> {
-    MNT_USER_VIEWS
+/// What init and vold bind in `/mnt`, the file system [`mnt_tmpfs`] made in
+/// `root`: the views of `/mnt/user`, and in each user 0's shared storage. As
+/// guest paths and the host directory each shows.
+pub fn mnt_binds(mnt: &Tmpfs, root: &Path) -> Vec<(Vec<u8>, PathBuf)> {
+    let views = MNT_USER_VIEWS
         .iter()
-        .map(|view| (format!("/mnt/{view}").into_bytes(), mnt.host().join("user")))
-        .collect()
+        .map(|view| (format!("/mnt/{view}").into_bytes(), mnt.host().join("user")));
+    let shared = root.join(crate::vold::SHARED_DATA.trim_start_matches('/'));
+    let trees = MNT_USER_VIEWS.iter().chain(&["user", "pass_through"]);
+    let shared = trees.map(|tree| {
+        let at = format!("/mnt/{tree}/0/emulated").into_bytes();
+        (at, shared.clone())
+    });
+    views.chain(shared).collect()
 }
 
 /// Whether `root` holds an Android system image.
@@ -1033,17 +1043,29 @@ mod tests {
         assert_eq!(mode("installer"), 0o40755);
         let user = mnt.host().join("user");
         assert_eq!(
-            mnt_binds(&mnt),
+            mnt_binds(&mnt, Path::new("/r")),
             [
-                (b"/mnt/installer".to_vec(), user.clone()),
-                (b"/mnt/androidwritable".to_vec(), user),
+                ("/mnt/installer", user.as_path()),
+                ("/mnt/androidwritable", &user),
+                ("/mnt/installer/0/emulated", Path::new("/r/data/media")),
+                (
+                    "/mnt/androidwritable/0/emulated",
+                    Path::new("/r/data/media")
+                ),
+                ("/mnt/user/0/emulated", Path::new("/r/data/media")),
+                ("/mnt/pass_through/0/emulated", Path::new("/r/data/media")),
             ]
+            .map(|(at, host)| (at.as_bytes().to_vec(), host.to_path_buf()))
         );
         let link = |at: &str| std::fs::read_link(mnt.host().join(at)).unwrap();
         assert_eq!(link("sdcard"), Path::new("/storage/self/primary"));
         assert_eq!(
             link("runtime/default/self/primary"),
             Path::new("/mnt/user/0/primary")
+        );
+        assert_eq!(
+            link("user/0/self/primary"),
+            Path::new("/storage/emulated/0")
         );
         let host = mnt.host().to_path_buf();
         drop(mnt);

@@ -67,18 +67,27 @@ fn maps_line(vma: &Vma) -> Option<String> {
 /// and 48-bit addresses.
 const VMALLOC_TOTAL_KB: u64 = 133_141_626_880;
 
+/// How much of `ram` there is, is handed out and is free, in KiB.
+///
+/// No more is free than the host has `available`, if it says: guest RAM is
+/// taken from it page by page.
+pub(crate) fn ram_in_kb(ram: &GuestRam, available: Option<u64>) -> [u64; 3] {
+    let kb = |bytes: u64| bytes / 1024;
+    let total = kb(ram.len());
+    let used = kb(ram.allocated_frames() * PAGE_SIZE).min(total);
+    [
+        total,
+        used,
+        (total - used).min(available.map_or(u64::MAX, kb)),
+    ]
+}
+
 /// `/proc/meminfo` for the guest's RAM `ram`: every line Linux has, so
 /// that parsers find what they look for. The frames handed out are the
 /// programs' anonymous memory; host files are mapped as windows, outside
 /// RAM, so there is no page cache, and there is no swap.
-///
-/// No more is free than the host has `available`, if it says: guest RAM is
-/// taken from it page by page.
 fn meminfo(ram: &GuestRam, available: Option<u64>) -> String {
-    let kb = |bytes: u64| bytes / 1024;
-    let total = kb(ram.len());
-    let used = kb(ram.allocated_frames() * PAGE_SIZE).min(total);
-    let free = (total - used).min(available.map_or(u64::MAX, kb));
+    let [total, used, free] = ram_in_kb(ram, available);
     let mut text = String::new();
     let mut line = |label: &str, value: u64, unit: &str| {
         text.push_str(&format!("{:<16}{value:>8}{unit}\n", format!("{label}:")));

@@ -47,6 +47,12 @@ pub const BOOT: &[&str] = &[
     // The vendor's software KeyMint, which keystore2 keeps its keys with.
     "vendor.keymint-default",
     "keystore2",
+    // Read what is in sound and video files, for whoever scans shared
+    // storage. Some wait for them without end, and others for five seconds
+    // each time.
+    "mediametrics",
+    "mediaextractor",
+    "media",
     "statsd",
 ];
 

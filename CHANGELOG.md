@@ -17,6 +17,7 @@ then beta.
 - `seccomp` filters: a program can limit the system calls it makes, which
   Android's media services do before they start
   ([#335](https://github.com/gonokie/budwood/issues/335)).
+- The `sysinfo` call, which Android's media services make.
 - Android finishes booting: the compositor takes WindowManager's word that it
   has. The launcher and other apps start
   ([#305](https://github.com/gonokie/budwood/issues/305)).
@@ -411,6 +412,8 @@ then beta.
 
 ### Fixed
 
+- Android has shared storage, at `/storage/emulated/0`, so Files lists what is
+  in it ([#335](https://github.com/gonokie/budwood/issues/335)).
 - Gallery opens. It waited without end for a camera service, which the device
   now says it has none of ([#336](https://github.com/gonokie/budwood/issues/336)).
 - The navigation bar's buttons are dark over light apps, where they were white

@@ -119,7 +119,7 @@ impl Process {
             return Err(Errno::EACCES);
         }
         // The program made or emptied it already.
-        let done = OpenFlags::CREAT | OpenFlags::EXCL | OpenFlags::TRUNC;
+        let done = OpenFlags::CREAT + OpenFlags::EXCL + OpenFlags::TRUNC;
         let mut file = OpenFile::open(resolved, OpenFlags(flags.0 & !done), 0)?;
         file.keep(opened);
         Ok(file)
@@ -368,10 +368,44 @@ mod tests {
             let apart = app.call(nr::RENAMEAT2, args, |_| unreachable!());
             assert_eq!(apart, Err(Errno::EXDEV));
         }
+        // Nor between two that services keep.
+        let other = Arc::new(FileSystem::default());
+        let media = app.dir.path().join("media");
+        app.p
+            .root()
+            .mount_kept(b"/other", media, 1023, Arc::clone(&other));
+        let (_, device) = other.mount();
+        start(&device);
+        let elsewhere = app.path(3, "/other/b.jpg");
+        let args = [AT_FDCWD, at, AT_FDCWD, elsewhere, 0, 0];
+        let apart = app.call(nr::RENAMEAT2, args, |_| unreachable!());
+        assert_eq!(apart, Err(Errno::EXDEV));
         let away = app.path(3, "/own/0/c.jpg");
         let from = app.path(0, "/own/0/a.jpg");
         let args = [AT_FDCWD, from, AT_FDCWD, away, 0, 0];
         assert_eq!(app.call(nr::RENAMEAT2, args, |_| unreachable!()), Ok(0));
+    }
+
+    #[test]
+    fn an_answer_is_to_what_was_asked() {
+        let mut app = App::new();
+        let system = FileSystem::default();
+        let connections = [system.mount(), FileSystem::default().mount()];
+        let kept = |at: usize, path: &str| Kept {
+            keeper: Arc::clone(&connections[at].0),
+            names: crate::fuse::tests::names(path),
+        };
+        for (of, want, right) in [
+            (kept(0, "a"), Want::Find, true),
+            (kept(0, "a"), Want::Access(4), false),
+            (kept(0, "b"), Want::Find, false),
+            (kept(1, "a"), Want::Find, false),
+        ] {
+            app.p.keeper.answer = Some((kept(0, "a"), Want::Find, Answer::Done));
+            let answer = app.p.ask_keeper(&of, want.clone());
+            assert_eq!(answer.is_ok(), right, "{of:?} {want:?}");
+            assert_eq!(app.p.keeper.asked.take().is_none(), right);
+        }
     }
 
     #[test]

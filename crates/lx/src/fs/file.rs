@@ -468,6 +468,8 @@ pub struct OpenFile {
     /// Its number and size, if it is a shared memory object of the host's,
     /// and no file of a file system.
     object: Option<MemoryObject>,
+    /// That it is open, for the program that keeps it, if one does.
+    opened: Option<crate::fuse::Opened>,
 }
 
 /// A shared memory object, as its [`OpenFile`] tells of it: the host can
@@ -512,6 +514,7 @@ impl OpenFile {
             listing: None,
             memfd: None,
             object: None,
+            opened: None,
         })
     }
 
@@ -599,6 +602,11 @@ impl OpenFile {
         Ok(file)
     }
 
+    /// Says it is closed, once it is, to the program that `opened` it.
+    pub(crate) fn keep(&mut self, opened: crate::fuse::Opened) {
+        self.opened = Some(opened);
+    }
+
     /// Whether it is a [`Self::memory_object`].
     pub fn is_memory_object(&self) -> bool {
         self.object.is_some()
@@ -679,6 +687,7 @@ impl OpenFile {
                 })
             }),
             object: None,
+            opened: None,
         }
     }
 
@@ -720,6 +729,7 @@ impl OpenFile {
             listing: None,
             memfd: None,
             object: None,
+            opened: None,
         })
     }
 
@@ -1293,6 +1303,7 @@ mod tests {
         Resolved {
             guest: format!("/{name}").into_bytes(),
             host: dir.path().join(name),
+            kept: None,
         }
     }
 
@@ -1609,6 +1620,7 @@ mod tests {
         let root = Resolved {
             guest: b"/".to_vec(),
             host: dir.path().to_path_buf(),
+            kept: None,
         };
         let d = OpenFile::open(&root, OpenFlags(OpenFlags::DIRECTORY), 0).unwrap();
         assert!(d.is_directory());

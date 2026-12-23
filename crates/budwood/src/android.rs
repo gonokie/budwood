@@ -49,6 +49,9 @@ const DEVICE_PROPERTIES: &[(&str, &str)] = &[
     // Its processor runs 64-bit programs only, so of ART's two compilers it
     // has this one; `artd` takes the other unless told.
     ("dalvik.vm.dex2oat64.enabled", "true"),
+    // The media service says who may open a shared file, and the runtime
+    // opens it, as Android's own kernels do.
+    ("persist.sys.fuse.passthrough.enable", "true"),
     // It has no buttons of its own: Android draws a navigation bar, and
     // tells the launcher, whose taskbar is that bar, what is behind it.
     ("qemu.hw.mainkeys", "0"),
@@ -273,15 +276,41 @@ pub fn mnt_binds(mnt: &Tmpfs) -> Vec<(Vec<u8>, PathBuf)> {
         .collect()
 }
 
-/// What vold binds then: user 0's shared storage in `root`, in each view.
-pub fn shared_storage(root: &Path) -> Vec<(Vec<u8>, PathBuf)> {
+/// A view of Android's shared storage, to mount at a guest path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedView {
+    /// The guest path.
+    pub at: Vec<u8>,
+    /// The host directory it shows.
+    pub host: PathBuf,
+    /// Whether the media service says who may use what in it.
+    pub kept: bool,
+}
+
+/// What vold mounts then: user 0's shared storage in `root`, in each view.
+/// The media service keeps those apps have, but for the folders of apps' own.
+/// Its own view, of the files themselves, is `pass_through`.
+pub fn shared_storage(root: &Path) -> Vec<SharedView> {
     let shared = root.join(crate::vold::SHARED_DATA.trim_start_matches('/'));
-    MNT_USER_VIEWS
-        .iter()
-        .chain(&["user", "pass_through"])
-        .map(|tree| {
-            let at = format!("/mnt/{tree}/0/emulated").into_bytes();
-            (at, shared.clone())
+    let views = MNT_USER_VIEWS.iter().chain(&["user", "pass_through"]);
+    views
+        .flat_map(|tree| {
+            let own = if *tree == "pass_through" {
+                &[][..]
+            } else {
+                &["/0/Android/data", "/0/Android/obb"]
+            };
+            let view = |inside: &str, kept| SharedView {
+                at: format!("/mnt/{tree}/0/emulated{inside}").into_bytes(),
+                host: match inside.strip_prefix('/') {
+                    Some(inside) => shared.join(inside),
+                    None => shared.clone(),
+                },
+                kept,
+            };
+            let mut views = vec![view("", !own.is_empty())];
+            views.extend(own.iter().map(|inside| view(inside, false)));
+            views
         })
         .collect()
 }
@@ -1062,13 +1091,26 @@ mod tests {
             paths(mnt_binds(&mnt)),
             ["/mnt/installer", "/mnt/androidwritable"].map(|at| (at.to_owned(), user.clone()))
         );
-        assert_eq!(
-            paths(shared_storage(Path::new("/r"))),
-            ["installer", "androidwritable", "user", "pass_through"].map(|tree| {
-                let at = format!("/mnt/{tree}/0/emulated");
-                (at, PathBuf::from("/r/data/media"))
-            })
-        );
+        let shared = shared_storage(Path::new("/r"));
+        let at = |at: &str| {
+            let found = shared.iter().filter(|view| view.at == at.as_bytes());
+            let [view] = found.collect::<Vec<_>>()[..] else {
+                panic!("{at} is there once");
+            };
+            (view.host.to_str().unwrap().to_owned(), view.kept)
+        };
+        for tree in ["installer", "androidwritable", "user"] {
+            let view = format!("/mnt/{tree}/0/emulated");
+            assert_eq!(at(&view), ("/r/data/media".to_owned(), true));
+            for own in ["data", "obb"] {
+                let own = format!("/0/Android/{own}");
+                let host = format!("/r/data/media{own}");
+                assert_eq!(at(&format!("{view}{own}")), (host, false));
+            }
+        }
+        let own = at("/mnt/pass_through/0/emulated");
+        assert_eq!(own, ("/r/data/media".to_owned(), false));
+        assert_eq!(shared.len(), 10);
         let link = |at: &str| std::fs::read_link(mnt.host().join(at)).unwrap();
         assert_eq!(link("sdcard"), Path::new("/storage/self/primary"));
         assert_eq!(

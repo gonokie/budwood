@@ -20,6 +20,7 @@ use super::access;
 use super::ids::IdMap;
 use crate::creds::Credentials;
 use crate::errno::Errno;
+use crate::fuse::{FileSystem, Kept, Names};
 
 /// Linux's `PATH_MAX`, including the terminating NUL.
 pub const PATH_MAX: usize = 4096;
@@ -37,6 +38,8 @@ pub struct Resolved {
     pub guest: Vec<u8>,
     /// Where it is on the host.
     pub host: PathBuf,
+    /// Whom to ask who may use it, if that is another program's to say.
+    pub kept: Option<Kept>,
 }
 
 /// How to treat a symbolic link in the last component.
@@ -72,6 +75,19 @@ struct Mount {
     /// The user whose directories in it anyone may search: see
     /// [`Root::mount_passable`].
     passable: Option<u32>,
+    /// The file system it is, if programs may keep it, and where in that:
+    /// see [`Root::mount_kept`].
+    keeper: Option<(Arc<FileSystem>, Names)>,
+}
+
+impl Mount {
+    /// Whom to ask about what is at `rest` in it, if anyone keeps it now.
+    fn kept(&self, rest: &[Vec<u8>]) -> Option<Kept> {
+        let (system, inside) = self.keeper.as_ref()?;
+        let keeper = system.keeper()?;
+        let names = [inside.as_slice(), rest].concat();
+        Some(Kept { keeper, names })
+    }
 }
 
 /// A tmpfs's contents: an empty host directory, removed with its last mount.
@@ -211,23 +227,36 @@ impl Root {
     /// The host location of a canonical guest path made of `components`:
     /// under the mount it is in, else under the root.
     fn host_path(&self, components: &[Vec<u8>]) -> PathBuf {
+        self.place(components, |_, _| ()).0
+    }
+
+    /// The host location, and what `of` says of the mount it is in, given
+    /// the rest of the path.
+    fn place<T>(
+        &self,
+        components: &[Vec<u8>],
+        of: impl FnOnce(&Mount, &[Vec<u8>]) -> T,
+    ) -> (PathBuf, Option<T>) {
         let mut guest = Vec::new();
         for c in components {
             guest.push(b'/');
             guest.extend_from_slice(c);
         }
         if let Some(device) = PASSTHROUGH_DEVICES.iter().find(|d| d.as_bytes() == guest) {
-            return PathBuf::from(device);
+            return (PathBuf::from(device), None);
         }
         let mounts = self.mounts.read().unwrap_or_else(PoisonError::into_inner);
-        let (mut host, rest) = match covering(&mounts, components) {
-            Some(m) => (m.host.clone(), &components[m.at.len()..]),
-            None => (self.host.clone(), components),
+        let (mut host, rest, said) = match covering(&mounts, components) {
+            Some(m) => {
+                let rest = &components[m.at.len()..];
+                (m.host.clone(), rest, Some(of(m, rest)))
+            }
+            None => (self.host.clone(), components, None),
         };
         for c in rest {
             host.push(OsStr::from_bytes(c));
         }
-        host
+        (host, said)
     }
 
     /// Mounts `host` at the canonical guest path `at`, over anything there.
@@ -238,6 +267,7 @@ impl Root {
             host,
             tmpfs,
             passable: None,
+            keeper: None,
         });
     }
 
@@ -250,6 +280,20 @@ impl Root {
             host,
             tmpfs: None,
             passable: Some(owner),
+            keeper: None,
+        });
+    }
+
+    /// Mounts `host` at `at` as [`Root::mount_passable`] does, for the
+    /// program that keeps `system`, once one does, to say who may use what
+    /// in it. Anyone may then pass through its directories.
+    pub fn mount_kept(&self, at: &[u8], host: PathBuf, owner: u32, system: Arc<FileSystem>) {
+        self.push_mount(Mount {
+            at: components(at),
+            host,
+            tmpfs: None,
+            passable: Some(owner),
+            keeper: Some((system, Names::new())),
         });
     }
 
@@ -264,9 +308,11 @@ impl Root {
     /// guest path made of `components`, by the mount it is in.
     fn is_passable(&self, components: &[Vec<u8>], host: &Path) -> bool {
         let mounts = self.mounts.read().unwrap_or_else(PoisonError::into_inner);
-        covering(&mounts, components)
-            .and_then(|m| m.passable)
-            .is_some_and(|owner| access::belongs_to(self.ids, host, owner))
+        let mount = covering(&mounts, components);
+        mount.is_some_and(|m| m.kept(&[]).is_some())
+            || mount
+                .and_then(|m| m.passable)
+                .is_some_and(|owner| access::belongs_to(self.ids, host, owner))
     }
 
     /// Mounts at `at` what is at `source`, and, if `recursive`, what is
@@ -291,12 +337,19 @@ impl Root {
             Vec::new()
         };
         let mut mounts = self.mounts.write().unwrap_or_else(PoisonError::into_inner);
-        let passable = covering(&mounts, &from).and_then(|m| m.passable);
+        let within = covering(&mounts, &from);
+        let passable = within.and_then(|m| m.passable);
+        let keeper = within.and_then(|m| {
+            let (system, inside) = m.keeper.as_ref()?;
+            let inside = [inside.as_slice(), &from[m.at.len()..]].concat();
+            Some((Arc::clone(system), inside))
+        });
         mounts.push(Mount {
             at: to,
             host: source.host.clone(),
             tmpfs: None,
             passable,
+            keeper,
         });
         mounts.extend(below);
     }
@@ -479,9 +532,11 @@ impl Root {
                 looked_at = Some(metadata);
             }
         }
+        let (host, kept) = self.place(&current, Mount::kept);
         let resolved = Resolved {
             guest: join(&current),
-            host: self.host_path(&current),
+            host,
+            kept: kept.flatten(),
         };
         if must_be_dir && resolved.host.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
             return Err(Errno::ENOTDIR);

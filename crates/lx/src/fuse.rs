@@ -26,7 +26,7 @@ const ATOMIC_O_TRUNC: u32 = 0x8;
 const PASSTHROUGH: u32 = 0x8000_0000;
 
 /// `FUSE_ROOT_ID`: the file system's root.
-const ROOT: u64 = 1;
+pub(crate) const ROOT: u64 = 1;
 /// The sizes of a question's header and an answer's.
 const IN_HEADER: usize = 40;
 const OUT_HEADER: usize = 16;
@@ -51,25 +51,26 @@ const S_IFDIR: u32 = 0o040_000;
 pub const PASSTHROUGH_OPEN: u64 = 0x4004_e57e;
 
 /// The questions (`FUSE_*`).
-mod opcode {
-    pub(super) const LOOKUP: u32 = 1;
-    pub(super) const FORGET: u32 = 2;
-    pub(super) const MKDIR: u32 = 9;
-    pub(super) const UNLINK: u32 = 10;
-    pub(super) const RMDIR: u32 = 11;
-    pub(super) const OPEN: u32 = 14;
-    pub(super) const RELEASE: u32 = 18;
-    pub(super) const INIT: u32 = 26;
-    pub(super) const OPENDIR: u32 = 27;
-    pub(super) const RELEASEDIR: u32 = 29;
-    pub(super) const CREATE: u32 = 35;
-    pub(super) const RENAME2: u32 = 45;
+pub(crate) mod opcode {
+    pub(crate) const LOOKUP: u32 = 1;
+    pub(crate) const FORGET: u32 = 2;
+    pub(crate) const MKDIR: u32 = 9;
+    pub(crate) const UNLINK: u32 = 10;
+    pub(crate) const RMDIR: u32 = 11;
+    pub(crate) const OPEN: u32 = 14;
+    pub(crate) const RELEASE: u32 = 18;
+    pub(crate) const INIT: u32 = 26;
+    pub(crate) const OPENDIR: u32 = 27;
+    pub(crate) const RELEASEDIR: u32 = 29;
+    pub(crate) const ACCESS: u32 = 34;
+    pub(crate) const CREATE: u32 = 35;
+    pub(crate) const RENAME2: u32 = 45;
 }
 
 /// What the service says of its own accord (`FUSE_NOTIFY_*`).
 mod notice {
-    pub(super) const INVAL_INODE: i32 = 2;
-    pub(super) const INVAL_ENTRY: i32 = 3;
+    pub(crate) const INVAL_INODE: i32 = 2;
+    pub(crate) const INVAL_ENTRY: i32 = 3;
 }
 
 /// Who asks.
@@ -91,6 +92,8 @@ pub type Names = Vec<Vec<u8>>;
 pub enum Want {
     /// To know that it is there.
     Find,
+    /// To know whether these uses of it are allowed (`R_OK` and so on).
+    Access(u32),
     /// To open it, as `flags` say, or to make it, with `mode`.
     Open {
         /// How (`O_*`).
@@ -466,7 +469,7 @@ impl Walk {
             return Some(Errno::ENAMETOOLONG);
         }
         // The root is nobody's to change.
-        let changes = !matches!(self.want, Want::Find | Want::Open { .. });
+        let changes = self.leaves_last_name();
         let moves = matches!(self.want, Want::Rename { .. });
         (changes && (self.path.is_empty() || moves && to.is_empty())).then_some(Errno::EBUSY)
     }
@@ -474,7 +477,7 @@ impl Walk {
     /// Whether the last name is for the last step to use, and not to be
     /// looked up.
     fn leaves_last_name(&self) -> bool {
-        !matches!(self.want, Want::Find | Want::Open { .. })
+        !matches!(self.want, Want::Find | Want::Access(_) | Want::Open { .. })
     }
 }
 
@@ -651,6 +654,7 @@ impl State {
         let name = name.unwrap_or_default();
         let (opcode, body) = match &walk.want {
             Want::Find => return self.end(walk, Ok(Answer::Done)),
+            Want::Access(uses) => (opcode::ACCESS, [uses.to_le_bytes(), [0; 4]].concat()),
             &Want::Open { flags, .. } => {
                 if [OpenFlags::CREAT, OpenFlags::EXCL]
                     .iter()
@@ -712,7 +716,7 @@ impl State {
     fn done(&mut self, walk: &Walk, body: &[u8], this: &Weak<Connection>) -> Result<Answer, Errno> {
         let name = walk.path.last().map_or(&[][..], Vec::as_slice);
         match walk.want {
-            Want::Find => {}
+            Want::Find | Want::Access(_) => {}
             Want::Open { flags, .. } => {
                 // A new file: the answer says first what it is.
                 let made = walk.done < walk.path.len();
@@ -767,6 +771,52 @@ impl State {
         }
     }
 }
+
+/// A file system that programs see, whether or not one keeps it now.
+#[derive(Debug, Default)]
+pub struct FileSystem(Mutex<Option<Arc<Connection>>>);
+
+impl FileSystem {
+    /// Starts it anew: its connection, and the open `/dev/fuse` for the
+    /// program that is to keep it.
+    pub fn mount(&self) -> (Arc<Connection>, Device) {
+        self.unmount();
+        let (connection, device) = Connection::new();
+        *lock(&self.0) = Some(Arc::clone(&connection));
+        (connection, device)
+    }
+
+    /// Ends it.
+    pub fn unmount(&self) {
+        let connection = lock(&self.0).take();
+        if let Some(connection) = connection {
+            connection.close();
+        }
+    }
+
+    /// Its connection, if a program answers there.
+    pub fn keeper(&self) -> Option<Arc<Connection>> {
+        let connection = lock(&self.0).clone();
+        connection.filter(|connection| connection.is_ready())
+    }
+}
+
+/// A file that another program says who may use.
+#[derive(Debug, Clone)]
+pub struct Kept {
+    /// Where to ask.
+    pub keeper: Arc<Connection>,
+    /// Its path there.
+    pub names: Names,
+}
+
+impl PartialEq for Kept {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.keeper, &other.keeper) && self.names == other.names
+    }
+}
+
+impl Eq for Kept {}
 
 /// The open `/dev/fuse` of the program that keeps a file system.
 #[derive(Debug)]
@@ -840,11 +890,11 @@ impl Device {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::wait::WaitEnd;
 
-    const APP: Caller = Caller {
+    pub(crate) const APP: Caller = Caller {
         uid: 10_057,
         gid: 10_057,
         pid: 321,
@@ -852,15 +902,15 @@ mod tests {
 
     /// A question, as the service reads it.
     #[derive(Debug, PartialEq, Eq)]
-    struct Read {
-        opcode: u32,
+    pub(crate) struct Read {
+        pub(crate) opcode: u32,
         number: u64,
         node: u64,
         caller: Caller,
         body: Vec<u8>,
     }
 
-    fn read(device: &Device) -> Option<Read> {
+    pub(crate) fn read(device: &Device) -> Option<Read> {
         let mut buf = [0; MIN_READ];
         let length = match device.read(&mut buf) {
             Err(Errno::EAGAIN) => return None,
@@ -892,7 +942,13 @@ mod tests {
 
     /// Reads the next question, which must be `opcode` about `node` with
     /// `body`, for the app, and answers it.
-    fn serve(device: &Device, opcode: u32, node: u64, body: &[u8], answer: Result<&[u8], i32>) {
+    pub(crate) fn serve(
+        device: &Device,
+        opcode: u32,
+        node: u64,
+        body: &[u8],
+        answer: Result<&[u8], i32>,
+    ) {
         let read = read(device).expect("a question");
         assert_eq!((read.opcode, read.node), (opcode, node));
         assert_eq!(read.body, body);
@@ -913,27 +969,27 @@ mod tests {
     }
 
     /// A directory and a file, known for as long as they can be.
-    fn folder(node: u64) -> Vec<u8> {
+    pub(crate) fn folder(node: u64) -> Vec<u8> {
         entry(node, u64::MAX, S_IFDIR | 0o771)
     }
 
-    fn file(node: u64) -> Vec<u8> {
+    pub(crate) fn file(node: u64) -> Vec<u8> {
         entry(node, u64::MAX, 0o100_660)
     }
 
-    fn open_answer(handle: u64, number: u32) -> Vec<u8> {
+    pub(crate) fn open_answer(handle: u64, number: u32) -> Vec<u8> {
         let mut answer = handle.to_le_bytes().to_vec();
         answer.extend_from_slice(&[0; 4]);
         answer.extend_from_slice(&number.to_le_bytes());
         answer
     }
 
-    fn names(path: &str) -> Names {
+    pub(crate) fn names(path: &str) -> Names {
         let names = path.split('/').filter(|name| !name.is_empty());
         names.map(|name| name.as_bytes().to_vec()).collect()
     }
 
-    fn start(device: &Device) {
+    pub(crate) fn start(device: &Device) {
         let init = read(device).unwrap();
         assert_eq!((init.opcode, init.node), (opcode::INIT, 0));
         // Its version, no reading ahead, and what it does.
@@ -1056,6 +1112,45 @@ mod tests {
             assert_eq!(failed(&question), Errno::ENOENT);
             assert_eq!(read(&device), None);
         }
+    }
+
+    #[test]
+    fn who_may_use_a_file_is_asked_each_time() {
+        let (connection, device) = started();
+        for (answer, first) in [(Ok(&[][..]), true), (Err(13), false)] {
+            let question = connection.ask(APP, names("a"), Want::Access(6));
+            if first {
+                serve(&device, opcode::LOOKUP, ROOT, b"a\0", Ok(&file(2)));
+            }
+            let body = [6, 0, 0, 0, 0, 0, 0, 0];
+            serve(&device, opcode::ACCESS, 2, &body, answer);
+            if first {
+                done(&question);
+            } else {
+                assert_eq!(failed(&question), Errno::EACCES);
+            }
+        }
+        let _root = connection.ask(APP, names(""), Want::Access(1));
+        assert_eq!(read(&device).unwrap().opcode, opcode::ACCESS);
+    }
+
+    #[test]
+    fn a_file_system_is_kept_by_one_program_at_a_time() {
+        let system = FileSystem::default();
+        assert!(system.keeper().is_none());
+        let (first, device) = system.mount();
+        assert!(system.keeper().is_none(), "not started");
+        start(&device);
+        assert!(Arc::ptr_eq(&system.keeper().unwrap(), &first));
+        let (_second, next) = system.mount();
+        assert_eq!(device.poll(), events::ERR, "closed");
+        assert!(system.keeper().is_none());
+        start(&next);
+        assert!(system.keeper().is_some());
+        system.unmount();
+        assert!(system.keeper().is_none());
+        assert_eq!(next.poll(), events::ERR);
+        system.unmount();
     }
 
     #[test]

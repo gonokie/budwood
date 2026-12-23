@@ -1002,6 +1002,18 @@ impl Process {
                     let done = self.input_ioctl(device, request, arg);
                     return done.map(SyscallResult::Return);
                 }
+                Some(Object::Fuse(device)) => {
+                    // The number of a descriptor. Nothing else is known.
+                    if request != crate::fuse::PASSTHROUGH_OPEN {
+                        return Err(Errno::ENOTTY.into());
+                    }
+                    let mut passed = [0; 4];
+                    self.mm.read_user(arg, &mut passed)?;
+                    let passed = self.fds.get(fd_arg(u32::from_le_bytes(passed).into())?)?;
+                    let passed = Arc::clone(passed);
+                    let number = device.pass(passed);
+                    return Ok(SyscallResult::Return(number.into()));
+                }
                 _ => {}
             }
             if let Some(host) = file.host()

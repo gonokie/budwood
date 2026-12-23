@@ -18,6 +18,9 @@ then beta.
   Android's media services do before they start
   ([#335](https://github.com/gonokie/budwood/issues/335)).
 - The `sysinfo` call, which Android's media services make.
+- The FUSE protocol, in which Android's media service says which app may use
+  which shared file. Nothing asks it yet
+  ([#336](https://github.com/gonokie/budwood/issues/336)).
 - Android finishes booting: the compositor takes WindowManager's word that it
   has. The launcher and other apps start
   ([#305](https://github.com/gonokie/budwood/issues/305)).
@@ -425,6 +428,9 @@ then beta.
 - A program that closes its Binder device exits, as Android's `content` command
   does: threads waiting in the device hear of it
   ([#346](https://github.com/gonokie/budwood/issues/346)).
+- A one-way Binder call reaches its object even if the caller lets go of it at
+  once, as budwood's own answers to Android do: the call now holds the object
+  until it is read ([#336](https://github.com/gonokie/budwood/issues/336)).
 - What an app draws in a surface of its own, with OpenGL as Gallery does, shows:
   its black backdrop was in front of it
   ([#336](https://github.com/gonokie/budwood/issues/336)).

@@ -379,6 +379,9 @@ then beta.
 - The display is drawn four to five times faster: a picture shown as large as
   it is, as most are, is copied a row at a time
   ([#312](https://github.com/gonokie/budwood/issues/312)).
+- In a window, Android draws as many frames a second as the Mac's screen shows,
+  up to 120, instead of 60
+  ([#312](https://github.com/gonokie/budwood/issues/312)).
 - When apps have used up nearly all the memory they may, budwood ends the least
   important, as Android asks, where all of Android ended. Programs' heaps are
   smaller with less memory

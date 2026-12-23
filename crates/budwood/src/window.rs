@@ -88,6 +88,9 @@ const BUFFERED: u64 = 2;
 const REGULAR: i64 = 0;
 /// The window's title.
 const TITLE: &CStr = c"Android";
+/// The most frames a second Android is to draw: what the fastest screens of
+/// Macs show.
+const FASTEST: u16 = 120;
 /// How much of the screen's height a new window takes at most.
 const TALLEST: f64 = 0.85;
 
@@ -222,10 +225,25 @@ unsafe impl Send for Shown {}
 #[derive(Debug)]
 struct Window {
     size: (usize, usize),
+    /// The refresh rate of the Mac's screen it opened on.
+    hertz: u16,
     shown: Mutex<Shown>,
 }
 
+/// The refresh rate to give Android on a screen that shows at most `frames`
+/// a second: as many, up to [`FASTEST`]. A screen that does not say has 60.
+fn rate(frames: i64) -> u16 {
+    if frames < 1 {
+        return 60;
+    }
+    u16::try_from(frames).map_or(FASTEST, |frames| frames.min(FASTEST))
+}
+
 impl Screen for Window {
+    fn hertz(&self) -> u16 {
+        self.hertz
+    }
+
     fn show(&self, frame: Frame) {
         // Every update leaves the frames consistent.
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
@@ -480,6 +498,7 @@ fn open(app: Id, width: u16, height: u16) -> Option<(Window, Id)> {
     send!(app, c"activateIgnoringOtherApps:", true => bool; ());
     let window = Window {
         size,
+        hertz: rate(send!(screen, c"maximumFramesPerSecond"; i64)),
         shown: Mutex::new(Shown {
             layer,
             frames: frames?,
@@ -488,4 +507,20 @@ fn open(app: Id, width: u16, height: u16) -> Option<(Window, Id)> {
         }),
     };
     Some((window, view))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn android_draws_as_often_as_the_screen_shows() {
+        for (screen, android) in [(60, 60), (120, 120), (30, 30), (1, 1), (240, 120)] {
+            assert_eq!(rate(screen), android);
+        }
+        assert_eq!(rate(i64::MAX), 120);
+        for unknown in [0, -1] {
+            assert_eq!(rate(unknown), 60);
+        }
+    }
 }

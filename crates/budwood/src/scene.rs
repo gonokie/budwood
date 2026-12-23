@@ -62,6 +62,9 @@ pub trait Screen: std::fmt::Debug + Send + Sync {
     /// Shows `frame` from now on. The memory it is in is the programs' again
     /// once this returns.
     fn show(&self, frame: Frame);
+
+    /// How many frames it can show in a second.
+    fn hertz(&self) -> u16;
 }
 
 /// What is on the display at a refresh.

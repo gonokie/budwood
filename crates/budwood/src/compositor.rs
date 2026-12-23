@@ -672,6 +672,21 @@ mod tests {
     }
 
     #[test]
+    fn a_faster_display_says_so() {
+        let compositor = Compositor::new(Display {
+            hertz: 120,
+            ..HEADLESS
+        });
+        let (data, _) = compositor.call(13, &[], SENDER).unwrap().into_parts();
+        let words = words_of(&data);
+        // The mode's rate and deadline, then the rate in use.
+        assert_eq!(words[14..16], [f(120.0), f(120.0)]);
+        assert_eq!(words[20..22], [8_333_333, 0]);
+        assert_eq!(words[24], f(120.0));
+        assert_eq!(compositor.vsync.period(), 8_333_333);
+    }
+
+    #[test]
     fn the_modes_specs_are_its_one_mode_and_rate() {
         let compositor = Compositor::new(HEADLESS);
         let range = [1, 4 * 3, f(60.0), f(60.0)];

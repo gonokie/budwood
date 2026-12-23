@@ -14,7 +14,7 @@ use budwood::apexservice::{self, ApexService};
 use budwood::audio;
 use budwood::bpfloader;
 use budwood::cli::{self, Command};
-use budwood::compositor::{self, Compositor, HEADLESS};
+use budwood::compositor::{self, Compositor, Display, HEADLESS};
 use budwood::data;
 use budwood::dnsresolver;
 use budwood::gatekeeper;
@@ -310,7 +310,11 @@ fn run(
                     Err(e) => return fail(format!("cannot make the input devices: {e}")),
                 }
             }
-            let compositor = Compositor::new(HEADLESS);
+            let display = Display {
+                hertz: screen.as_ref().map_or(HEADLESS.hertz, |s| s.hertz()),
+                ..HEADLESS
+            };
+            let compositor = Compositor::new(display);
             binder_services.push((
                 compositor::TRANSACTIONS_NAME.to_owned(),
                 Arc::new(compositor.transactions(screen)),

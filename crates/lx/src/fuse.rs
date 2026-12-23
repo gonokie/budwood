@@ -1205,7 +1205,13 @@ pub(crate) mod tests {
         let question = connection.ask(APP, names("0"), RDONLY);
         serve(&device, opcode::LOOKUP, ROOT, b"0\0", Ok(&folder(5)));
         serve(&device, opcode::OPENDIR, 5, &[0; 8], Ok(&open_answer(1, 0)));
-        drop(opened(&question));
+        let first = opened(&question);
+        let question = connection.ask(APP, names("0"), RDONLY);
+        serve(&device, opcode::OPENDIR, 5, &[0; 8], Ok(&open_answer(1, 0)));
+        // Each opening is its own.
+        assert!(Opened::eq(&first, &first) && first != opened(&question));
+        assert_eq!(read(&device).unwrap().opcode, opcode::RELEASEDIR);
+        drop(first);
         assert_eq!(read(&device).unwrap().opcode, opcode::RELEASEDIR);
         let _root = connection.ask(APP, names(""), RDONLY);
         let root = read(&device).unwrap();

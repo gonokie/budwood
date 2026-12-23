@@ -44,6 +44,8 @@ const PROPERTY_FILES: &[&str] = &[
 /// ashmem's ioctls, as Android's kernels' do, and it has no `/dev/ashmem`,
 /// so libcutils makes shared memory regions from memfds.
 const DEVICE_PROPERTIES: &[(&str, &str)] = &[
+    // It has no camera service, which apps would wait for without end.
+    ("config.disable_cameraservice", "true"),
     // It has no buttons of its own: Android draws a navigation bar, and
     // tells the launcher, whose taskbar is that bar, what is behind it.
     ("qemu.hw.mainkeys", "0"),
@@ -1463,6 +1465,7 @@ mod tests {
         let get = |name: &str| props.get(name).map(String::as_str);
         assert_eq!(get("dalvik.vm.heapgrowthlimit"), Some("256m"));
         assert_eq!(get("qemu.hw.mainkeys"), Some("0"), "no buttons");
+        assert_eq!(get("config.disable_cameraservice"), Some("true"));
         assert_eq!(get("dalvik.vm.heapsize"), Some("1g"));
         for (mib, growth, utilization) in [
             (16384, "256m", "0.5"),

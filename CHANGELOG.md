@@ -414,8 +414,13 @@ then beta.
 
 - Android has shared storage, at `/storage/emulated/0`, so Files lists what is
   in it ([#335](https://github.com/gonokie/budwood/issues/335)).
+- Gallery opens. It waited without end for a camera service, which the device
+  now says it has none of ([#336](https://github.com/gonokie/budwood/issues/336)).
 - The navigation bar's buttons are dark over light apps, where they were white
   on white ([#330](https://github.com/gonokie/budwood/issues/330)).
+- Settings opens: a started device is marked as set up, which nothing did,
+  and its lock screen is off
+  ([#334](https://github.com/gonokie/budwood/issues/334)).
 - The window never shows a half-drawn row, such as an app without the
   navigation bar in front of it, and leaves alone what only changes behind an
   app ([#327](https://github.com/gonokie/budwood/issues/327)).

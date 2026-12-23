@@ -14,6 +14,9 @@ then beta.
   which the mouse touches, and a keyboard, on which Escape is Back; and it is
   told where its windows are, so that touches and keys reach them
   ([#304](https://github.com/gonokie/budwood/issues/304)).
+- `seccomp` filters: a program can limit the system calls it makes, which
+  Android's media services do before they start
+  ([#335](https://github.com/gonokie/budwood/issues/335)).
 - Android finishes booting: the compositor takes WindowManager's word that it
   has. The launcher and other apps start
   ([#305](https://github.com/gonokie/budwood/issues/305)).

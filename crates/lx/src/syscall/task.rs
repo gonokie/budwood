@@ -13,6 +13,8 @@ const PR_GET_DUMPABLE: u64 = 3;
 const PR_SET_DUMPABLE: u64 = 4;
 const PR_SET_NAME: u64 = 15;
 const PR_GET_NAME: u64 = 16;
+const PR_GET_SECCOMP: u64 = 21;
+const PR_SET_SECCOMP: u64 = 22;
 const PR_SET_NO_NEW_PRIVS: u64 = 38;
 const PR_GET_NO_NEW_PRIVS: u64 = 39;
 const PR_SET_TAGGED_ADDR_CTRL: u64 = 55;
@@ -68,6 +70,8 @@ impl Process {
                 self.mm.write_user(arg2, &name)?;
                 Ok(0)
             }
+            PR_GET_SECCOMP => Ok(self.thread().filters.mode()),
+            PR_SET_SECCOMP => self.set_seccomp_mode(arg2, arg3),
             PR_SET_NO_NEW_PRIVS => {
                 if arg2 != 1 || arg3 | arg4 | arg5 != 0 {
                     return Err(Errno::EINVAL.into());

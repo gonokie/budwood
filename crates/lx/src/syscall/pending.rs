@@ -17,6 +17,7 @@ use super::thread::Block;
 use super::{SysError, SyscallResult};
 use crate::errno::Errno;
 use crate::process::{Process, Tid};
+use crate::seccomp::{self, Call};
 use crate::sigframe::SIGINFO_SIZE;
 use crate::signal::Signal;
 use crate::wait::{WaitEnd, Waiter};
@@ -64,6 +65,16 @@ impl SigInfo {
         bytes[..4].copy_from_slice(&i32::from(signal.number()).to_le_bytes());
         bytes[8..12].copy_from_slice(&code.to_le_bytes());
         bytes[16..24].copy_from_slice(&addr.to_le_bytes());
+        Self(bytes)
+    }
+
+    /// What a call that a filter trapped records (`SYS_SECCOMP`): the
+    /// filter's `data`, where the call was, and which.
+    pub(super) fn filtered(call: &Call, data: u16) -> Self {
+        let Self(mut bytes) = Self::fault(Signal::SIGSYS, 1, call.pc);
+        bytes[4..8].copy_from_slice(&u32::from(data).to_le_bytes());
+        bytes[24..28].copy_from_slice(&call.number.to_le_bytes());
+        bytes[28..32].copy_from_slice(&seccomp::ARCH.to_le_bytes());
         Self(bytes)
     }
 

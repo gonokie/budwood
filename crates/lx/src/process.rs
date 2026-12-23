@@ -60,6 +60,8 @@ pub(crate) struct Thread {
     /// `PR_SET_NO_NEW_PRIVS`: set once, never cleared, inherited by new
     /// threads. Nothing here gains privileges on exec, so it is only kept.
     pub(crate) no_new_privs: bool,
+    /// What judges its system calls (`seccomp`), inherited by new threads.
+    pub(crate) filters: crate::seccomp::Filters,
     /// The nice value, -20 to 19 (`setpriority`), inherited by new threads.
     pub(crate) nice: i32,
     /// Where to store 0 and wake a futex when the thread exits
@@ -169,6 +171,7 @@ impl Process {
                     signals: ThreadSignals::default(),
                     name: [0; 16],
                     no_new_privs: false,
+                    filters: Default::default(),
                     nice: 0,
                     clear_child_tid: 0,
                     restart: None,
@@ -394,6 +397,7 @@ impl Process {
             signals: parent.signals.inherit(),
             name: parent.name,
             no_new_privs: parent.no_new_privs,
+            filters: parent.filters.clone(),
             nice: parent.nice,
             clear_child_tid,
             restart: None,
@@ -640,7 +644,7 @@ impl Process {
         }
 
         // Collapse to a single thread with TID == PID, keeping the caller's
-        // signal mask, nice value, and no_new_privs.
+        // signal mask, nice value, no_new_privs and filters.
         let mut survivor = self.thread().clone();
         survivor.signals.altstack = Default::default();
         survivor.clear_child_tid = 0;

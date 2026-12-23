@@ -46,6 +46,9 @@ const PROPERTY_FILES: &[&str] = &[
 const DEVICE_PROPERTIES: &[(&str, &str)] = &[
     // It has no camera service, which apps would wait for without end.
     ("config.disable_cameraservice", "true"),
+    // Its processor runs 64-bit programs only, so of ART's two compilers it
+    // has this one; `artd` takes the other unless told.
+    ("dalvik.vm.dex2oat64.enabled", "true"),
     // It has no buttons of its own: Android draws a navigation bar, and
     // tells the launcher, whose taskbar is that bar, what is behind it.
     ("qemu.hw.mainkeys", "0"),
@@ -1466,6 +1469,7 @@ mod tests {
         assert_eq!(get("dalvik.vm.heapgrowthlimit"), Some("256m"));
         assert_eq!(get("qemu.hw.mainkeys"), Some("0"), "no buttons");
         assert_eq!(get("config.disable_cameraservice"), Some("true"));
+        assert_eq!(get("dalvik.vm.dex2oat64.enabled"), Some("true"));
         assert_eq!(get("dalvik.vm.heapsize"), Some("1g"));
         for (mib, growth, utilization) in [
             (16384, "256m", "0.5"),

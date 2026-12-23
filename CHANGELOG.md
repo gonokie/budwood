@@ -426,6 +426,10 @@ then beta.
 - Settings opens: a started device is marked as set up, which nothing did,
   and its lock screen is off
   ([#334](https://github.com/gonokie/budwood/issues/334)).
+- Android compiles its system apps on a first start. Its compiler step crashed
+  looking at `/proc/self/fd/N` for an open folder, and then took a 32-bit
+  compiler that the device does not have
+  ([#345](https://github.com/gonokie/budwood/issues/345)).
 - The window never shows a half-drawn row, such as an app without the
   navigation bar in front of it, and leaves alone what only changes behind an
   app ([#327](https://github.com/gonokie/budwood/issues/327)).

@@ -587,14 +587,19 @@ mod tests {
         }
     }
 
-    fn ioctl(p: &mut Process, fd: u64, request: u64, arg: u64) -> Result<u64, Errno> {
-        match p.syscall(nr::IOCTL, [fd, request, arg, 0, 0, 0]) {
+    /// What call `number` returns.
+    fn call(p: &mut Process, number: u64, args: [u64; 6]) -> Result<u64, Errno> {
+        match p.syscall(number, args) {
             Ok(SyscallResult::Return(value)) => match Errno::from_syscall_return(value) {
                 Some(errno) => Err(errno),
                 None => Ok(value),
             },
-            other => panic!("ioctl: {other:?}"),
+            other => panic!("call {number}: {other:?}"),
         }
+    }
+
+    fn ioctl(p: &mut Process, fd: u64, request: u64, arg: u64) -> Result<u64, Errno> {
+        call(p, nr::IOCTL, [fd, request, arg, 0, 0, 0])
     }
 
     fn u32_at(p: &mut Process, at: u64) -> u32 {
@@ -1201,6 +1206,68 @@ mod tests {
         assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
         // A thread's state goes on request.
         assert_eq!(ioctl(&mut p, fd, BINDER_THREAD_EXIT, 0), Ok(0));
+    }
+
+    #[test]
+    fn a_file_system_is_kept_through_dev_fuse() {
+        use crate::fuse::{Answer, Caller, Connection, PASSTHROUGH_OPEN, Want};
+        let (mut p, scratch) = process();
+        let (connection, device) = Connection::new();
+        let file = Arc::new(Description::fuse(device));
+        let fd = p.fds.insert(Arc::clone(&file), false).unwrap() as u64;
+        // A read of a question, and a write of its answer in two parts. An
+        // answer comes whole however long it is: here the second part is of
+        // `length` bytes.
+        let buffer = scratch + PAGE_SIZE;
+        let room = 5 * 1024 * 1024;
+        let map = [0, room, PROT_READ | PROT_WRITE, MAP_PRIVATE | 0x20, !0, 0];
+        let large = call(&mut p, nr::MMAP, map).unwrap();
+        let answer = |p: &mut Process, body: &[u8], length: u64| {
+            assert!(call(p, nr::READ, [fd, large, 8192, 0, 0, 0]).unwrap() >= 40);
+            let mut number = [0; 8];
+            p.mm.read_user(large + 8, &mut number).unwrap();
+            let total = u32::try_from(16 + length).unwrap();
+            let mut header = u64::from(total).to_le_bytes().to_vec();
+            header.extend_from_slice(&number);
+            p.mm.write_user(buffer, &header).unwrap();
+            p.mm.write_user(large, &vec![0; 8192]).unwrap();
+            p.mm.write_user(large, body).unwrap();
+            let vectors = [buffer, 16, large, length].map(u64::to_le_bytes).concat();
+            p.mm.write_user(scratch, &vectors).unwrap();
+            call(p, nr::WRITEV, [fd, scratch, 2, 0, 0, 0])
+        };
+        assert_eq!(answer(&mut p, &[7], 64), Ok(80));
+        assert!(connection.is_ready());
+        assert_eq!(file.path(), b"/dev/fuse");
+        let find = |name: &[u8]| {
+            let caller = Caller::default();
+            connection.ask(caller, vec![name.to_vec()], Want::Find)
+        };
+        let question = find(b"a");
+        assert_eq!(answer(&mut p, &[2], 100_000), Ok(100_016));
+        assert!(matches!(question.take(), Some(Ok(Answer::Done))));
+        let _question = find(b"b");
+        // One of 4 MiB is the longest taken. (This one's question is that
+        // nobody uses `a` any more, which has no answer.)
+        let longest = 4 * 1024 * 1024;
+        let taken = answer(&mut p, &[2], longest - 16);
+        assert_eq!(taken, Err(Errno::ENOENT));
+        let refused = answer(&mut p, &[2], longest - 15);
+        assert_eq!(refused, Err(Errno::EINVAL));
+        // With nothing to read, a read would wait.
+        file.set_status_flags(OpenFlags::NONBLOCK).unwrap();
+        let read = call(&mut p, nr::READ, [fd, large, 8192, 0, 0, 0]);
+        assert_eq!(read, Err(Errno::EAGAIN));
+        // A file is passed by its descriptor, and gets a number.
+        let pass = |p: &mut Process, passed: u32| {
+            p.mm.write_user(scratch, &passed.to_le_bytes()).unwrap();
+            ioctl(p, fd, PASSTHROUGH_OPEN, scratch)
+        };
+        let known = u32::try_from(fd).unwrap();
+        assert_eq!(pass(&mut p, known), Ok(1));
+        assert_eq!(pass(&mut p, known), Ok(2));
+        assert_eq!(pass(&mut p, 999), Err(Errno::EBADF));
+        assert_eq!(ioctl(&mut p, fd, 0x8004_e500, scratch), Err(Errno::ENOTTY));
     }
 
     #[test]

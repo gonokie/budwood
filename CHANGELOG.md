@@ -436,6 +436,10 @@ then beta.
 - What an app draws in a surface of its own, with OpenGL as Gallery does, shows:
   its black backdrop was in front of it
   ([#336](https://github.com/gonokie/budwood/issues/336)).
+- A program can ask how much is left to read in a file or pipe, as Java's
+  `available()` does. Without it Android found nothing in a photo to hide from
+  apps that may not know where it was taken
+  ([#336](https://github.com/gonokie/budwood/issues/336)).
 - The navigation bar's buttons are dark over light apps, where they were white
   on white ([#330](https://github.com/gonokie/budwood/issues/330)).
 - A signal from another process no longer ends Android if the thread that last

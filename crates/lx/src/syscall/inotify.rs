@@ -24,9 +24,6 @@ use crate::process::Process;
 /// `IN_CLOEXEC` and `IN_NONBLOCK`, which `inotify_init1` takes.
 const INIT_FLAGS: u32 = OpenFlags::CLOEXEC | OpenFlags::NONBLOCK;
 
-/// `FIONREAD`: how many bytes a read would take.
-pub(super) const FIONREAD: u64 = 0x541b;
-
 /// A host file as inotify knows it, from its `lstat`.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Entry {
@@ -94,13 +91,6 @@ impl Process {
     pub(super) fn sys_inotify_rm_watch(&mut self, fd: u64, wd: u64) -> SysResult {
         let wd = ((wd & 0xffff_ffff) as u32).cast_signed();
         self.inotify(fd)?.rm_watch(wd)?;
-        Ok(0)
-    }
-
-    /// `FIONREAD` on an inotify instance.
-    pub(super) fn inotify_fionread(&mut self, inotify: &Inotify, arg: u64) -> SysResult {
-        let available = i32::try_from(inotify.available()).unwrap_or(i32::MAX);
-        self.mm.write_user(arg, &available.to_le_bytes())?;
         Ok(0)
     }
 

@@ -1125,6 +1125,17 @@ impl OpenFile {
             .is_ok_and(|st| test(st.st_mode & libc::S_IFMT))
     }
 
+    /// How many bytes there are from the file offset to the end of a regular
+    /// file: less than none past it. `None` for any other.
+    pub fn left(&self) -> Result<Option<i64>, Errno> {
+        let st = self.host_stat()?;
+        if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return Ok(None);
+        }
+        let position = self.seek(0, 1)?;
+        Ok(Some(st.st_size.wrapping_sub_unsigned(position)))
+    }
+
     /// Moves the file offset, as `lseek(2)`; on a directory, positions the
     /// `getdents64` stream.
     pub fn seek(&self, offset: i64, whence: u32) -> Result<u64, Errno> {

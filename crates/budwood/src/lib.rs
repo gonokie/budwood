@@ -24,6 +24,7 @@ pub mod machine;
 pub mod mapper;
 pub mod netd;
 pub mod power;
+mod priority;
 pub mod properties;
 pub mod scene;
 mod scheduler;

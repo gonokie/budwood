@@ -49,6 +49,7 @@ use lx::wait::Waiter;
 
 use crate::init::{Request, Services};
 use crate::lmkd::{Apps, Pressure, Victim};
+use crate::priority;
 use crate::properties::PropertyService;
 use crate::scheduler::{Ready, Scheduler, ThreadContext};
 use crate::shim;
@@ -467,10 +468,13 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
         let timer_shared = &shared;
         let timer = std::thread::Builder::new()
             .name("budwood-timer".into())
-            .spawn_scoped(scope, move || {
-                let _guard = PanicGuard(timer_shared);
-                timer_shared.scheduler.run_timer(timer_shared.vm);
-            });
+            .spawn_scoped(
+                scope,
+                priority::kept(move || {
+                    let _guard = PanicGuard(timer_shared);
+                    timer_shared.scheduler.run_timer(timer_shared.vm);
+                }),
+            );
         if let Err(error) = timer {
             shared.finish(Err(RunError::Internal(format!(
                 "cannot start scheduler timer: {error}"
@@ -481,10 +485,13 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
             let init_shared = &shared;
             let init = std::thread::Builder::new()
                 .name("budwood-init".into())
-                .spawn_scoped(scope, move || {
-                    let _guard = PanicGuard(init_shared);
-                    serve_services(init_shared, scope, services);
-                });
+                .spawn_scoped(
+                    scope,
+                    priority::kept(move || {
+                        let _guard = PanicGuard(init_shared);
+                        serve_services(init_shared, scope, services);
+                    }),
+                );
             if let Err(error) = init {
                 shared.finish(Err(RunError::Internal(format!(
                     "cannot start init's services: {error}"
@@ -2102,7 +2109,10 @@ fn spawn_worker<'scope, 'env>(shared: &'env Shared<'env>, scope: &'scope Scope<'
     if let Some(slot_id) = shared.scheduler.try_claim_worker_slot() {
         let spawned = std::thread::Builder::new()
             .name("budwood-worker".into())
-            .spawn_scoped(scope, move || run_worker(shared, scope, slot_id));
+            .spawn_scoped(
+                scope,
+                priority::kept(move || run_worker(shared, scope, slot_id)),
+            );
         if spawned.is_err() {
             // Worker 0 is already running, so the queued thread still runs.
             shared.scheduler.release_worker_slot(slot_id);

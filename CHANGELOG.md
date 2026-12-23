@@ -415,6 +415,8 @@ then beta.
   now says it has none of ([#336](https://github.com/gonokie/budwood/issues/336)).
 - The navigation bar's buttons are dark over light apps, where they were white
   on white ([#330](https://github.com/gonokie/budwood/issues/330)).
+- A signal from another process no longer ends Android if the thread that last
+  made a call has exited ([#342](https://github.com/gonokie/budwood/issues/342)).
 - Settings opens: a started device is marked as set up, which nothing did,
   and its lock screen is off
   ([#334](https://github.com/gonokie/budwood/issues/334)).

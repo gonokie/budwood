@@ -413,6 +413,9 @@ then beta.
 
 - Gallery opens. It waited without end for a camera service, which the device
   now says it has none of ([#336](https://github.com/gonokie/budwood/issues/336)).
+- A program that closes its Binder device exits, as Android's `content` command
+  does: threads waiting in the device hear of it
+  ([#346](https://github.com/gonokie/budwood/issues/346)).
 - The navigation bar's buttons are dark over light apps, where they were white
   on white ([#330](https://github.com/gonokie/budwood/issues/330)).
 - Settings opens: a started device is marked as set up, which nothing did,

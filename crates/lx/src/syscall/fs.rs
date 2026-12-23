@@ -382,11 +382,20 @@ impl Process {
         let fd = fd_arg(fd)?;
         let file = Arc::clone(self.fds.get(fd)?);
         self.fds.close(fd)?;
-        self.drop_record_locks(&file);
+        self.closed(&file);
         drop(file);
         // The descriptor may have been a socket's last outside a queue.
         self.kernel().names().collect();
         Ok(0)
+    }
+
+    /// What closing a descriptor of `file` does, whether or not others are
+    /// still open.
+    fn closed(&self, file: &Description) {
+        self.drop_record_locks(file);
+        if let Some(Object::Binder(binder)) = file.object_ref() {
+            binder.flush();
+        }
     }
 
     pub(super) fn sys_lseek(&mut self, fd: u64, offset: u64, whence: u64) -> SysResult {
@@ -910,7 +919,7 @@ impl Process {
         // It closed whatever `new` was.
         // Dropped at the end of the block, before the names are collected.
         if let Some(replaced) = replaced {
-            self.drop_record_locks(&replaced);
+            self.closed(&replaced);
         }
         self.kernel().names().collect();
         Ok(new as u64)

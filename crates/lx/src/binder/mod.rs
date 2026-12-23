@@ -1343,6 +1343,19 @@ impl Binder {
         self.lock().dead_binder_done(self.id, tid, cookie);
     }
 
+    /// A descriptor of it was closed: every thread's read returns, now if
+    /// it waits and else the next one, as on Linux. A program that is done
+    /// with the device closes it for its looper threads to find that out.
+    pub fn flush(&self) {
+        let mut state = self.lock();
+        for thread in state.proc(self.id).threads.values_mut() {
+            thread.need_return = true;
+            if let Some((waiter, _)) = &thread.waiter {
+                waiter.wake();
+            }
+        }
+    }
+
     /// `BINDER_THREAD_EXIT`: thread `tid`'s state goes, and the calls it
     /// serves fail.
     pub fn thread_exit(&self, tid: Tid) {
@@ -1694,6 +1707,24 @@ mod tests {
         // As after any other ioctl.
         binder.seen(11);
         assert!(binder.read(11, 256, true, None).is_none());
+    }
+
+    #[test]
+    fn closing_a_descriptor_ends_each_threads_read_once() {
+        let context = Context::new(DEVICES[0]);
+        let binder = Binder::open(&context, 10);
+        binder.seen(10);
+        binder.seen(11);
+        let waiter = Arc::new(Waiter::new());
+        assert!(binder.read(10, 256, true, Some(&waiter)).is_none());
+        assert_eq!(waiter.ended(), None);
+        binder.flush();
+        assert_eq!(waiter.ended(), Some(crate::wait::WaitEnd::Woken));
+        for tid in [10, 11] {
+            let read = binder.read(tid, 256, true, None).unwrap();
+            assert_eq!(read.bytes, BR_NOOP.to_le_bytes());
+            assert!(binder.read(tid, 256, true, None).is_none(), "then waits");
+        }
     }
 
     #[test]

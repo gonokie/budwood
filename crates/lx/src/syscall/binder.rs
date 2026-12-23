@@ -896,6 +896,31 @@ mod tests {
         assert_eq!((done.write_consumed, done.read_consumed), (4, 0));
     }
 
+    #[test]
+    fn closing_the_device_ends_a_blocking_read() {
+        let (mut p, scratch) = process();
+        // Closed, and replaced by another file.
+        for replace in [false, true] {
+            let fd = open(&mut p, scratch, b"/dev/binder", O_RDWR);
+            assert_eq!(ioctl(&mut p, fd, BINDER_SET_MAX_THREADS, scratch), Ok(0));
+            let bwr = write_read(&mut p, scratch, &[BC_ENTER_LOOPER], 256);
+            let Ok(SyscallResult::Block(block)) =
+                p.syscall(nr::IOCTL, [fd, BINDER_WRITE_READ, bwr, 0, 0, 0])
+            else {
+                panic!("blocks");
+            };
+            let closed = if replace {
+                p.syscall(nr::DUP3, [0, fd, 0, 0, 0, 0])
+            } else {
+                p.syscall(nr::CLOSE, [fd, 0, 0, 0, 0, 0])
+            };
+            assert_eq!(closed, ret(if replace { fd } else { 0 }));
+            let end = block.waiter().ended().expect("woken");
+            assert_eq!(p.finish_block(&block, end), SyscallResult::Return(0));
+            assert_eq!(bwr_at(&mut p, bwr).read_consumed, 4);
+        }
+    }
+
     fn no_files(_: u32) -> Option<Arc<Description>> {
         None
     }

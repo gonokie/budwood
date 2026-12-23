@@ -85,6 +85,9 @@ then beta.
   track of the processes in each group and limits nothing, with
   `/proc/<pid>/cgroup`, `/proc/cgroups` and `/proc/mounts`. Android puts
   each app in one ([#262](https://github.com/gonokie/budwood/issues/262)).
+- Apps have their own folders in shared storage, such as
+  `Android/data/<package>`, where Gallery keeps its cache
+  ([#336](https://github.com/gonokie/budwood/issues/336)).
 - `/data_mirror`, mounted as the image's `init.rc` mounts it, which Zygote
   binds each app's own data from
   ([#259](https://github.com/gonokie/budwood/issues/259)).

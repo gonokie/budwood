@@ -176,6 +176,11 @@ pub(crate) fn check_search(
     }
 }
 
+/// Whether user `uid` owns what is at `host`.
+pub(crate) fn belongs_to(ids: IdMap, host: &Path, uid: u32) -> bool {
+    matches!(attributes_at(ids, host), Ok(Some(((owner, _), _))) if owner == uid)
+}
+
 /// A file's guest owner, and its mode with its type.
 type Attributes = ((u32, u32), u32);
 
@@ -667,6 +672,44 @@ mod tests {
         // As it stays where the host set it already.
         own_new(g.ids, g.p.credentials(), &cache.join("d")).unwrap();
         assert_eq!(g.owned("cache/d"), (APP, 20001, 0o2700));
+    }
+
+    #[test]
+    fn anyone_passes_through_a_passable_mount_to_what_is_theirs() {
+        const MEDIA: u32 = 1023;
+        let g = Guest::new();
+        g.directory("media", 0o770, (MEDIA, MEDIA));
+        g.directory("media/0", 0o770, (MEDIA, MEDIA));
+        g.directory("media/0/own", 0o770, (APP, MEDIA));
+        g.file("media/0/own/f", 0o600, (APP, APP));
+        g.directory("media/0/other", 0o770, (APP + 1, MEDIA));
+        g.file("media/0/other/f", 0o600, (APP, APP));
+        let root = g.p.root();
+        let media = g.dir.path().join("media");
+        root.mount_passable(b"/shown", media, MEDIA);
+        // Bound elsewhere, on its own or with what it is mounted in, it
+        // stays so.
+        let shown = root.resolve(b"/", b"/shown/0", Follow::Yes).unwrap();
+        root.bind(&shown, b"/bound", false);
+        let top = root.resolve(b"/", b"/", Follow::Yes).unwrap();
+        root.bind(&top, b"/all", true);
+        let app = user(APP, APP, &[]);
+        let find = |path: &str| {
+            root.resolve_for(&app, b"/", path.as_bytes(), Follow::Yes)
+                .map(|_| ())
+        };
+        for shown in ["/shown/0", "/bound", "/all/shown/0"] {
+            assert_eq!(find(&format!("{shown}/own/f")), Ok(()), "{shown}");
+            assert_eq!(find(&format!("{shown}/other/f")), Err(Errno::EACCES));
+        }
+        for hidden in ["/media/0/own/f", "/all/media/0/own/f"] {
+            assert_eq!(find(hidden), Err(Errno::EACCES), "{hidden}");
+        }
+        assert_eq!(
+            check(g.ids, &app, &g.dir.path().join("media/0"), READ),
+            Err(Errno::EACCES),
+            "to pass, not to list"
+        );
     }
 
     #[test]

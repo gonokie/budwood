@@ -136,6 +136,9 @@ pub struct Launch<'a> {
     /// Host directories to bind at guest paths before the program starts,
     /// after the file systems, as `mount --bind` does.
     pub binds: Vec<(Vec<u8>, PathBuf)>,
+    /// Views of Android's shared storage, in the same way, which every app
+    /// may pass through to its own folder.
+    pub shared_storage: Vec<(Vec<u8>, PathBuf)>,
     /// Whether to mount the control groups, as Android's init does.
     pub cgroups: bool,
     /// Binder services budwood answers, by the name servicemanager gives
@@ -332,6 +335,9 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     }
     for (at, host) in &launch.binds {
         root.mount(at, host.clone(), None);
+    }
+    for (at, host) in &launch.shared_storage {
+        root.mount_passable(at, host.clone(), crate::vold::MEDIA_RW);
     }
     for pin in &launch.bpf {
         pin.pin(&kernel, launch.owners)

@@ -19,6 +19,9 @@
 //!   [`SHARED_DATA`]. On a device a FUSE file system in between checks what
 //!   each app may see. There is none here, so apps reach shared files as
 //!   the permissions of `/data/media` let them: through Android's providers.
+//! - Each app's own folders in it, such as `Android/data/<package>`: made as
+//!   vold makes them, but for what budwood does not have, the access lists
+//!   and quotas that go with them.
 //! - Other disks and volumes, OBBs, FUSE and storage statistics are not
 //!   supported.
 //!
@@ -29,11 +32,15 @@
 //! image's `framework.jar` numbers them.
 
 use std::collections::BTreeMap;
+use std::io;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lx::binder::Sender;
 use lx::binder::host::{HostService, UNKNOWN_TRANSACTION};
 use lx::binder::parcel::{Parcel, Reader};
+use lx::fs::IdMap;
 
 /// Why vold refuses what it does not do.
 const REFUSAL: &str = "macOS manages a Mac's disks";
@@ -104,6 +111,19 @@ const GET_RECENT_PERF: u32 = 3;
 pub const SHARED: &str = "/storage/emulated";
 /// Where its files are kept, in the same way.
 pub const SHARED_DATA: &str = "/data/media";
+
+/// The user whose shared storage is, `media_rw`.
+pub const MEDIA_RW: u32 = 1023;
+/// The folders in a user's `Android` that hold a folder for each app, and
+/// the group of each.
+const APP_FOLDERS: [(&str, u32); 3] = [("data", 1078), ("media", MEDIA_RW), ("obb", 1079)];
+/// The mode of those folders: all may pass, and what is made in one gets
+/// its group.
+const FOLDERS_MODE: u32 = 0o2771;
+/// The mode of an app's.
+const APP_MODE: u32 = 0o2770;
+/// How many user IDs each Android user has.
+const USER_RANGE: i32 = 100_000;
 
 /// `IVoldListener`'s interface and calls.
 const LISTENER: &str = "android.os.IVoldListener";
@@ -225,14 +245,138 @@ impl Volumes {
     }
 }
 
+/// What to do with an app's folder that is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum There {
+    /// Give it, not what is in it, to the app.
+    SetUp,
+    /// Give it to the app with what is in it, and make none.
+    FixUp,
+    /// Leave it.
+    Leave,
+}
+
+/// Gives the folder `host` to `owner`, with `mode`, made if it is missing.
+fn prepare(owners: IdMap, host: &Path, mode: u32, owner: [u32; 2]) -> io::Result<()> {
+    // A link in it is an app's, and may lead anywhere on the Mac.
+    match host.symlink_metadata() {
+        Ok(there) if there.is_dir() => {}
+        Ok(_) => return Err(io::ErrorKind::NotADirectory.into()),
+        Err(_) => std::fs::create_dir(host)?,
+    }
+    give(owners, host, mode, owner)
+}
+
+/// Gives what is at `host`, no link, to `owner`, with `mode`.
+fn give(owners: IdMap, host: &Path, mode: u32, owner: [u32; 2]) -> io::Result<()> {
+    crate::data::own(owners, host, owner)?;
+    std::fs::set_permissions(host, std::fs::Permissions::from_mode(mode))
+}
+
 /// `IVold`, whose volumes are users' shared storage.
-#[derive(Debug, Default)]
-pub struct Vold(Mutex<Volumes>);
+#[derive(Debug)]
+pub struct Vold {
+    volumes: Mutex<Volumes>,
+    /// [`SHARED_DATA`] on the Mac.
+    shared: PathBuf,
+    owners: IdMap,
+}
 
 impl Vold {
+    /// vold for the Android root at `root`, whose files' owners are kept
+    /// as `owners` says.
+    pub fn new(root: &Path, owners: IdMap) -> Self {
+        Self {
+            volumes: Mutex::default(),
+            shared: root.join(SHARED_DATA.trim_start_matches('/')),
+            owners,
+        }
+    }
+
+    /// Sees to the folder `path` of the app with user ID `uid`, and to
+    /// those it is in: `None` if it is no app's folder in the storage of
+    /// the app's user.
+    fn app_folder(&self, path: &str, uid: i32, there: There) -> Option<io::Result<()>> {
+        let user = uid / USER_RANGE;
+        if self.volumes().shared.get(&user) != Some(&VolumeState::Mounted) {
+            return None;
+        }
+        let names = path.strip_prefix(&format!("{SHARED}/{user}/Android/"))?;
+        let names: Vec<&str> = names.split('/').filter(|n| !n.is_empty()).collect();
+        let [kind, own @ ..] = names.as_slice() else {
+            return None;
+        };
+        let (_, group) = APP_FOLDERS.iter().find(|(name, _)| name == kind)?;
+        if own.is_empty() || own.iter().any(|n| matches!(*n, "." | "..")) {
+            return None;
+        }
+        let owner = [u32::try_from(uid).ok()?, *group];
+        let android = self.shared.join(user.to_string()).join("Android");
+        Some(self.make_app_folder(&android, kind, own, owner, there))
+    }
+
+    fn make_app_folder(
+        &self,
+        android: &Path,
+        kind: &str,
+        own: &[&str],
+        owner: [u32; 2],
+        there: There,
+    ) -> io::Result<()> {
+        let mut folder = android.join(kind);
+        let whole = own
+            .iter()
+            .fold(folder.clone(), |path, name| path.join(name));
+        let exists = whole.symlink_metadata().is_ok();
+        if exists && there == There::Leave || !exists && there == There::FixUp {
+            return Ok(());
+        }
+        prepare(self.owners, android, FOLDERS_MODE, [MEDIA_RW; 2])?;
+        for (name, group) in APP_FOLDERS {
+            let folder = android.join(name);
+            prepare(self.owners, &folder, FOLDERS_MODE, [MEDIA_RW, group])?;
+        }
+        for name in own {
+            folder.push(name);
+            prepare(self.owners, &folder, APP_MODE, owner)?;
+            if there == There::FixUp {
+                for entry in std::fs::read_dir(&folder)? {
+                    let entry = entry?;
+                    if !entry.file_type()?.is_symlink() {
+                        give(self.owners, &entry.path(), APP_MODE, owner)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `setupAppDir`, `fixupAppDir` and `ensureAppDirsCreated`, with
+    /// `data`: `None` if it is not understood.
+    fn app_folders(&self, code: u32, data: &[u8]) -> Option<Result<Parcel, i32>> {
+        let mut args = Reader::new(data);
+        args.interface_token()?;
+        let (count, there) = match code {
+            SETUP_APP_DIR => (1, There::SetUp),
+            FIXUP_APP_DIR => (1, There::FixUp),
+            _ => (args.i32()?, There::Leave),
+        };
+        let paths: Vec<String> = (0..count).map(|_| args.string()?).collect::<Option<_>>()?;
+        let uid = args.i32()?;
+        for path in paths {
+            let failed = match self.app_folder(&path, uid, there) {
+                Some(Ok(())) => continue,
+                Some(Err(e)) => e.raw_os_error().unwrap_or(libc::EIO),
+                None => libc::EINVAL,
+            };
+            return Some(Parcel::service_specific(-failed, &path));
+        }
+        Some(Parcel::ok(|_| {}))
+    }
+
     fn volumes(&self) -> MutexGuard<'_, Volumes> {
         // Every update leaves them whole.
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.volumes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Does what call `code` asks of users' volumes, and gives what to tell
@@ -284,6 +428,9 @@ impl HostService for Vold {
                 }
                 Ok(reply)
             }
+            SETUP_APP_DIR | FIXUP_APP_DIR | ENSURE_APP_DIRS_CREATED => self
+                .app_folders(code, data)
+                .unwrap_or_else(|| Parcel::unsupported(REFUSAL)),
             // Accepted, and nothing to do: `/data` is laid out for every
             // user.
             SET_LISTENER
@@ -296,9 +443,6 @@ impl HostService for Vold {
             | REMOUNT_UID
             | REMOUNT_APP_STORAGE_DIRS
             | UNMOUNT_APP_STORAGE_DIRS
-            | SETUP_APP_DIR
-            | FIXUP_APP_DIR
-            | ENSURE_APP_DIRS_CREATED
             | ABORT_IDLE_MAINT
             | SET_GC_URGENT_PACE
             | REFRESH_LATEST_WRITE
@@ -385,10 +529,11 @@ impl HostService for Storaged {
     }
 }
 
-/// vold and storaged, by their names in servicemanager.
-pub fn services() -> [(String, Arc<dyn HostService>); 2] {
+/// vold and storaged for the Android root at `root`, by their names in
+/// servicemanager: see [`Vold::new`].
+pub fn services(root: &Path, owners: IdMap) -> [(String, Arc<dyn HostService>); 2] {
     [
-        (NAME.to_owned(), Arc::new(Vold::default())),
+        (NAME.to_owned(), Arc::new(Vold::new(root, owners))),
         (STORAGED_NAME.to_owned(), Arc::new(Storaged)),
     ]
 }
@@ -400,15 +545,19 @@ mod tests {
     use super::*;
     use crate::testing::{SENDER, reply, words};
 
+    fn vold() -> Vold {
+        Vold::new(Path::new("/nowhere"), IdMap::Identity)
+    }
+
     fn call(code: u32) -> Result<Vec<u8>, i32> {
-        reply(&Vold::default(), code)
+        reply(&vold(), code)
     }
 
     #[test]
     fn users_and_their_storage_are_accepted_and_unlocked() {
         for code in [
-            1, 3, 4, 5, 6, 7, 10, 11, 12, 20, 21, 22, 23, 24, 25, 30, 32, 33, 37, 38, 41, 42, 43,
-            44, 46, 47, 48, 49, 50, 51, 56, 57, 61, 66,
+            1, 3, 4, 5, 6, 7, 10, 11, 12, 20, 21, 22, 30, 32, 33, 37, 38, 41, 42, 43, 44, 46, 47,
+            48, 49, 50, 51, 56, 57, 61, 66,
         ] {
             assert_eq!(call(code), Ok(words(&[0])), "{code}");
         }
@@ -425,9 +574,7 @@ mod tests {
     #[test]
     fn maintenance_is_done_at_once_as_its_listener_hears() {
         for code in [28, 29] {
-            let reply = Vold::default()
-                .call_with_binders(code, &[], &[5], SENDER)
-                .unwrap();
+            let reply = vold().call_with_binders(code, &[], &[5], SENDER).unwrap();
             assert_eq!(reply.data(), words(&[0]), "{code}");
             let [(handle, callback, news)] = reply.calls() else {
                 panic!("one call back");
@@ -461,7 +608,7 @@ mod tests {
 
     #[test]
     fn a_started_user_has_shared_storage() {
-        let vold = Vold::default();
+        let vold = vold();
         let user = |c: &mut Parcel| {
             c.i32(0);
         };
@@ -530,15 +677,99 @@ mod tests {
     }
 
     #[test]
+    fn apps_have_folders_of_their_own_in_shared_storage() {
+        const APP: i32 = 10_087;
+        let root = lx::fs::Tmpfs::new(0o755).unwrap();
+        let owners = IdMap::current_user_as(0, 0);
+        let media = root.host().join("data/media/0");
+        std::fs::create_dir_all(&media).unwrap();
+        let vold = Vold::new(root.host(), owners);
+        let ask = |code: u32, paths: &[&str], uid: i32| {
+            let mut call = Parcel::new();
+            call.interface_token("android.os.IVold");
+            if code == 25 {
+                call.i32(i32::try_from(paths.len()).unwrap());
+            }
+            for path in paths {
+                call.string(Some(path));
+            }
+            call.i32(uid);
+            vold.call(code, call.data(), SENDER).unwrap().into_data() == words(&[0])
+        };
+        let of = |path: &str| {
+            let stat = lx::fs::stat_path(&media.join(path), false, owners).unwrap();
+            let word = |at: usize| u32::from_le_bytes(stat[at..at + 4].try_into().unwrap());
+            (word(24), word(28), word(16) & 0o777)
+        };
+        let cache = "/storage/emulated/0/Android/data/a.b/cache/";
+        assert!(!ask(23, &[cache], APP), "not mounted");
+        told(&vold, 8, |c| {
+            c.i32(0);
+        });
+        told(&vold, 15, |c| {
+            c.string(Some("emulated;0"));
+        });
+        assert!(ask(24, &[cache], APP));
+        assert!(!media.join("Android").exists(), "nothing to fix");
+        assert!(ask(23, &[cache], APP));
+        assert_eq!(of("Android"), (1023, 1023, 0o771));
+        assert_eq!(of("Android/data"), (1023, 1078, 0o771));
+        assert_eq!(of("Android/media"), (1023, 1023, 0o771));
+        assert_eq!(of("Android/obb"), (1023, 1079, 0o771));
+        assert_eq!(of("Android/data/a.b"), (10_087, 1078, 0o770));
+        assert_eq!(of("Android/data/a.b/cache"), (10_087, 1078, 0o770));
+        // Another app's by mistake: setting up takes the folder alone, and
+        // fixing up what is in it too, but no link.
+        let obb = ["/storage/emulated/0/Android/obb/a.b"];
+        assert!(ask(25, &obb, APP + 1));
+        std::fs::write(media.join("Android/obb/a.b/f"), b"").unwrap();
+        std::os::unix::fs::symlink("/", media.join("Android/obb/a.b/up")).unwrap();
+        let before = of("Android/obb/a.b/f");
+        assert!(ask(25, &obb, APP));
+        assert_eq!(of("Android/obb/a.b").0, 10_088, "left as it is");
+        assert!(ask(23, &obb, APP));
+        assert_eq!(of("Android/obb/a.b"), (10_087, 1079, 0o770));
+        assert_eq!(of("Android/obb/a.b/f"), before);
+        assert!(ask(24, &obb, APP));
+        assert_eq!(of("Android/obb/a.b/f"), (10_087, 1079, 0o770));
+        assert_ne!(of("Android/obb/a.b/up").0, 10_087);
+        for wrong in [
+            "/storage/emulated/0/Android/obb/a.b/up/tmp",
+            "/storage/emulated/0/Android/obb/a.b/../c",
+            "/storage/emulated/0/Android/obb",
+            "/storage/emulated/0/Android/other/a.b",
+            "/storage/emulated/0/DCIM/a.b",
+            "/storage/emulated/10/Android/obb/a.b",
+            "/data/a.b",
+        ] {
+            assert!(!ask(23, &[wrong], APP), "{wrong}");
+        }
+        assert!(!ask(23, &obb, 1_010_087), "another user's app");
+        let link = media.join("Android/obb/a.b/up");
+        let refused = prepare(owners, &link, APP_MODE, [10_087, 1079]);
+        assert_eq!(
+            refused.unwrap_err().kind(),
+            io::ErrorKind::NotADirectory,
+            "nor through a link"
+        );
+        let mut call = Parcel::new();
+        call.interface_token("android.os.IVold");
+        call.string(Some("/data/a.b")).i32(APP);
+        let refused = vold.call(23, call.data(), SENDER).unwrap();
+        let invalid = Parcel::service_specific(-22, "/data/a.b").unwrap();
+        assert_eq!(refused.data(), invalid.data());
+    }
+
+    #[test]
     fn disks_and_volumes_are_refused() {
         let mut refused = Parcel::new();
         refused.exception(EX_UNSUPPORTED_OPERATION, "macOS manages a Mac's disks");
-        for code in [2, 8, 9, 13, 15, 16, 17, 26, 35, 52, 76, 82] {
+        for code in [2, 8, 9, 13, 15, 16, 17, 23, 24, 25, 26, 35, 52, 76, 82] {
             assert_eq!(call(code), Ok(refused.clone().into_data()), "{code}");
         }
         assert_eq!(call(0), Err(UNKNOWN_TRANSACTION));
         assert_eq!(call(83), Err(UNKNOWN_TRANSACTION));
-        assert_eq!(Vold::default().descriptor(), "android.os.IVold");
+        assert_eq!(vold().descriptor(), "android.os.IVold");
     }
 
     #[test]
@@ -551,7 +782,7 @@ mod tests {
             assert_eq!(reply(&Storaged, code), Err(UNKNOWN_TRANSACTION));
         }
         assert_eq!(Storaged.descriptor(), "android.os.IStoraged");
-        let names = services().map(|(name, _)| name);
+        let names = services(Path::new("/r"), IdMap::Identity).map(|(name, _)| name);
         assert_eq!(names, [NAME, STORAGED_NAME]);
     }
 }

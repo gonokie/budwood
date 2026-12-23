@@ -264,20 +264,26 @@ pub fn mnt_tmpfs() -> std::io::Result<Arc<Tmpfs>> {
     Ok(tmpfs)
 }
 
-/// What init and vold bind in `/mnt`, the file system [`mnt_tmpfs`] made in
-/// `root`: the views of `/mnt/user`, and in each user 0's shared storage. As
-/// guest paths and the host directory each shows.
-pub fn mnt_binds(mnt: &Tmpfs, root: &Path) -> Vec<(Vec<u8>, PathBuf)> {
-    let views = MNT_USER_VIEWS
+/// What init binds in `/mnt`, the file system [`mnt_tmpfs`] made: the views
+/// of `/mnt/user`. As guest paths and the host directory each shows.
+pub fn mnt_binds(mnt: &Tmpfs) -> Vec<(Vec<u8>, PathBuf)> {
+    MNT_USER_VIEWS
         .iter()
-        .map(|view| (format!("/mnt/{view}").into_bytes(), mnt.host().join("user")));
+        .map(|view| (format!("/mnt/{view}").into_bytes(), mnt.host().join("user")))
+        .collect()
+}
+
+/// What vold binds then: user 0's shared storage in `root`, in each view.
+pub fn shared_storage(root: &Path) -> Vec<(Vec<u8>, PathBuf)> {
     let shared = root.join(crate::vold::SHARED_DATA.trim_start_matches('/'));
-    let trees = MNT_USER_VIEWS.iter().chain(&["user", "pass_through"]);
-    let shared = trees.map(|tree| {
-        let at = format!("/mnt/{tree}/0/emulated").into_bytes();
-        (at, shared.clone())
-    });
-    views.chain(shared).collect()
+    MNT_USER_VIEWS
+        .iter()
+        .chain(&["user", "pass_through"])
+        .map(|tree| {
+            let at = format!("/mnt/{tree}/0/emulated").into_bytes();
+            (at, shared.clone())
+        })
+        .collect()
 }
 
 /// Whether `root` holds an Android system image.
@@ -1045,20 +1051,23 @@ mod tests {
         assert_eq!(entries, 12, "eleven directories and /mnt/sdcard");
         assert_eq!(mode("installer"), 0o40755);
         let user = mnt.host().join("user");
+        let paths = |binds: Vec<(Vec<u8>, PathBuf)>| -> Vec<(String, PathBuf)> {
+            let path = |at| String::from_utf8(at).unwrap();
+            binds
+                .into_iter()
+                .map(|(at, host)| (path(at), host))
+                .collect()
+        };
         assert_eq!(
-            mnt_binds(&mnt, Path::new("/r")),
-            [
-                ("/mnt/installer", user.as_path()),
-                ("/mnt/androidwritable", &user),
-                ("/mnt/installer/0/emulated", Path::new("/r/data/media")),
-                (
-                    "/mnt/androidwritable/0/emulated",
-                    Path::new("/r/data/media")
-                ),
-                ("/mnt/user/0/emulated", Path::new("/r/data/media")),
-                ("/mnt/pass_through/0/emulated", Path::new("/r/data/media")),
-            ]
-            .map(|(at, host)| (at.as_bytes().to_vec(), host.to_path_buf()))
+            paths(mnt_binds(&mnt)),
+            ["/mnt/installer", "/mnt/androidwritable"].map(|at| (at.to_owned(), user.clone()))
+        );
+        assert_eq!(
+            paths(shared_storage(Path::new("/r"))),
+            ["installer", "androidwritable", "user", "pass_through"].map(|tree| {
+                let at = format!("/mnt/{tree}/0/emulated");
+                (at, PathBuf::from("/r/data/media"))
+            })
         );
         let link = |at: &str| std::fs::read_link(mnt.host().join(at)).unwrap();
         assert_eq!(link("sdcard"), Path::new("/storage/self/primary"));

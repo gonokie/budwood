@@ -158,6 +158,7 @@ fn run(
     let mut property_service = None;
     let mut tmpfs = Vec::new();
     let mut binds = Vec::new();
+    let mut shared_storage = Vec::new();
     let mut bpf = Vec::new();
     let mut init_services = None;
     let mut input_devices = Vec::new();
@@ -220,7 +221,8 @@ fn run(
             }
             match android::mnt_tmpfs() {
                 Ok(mnt) => {
-                    binds.extend(android::mnt_binds(&mnt, &root));
+                    binds.extend(android::mnt_binds(&mnt));
+                    shared_storage = android::shared_storage(&root);
                     tmpfs.push((b"/mnt".to_vec(), mnt));
                 }
                 Err(e) => return fail(format!("cannot make /mnt: {e}")),
@@ -259,7 +261,7 @@ fn run(
             binder_services.push(health::service());
             binder_services.push(power::service());
             // Nor are its disks anything but macOS's.
-            binder_services.extend(vold::services());
+            binder_services.extend(vold::services(&root, owners));
             // And its network macOS's.
             binder_services.push(netd::service());
             // And its names macOS's to resolve.
@@ -336,6 +338,7 @@ fn run(
         sockets,
         tmpfs,
         binds,
+        shared_storage,
         cgroups: init_services.is_some(),
         binder_services,
         properties: property_service,

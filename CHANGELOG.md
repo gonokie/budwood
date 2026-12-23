@@ -418,6 +418,9 @@ then beta.
 - Settings opens: a started device is marked as set up, which nothing did,
   and its lock screen is off
   ([#334](https://github.com/gonokie/budwood/issues/334)).
+- Looking at an open folder, pipe or socket through `/proc/self/fd/N` works, so
+  Android's compiler no longer crashes on a first start
+  ([#345](https://github.com/gonokie/budwood/issues/345)).
 - The window never shows a half-drawn row, such as an app without the
   navigation bar in front of it, and leaves alone what only changes behind an
   app ([#327](https://github.com/gonokie/budwood/issues/327)).

@@ -735,6 +735,13 @@ impl Process {
             && let Some(file) = self.open_generated(&path)
         {
             file?.stat(self.root().ids())?
+        } else if flags & AT_SYMLINK_NOFOLLOW == 0
+            && let Some(ProcEntry::Fd(fd)) = self.proc_entry(&path)
+        {
+            // What is open, whether or not a path leads to it: macOS cannot
+            // look at a directory through its own links to descriptors.
+            let file = self.fds.get(fd).map_err(|_| Errno::ENOENT)?;
+            file.stat(self.root().ids())?
         } else {
             let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
             let resolved =
@@ -1619,6 +1626,29 @@ mod tests {
         let exe = g.string(3, "/proc/self/exe");
         assert_eq!(
             g.call(nr::FACCESSAT, [CWD, exe, 0, AT_SYMLINK_NOFOLLOW, 0, 0]),
+            err(Errno::ENOENT)
+        );
+    }
+
+    #[test]
+    fn proc_self_fd_links_show_what_is_open() {
+        let mut g = Guest::new();
+        let buf = g.scratch + 4096;
+        let list = g.open("/proc/self/fd", u64::from(OpenFlags::DIRECTORY));
+        let ends = g.scratch + 2048;
+        assert_eq!(g.call(nr::PIPE2, [ends, 0, 0, 0, 0, 0]), ret(0));
+        let pipe = u32::from_le_bytes(g.read_bytes(ends, 4).try_into().unwrap());
+        let mode = |g: &mut Guest, fd: u64| {
+            let link = g.string(1, &format!("/proc/self/fd/{fd}"));
+            assert_eq!(g.call(nr::NEWFSTATAT, [CWD, link, buf, 0, 0, 0]), ret(0));
+            u32::from_le_bytes(g.read_bytes(buf + 16, 4).try_into().unwrap())
+        };
+        // The listing itself, as C++'s `directory_iterator` asks for each entry.
+        assert_eq!(mode(&mut g, list), 0o40500);
+        assert_eq!(mode(&mut g, u64::from(pipe)), 0o10600);
+        let closed = g.string(1, "/proc/self/fd/99");
+        assert_eq!(
+            g.call(nr::NEWFSTATAT, [CWD, closed, buf, 0, 0, 0]),
             err(Errno::ENOENT)
         );
     }

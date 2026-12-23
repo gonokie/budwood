@@ -376,6 +376,9 @@ then beta.
 - While macOS says the Mac is short of memory, budwood ends Android apps that
   are not in use, the least important first, and gives back their memory
   ([#317](https://github.com/gonokie/budwood/issues/317)).
+- The display is drawn four to five times faster: a picture shown as large as
+  it is, as most are, is copied a row at a time
+  ([#312](https://github.com/gonokie/budwood/issues/312)).
 - When apps have used up nearly all the memory they may, budwood ends the least
   important, as Android asks, where all of Android ended. Programs' heaps are
   smaller with less memory

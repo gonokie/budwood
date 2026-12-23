@@ -210,6 +210,7 @@ mod tests {
             let resolved = Resolved {
                 guest: b"/data".to_vec(),
                 host: dir.path().join("data"),
+                kept: None,
             };
             let file = OpenFile::open(&resolved, OpenFlags(OpenFlags::RDWR), 0).unwrap();
             let fd = p.fds.insert(Arc::new(file.into()), false).unwrap();

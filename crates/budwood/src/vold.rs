@@ -38,9 +38,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lx::binder::Sender;
-use lx::binder::host::{HostService, UNKNOWN_TRANSACTION};
+use lx::binder::host::{Callbacks, HostService, UNKNOWN_TRANSACTION};
 use lx::binder::parcel::{Parcel, Reader};
-use lx::fs::IdMap;
+use lx::fs::{Description, IdMap};
+use lx::fuse::FileSystem;
 
 /// Why vold refuses what it does not do.
 const REFUSAL: &str = "macOS manages a Mac's disks";
@@ -132,6 +133,10 @@ const ON_VOLUME_STATE_CHANGED: u32 = 6;
 const ON_VOLUME_PATH_CHANGED: u32 = 8;
 const ON_VOLUME_INTERNAL_PATH_CHANGED: u32 = 9;
 const ON_VOLUME_DESTROYED: u32 = 10;
+/// `IVoldMountCallback`'s interface, and `onVolumeChecking(fuseFd, path,
+/// internalPath)`.
+const MOUNT_CALLBACK: &str = "android.os.IVoldMountCallback";
+const ON_VOLUME_CHECKING: u32 = 1;
 /// `VOLUME_TYPE_EMULATED`.
 const EMULATED: i32 = 2;
 
@@ -215,9 +220,10 @@ impl Volumes {
         }
     }
 
-    fn mount(&mut self, user: i32, told: &mut News) {
+    /// Starts to mount `user`'s volume: whether it was there and unmounted.
+    fn check(&mut self, user: i32, told: &mut News) -> bool {
         if self.shared.get(&user) != Some(&VolumeState::Unmounted) {
-            return;
+            return false;
         }
         self.set(user, VolumeState::Checking, told);
         for (code, path) in [
@@ -229,11 +235,19 @@ impl Volumes {
             });
             told.push((code, call));
         }
-        self.set(user, VolumeState::Mounted, told);
+        true
+    }
+
+    /// Ends what [`Volumes::check`] started, if nothing else did.
+    fn mounted(&mut self, user: i32, told: &mut News) {
+        if self.shared.get(&user) == Some(&VolumeState::Checking) {
+            self.set(user, VolumeState::Mounted, told);
+        }
     }
 
     fn unmount(&mut self, user: i32, told: &mut News) {
-        if self.shared.get(&user) == Some(&VolumeState::Mounted) {
+        let state = self.shared.get(&user);
+        if matches!(state, Some(VolumeState::Checking | VolumeState::Mounted)) {
             self.set(user, VolumeState::Ejecting, told);
             self.set(user, VolumeState::Unmounted, told);
         }
@@ -243,6 +257,11 @@ impl Volumes {
     fn user(&self, volume: &str) -> Option<i32> {
         self.shared.keys().copied().find(|&user| id(user) == volume)
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Every update leaves it whole.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// What to do with an app's folder that is there.
@@ -276,7 +295,11 @@ fn give(owners: IdMap, host: &Path, mode: u32, owner: [u32; 2]) -> io::Result<()
 /// `IVold`, whose volumes are users' shared storage.
 #[derive(Debug)]
 pub struct Vold {
-    volumes: Mutex<Volumes>,
+    volumes: Arc<Mutex<Volumes>>,
+    /// User 0's shared storage as apps see it, which Android's media service
+    /// keeps.
+    system: Arc<FileSystem>,
+    callbacks: Mutex<Callbacks>,
     /// [`SHARED_DATA`] on the Mac.
     shared: PathBuf,
     owners: IdMap,
@@ -284,10 +307,12 @@ pub struct Vold {
 
 impl Vold {
     /// vold for the Android root at `root`, whose files' owners are kept
-    /// as `owners` says.
-    pub fn new(root: &Path, owners: IdMap) -> Self {
+    /// as `owners` says, whose apps see shared storage as `system`.
+    pub fn new(root: &Path, owners: IdMap, system: Arc<FileSystem>) -> Self {
         Self {
-            volumes: Mutex::default(),
+            volumes: Arc::default(),
+            system,
+            callbacks: Mutex::default(),
             shared: root.join(SHARED_DATA.trim_start_matches('/')),
             owners,
         }
@@ -375,8 +400,53 @@ impl Vold {
     }
 
     fn volumes(&self) -> MutexGuard<'_, Volumes> {
-        // Every update leaves them whole.
-        self.volumes.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.volumes)
+    }
+
+    /// Mounts the volume that `data` names, as `mount` asks, for Android's
+    /// media service to keep: `callback` hears where to answer. Only once
+    /// the service does is the volume mounted. `None` if there is no such
+    /// volume, or the call is not understood.
+    fn mount_kept(&self, data: &[u8], callback: u32) -> Option<Result<Parcel, i32>> {
+        let mut args = Reader::new(data);
+        args.interface_token()?;
+        let mut volumes = self.volumes();
+        let user = volumes.user(&args.string()??)?;
+        let mut told = News::new();
+        let checking = volumes.check(user, &mut told);
+        let listener = volumes.listener;
+        drop(volumes);
+        let mut reply = Parcel::new();
+        reply.no_exception();
+        for (code, call) in told {
+            if let Some(listener) = listener {
+                reply.then_call(listener, code, call);
+            }
+        }
+        if !checking {
+            return Some(Ok(reply));
+        }
+        let (connection, device) = self.system.mount();
+        let (volumes, callbacks) = (Arc::clone(&self.volumes), lock(&self.callbacks).clone());
+        connection.on_ready(move || {
+            let mut told = News::new();
+            let listener = {
+                let mut volumes = lock(&volumes);
+                volumes.mounted(user, &mut told);
+                volumes.listener
+            };
+            if let Some(listener) = listener {
+                let calls = told.into_iter().map(|(code, call)| (listener, code, call));
+                callbacks.send(calls.collect(), &[]);
+            }
+        });
+        let mut call = Parcel::new();
+        call.interface_token(MOUNT_CALLBACK)
+            .file(Arc::new(Description::fuse(device)))
+            .string(Some(SHARED))
+            .string(Some(SHARED_DATA));
+        reply.then_call(callback, ON_VOLUME_CHECKING, call);
+        Some(Ok(reply))
     }
 
     /// Does what call `code` asks of users' volumes, and gives what to tell
@@ -390,18 +460,26 @@ impl Vold {
             for user in volumes.shared.keys().copied().collect::<Vec<_>>() {
                 volumes.stop(user, &mut told);
             }
+            self.system.unmount();
             return Some(told);
         }
         args.interface_token()?;
         match code {
             ON_USER_STARTED => volumes.start(args.i32()?, &mut told),
-            ON_USER_STOPPED => volumes.stop(args.i32()?, &mut told),
+            ON_USER_STOPPED => {
+                volumes.stop(args.i32()?, &mut told);
+                self.system.unmount();
+            }
             _ => {
                 let user = volumes.user(&args.string()??)?;
                 if code == MOUNT {
-                    volumes.mount(user, &mut told);
+                    // With nobody to keep it.
+                    if volumes.check(user, &mut told) {
+                        volumes.mounted(user, &mut told);
+                    }
                 } else {
                     volumes.unmount(user, &mut told);
+                    self.system.unmount();
                 }
             }
         }
@@ -486,8 +564,12 @@ impl HostService for Vold {
         }
     }
 
-    /// Maintenance's listener hears at once that it is done, and the
-    /// volumes' is kept.
+    fn served(&self, callbacks: Callbacks) {
+        *lock(&self.callbacks) = callbacks;
+    }
+
+    /// Maintenance's listener hears at once that it is done, the volumes'
+    /// is kept, and a mount's hears where to answer.
     fn call_with_binders(
         &self,
         code: u32,
@@ -495,6 +577,10 @@ impl HostService for Vold {
         binders: &[u32],
         sender: Sender,
     ) -> Result<Parcel, i32> {
+        if let (MOUNT, &[callback]) = (code, binders) {
+            let mounted = self.mount_kept(data, callback);
+            return mounted.unwrap_or_else(|| Parcel::unsupported(REFUSAL));
+        }
         let mut reply = self.call(code, data, sender)?;
         if let (FSTRIM | RUN_IDLE_MAINT, &[listener]) = (code, binders) {
             reply.then_call(listener, ON_FINISHED, finished());
@@ -531,9 +617,13 @@ impl HostService for Storaged {
 
 /// vold and storaged for the Android root at `root`, by their names in
 /// servicemanager: see [`Vold::new`].
-pub fn services(root: &Path, owners: IdMap) -> [(String, Arc<dyn HostService>); 2] {
+pub fn services(
+    root: &Path,
+    owners: IdMap,
+    system: Arc<FileSystem>,
+) -> [(String, Arc<dyn HostService>); 2] {
     [
-        (NAME.to_owned(), Arc::new(Vold::new(root, owners))),
+        (NAME.to_owned(), Arc::new(Vold::new(root, owners, system))),
         (STORAGED_NAME.to_owned(), Arc::new(Storaged)),
     ]
 }
@@ -546,7 +636,7 @@ mod tests {
     use crate::testing::{SENDER, reply, words};
 
     fn vold() -> Vold {
-        Vold::new(Path::new("/nowhere"), IdMap::Identity)
+        Vold::new(Path::new("/nowhere"), IdMap::Identity, Arc::default())
     }
 
     fn call(code: u32) -> Result<Vec<u8>, i32> {
@@ -677,13 +767,75 @@ mod tests {
     }
 
     #[test]
+    fn storage_is_mounted_once_the_media_service_keeps_it() {
+        let vold = vold();
+        vold.call_with_binders(1, &[], &[5], SENDER).unwrap();
+        told(&vold, 8, |c| {
+            c.i32(0);
+        });
+        let state = || lock(&vold.volumes).shared[&0];
+        let mount = |volume: &str| {
+            let mut call = Parcel::new();
+            call.interface_token("android.os.IVold");
+            call.string(Some(volume)).i32(1).i32(0);
+            let data = call.into_data();
+            vold.call_with_binders(15, &data, &[7], SENDER).unwrap()
+        };
+        assert_ne!(mount("public:8,1").data(), words(&[0]), "no such volume");
+        let mut reply = mount("emulated;0");
+        assert_eq!(reply.data(), words(&[0]));
+        let to: Vec<(u32, u32)> = reply.calls().iter().map(|c| (c.0, c.1)).collect();
+        assert_eq!(to, [(5, 6), (5, 9), (5, 8), (7, 1)]);
+        assert_eq!(state(), VolumeState::Checking);
+        assert!(mount("emulated;0").calls().is_empty(), "already");
+        // The callback has the file to answer in, then both paths.
+        let call = &reply.calls()[3].2;
+        let mut args = Parcel::new();
+        args.interface_token("android.os.IVoldMountCallback");
+        assert!(call.data().starts_with(args.data()));
+        let mut paths = Parcel::new();
+        paths.string(Some("/storage/emulated"));
+        paths.string(Some("/data/media"));
+        assert!(call.data().ends_with(paths.data()));
+        let device = Arc::clone(&call.files()[0]);
+        reply = Parcel::new();
+        assert!(reply.calls().is_empty());
+        assert!(vold.system.keeper().is_none());
+        // Version 7 of the protocol, to its first question.
+        let mut question = [0; 8192];
+        assert!(device.read(&mut question).unwrap() > 40);
+        let mut answer = words(&[24, 0]);
+        answer.extend_from_slice(&question[8..16]);
+        answer.extend(words(&[7, 31]));
+        device.write(&answer, true).unwrap();
+        assert_eq!(state(), VolumeState::Mounted);
+        assert!(vold.system.keeper().is_some());
+        // Unmounted, nobody keeps it.
+        let volume = |c: &mut Parcel| {
+            c.string(Some("emulated;0"));
+        };
+        assert_eq!(told(&vold, 16, volume).len(), 2);
+        assert!(vold.system.keeper().is_none());
+        // So it is when that comes before the service does, and at a reset.
+        for code in [16, 4] {
+            mount("emulated;0");
+            assert_eq!(state(), VolumeState::Checking);
+            let end = |c: &mut Parcel| {
+                c.string(Some("emulated;0"));
+            };
+            assert!(told(&vold, code, end).len() >= 2);
+        }
+        assert!(lock(&vold.volumes).shared.is_empty());
+    }
+
+    #[test]
     fn apps_have_folders_of_their_own_in_shared_storage() {
         const APP: i32 = 10_087;
         let root = lx::fs::Tmpfs::new(0o755).unwrap();
         let owners = IdMap::current_user_as(0, 0);
         let media = root.host().join("data/media/0");
         std::fs::create_dir_all(&media).unwrap();
-        let vold = Vold::new(root.host(), owners);
+        let vold = Vold::new(root.host(), owners, Arc::default());
         let ask = |code: u32, paths: &[&str], uid: i32| {
             let mut call = Parcel::new();
             call.interface_token("android.os.IVold");
@@ -782,7 +934,8 @@ mod tests {
             assert_eq!(reply(&Storaged, code), Err(UNKNOWN_TRANSACTION));
         }
         assert_eq!(Storaged.descriptor(), "android.os.IStoraged");
-        let names = services(Path::new("/r"), IdMap::Identity).map(|(name, _)| name);
+        let names =
+            services(Path::new("/r"), IdMap::Identity, Arc::default()).map(|(name, _)| name);
         assert_eq!(names, [NAME, STORAGED_NAME]);
     }
 }

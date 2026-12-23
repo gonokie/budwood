@@ -132,6 +132,7 @@ pub struct Process {
     cmdline: Vec<u8>,
     /// What the current call reads of other processes.
     pub(crate) others: crate::procfs::Others,
+    pub(crate) keeper: crate::syscall::Asking,
 }
 
 impl Process {
@@ -199,6 +200,7 @@ impl Process {
             exe: Vec::new(),
             cmdline: Vec::new(),
             others: crate::procfs::Others::default(),
+            keeper: crate::syscall::Asking::default(),
         })
     }
 
@@ -599,6 +601,7 @@ impl Process {
             exe: self.exe.clone(),
             cmdline: self.cmdline.clone(),
             others: crate::procfs::Others::default(),
+            keeper: crate::syscall::Asking::default(),
         })
     }
 

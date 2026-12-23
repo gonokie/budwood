@@ -138,7 +138,9 @@ pub struct Launch<'a> {
     pub binds: Vec<(Vec<u8>, PathBuf)>,
     /// Views of Android's shared storage, in the same way, which every app
     /// may pass through to its own folder.
-    pub shared_storage: Vec<(Vec<u8>, PathBuf)>,
+    pub shared_storage: Vec<crate::android::SharedView>,
+    /// What apps see it as, which Android's media service keeps.
+    pub shared_system: Arc<lx::fuse::FileSystem>,
     /// Whether to mount the control groups, as Android's init does.
     pub cgroups: bool,
     /// Binder services budwood answers, by the name servicemanager gives
@@ -336,8 +338,13 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     for (at, host) in &launch.binds {
         root.mount(at, host.clone(), None);
     }
-    for (at, host) in &launch.shared_storage {
-        root.mount_passable(at, host.clone(), crate::vold::MEDIA_RW);
+    for view in &launch.shared_storage {
+        let (host, owner) = (view.host.clone(), crate::vold::MEDIA_RW);
+        if view.kept {
+            root.mount_kept(&view.at, host, owner, Arc::clone(&launch.shared_system));
+        } else {
+            root.mount_passable(&view.at, host, owner);
+        }
     }
     for pin in &launch.bpf {
         pin.pin(&kernel, launch.owners)

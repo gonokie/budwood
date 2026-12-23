@@ -11,6 +11,7 @@ use crate::fs::{
     Description, Follow, Name, Node, Object, OpenFile, OpenFlags, PATH_MAX, Resolved, STAT_SIZE,
     access, fd_arg, host_stat, stat_path, statx_of,
 };
+use crate::fuse::Want;
 use crate::layout::{PAGE_SIZE, align_down, to_usize};
 use crate::platform::XattrTarget;
 use crate::process::Process;
@@ -261,6 +262,7 @@ impl Process {
                     Ok(Resolved {
                         guest: file.path().to_vec(),
                         host: file.host_path().to_path_buf(),
+                        kept: None,
                     })
                 }
             };
@@ -336,7 +338,10 @@ impl Process {
         }
         // The host applies its own umask too; it is normally no stricter.
         let mode = u32::try_from(mode & 0o7777).expect("masked") & !self.umask;
-        let mut file = self.open_or_create(&resolved, flags, mode)?;
+        let mut file = match &resolved.kept {
+            Some(kept) => self.open_kept(kept, &resolved, flags, mode)?,
+            None => self.open_or_create(&resolved, flags, mode)?,
+        };
         // Reopened through its link, a memfd keeps its seals: they are the
         // file's.
         if follow == Follow::Yes
@@ -531,9 +536,20 @@ impl Process {
     pub(super) fn sys_mkdirat(&mut self, dirfd: u64, path: u64, mode: u64) -> SysResult {
         let path = self.read_path(path)?;
         let resolved = self.resolve_at(dirfd, &path, Follow::No)?;
-        let mode = libc::mode_t::try_from(mode & 0o7777 & !u64::from(self.umask)).expect("masked");
+        let mode = u32::try_from(mode & 0o7777).expect("masked") & !self.umask;
+        if let Some(kept) = &resolved.kept {
+            let made = self.ask_keeper(kept, Want::MakeDir(mode));
+            if made.is_err() && resolved.host.symlink_metadata().is_ok() {
+                // It need not be asked.
+                self.keeper.asked = None;
+                return Err(Errno::EEXIST.into());
+            }
+            made?;
+            return Ok(0);
+        }
         let (ids, creds) = (self.root().ids(), self.credentials());
         access::check_create(ids, creds, &resolved.host)?;
+        let mode = libc::mode_t::try_from(mode).expect("masked");
         // SAFETY: the path is NUL-terminated.
         host_ok(unsafe { libc::mkdir(c_path(&resolved.host)?.as_ptr(), mode) })?;
         access::own_new(ids, creds, &resolved.host)?;
@@ -576,6 +592,15 @@ impl Process {
         }
         let path = self.read_path(path)?;
         let resolved = self.resolve_at(dirfd, &path, Follow::No)?;
+        if let Some(kept) = &resolved.kept {
+            let want = if flags & AT_REMOVEDIR != 0 {
+                Want::RemoveDir
+            } else {
+                Want::Unlink
+            };
+            self.ask_keeper(kept, want)?;
+            return Ok(0);
+        }
         access::check_remove(self.root().ids(), self.credentials(), &resolved.host)?;
         let host = c_path(&resolved.host)?;
         let watched = self.watched_entry(&resolved.host);
@@ -622,8 +647,20 @@ impl Process {
         }
         let old = self.read_path(old)?;
         let new = self.read_path(new)?;
-        let from_host = self.resolve_at(old_dirfd, &old, Follow::No)?.host;
-        let to_host = self.resolve_at(new_dirfd, &new, Follow::No)?.host;
+        let from = self.resolve_at(old_dirfd, &old, Follow::No)?;
+        let to = self.resolve_at(new_dirfd, &new, Follow::No)?;
+        match (from.kept, to.kept) {
+            (None, None) => {}
+            (Some(from), Some(to)) if Arc::ptr_eq(&from.keeper, &to.keeper) => {
+                let flags = u32::try_from(flags).expect("checked");
+                let to = to.names;
+                self.ask_keeper(&from, Want::Rename { to, flags })?;
+                return Ok(0);
+            }
+            // Two file systems.
+            _ => return Err(Errno::EXDEV.into()),
+        }
+        let (from_host, to_host) = (from.host, to.host);
         for host in [&from_host, &to_host] {
             self.kernel().cgroups().check_names_change(host)?;
         }
@@ -757,6 +794,9 @@ impl Process {
             let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
             let resolved =
                 self.resolve_at(dirfd, &path, if follow { Follow::Yes } else { Follow::No })?;
+            if let Some(kept) = &resolved.kept {
+                self.ask_keeper(kept, Want::Find)?;
+            }
             stat_path(&resolved.host, follow, self.root().ids())?
         })
     }
@@ -813,7 +853,18 @@ impl Process {
             } else {
                 Follow::No
             };
-            self.resolve_as(who, dirfd, &path, follow)?.host
+            let resolved = self.resolve_as(who, dirfd, &path, follow)?;
+            if let Some(kept) = &resolved.kept {
+                let uses = u32::try_from(mode).expect("masked");
+                let want = if uses == 0 {
+                    Want::Find
+                } else {
+                    Want::Access(uses)
+                };
+                self.ask_keeper(kept, want)?;
+                return Ok(0);
+            }
+            resolved.host
         };
         let want = u32::try_from(mode).expect("masked");
         access::check(self.root().ids(), who, &host, want)?;

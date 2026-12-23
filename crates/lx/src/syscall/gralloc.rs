@@ -598,6 +598,7 @@ mod tests {
         let resolved = crate::fs::Resolved {
             guest: b"/disk".to_vec(),
             host: dir.path().join("disk"),
+            kept: None,
         };
         let flags = crate::fs::OpenFlags::RDWR | crate::fs::OpenFlags::CREAT;
         let disk = OpenFile::open(&resolved, crate::fs::OpenFlags(flags), 0o600).unwrap();

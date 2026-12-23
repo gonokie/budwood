@@ -31,11 +31,11 @@ pub(crate) type FileId = (u64, u64);
 pub(crate) fn file_id(st: &libc::stat) -> FileId {
     (crate::platform::stat_fields(st).0, st.st_ino)
 }
-pub(crate) use file::seal;
 pub use file::{
     DirEntry, Listing, Lock, OpenFile, OpenFlags, STAT_SIZE, host_stat, linux_stat, stat_path,
     statx_of,
 };
+pub(crate) use file::{seal, unlinked_temp_file};
 pub use ids::{IdMap, OVERFLOW_ID};
 pub use key_socket::KeySocket;
 pub use owner::chown_path;

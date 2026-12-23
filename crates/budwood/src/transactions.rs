@@ -1627,6 +1627,10 @@ mod tests {
         fn show(&self, _: Frame) {
             *lock(&self.0) += 1;
         }
+
+        fn hertz(&self) -> u16 {
+            60
+        }
     }
 
     #[test]

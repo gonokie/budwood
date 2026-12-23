@@ -419,6 +419,9 @@ then beta.
 - A program that closes its Binder device exits, as Android's `content` command
   does: threads waiting in the device hear of it
   ([#346](https://github.com/gonokie/budwood/issues/346)).
+- What an app draws in a surface of its own, with OpenGL as Gallery does, shows:
+  its black backdrop was in front of it
+  ([#336](https://github.com/gonokie/budwood/issues/336)).
 - The navigation bar's buttons are dark over light apps, where they were white
   on white ([#330](https://github.com/gonokie/budwood/issues/330)).
 - A signal from another process no longer ends Android if the thread that last

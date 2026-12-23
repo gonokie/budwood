@@ -567,7 +567,7 @@ impl Scene {
             layer.root = false;
         }
         if has(change::RELATIVE_LAYER) {
-            place.relative = new.relative;
+            (place.relative, place.z) = (new.relative, new.z);
         }
         // An order of its own again.
         if has(change::LAYER) || has(change::REPARENT) && place.parent.is_none() {
@@ -1218,6 +1218,25 @@ mod tests {
             },
         );
         assert_eq!(draw(&scene, 1, 1), [GREEN]);
+    }
+
+    #[test]
+    fn a_relative_order_says_how_far_above_or_below() {
+        // As an app's `SurfaceView` has them: a window with a hole in it,
+        // the picture behind it, and a black backdrop behind that.
+        let mut scene = scene();
+        picture(&mut scene, 2, (2, 1), &[0, GREEN]);
+        picture(&mut scene, 3, (2, 1), &[RED, RED]);
+        color(&mut scene, 4, 1, [0.0; 3], 0, Rect::default());
+        for (id, z) in [(3, -2), (4, i32::MIN)] {
+            let behind = Place {
+                relative: Some(2),
+                z,
+                ..Place::default()
+            };
+            set(&mut scene, id, change::RELATIVE_LAYER, behind);
+        }
+        assert_eq!(draw(&scene, 2, 1), [RED, GREEN]);
     }
 
     #[test]

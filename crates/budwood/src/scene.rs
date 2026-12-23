@@ -1727,6 +1727,46 @@ mod tests {
     }
 
     #[test]
+    fn pixels_next_to_each_other_are_found_in_a_picture() {
+        let picture = Picture::test(7, 5, &[0; 35]);
+        let of = |map: Map, across: Range<usize>, y: usize| map.start(&across, y, &picture);
+        let moved = |tx: f32, ty: f32| Map {
+            tx,
+            ty,
+            ..Map::IDENTITY
+        };
+        assert_eq!(of(moved(0.0, 0.0), 0..7, 4), Some((0, 4)));
+        assert_eq!(of(moved(-2.0, 1.0), 3..9, 0), Some((1, 1)));
+        // Past its right side, below it, and before its start.
+        assert_eq!(of(moved(1.0, 0.0), 0..7, 0), None);
+        assert_eq!(of(moved(0.0, 0.0), 0..7, 5), None);
+        assert_eq!(of(moved(-2.0, 0.0), 0..2, 0), None);
+        assert_eq!(of(moved(0.0, -1.0), 0..2, 0), None);
+        // Nothing, larger, and turned.
+        assert_eq!(of(moved(0.0, 0.0), 2..2, 0), None);
+        for map in [
+            Map {
+                a: 2.0,
+                ..moved(0.0, 0.0)
+            },
+            Map {
+                b: 1.0,
+                ..moved(0.0, 0.0)
+            },
+            Map {
+                c: 1.0,
+                ..moved(0.0, 0.0)
+            },
+            Map {
+                d: -1.0,
+                ..moved(0.0, 4.0)
+            },
+        ] {
+            assert_eq!(of(map, 0..2, 0), None, "{map:?}");
+        }
+    }
+
+    #[test]
     fn a_picture_as_large_as_it_is_looks_the_same_drawn_either_way() {
         // Premultiplied, each unlike the others, some of them opaque.
         let (w, h) = (7, 5);

@@ -33,6 +33,7 @@ pub mod mmu;
 mod platform;
 pub mod process;
 pub mod procfs;
+pub mod seccomp;
 pub mod selinux;
 pub mod shared;
 pub mod sigframe;

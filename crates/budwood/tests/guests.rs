@@ -214,6 +214,12 @@ fn userfaultfd_fills_pages_by_signal_and_by_handler_thread() {
 }
 
 #[test]
+fn seccomp_filters_fail_trap_and_kill() {
+    let r = run(&[], &guest("signals", Link::Static), &["seccomp"]).success();
+    assert_eq!(r.stdout, "filtered\n");
+}
+
+#[test]
 fn handlers_run_and_return_with_every_register() {
     let r = run(&[], &guest("signals", Link::Static), &["handler"]).success();
     assert_eq!(r.stdout, "handled\n");

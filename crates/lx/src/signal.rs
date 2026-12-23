@@ -22,6 +22,7 @@ impl Signal {
     pub const SIGTSTP: Self = Self(20);
     pub const SIGTTIN: Self = Self(21);
     pub const SIGTTOU: Self = Self(22);
+    pub const SIGSYS: Self = Self(31);
     /// Mask of every job-control stop signal (`SIGSTOP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`).
     pub const STOP_MASK: u64 = Self::SIGSTOP.mask_bit()
         | Self::SIGTSTP.mask_bit()

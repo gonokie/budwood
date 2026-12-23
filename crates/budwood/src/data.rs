@@ -323,7 +323,6 @@ pub(crate) fn rc_in(dir: &Path) -> Vec<PathBuf> {
 ///
 /// A directory cannot be made or looked at, or its owner or mode set.
 pub fn make(root: &Path, owners: IdMap, mkdirs: &[Mkdir]) -> io::Result<Vec<String>> {
-    let from_errno = |errno: lx::errno::Errno| io::Error::from_raw_os_error(errno.get());
     // Programs started together in one root take turns.
     let turn = std::fs::File::open(root)?;
     // SAFETY: flock has no memory-safety preconditions.
@@ -348,14 +347,26 @@ pub fn make(root: &Path, owners: IdMap, mkdirs: &[Mkdir]) -> io::Result<Vec<Stri
     // In reverse, what is in a directory comes before it.
     for (host, mkdir) in wanted.iter().rev() {
         let want = [&mkdir.user, &mkdir.group].map(|name| aid(name).unwrap_or(0));
-        let stat = lx::fs::stat_path(host, false, owners).map_err(from_errno)?;
-        let word = |at: usize| u32::from_le_bytes(stat[at..at + 4].try_into().expect("four"));
-        if [word(24), word(28)] != want {
-            lx::fs::chown_path(owners, host, want[0], want[1]).map_err(from_errno)?;
-        }
+        own(owners, host, want)?;
         std::fs::set_permissions(host, std::fs::Permissions::from_mode(mkdir.mode))?;
     }
     Ok(made)
+}
+
+/// Gives what is at `host` to `want`, a user and a group, unless it is
+/// theirs.
+///
+/// # Errors
+///
+/// It cannot be looked at, or its owner cannot be set.
+pub(crate) fn own(owners: IdMap, host: &Path, want: [u32; 2]) -> io::Result<()> {
+    let from_errno = |errno: lx::errno::Errno| io::Error::from_raw_os_error(errno.get());
+    let stat = lx::fs::stat_path(host, false, owners).map_err(from_errno)?;
+    let word = |at: usize| u32::from_le_bytes(stat[at..at + 4].try_into().expect("four"));
+    if [word(24), word(28)] != want {
+        lx::fs::chown_path(owners, host, want[0], want[1]).map_err(from_errno)?;
+    }
+    Ok(())
 }
 
 /// What to mount for an Android root's data, in order.

@@ -69,6 +69,9 @@ struct Mount {
     host: PathBuf,
     /// The directory of a tmpfs, kept while any table holds the mount.
     tmpfs: Option<Arc<Tmpfs>>,
+    /// The user whose directories in it anyone may search: see
+    /// [`Root::mount_passable`].
+    passable: Option<u32>,
 }
 
 /// A tmpfs's contents: an empty host directory, removed with its last mount.
@@ -230,15 +233,40 @@ impl Root {
     /// Mounts `host` at the canonical guest path `at`, over anything there.
     /// A tmpfs's directory stays while the mount does.
     pub fn mount(&self, at: &[u8], host: PathBuf, tmpfs: Option<Arc<Tmpfs>>) {
-        let mount = Mount {
+        self.push_mount(Mount {
             at: components(at),
             host,
             tmpfs,
-        };
+            passable: None,
+        });
+    }
+
+    /// Mounts `host` at `at` as [`Root::mount`] does, for anyone to pass
+    /// through the directories of user `owner` in it, on the way to one of
+    /// their own. They may no more list or change them than elsewhere.
+    pub fn mount_passable(&self, at: &[u8], host: PathBuf, owner: u32) {
+        self.push_mount(Mount {
+            at: components(at),
+            host,
+            tmpfs: None,
+            passable: Some(owner),
+        });
+    }
+
+    fn push_mount(&self, mount: Mount) {
         self.mounts
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .push(mount);
+    }
+
+    /// Whether anyone may search the directory at `host`, which is the
+    /// guest path made of `components`, by the mount it is in.
+    fn is_passable(&self, components: &[Vec<u8>], host: &Path) -> bool {
+        let mounts = self.mounts.read().unwrap_or_else(PoisonError::into_inner);
+        covering(&mounts, components)
+            .and_then(|m| m.passable)
+            .is_some_and(|owner| access::belongs_to(self.ids, host, owner))
     }
 
     /// Mounts at `at` what is at `source`, and, if `recursive`, what is
@@ -262,11 +290,15 @@ impl Root {
         } else {
             Vec::new()
         };
-        self.mount(at, source.host.clone(), None);
-        self.mounts
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend(below);
+        let mut mounts = self.mounts.write().unwrap_or_else(PoisonError::into_inner);
+        let passable = covering(&mounts, &from).and_then(|m| m.passable);
+        mounts.push(Mount {
+            at: to,
+            host: source.host.clone(),
+            tmpfs: None,
+            passable,
+        });
+        mounts.extend(below);
     }
 
     /// Whether the canonical guest path `path` is in a bpffs, or is one.
@@ -401,7 +433,13 @@ impl Root {
                     None => std::fs::symlink_metadata(&host).map_err(|e| Errno::from_io(&e))?,
                 };
                 if directory.is_dir() {
-                    access::check_search(self.ids, who, &host, &directory)?;
+                    access::check_search(self.ids, who, &host, &directory).or_else(|errno| {
+                        if self.is_passable(&current, &host) {
+                            Ok(())
+                        } else {
+                            Err(errno)
+                        }
+                    })?;
                 }
             }
             match component.as_slice() {

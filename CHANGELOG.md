@@ -18,9 +18,10 @@ then beta.
   Android's media services do before they start
   ([#335](https://github.com/gonokie/budwood/issues/335)).
 - The `sysinfo` call, which Android's media services make.
-- The FUSE protocol, in which Android's media service says which app may use
-  which shared file. Nothing asks it yet
-  ([#336](https://github.com/gonokie/budwood/issues/336)).
+- Apps open the shared files Android lets them, such as photos in Gallery:
+  budwood asks Android's media service, over the FUSE device it answers, before
+  an app opens, makes, renames or removes one. The file itself is then read
+  straight from the Mac ([#336](https://github.com/gonokie/budwood/issues/336)).
 - Android finishes booting: the compositor takes WindowManager's word that it
   has. The launcher and other apps start
   ([#305](https://github.com/gonokie/budwood/issues/305)).

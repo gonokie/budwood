@@ -812,6 +812,9 @@ mod tests {
             assert_eq!(g.recv(fd, 5, 0), Ok((5, b"first".to_vec())), "cut");
             assert_eq!(g.address(domain == INET6), Some(at));
             assert_eq!(g.recv(fd, 5, 0), Ok((0, vec![])), "an empty one");
+            // The size is asked for without waiting, and the Mac may still
+            // be delivering it.
+            g.recv(fd, 0, MSG_PEEK).unwrap();
             assert_eq!(g.call(nr::IOCTL, [fd, 0x541b, g.at, 0, 0, 0]), ret(0));
             let mut next = [0; 4];
             g.p.mm.read_user(g.at, &mut next).unwrap();

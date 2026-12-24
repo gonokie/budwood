@@ -21,6 +21,7 @@ use super::timerfd::TimerFd;
 use crate::binder::Binder;
 use crate::cgroup::ControlFile;
 use crate::errno::Errno;
+use crate::network::own_addresses;
 use crate::selinux::{AttrFile, ContextQuery};
 use crate::userfaultfd::Userfaultfd;
 use crate::wait::Waiter;
@@ -69,6 +70,8 @@ pub enum Object {
     Bpf(crate::bpf::Object),
     /// A `PF_KEY` socket.
     KeySocket(super::KeySocket),
+    /// A netlink socket for routes.
+    Route(super::RouteSocket),
     /// A control group's file.
     Cgroup(ControlFile),
     /// An open input device.
@@ -211,6 +214,15 @@ impl Description {
         )
     }
 
+    /// A netlink socket for routes, of process `pid`, with `O_NONBLOCK` from
+    /// `flags`.
+    pub fn route_socket(pid: u32, flags: u32) -> Self {
+        Self::object(
+            Object::Route(super::RouteSocket::new(pid)),
+            OpenFlags::RDWR + (flags & OpenFlags::NONBLOCK),
+        )
+    }
+
     /// The socket, if it is one.
     pub fn as_socket(&self) -> Option<&Arc<UnixSocket>> {
         match self.object_ref() {
@@ -227,9 +239,17 @@ impl Description {
         }
     }
 
-    /// Whether it is a Unix or an internet socket.
+    /// The netlink socket, if it is one.
+    pub fn as_route(&self) -> Option<&super::RouteSocket> {
+        match self.object_ref() {
+            Some(Object::Route(socket)) => Some(socket),
+            _ => None,
+        }
+    }
+
+    /// Whether it is a socket that messages can go through.
     pub fn is_socket(&self) -> bool {
-        self.as_socket().is_some() || self.as_internet().is_some()
+        self.as_socket().is_some() || self.as_internet().is_some() || self.as_route().is_some()
     }
 
     /// The runtime object, if it is one.
@@ -281,6 +301,7 @@ impl Description {
                 Object::Cgroup(file) => file.path().to_vec(),
                 Object::Context(_) => b"/sys/fs/selinux/context".to_vec(),
                 Object::Bpf(object) => object.path().to_vec(),
+                Object::Route(socket) => format!("socket:[{}]", socket.ino()).into_bytes(),
                 Object::KeySocket(socket) => format!("socket:[{}]", socket.ino()).into_bytes(),
             },
         }
@@ -338,6 +359,7 @@ impl Description {
             | Object::Bpf(_) => (0o600, 0),
             Object::Socket(socket) => (to_mode(S_IFSOCK + 0o777), socket.ino()),
             Object::Internet(socket) => (to_mode(S_IFSOCK + 0o777), socket.ino()),
+            Object::Route(socket) => (to_mode(S_IFSOCK + 0o777), socket.ino()),
             Object::KeySocket(socket) => (to_mode(S_IFSOCK + 0o777), socket.ino()),
             // Android's `/dev/binder` and `/dev/fuse` are open to everyone.
             Object::Binder(_) | Object::Fuse(_) => (to_mode(S_IFCHR + 0o666), 0),
@@ -372,17 +394,10 @@ impl Description {
                 Object::Attr(attr) => Ok(attr.read(buf)),
                 Object::Cgroup(file) => file.read(buf),
                 Object::Context(query) => Ok(query.read(buf)),
-                Object::Socket(socket) => {
-                    // Descriptors that came with the bytes are dropped.
-                    let data = socket.recv(buf.len(), false)?.data;
-                    buf[..data.len()].copy_from_slice(&data);
-                    Ok(data.len())
-                }
-                Object::Internet(socket) => {
-                    let data = socket.recv(buf.len(), false)?.data;
-                    buf[..data.len()].copy_from_slice(&data);
-                    Ok(data.len())
-                }
+                // Descriptors that came with the bytes are dropped.
+                Object::Socket(socket) => Ok(socket.recv(buf.len(), false)?.copy_to(buf)),
+                Object::Internet(socket) => Ok(socket.recv(buf.len(), false)?.copy_to(buf)),
+                Object::Route(socket) => Ok(socket.recv(buf.len(), false)?.copy_to(buf)),
             },
         }
     }
@@ -406,6 +421,7 @@ impl Description {
                 | Object::Bpf(_) => Err(Errno::EINVAL),
                 Object::Socket(socket) => socket.socket().send(data, Vec::new(), None),
                 Object::Internet(socket) => socket.send(data, None),
+                Object::Route(socket) => Ok(socket.send(data, &own_addresses()?)),
                 Object::KeySocket(socket) => socket.message(),
                 Object::Attr(attr) => attr.write(data),
                 Object::Cgroup(file) => file.write(data),
@@ -456,6 +472,7 @@ impl Description {
                 Object::Epoll(epoll) => epoll.poll(),
                 Object::Socket(socket) => socket.poll(),
                 Object::Internet(socket) => socket.poll(),
+                Object::Route(socket) => socket.poll(),
                 Object::Userfaultfd(uffd) => uffd.poll(self.is_nonblocking()),
                 Object::Binder(binder) => binder.poll(),
                 Object::Input(device) => device.poll(),
@@ -482,6 +499,7 @@ impl Description {
             Some(Object::Timer(timer)) => timer.wait(waiter, events),
             Some(Object::Socket(socket)) => socket.wait(waiter, events),
             Some(Object::Internet(socket)) => socket.wait(waiter, events),
+            Some(Object::Route(socket)) => socket.wait(waiter, events),
             Some(Object::Userfaultfd(uffd)) => uffd.wait(waiter, events),
             Some(Object::Binder(binder)) => binder.wait(waiter, events),
             Some(Object::Input(device)) => device.wait(waiter, events),
@@ -506,6 +524,7 @@ impl Description {
                 socket.watch(waiter, events);
             }
             Some(Object::Internet(socket)) => socket.watch(waiter, events),
+            Some(Object::Route(socket)) => socket.watch(waiter, events),
             Some(Object::Userfaultfd(uffd)) => uffd.watch(waiter, events),
             Some(Object::Binder(binder)) => binder.watch(waiter, events),
             Some(Object::Input(device)) => device.watch(waiter, events),

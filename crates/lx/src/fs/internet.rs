@@ -16,9 +16,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use super::loopback::{Claim, Connection, Door, Loopback, Queue, Senders, lock, source_for, told};
-use super::socket::{Received, Shutdown, SocketHandle, SocketType, Ucred, UnixSocket, next_ino};
+use super::socket::{
+    Received, Shutdown, SocketHandle, SocketType, Timeouts, Ucred, UnixSocket, next_ino,
+};
 use crate::errno::Errno;
-use crate::network::{Route, from_host, plain_ip, to_host};
+use crate::network::{Route, from_host, plain_ip, to_host, to_linux};
 use crate::platform::{self, SocketWatcher};
 use crate::wait::{Waiter, events};
 
@@ -108,9 +110,6 @@ enum Phase {
     Joined,
 }
 
-/// How long a call may wait, if not forever: receiving and sending.
-type Timeouts = (Option<Duration>, Option<Duration>);
-
 /// How the host has an option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostOption {
@@ -175,7 +174,7 @@ pub struct InternetSocket {
     ipv6: bool,
     stream: bool,
     phase: Mutex<Phase>,
-    timeouts: Mutex<Timeouts>,
+    timeouts: Timeouts,
     /// Options the host does not have, or has differently, by level and
     /// name.
     kept: Mutex<BTreeMap<(u32, u32), i32>>,
@@ -226,7 +225,7 @@ impl InternetSocket {
             ipv6,
             stream,
             phase: Mutex::new(if stream { Phase::Fresh } else { Phase::Open }),
-            timeouts: Mutex::default(),
+            timeouts: Timeouts::default(),
             kept: Mutex::default(),
             ends: Mutex::default(),
             loopback: Arc::clone(loopback),
@@ -297,18 +296,13 @@ impl InternetSocket {
     }
 
     /// How long receiving and sending may wait, if not forever.
-    pub fn timeouts(&self) -> Timeouts {
-        *lock(&self.timeouts)
+    pub fn timeouts(&self) -> (Option<Duration>, Option<Duration>) {
+        self.timeouts.get()
     }
 
     /// Changes one of them: receiving's if `receive`.
     pub fn set_timeout(&self, receive: bool, timeout: Option<Duration>) {
-        let mut timeouts = lock(&self.timeouts);
-        if receive {
-            timeouts.0 = timeout;
-        } else {
-            timeouts.1 = timeout;
-        }
+        self.timeouts.set(receive, timeout);
     }
 
     /// Binds it to `address`: any, a loopback one, or the one programs have
@@ -687,7 +681,7 @@ impl InternetSocket {
             return Ok(Received {
                 data,
                 size,
-                internet: Some(self.seen(datagram.from)),
+                address: to_linux(self.seen(datagram.from)),
                 ..Received::default()
             });
         }
@@ -730,7 +724,7 @@ impl InternetSocket {
         Ok(Received {
             data,
             size,
-            internet: from,
+            address: from.map(to_linux).unwrap_or_default(),
             ..Received::default()
         })
     }

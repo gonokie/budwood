@@ -14,6 +14,8 @@ const SOCK_DGRAM: u64 = 2;
 const SOCK_RAW: u64 = 3;
 /// `NETLINK_ROUTE`.
 const NETLINK_ROUTE: u64 = 0;
+/// What `ss` lists sockets with.
+const NETLINK_SOCK_DIAG: u64 = 4;
 /// Option levels.
 const SOL_SOCKET: u64 = 1;
 const SOL_NETLINK: u64 = 270;
@@ -45,6 +47,10 @@ impl Process {
             return Err(Errno::ESOCKTNOSUPPORT.into());
         }
         let protocol = protocol & 0xffff_ffff;
+        if protocol == NETLINK_SOCK_DIAG {
+            // As a Linux without it: budwood lists no sockets.
+            return Err(Errno::EPROTONOSUPPORT.into());
+        }
         if protocol != NETLINK_ROUTE {
             return Err(SysError::Unsupported(format!(
                 "netlink sockets of protocol {protocol}"
@@ -127,8 +133,9 @@ mod tests {
         assert_eq!(made(1, 0), err(Errno::ESOCKTNOSUPPORT));
         assert_eq!(made(SOCK_RAW + 0x10, 0), err(Errno::EINVAL));
         // `NETLINK_SOCK_DIAG`, of which there is none.
+        assert_eq!(made(SOCK_RAW, 4), err(Errno::EPROTONOSUPPORT));
         assert!(matches!(
-            made(SOCK_RAW, 4),
+            made(SOCK_RAW, 5),
             Err(SyscallError::Unsupported(_))
         ));
         let (mut p, _) = process();

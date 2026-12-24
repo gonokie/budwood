@@ -6,8 +6,10 @@ use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::path::PathBuf;
 
 use crate::errno::Errno;
+use crate::fs::TCP_INFO_SIZE;
 use crate::platform::{
-    HostAddress, done, host_connect, host_name, host_send, internet_kind, opened, set_socket_option,
+    HostAddress, done, host_connect, host_name, host_send, internet_kind, opened,
+    set_socket_option, socket_bytes,
 };
 
 /// Host clock backing Linux `CLOCK_MONOTONIC`.
@@ -256,6 +258,28 @@ pub(crate) fn socket_name(fd: RawFd, peer: bool) -> Result<Option<SocketAddr>, E
 /// `SO_REUSEADDR`.
 pub(crate) fn reuse_address(fd: RawFd, _stream: bool, on: bool) -> Result<(), Errno> {
     set_socket_option(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, i32::from(on))
+}
+
+/// Whether UDP socket `fd` never has its datagrams sent in pieces.
+pub(crate) fn send_whole(fd: RawFd, ipv6: bool, on: bool) -> Result<(), Errno> {
+    let (level, name) = if ipv6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_MTU_DISCOVER)
+    };
+    let value = if on {
+        libc::IP_PMTUDISC_DO
+    } else {
+        libc::IP_PMTUDISC_WANT
+    };
+    set_socket_option(fd, level, name, value)
+}
+
+/// How TCP socket `fd` fares.
+pub(crate) fn tcp_info(fd: RawFd) -> Result<[u8; TCP_INFO_SIZE], Errno> {
+    let mut info = [0; TCP_INFO_SIZE];
+    socket_bytes(fd, libc::IPPROTO_TCP, libc::TCP_INFO, &mut info)?;
+    Ok(info)
 }
 
 /// How many bytes socket `fd` has to read (`FIONREAD`).

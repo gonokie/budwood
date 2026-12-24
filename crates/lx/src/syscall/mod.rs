@@ -22,6 +22,7 @@ mod kept;
 mod limits;
 mod memfd;
 mod memory;
+mod messages;
 mod mount;
 mod objects;
 mod pending;
@@ -249,6 +250,8 @@ impl Process {
             nr::RECVFROM => return outcome(self.sys_recvfrom(a0, a1, a2, a3, a4, a5)),
             nr::SENDMSG => return outcome(self.sys_sendmsg(a0, a1, a2)),
             nr::RECVMSG => return outcome(self.sys_recvmsg(a0, a1, a2)),
+            nr::SENDMMSG => return outcome(self.sys_sendmmsg(a0, a1, a2, a3)),
+            nr::RECVMMSG => return outcome(self.sys_recvmmsg(a0, a1, a2, a3, a4)),
             nr::SHUTDOWN => self.sys_shutdown(a0, a1),
             nr::SETSOCKOPT => self.sys_setsockopt(a0, a1, a2, a3, a4),
             nr::GETSOCKOPT => self.sys_getsockopt(a0, a1, a2, a3, a4),

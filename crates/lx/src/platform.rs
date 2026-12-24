@@ -20,7 +20,7 @@ pub(crate) use imp::{
 };
 pub(crate) use imp::{
     SO_LINGER_SECONDS, SocketWatcher, TCP_KEEPIDLE, connect, file_readiness, internet_socket,
-    reuse_address, send, socket_name, socket_readiness, unread,
+    reuse_address, send, send_whole, socket_name, socket_readiness, tcp_info, unread,
 };
 
 /// The descriptor a host call just opened, or its error if it is negative.
@@ -117,11 +117,23 @@ pub(crate) fn socket_option(
     level: i32,
     name: i32,
 ) -> Result<i32, crate::errno::Errno> {
-    let mut value = 0i32;
-    let mut len = socklen(&value);
-    // SAFETY: `value` is a valid int, and `len` its size.
-    done(unsafe { libc::getsockopt(fd, level, name, (&raw mut value).cast(), &raw mut len) })?;
-    Ok(value)
+    let mut raw = [0; 4];
+    socket_bytes(fd, level, name, &mut raw)?;
+    Ok(i32::from_ne_bytes(raw))
+}
+
+/// Writes option `name` of `level` of host socket `fd` to `room`, as much as
+/// it has or there is room for; how much that is.
+pub(crate) fn socket_bytes(
+    fd: std::os::fd::RawFd,
+    level: i32,
+    name: i32,
+    room: &mut [u8],
+) -> Result<usize, crate::errno::Errno> {
+    let mut len = libc::socklen_t::try_from(room.len()).expect("small");
+    // SAFETY: `room` is `len` bytes, which may be any.
+    done(unsafe { libc::getsockopt(fd, level, name, room.as_mut_ptr().cast(), &raw mut len) })?;
+    Ok(len as usize)
 }
 
 /// Sets option `name` of `level` of host socket `fd`.

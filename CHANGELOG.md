@@ -45,6 +45,10 @@ then beta.
   the `INTERNET` permission gets no internet sockets. DNS queries that apps
   write themselves are answered by macOS too
   ([#378](https://github.com/gonokie/budwood/issues/378)).
+- `sendmmsg` and `recvmmsg`, and the socket options Android's browser and
+  large apps ask for: `TCP_INFO`, `IP_MTU_DISCOVER`, `IP_MULTICAST_ALL`, and
+  `SO_LINGER` on Unix sockets
+  ([#379](https://github.com/gonokie/budwood/issues/379)).
 - `/proc/self/task` lists a program's threads. Some apps ended without it
   ([#373](https://github.com/gonokie/budwood/issues/373)).
 - Apps open the shared files Android lets them, such as photos in Gallery:

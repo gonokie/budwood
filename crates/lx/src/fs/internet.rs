@@ -47,6 +47,15 @@ const SO_RCVBUF: u32 = 8;
 const SO_LINGER: u32 = 13;
 const SO_REUSEPORT: u32 = 15;
 const IPV6_V6ONLY: u32 = 26;
+/// `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER`: whether datagrams too large for
+/// the way are sent in pieces. The values that say they never are
+/// (`IP_PMTUDISC_DO` and `IP_PMTUDISC_PROBE`), the one there is at first, and
+/// the largest.
+const IP_MTU_DISCOVER: u32 = 10;
+const IPV6_MTU_DISCOVER: u32 = 23;
+const WHOLE: [i32; 2] = [2, 3];
+const PIECES_WANTED: i32 = 1;
+const DISCOVER_MAX: i32 = 5;
 
 /// Tells sockets' waiters of changes: one thread, waiting for all of them.
 struct Changes {
@@ -130,7 +139,8 @@ fn host_option(level: u32, name: u32, ipv6: bool, stream: bool) -> Option<HostOp
         (SOL_SOCKET, 9) => Flag(libc::SOL_SOCKET, libc::SO_KEEPALIVE),
         (SOL_SOCKET, 10) => Flag(libc::SOL_SOCKET, libc::SO_OOBINLINE),
         // `SO_PRIORITY`, and `SO_MARK`, which routes sockets on a device.
-        (SOL_SOCKET, 12 | 36) => Kept,
+        // And `IP_MULTICAST_ALL`: macOS gives a socket only what it joined.
+        (SOL_SOCKET, 12 | 36) | (SOL_IP, 49) => Kept,
         (SOL_SOCKET, SO_REUSEPORT) => Flag(libc::SOL_SOCKET, libc::SO_REUSEPORT),
         (SOL_TCP, 1) if stream => Flag(libc::IPPROTO_TCP, libc::TCP_NODELAY),
         (SOL_TCP, 2) if stream => Number(libc::IPPROTO_TCP, libc::TCP_MAXSEG),
@@ -153,6 +163,12 @@ fn host_option(level: u32, name: u32, ipv6: bool, stream: bool) -> Option<HostOp
         _ => return None,
     })
 }
+
+/// The size of a `struct tcp_info`, up to its `tcpi_data_segs_out`.
+pub const TCP_INFO_SIZE: usize = 160;
+/// States of a TCP connection, as Linux numbers them.
+pub(crate) const TCP_ESTABLISHED: u8 = 1;
+pub(crate) const TCP_LISTEN: u8 = 10;
 
 /// The port of what throws away all it is sent.
 const DISCARD: u16 = 9;
@@ -840,6 +856,22 @@ impl InternetSocket {
                 keep(i32::from(value != 0));
                 return Ok(());
             }
+            (SOL_IP, IP_MTU_DISCOVER) | (SOL_IPV6, IPV6_MTU_DISCOVER) => {
+                let ipv6 = level == SOL_IPV6;
+                if ipv6 && !self.ipv6 {
+                    return Err(Errno::ENOPROTOOPT);
+                }
+                if !(0..=DISCOVER_MAX).contains(&value) {
+                    return Err(Errno::EINVAL);
+                }
+                // TCP never sends such. An IPv6 socket's IPv4 packets macOS
+                // cannot be told of.
+                if !self.stream && ipv6 == self.ipv6 {
+                    platform::send_whole(self.host.as_raw_fd(), ipv6, WHOLE.contains(&value))?;
+                }
+                keep(value);
+                return Ok(());
+            }
             _ => {}
         }
         let option = host_option(level, name, self.ipv6, self.stream);
@@ -868,6 +900,8 @@ impl InternetSocket {
             (SOL_SOCKET, SO_RCVBUF) => {
                 return self.host_number(libc::SOL_SOCKET, libc::SO_RCVBUF);
             }
+            (SOL_IP, IP_MTU_DISCOVER) => return Ok(PIECES_WANTED),
+            (SOL_IPV6, IPV6_MTU_DISCOVER) if self.ipv6 => return Ok(PIECES_WANTED),
             _ => {}
         }
         let option = host_option(level, name, self.ipv6, self.stream);
@@ -877,6 +911,22 @@ impl InternetSocket {
             HostOption::Number(level, name) => self.host_number(level, name),
             HostOption::Kept => Ok(0),
         }
+    }
+
+    /// How a TCP connection fares: a `struct tcp_info` as Linux 5.4 has it.
+    pub fn tcp_info(&self) -> Result<[u8; TCP_INFO_SIZE], Errno> {
+        if !self.stream {
+            return Err(Errno::ENOPROTOOPT);
+        }
+        let state = match self.phase() {
+            // Between programs nothing is lost or late.
+            Phase::Joined => TCP_ESTABLISHED,
+            Phase::Listening => TCP_LISTEN,
+            _ => return platform::tcp_info(self.host.as_raw_fd()),
+        };
+        let mut info = [0; TCP_INFO_SIZE];
+        info[0] = state;
+        Ok(info)
     }
 
     /// Sets for how many seconds closing it may go on sending, if at all.
@@ -956,6 +1006,124 @@ mod tests {
         socket.connect(Route::Mac(nowhere)).unwrap();
         socket.disconnect().unwrap();
         assert_eq!(socket.send(b"", None), Err(Errno::EDESTADDRREQ));
+    }
+
+    #[test]
+    fn a_connections_state_is_told() {
+        let new = || InternetSocket::new(false, true, &Arc::default()).unwrap();
+        let word =
+            |info: &[u8], at: usize| u32::from_le_bytes(info[at..at + 4].try_into().unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = new();
+        assert_eq!(socket.tcp_info().unwrap()[0], 7, "closed");
+        let _ = socket.connect(Route::Mac(listener.local_addr().unwrap()));
+        let (peer, _) = listener.accept().unwrap();
+        let mut sent = false;
+        // Until what is sent is acknowledged.
+        let told = (0..1000).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(1));
+            sent = sent || socket.send(b"hello", None) == Ok(5);
+            let info = socket.tcp_info().unwrap();
+            let acknowledged = u64::from_le_bytes(info[120..128].try_into().unwrap());
+            (sent && acknowledged >= 5).then_some(info)
+        });
+        let info = told.expect("acknowledged");
+        assert_eq!(info[0], TCP_ESTABLISHED);
+        for (at, name) in [(16, "mss"), (80, "cwnd"), (136, "sent")] {
+            assert_ne!(word(&info, at), 0, "{name}");
+        }
+        drop(peer);
+        let datagrams = InternetSocket::new(false, false, &Arc::default()).unwrap();
+        *lock(&datagrams.phase) = Phase::Joined;
+        assert_eq!(datagrams.tcp_info(), Err(Errno::ENOPROTOOPT));
+        for (phase, state) in [(Phase::Joined, 1), (Phase::Listening, 10)] {
+            let socket = new();
+            *lock(&socket.phase) = phase;
+            let info = socket.tcp_info().unwrap();
+            assert_eq!((info[0], &info[1..]), (state, &[0; TCP_INFO_SIZE - 1][..]));
+            *lock(&socket.phase) = Phase::Fresh;
+        }
+    }
+
+    /// Whether the host was told never to send datagrams in pieces.
+    fn sends_whole(socket: &InternetSocket) -> bool {
+        // `IPV6_DONTFRAG` and `IP_DONTFRAG`, or `IPV6_MTU_DISCOVER` and
+        // `IP_MTU_DISCOVER`, where 2 is `IP_PMTUDISC_DO`.
+        let (names, on) = if cfg!(target_os = "macos") {
+            ([62, 28], 1..=i32::MAX)
+        } else {
+            ([23, 10], 2..=2)
+        };
+        let (level, name) = if socket.ipv6 {
+            (libc::IPPROTO_IPV6, names[0])
+        } else {
+            (libc::IPPROTO_IP, names[1])
+        };
+        on.contains(&socket.host_number(level, name).unwrap())
+    }
+
+    #[test]
+    fn the_host_is_told_that_datagrams_go_whole() {
+        for (ipv6, stream, level, name, told) in [
+            (false, false, SOL_IP, IP_MTU_DISCOVER, true),
+            (true, false, SOL_IPV6, IPV6_MTU_DISCOVER, true),
+            // For an IPv6 socket's IPv4 packets, and for TCP.
+            (true, false, SOL_IP, IP_MTU_DISCOVER, false),
+            (false, true, SOL_IP, IP_MTU_DISCOVER, false),
+        ] {
+            let socket = InternetSocket::new(ipv6, stream, &Arc::default()).unwrap();
+            for (value, whole) in [(2, true), (0, false), (3, true), (1, false)] {
+                socket.set_option(level, name, value).unwrap();
+                assert_eq!(
+                    sends_whole(&socket),
+                    whole && told,
+                    "{ipv6} {stream} {name} {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn datagrams_may_have_to_go_whole() {
+        let get = |ipv6, stream, level, name| {
+            let socket = InternetSocket::new(ipv6, stream, &Arc::default()).unwrap();
+            let before = socket.option(level, name);
+            // More than macOS's loopback takes at once. No IPv6 address
+            // is sure to be here.
+            let to = Route::Mac("127.0.0.1:9".parse().unwrap());
+            let send = || (!ipv6 && !stream).then(|| socket.send(&[0; 40_000], Some(to)));
+            let mut after = Vec::new();
+            for value in [2, 0, 3, 1] {
+                socket.set_option(level, name, value)?;
+                assert_eq!(socket.option(level, name), Ok(value));
+                after.push(send());
+            }
+            for value in [-1, 6] {
+                assert_eq!(socket.set_option(level, name, value), Err(Errno::EINVAL));
+            }
+            Ok((before, after))
+        };
+        let nothing = Ok((Ok(1), vec![None; 4]));
+        // Linux's loopback takes them whole.
+        let whole = if cfg!(target_os = "macos") {
+            Some(Err(Errno::EMSGSIZE))
+        } else {
+            Some(Ok(40_000))
+        };
+        let pieces = Some(Ok(40_000));
+        assert_eq!(
+            get(false, false, SOL_IP, IP_MTU_DISCOVER),
+            Ok((Ok(1), vec![whole, pieces, whole, pieces]))
+        );
+        assert_eq!(get(false, true, SOL_IP, IP_MTU_DISCOVER), nothing);
+        assert_eq!(get(true, false, SOL_IP, IP_MTU_DISCOVER), nothing);
+        assert_eq!(get(true, false, SOL_IPV6, IPV6_MTU_DISCOVER), nothing);
+        let refused = Err(Errno::ENOPROTOOPT);
+        assert_eq!(get(false, false, SOL_IPV6, IPV6_MTU_DISCOVER), refused);
+        let socket = InternetSocket::new(false, false, &Arc::default()).unwrap();
+        let option = socket.option(SOL_IPV6, IPV6_MTU_DISCOVER);
+        assert_eq!(option, Err(Errno::ENOPROTOOPT));
+        socket.set_option(SOL_IP, 49, 0).unwrap();
     }
 
     #[test]

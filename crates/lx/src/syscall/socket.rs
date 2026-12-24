@@ -65,6 +65,7 @@ const SO_TYPE: u64 = 3;
 const SO_ERROR: u64 = 4;
 const SO_SNDBUF: u64 = 7;
 const SO_RCVBUF: u64 = 8;
+pub(super) const SO_LINGER: u64 = 13;
 const SO_PASSCRED: u64 = 16;
 const SO_PEERCRED: u64 = 17;
 const SO_RCVTIMEO: u64 = 20;
@@ -81,7 +82,7 @@ const MSG_OOB: u32 = 0x1;
 const MSG_PEEK: u32 = 0x2;
 const MSG_CTRUNC: u32 = 0x8;
 const MSG_TRUNC: u32 = 0x20;
-const MSG_DONTWAIT: u32 = 0x40;
+pub(super) const MSG_DONTWAIT: u32 = 0x40;
 const MSG_EOR: u32 = 0x80;
 const MSG_WAITALL: u32 = 0x100;
 const MSG_CONFIRM: u32 = 0x800;
@@ -131,7 +132,7 @@ fn cmsg_align(len: usize) -> usize {
 
 /// A socket of either kind, for what both do alike.
 #[derive(Debug, Clone, Copy)]
-enum AnySocket<'a> {
+pub(super) enum AnySocket<'a> {
     Unix(&'a Arc<UnixSocket>),
     Internet(&'a InternetSocket),
     Route(&'a RouteSocket),
@@ -139,7 +140,7 @@ enum AnySocket<'a> {
 
 impl<'a> AnySocket<'a> {
     /// The socket `file` is.
-    fn of(file: &'a Description) -> Self {
+    pub(super) fn of(file: &'a Description) -> Self {
         if let Some(socket) = file.as_internet() {
             Self::Internet(socket)
         } else if let Some(socket) = file.as_route() {
@@ -149,7 +150,7 @@ impl<'a> AnySocket<'a> {
         }
     }
 
-    fn kind(self) -> SocketType {
+    pub(super) fn kind(self) -> SocketType {
         match self {
             Self::Unix(socket) => socket.kind(),
             Self::Internet(socket) => socket.kind(),
@@ -259,7 +260,7 @@ impl Process {
 
     /// The description behind `fd`, a Unix or an internet socket; see
     /// [`Process::socket_of`].
-    fn socket_file(&self, fd: u64) -> Result<Arc<Description>, Errno> {
+    pub(super) fn socket_file(&self, fd: u64) -> Result<Arc<Description>, Errno> {
         let file = self.fds.get(fd_arg(fd)?)?;
         if let Some(Object::KeySocket(_)) = file.object_ref() {
             Err(Errno::EOPNOTSUPP)
@@ -1231,6 +1232,13 @@ impl Process {
         })
     }
 
+    /// How many bytes the `struct msghdr` at `msg` has to send.
+    pub(super) fn message_size(&mut self, msg: u64) -> Result<u64, Errno> {
+        let header = self.read_msghdr(msg)?;
+        let vectors = self.read_iovecs(header.iov, header.iovlen)?;
+        Ok(vectors.iter().map(|&(_, len)| len).sum())
+    }
+
     /// Reads the control messages of a send: the descriptors to pass. Sent
     /// credentials must be the sender's own.
     fn read_control(&mut self, control: u64, len: u64) -> Result<Vec<Arc<Description>>, Errno> {
@@ -1344,12 +1352,13 @@ impl Process {
         if level != SOL_SOCKET {
             return Err(Errno::EOPNOTSUPP.into());
         }
-        if len < 4 {
+        let wanted = if name == SO_LINGER { 8 } else { 4 };
+        if len < wanted {
             return Err(Errno::EINVAL.into());
         }
-        let mut raw = [0u8; 4];
-        self.mm.read_user(value, &mut raw)?;
-        let int = i32::from_le_bytes(raw);
+        let mut raw = [0u8; 8];
+        self.mm.read_user(value, &mut raw[..to_usize(wanted)])?;
+        let [int, second] = two_ints(raw);
         match name {
             // As Linux does, read as unsigned: a negative size asks for the most.
             SO_SNDBUF | SO_RCVBUF => {
@@ -1359,6 +1368,7 @@ impl Process {
             SO_SNDBUFFORCE | SO_RCVBUFFORCE => return Err(Errno::EPERM.into()),
             SO_PASSCRED => socket.set_pass_credentials(int != 0),
             SO_REUSEADDR => socket.set_reuse_address(int != 0),
+            SO_LINGER => socket.set_linger((int != 0).then_some(second)),
             _ => return Err(SysError::Unsupported(format!("socket option {name}"))),
         }
         Ok(0)
@@ -1410,6 +1420,17 @@ impl Process {
     }
 }
 
+/// The two C `int`s in `raw`.
+pub(super) fn two_ints(raw: [u8; 8]) -> [i32; 2] {
+    [0, 4].map(|at| i32::from_le_bytes(raw[at..at + 4].try_into().expect("4 bytes")))
+}
+
+/// A `struct linger`: whether to, and for how many seconds.
+pub(super) fn linger_bytes(linger: Option<i32>) -> Vec<u8> {
+    let ints = [i32::from(linger.is_some()), linger.unwrap_or(0)];
+    ints.iter().flat_map(|int| int.to_le_bytes()).collect()
+}
+
 /// `SOL_SOCKET` option `name` of a Unix socket.
 fn unix_option(socket: &UnixSocket, name: u64) -> Result<Vec<u8>, SysError> {
     let int = |value: u32| value.to_le_bytes().to_vec();
@@ -1424,6 +1445,7 @@ fn unix_option(socket: &UnixSocket, name: u64) -> Result<Vec<u8>, SysError> {
         SO_PASSCRED => int(socket.passes_credentials().into()),
         SO_REUSEADDR => int(socket.reuses_address().into()),
         SO_ACCEPTCONN => int(socket.is_listening().into()),
+        SO_LINGER => linger_bytes(socket.linger()),
         SO_PEERCRED => {
             let creds = socket.peer_creds().unwrap_or(Ucred {
                 pid: 0,
@@ -2198,6 +2220,168 @@ mod tests {
         );
     }
 
+    /// Writes an `mmsghdr` for the 8 bytes at `scratch + 1024 + 8 * index`
+    /// to each of `scratch + 64 * index`.
+    fn mmsghdrs(p: &mut Process, scratch: u64, count: u64) {
+        for index in 0..count {
+            let data = (scratch + 1024 + 8 * index, 8);
+            let header = scratch + 64 * index;
+            msghdr(p, header, data, (0, 0), (0, 0));
+            // `msghdr` puts the vector where the next header goes.
+            let vector = scratch + 512 + 16 * index;
+            let (base, size) = data;
+            p.mm.write_user(vector, &base.to_le_bytes()).unwrap();
+            p.mm.write_user(vector + 8, &size.to_le_bytes()).unwrap();
+            p.mm.write_user(header + 16, &vector.to_le_bytes()).unwrap();
+        }
+    }
+
+    /// What `mmsghdrs` were told of the sizes of their messages.
+    fn sizes(p: &mut Process, scratch: u64, count: u64) -> Vec<u32> {
+        let at = (0..count).map(|index| scratch + 64 * index + 56);
+        at.map(|at| read_u32(p, at)).collect()
+    }
+
+    #[test]
+    fn several_messages_go_and_come_in_a_call() {
+        let (mut p, scratch) = process();
+        let (a, b) = pair(&mut p, SEQPACKET, scratch);
+        mmsghdrs(&mut p, scratch, 4);
+        p.mm.write_user(scratch + 1024, b"message0message1message2")
+            .unwrap();
+        // The third has no bytes that can be read.
+        p.mm.write_user(scratch + 4000, &9u64.to_le_bytes())
+            .unwrap();
+        p.mm.write_user(scratch + 4008, &8u64.to_le_bytes())
+            .unwrap();
+        p.mm.write_user(scratch + 128 + 16, &(scratch + 4000).to_le_bytes())
+            .unwrap();
+        let send = |p: &mut Process, at, count| p.syscall(nr::SENDMMSG, [a, at, count, 0, 0, 0]);
+        assert_eq!(send(&mut p, scratch, 4), ret(2), "as far as it goes");
+        assert_eq!(sizes(&mut p, scratch, 3), [8, 8, 0]);
+        assert_eq!(send(&mut p, scratch + 128, 2), err(Errno::EFAULT));
+        assert_eq!(send(&mut p, 9, 1), err(Errno::EFAULT));
+        assert_eq!(send(&mut p, scratch, 0), ret(0));
+        assert_eq!(
+            p.syscall(nr::SENDMMSG, [99, scratch, 0, 0, 0, 0]),
+            err(Errno::EBADF)
+        );
+
+        let recv = |p: &mut Process, count, flags, limit| {
+            p.mm.write_user(scratch + 1024, &[0; 32]).unwrap();
+            p.syscall(nr::RECVMMSG, [b, scratch, count, flags, limit, 0])
+        };
+        mmsghdrs(&mut p, scratch, 4);
+        let dontwait = u64::from(MSG_DONTWAIT);
+        assert_eq!(recv(&mut p, 4, dontwait, 0), ret(2));
+        assert_eq!(sizes(&mut p, scratch, 2), [8, 8]);
+        let mut data = [0; 16];
+        p.mm.read_user(scratch + 1024, &mut data).unwrap();
+        assert_eq!(&data, b"message0message1");
+        assert_eq!(recv(&mut p, 4, dontwait, 0), err(Errno::EAGAIN));
+        // It waits for the first only, if asked.
+        assert_eq!(send(&mut p, scratch, 2), ret(2));
+        assert_eq!(recv(&mut p, 4, 0x1_0000, 0), ret(2));
+        // A time limit is looked at after a message, and what is left told.
+        assert_eq!(send(&mut p, scratch, 3), ret(3));
+        let limit = scratch + 3000;
+        p.mm.write_user(limit, &[0; 16]).unwrap();
+        assert_eq!(recv(&mut p, 3, 0, limit), ret(1));
+        p.mm.write_user(limit, &100u64.to_le_bytes()).unwrap();
+        assert_eq!(recv(&mut p, 2, 0, limit), ret(2));
+        assert!((98..100).contains(&read_u64(&mut p, limit)));
+        p.mm.write_user(limit + 8, &u64::MAX.to_le_bytes()).unwrap();
+        assert_eq!(recv(&mut p, 1, dontwait, limit), err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn a_call_for_several_messages_sleeps_between_them() {
+        let (mut p, scratch) = process();
+        let (a, b) = pair(&mut p, SEQPACKET, scratch);
+        mmsghdrs(&mut p, scratch, 3);
+        let recv = [b, scratch, 3, 0, 0, 0];
+        let mut result = p.syscall(nr::RECVMMSG, recv);
+        for index in 0..3u64 {
+            let Ok(SyscallResult::Block(block)) = result else {
+                panic!("{index}: {result:?}");
+            };
+            let data = scratch + 2048;
+            p.mm.write_user(data, &index.to_le_bytes()).unwrap();
+            assert_eq!(p.syscall(nr::SENDTO, [a, data, 8, 0, 0, 0]), ret(8));
+            let end = block.waiter().wait(None);
+            result = Ok(p.finish_block(&block, end));
+        }
+        assert_eq!(result, ret(3));
+        let got = [0, 1, 2].map(|index| read_u64(&mut p, scratch + 1024 + 8 * index));
+        assert_eq!(got, [0, 1, 2]);
+        // An end it waited for does not take back what came before.
+        assert_eq!(p.syscall(nr::SENDTO, [a, scratch, 8, 0, 0, 0]), ret(8));
+        let result = p.syscall(nr::RECVMMSG, recv);
+        let Ok(SyscallResult::Block(block)) = result else {
+            panic!("{result:?}");
+        };
+        let end = p.finish_block(&block, WaitEnd::Interrupted);
+        assert_eq!(end, SyscallResult::Return(1));
+    }
+
+    #[test]
+    fn a_message_sent_in_part_is_the_last() {
+        let (mut p, scratch) = process();
+        let (a, b) = pair(&mut p, STREAM, scratch);
+        mmsghdrs(&mut p, scratch, 4);
+        // The second has 4 MiB, more than there is room for: the same page
+        // again and again. The last has nothing.
+        let vectors = scratch + 4096;
+        let page = [scratch.to_le_bytes(), 4096u64.to_le_bytes()].concat();
+        p.mm.write_user(vectors, &page.repeat(1024)).unwrap();
+        let vector = [vectors.to_le_bytes(), 1024u64.to_le_bytes()].concat();
+        p.mm.write_user(scratch + 64 + 16, &vector).unwrap();
+        for index in [2, 3] {
+            p.mm.write_user(scratch + 64 * index + 24, &[0; 8]).unwrap();
+        }
+        let dontwait = u64::from(MSG_DONTWAIT);
+        let send =
+            |p: &mut Process, at, count| p.syscall(nr::SENDMMSG, [a, at, count, dontwait, 0, 0]);
+        assert_eq!(send(&mut p, scratch, 4), ret(2));
+        let sizes = sizes(&mut p, scratch, 2);
+        assert_eq!(sizes[0], 8);
+        assert!((1..4096 * 1024).contains(&sizes[1]), "{sizes:?}");
+        // Those with nothing are sent whole.
+        assert_eq!(send(&mut p, scratch + 128, 2), ret(2));
+
+        // Receiving, a part is no reason to end.
+        let (a, b2) = pair(&mut p, STREAM, scratch + 3000);
+        assert_eq!(p.syscall(nr::SENDTO, [a, scratch, 3, 0, 0, 0]), ret(3));
+        assert_eq!(p.syscall(nr::CLOSE, [a, 0, 0, 0, 0, 0]), ret(0));
+        mmsghdrs(&mut p, scratch, 2);
+        let recv = [b2, scratch, 2, dontwait, 0, 0];
+        assert_eq!(
+            p.syscall(nr::RECVMMSG, recv),
+            ret(2),
+            "3 bytes, and the end"
+        );
+        assert_eq!(p.syscall(nr::CLOSE, [b, 0, 0, 0, 0, 0]), ret(0));
+    }
+
+    #[test]
+    fn a_message_whose_size_cannot_be_told_does_not_count() {
+        let (mut p, scratch) = process();
+        let (a, _) = pair(&mut p, SEQPACKET, scratch);
+        // The second's size is on a page that cannot be written.
+        let page = scratch + 4096;
+        let headers = page - 56 - 64;
+        for index in 0..2 {
+            let header = headers + 64 * index;
+            let mut raw = [0; 56];
+            raw[16..24].copy_from_slice(&scratch.to_le_bytes());
+            p.mm.write_user(header, &raw).unwrap();
+        }
+        assert_eq!(p.syscall(nr::MPROTECT, [page, 4096, 1, 0, 0, 0]), ret(0));
+        let mut send = |at, count| p.syscall(nr::SENDMMSG, [a, at, count, 0, 0, 0]);
+        assert_eq!(send(headers, 2), ret(1));
+        assert_eq!(send(headers + 64, 1), err(Errno::EFAULT));
+    }
+
     #[test]
     fn descriptors_pass_in_control_messages() {
         let (mut p, scratch) = process();
@@ -2388,6 +2572,15 @@ mod tests {
             let args = [a, 1, SO_REUSEADDR, value, 4, 0];
             assert_eq!(p.syscall(nr::SETSOCKOPT, args), ret(0));
             assert_eq!(get(&mut p, a, SO_REUSEADDR), on.to_le_bytes());
+        }
+        // Not lingering, for 9 seconds, and not again.
+        for (set, read) in [([0u32, 0], [0u32, 0]), ([5, 9], [1, 9]), ([0, 9], [0, 0])] {
+            let bytes = |ints: [u32; 2]| ints.map(u32::to_le_bytes).concat();
+            p.mm.write_user(value, &bytes(set)).unwrap();
+            let args = |len| [a, 1, SO_LINGER, value, len, 0];
+            assert_eq!(p.syscall(nr::SETSOCKOPT, args(7)), err(Errno::EINVAL));
+            assert_eq!(p.syscall(nr::SETSOCKOPT, args(8)), ret(0));
+            assert_eq!(get(&mut p, a, SO_LINGER), bytes(read));
         }
         // SO_PASSCRED: credentials come with what is received.
         p.mm.write_user(value, &1u32.to_le_bytes()).unwrap();

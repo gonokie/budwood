@@ -9,6 +9,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::flush::{Dirty, Flush};
 use super::io::{MAX_RW_COUNT, SyscallOutcome};
 use super::thread::{Block, Resume};
 use super::{SysResult, SyscallResult};
@@ -50,30 +51,33 @@ const COPY_CHUNK: u64 = 65_536;
 /// lock is released.
 const RECHECK: Duration = Duration::from_millis(10);
 
+/// Flushes `dirty`, then returns `then`: at once if there is nothing to.
+fn flush(dirty: Vec<Dirty>, then: u64) -> SyscallResult {
+    if dirty.is_empty() {
+        return SyscallResult::Return(then);
+    }
+    SyscallResult::Flush(Flush::new(dirty, then))
+}
+
 impl Process {
     fn description(&self, fd: u64) -> Result<Arc<Description>, Errno> {
         Ok(Arc::clone(self.fds.get(fd_arg(fd)?)?))
     }
 
     /// `fsync(fd)` and `fdatasync(fd)`, which macOS cannot do separately.
-    pub(super) fn sys_fsync(&mut self, fd: u64) -> SysResult {
+    pub(super) fn sys_fsync(&mut self, fd: u64) -> SyscallOutcome {
         let file = self.description(fd)?;
-        file.host_or(Errno::EINVAL)?.sync()?;
-        Ok(0)
+        let host = Arc::clone(file.host_or(Errno::EINVAL)?);
+        Ok(flush(vec![Dirty::File(host)], 0))
     }
 
     /// `syncfs(fd)`: the file system holding `fd`; here its file, which is
     /// what a program syncing a file system it wrote through `fd` needs.
-    pub(super) fn sys_syncfs(&mut self, fd: u64) -> SysResult {
+    pub(super) fn sys_syncfs(&mut self, fd: u64) -> SyscallOutcome {
         let file = self.description(fd)?;
-        if let Some(host) = file.host() {
-            // A file that cannot be synced alone is synced with the rest.
-            match host.sync() {
-                Ok(()) | Err(Errno::EINVAL) => {}
-                Err(errno) => return Err(errno.into()),
-            }
-        }
-        Ok(0)
+        // A file that cannot be synced alone is synced with the rest.
+        let host = file.host().map(|host| Dirty::FileIfAny(Arc::clone(host)));
+        Ok(flush(host.into_iter().collect(), 0))
     }
 
     /// `sync_file_range(fd, offset, nbytes, flags)`. Linux promises no
@@ -193,7 +197,7 @@ impl Process {
     /// `msync(addr, len, flags)`: writes back shared file mappings in the
     /// range with `MS_SYNC`. `MS_ASYNC` has nothing to start (the pages
     /// are the host file's own), and `MS_INVALIDATE` nothing to drop.
-    pub(super) fn sys_msync(&mut self, addr: u64, len: u64, flags: u64) -> SysResult {
+    pub(super) fn sys_msync(&mut self, addr: u64, len: u64, flags: u64) -> SyscallOutcome {
         let flags = flags & 0xffff_ffff;
         if flags & !MS_ALL != 0
             || flags & MS_ASYNC_AND_SYNC == MS_ASYNC_AND_SYNC
@@ -205,10 +209,17 @@ impl Process {
             .and_then(|len| addr.checked_add(len))
             .ok_or(Errno::ENOMEM)?;
         if end == addr {
-            return Ok(0);
+            return Ok(SyscallResult::Return(0));
         }
-        self.mm.sync(addr, end, flags & MS_SYNC != 0)?;
-        Ok(0)
+        let (windows, mapped) = self.mm.windows_in(addr, end);
+        // What is mapped is flushed even when there is a gap, as on Linux.
+        let then = mapped.map_or_else(Errno::as_syscall_return, |()| 0);
+        let dirty = if flags & MS_SYNC == 0 {
+            Vec::new()
+        } else {
+            windows.into_iter().map(Dirty::Window).collect()
+        };
+        Ok(flush(dirty, then))
     }
 
     /// `preadv(fd, iov, iovcnt, offset)`, and `preadv2` with `flags`, where
@@ -257,10 +268,11 @@ impl Process {
             SyscallResult::Return(self.write_at(&file, &vectors, offset)?)
         };
         if flags & RWF_ANY_SYNC != 0
-            && matches!(result, SyscallResult::Return(n) if n.cast_signed() > 0)
+            && let SyscallResult::Return(written) = result
+            && written.cast_signed() > 0
             && let Some(host) = self.description(fd)?.host()
         {
-            host.sync()?;
+            return Ok(flush(vec![Dirty::File(Arc::clone(host))], written));
         }
         Ok(result)
     }
@@ -538,7 +550,11 @@ mod tests {
         }
 
         fn call(&mut self, number: u64, args: [u64; 6]) -> Result<SyscallResult, SyscallError> {
-            self.p.syscall(number, args)
+            // As the runtime does.
+            match self.p.syscall(number, args)? {
+                SyscallResult::Flush(flush) => Ok(SyscallResult::Return(flush.run())),
+                result => Ok(result),
+            }
         }
 
         /// A pipe's (read, write) ends.
@@ -1237,6 +1253,45 @@ mod tests {
         assert_eq!(call(&mut f, input, a, input, b, 4, 0), err(Errno::EINVAL));
         assert_eq!(call(&mut f, input, b, input, a, 4, 0), err(Errno::EINVAL));
         assert_eq!(call(&mut f, 99, 0, out, 0, 4, 0), err(Errno::EBADF));
+    }
+
+    /// The process must be free for its other threads meanwhile.
+    #[test]
+    fn a_flush_is_left_to_the_runtime() {
+        let mut f = Fixture::new();
+        let fd = f.file("f", b"data", O_RDWR);
+        let iov = f.iovecs(&[b"x"]);
+        let Ok(SyscallResult::Return(map)) =
+            f.call(nr::MMAP, [0, 4096, PROT_RW, MAP_SHARED, fd, 0])
+        else {
+            panic!("mmap");
+        };
+        let mut left = Vec::new();
+        for (number, args) in [
+            (nr::FSYNC, [fd, 0, 0, 0, 0, 0]),
+            (nr::FDATASYNC, [fd, 0, 0, 0, 0, 0]),
+            (nr::SYNCFS, [fd, 0, 0, 0, 0, 0]),
+            (nr::PWRITEV2, [fd, iov, 1, 0, 0, 2]),
+            (nr::MSYNC, [map, 4096, MS_SYNC, 0, 0, 0]),
+        ] {
+            let before = syncs();
+            let Ok(SyscallResult::Flush(flush)) = f.p.syscall(number, args) else {
+                panic!("{number} did not leave it");
+            };
+            assert_eq!(syncs(), before, "{number}");
+            left.push(flush);
+        }
+        // Closing the file or unmapping it meanwhile changes nothing.
+        assert_eq!(f.call(nr::CLOSE, [fd, 0, 0, 0, 0, 0]), ret(0));
+        assert_eq!(f.call(nr::MUNMAP, [map, 4096, 0, 0, 0, 0]), ret(0));
+        let before = syncs();
+        let gave: Vec<u64> = left.iter().map(crate::syscall::Flush::run).collect();
+        assert_eq!(gave, [0, 0, 0, 1, 0]);
+        assert_eq!(syncs(), before + 5);
+        assert_eq!(left[0], left[1], "the same file");
+        assert_eq!(left[2], left[2].clone());
+        assert_eq!(left[4], left[4].clone());
+        assert_ne!(left[0], left[2]);
     }
 
     #[test]

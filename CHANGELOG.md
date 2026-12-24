@@ -406,6 +406,9 @@ then beta.
 
 ### Changed
 
+- The network is on by default with an Android root, whose apps expect one.
+  `--no-network` turns it off; other programs still need `--network`
+  ([#390](https://github.com/gonokie/budwood/issues/390)).
 - While macOS says the Mac is short of memory, budwood ends Android apps that
   are not in use, the least important first, and gives back their memory
   ([#317](https://github.com/gonokie/budwood/issues/317)).

@@ -62,7 +62,8 @@ fn exports(file: &Path) -> Vec<(String, String)> {
 }
 
 /// Runs `program` from the root with `environment`, checking that it needed
-/// nothing budwood lacks.
+/// nothing budwood lacks. It has no network, so that no test uses the
+/// internet.
 fn android(root: &Path, environment: &[(String, String)], program: &str, args: &[&str]) -> Run {
     android_with(root, &[], environment, program, args)
 }
@@ -90,7 +91,7 @@ fn android_without(
 ) -> Run {
     let root = root.to_str().expect("a UTF-8 root path");
     let r = run_with(
-        &[&["--root", root, "--permissive"], options].concat(),
+        &[&["--root", root, "--permissive", "--no-network"], options].concat(),
         Path::new(program),
         args,
         |command| {
@@ -239,6 +240,25 @@ fn network_interfaces_are_made_up() {
     let r = android_with(&root, &["--network"], &[], "/system/bin/ip", &args).success();
     assert!(r.stdout.contains("mtu 1500"), "{}", r.stdout);
     assert!(r.stdout.contains("qlen 1000"), "{}", r.stdout);
+}
+
+/// Android has the network unless told otherwise.
+#[test]
+fn the_network_is_on_by_default() {
+    let Some(root) = android_root() else { return };
+    let interfaces = |options: &[&str]| {
+        let root = root.to_str().expect("a UTF-8 root path");
+        let options = [&["--root", root], options].concat();
+        let ip = Path::new("/system/bin/ip");
+        let r = run_with(&options, ip, &["addr"], |command| {
+            command.env_clear();
+        });
+        r.stdout
+    };
+    let on = interfaces(&[]);
+    assert!(on.contains("eth0"), "{on}");
+    let off = interfaces(&["--no-network"]);
+    assert!(!off.contains("eth0"), "{off}");
 }
 
 #[test]

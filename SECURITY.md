@@ -29,6 +29,9 @@ budwood, as a normal macOS process, with your user's permissions:
   rules. It is not yet a security boundary (see
   [#38](https://github.com/gonokie/budwood/issues/38)).
 - Unix sockets and files the guest creates are real host files.
+- With an Android root, the guest can use the Mac's network, and its local
+  network, unless `--no-network` is given. It cannot reach the Mac's own
+  services. Without an Android root it has none, unless `--network` is given.
 
 Run programs you do not trust only inside a sandbox of their own, such as a
 separate macOS user or a virtual machine.

@@ -52,7 +52,9 @@ Options:
                        Android root. The mouse is a finger on it
       --network        Let programs use the Mac's network: TCP and UDP. They
                        reach each other on 127.0.0.1, but not the Mac itself,
-                       and nothing outside can connect to them. Experimental
+                       and nothing outside can connect to them. The default
+                       with an Android root
+      --no-network     Keep programs off the network
       --network-allow <ADDRESS:PORT>
                        As --network, and let programs reach this address of
                        the Mac itself, such as 127.0.0.1:8080. May be given
@@ -78,6 +80,8 @@ pub enum Command {
         vulkan: Option<PathBuf>,
         /// Whether to show Android's display in a macOS window.
         window: bool,
+        /// Whether the network was turned off, and so stays off for Android.
+        offline: bool,
         /// The program's guest path.
         program: OsString,
         /// Its arguments, including `argv[0]`.
@@ -115,6 +119,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
     let mut sockets = Vec::new();
     let mut vulkan = None;
     let mut window = false;
+    let mut offline = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(Command::Help),
@@ -143,31 +148,50 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
             }
             Some("--network") => {
                 config.network.get_or_insert_default();
+                offline = false;
             }
             Some("--network-allow") => {
                 let value = args.next().ok_or("--network-allow needs a value")?;
                 let address = parse_address(&value)?;
                 config.network.get_or_insert_default().push(address);
+                offline = false;
+            }
+            Some("--no-network") => {
+                config.network = None;
+                offline = true;
             }
             Some("--vulkan") => {
                 vulkan = Some(PathBuf::from(args.next().ok_or("--vulkan needs a value")?));
             }
             Some("--") => {
                 let program = args.next().ok_or("missing program")?;
-                return Ok(run(config, (root, sockets, vulkan, window), program, args));
+                let options = (root, sockets, vulkan, window, offline);
+                return Ok(run(config, options, program, args));
             }
             Some(option) if option.starts_with('-') => {
                 return Err(format!("unknown option {option}"));
             }
-            _ => return Ok(run(config, (root, sockets, vulkan, window), arg, args)),
+            _ => {
+                let options = (root, sockets, vulkan, window, offline);
+                return Ok(run(config, options, arg, args));
+            }
         }
     }
     Err("missing program".into())
 }
 
+/// The options besides [`Config`]'s, in [`Command::Run`]'s order.
+type Options = (
+    Option<PathBuf>,
+    Vec<InitSocket>,
+    Option<PathBuf>,
+    bool,
+    bool,
+);
+
 fn run(
     config: Config,
-    (root, sockets, vulkan, window): (Option<PathBuf>, Vec<InitSocket>, Option<PathBuf>, bool),
+    (root, sockets, vulkan, window, offline): Options,
     program: OsString,
     rest: impl Iterator<Item = OsString>,
 ) -> Command {
@@ -178,6 +202,7 @@ fn run(
         sockets,
         vulkan,
         window,
+        offline,
         program,
         args,
     }
@@ -284,6 +309,7 @@ mod tests {
             sockets,
             vulkan,
             window,
+            offline,
             program,
             args,
         } = parse_strs(&["--trace", "./hello", "--trace", "x"]).unwrap()
@@ -292,7 +318,7 @@ mod tests {
         };
         assert!(config.trace && !config.permissive);
         assert_eq!(root, None);
-        assert!(sockets.is_empty() && vulkan.is_none() && !window);
+        assert!(sockets.is_empty() && vulkan.is_none() && !window && !offline);
         assert_eq!(program, "./hello");
         assert_eq!(
             args,
@@ -323,6 +349,20 @@ mod tests {
         for bad in ["", "localhost:80", "127.0.0.1", "127.0.0.1:x"] {
             let error = Err(format!("invalid --network-allow value {bad}"));
             assert_eq!(parse_strs(&[allow, bad, "p"]), error);
+        }
+        assert_eq!(network(&["--network", "--no-network"]), None);
+        assert_eq!(network(&["--no-network", "--network"]), Some(Vec::new()));
+        let offline = |args: &[&str]| match parse_strs(&[args, &["p"]].concat()) {
+            Ok(Command::Run { offline, .. }) => offline,
+            other => panic!("{other:?}"),
+        };
+        for (args, expected) in [
+            (&[][..], false),
+            (&["--no-network"], true),
+            (&["--no-network", "--network"], false),
+            (&["--no-network", allow, one], false),
+        ] {
+            assert_eq!(offline(args), expected, "{args:?}");
         }
         let error = Err("--network-allow needs a value".into());
         assert_eq!(parse_strs(&[allow]), error);

@@ -45,14 +45,19 @@ const EXIT_USAGE: u8 = 2;
 fn main() -> ExitCode {
     match cli::parse(std::env::args_os().skip(1)) {
         Ok(Command::Run {
-            config,
+            mut config,
             root,
             sockets,
             vulkan,
             window,
+            offline,
             program,
             args,
         }) => {
+            // Android's apps expect a network, as a phone has.
+            if !offline && root.as_deref().is_some_and(android::is_android_root) {
+                config.network.get_or_insert_default();
+            }
             if vulkan.is_some() && std::env::var_os("MVK_CONFIG_LOG_LEVEL").is_none() {
                 // MoltenVK describes the GPU at each start; its errors are
                 // enough.

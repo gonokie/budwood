@@ -11,7 +11,9 @@ use crate::layout::{
     align_up, to_usize,
 };
 use crate::mm::{AddressSpace, Placement};
+use crate::platform;
 use crate::stack::{self, StackContents, StackError, auxv};
+use crate::vdso;
 use crate::vma::{Prot, VmaKind};
 
 /// Process identity and CPU features reported in the auxiliary vector.
@@ -345,7 +347,7 @@ pub fn load(
     let code: Vec<u8> = SIGPAGE.iter().flat_map(|word| word.to_le_bytes()).collect();
     mm.write_loader(sigpage, &code).map_err(LoadError::Memory)?;
 
-    let aux = [
+    let mut aux = vec![
         (auxv::AT_PHDR, program.phdr),
         (auxv::AT_PHENT, 56),
         (auxv::AT_PHNUM, elf.program_headers.len() as u64),
@@ -362,6 +364,14 @@ pub fn load(
         (auxv::AT_CLKTCK, 100),
         (auxv::AT_SECURE, 0),
     ];
+    if let Some(ratio) = platform::counter_ratio() {
+        let vdso = mm
+            .map_anonymous(Placement::Hint(0), PAGE_SIZE, Prot::RX, VmaKind::Vdso)
+            .map_err(LoadError::Memory)?;
+        mm.write_loader(vdso, &vdso::image(ratio))
+            .map_err(LoadError::Memory)?;
+        aux.push((auxv::AT_SYSINFO_EHDR, vdso));
+    }
     let contents = StackContents {
         args: exec.args,
         env: exec.env,
@@ -513,16 +523,24 @@ mod tests {
         );
 
         let vmas: Vec<Vma> = mm.vmas().cloned().collect();
-        assert_eq!(vmas.len(), 4);
-        assert_eq!(vmas[2].kind, VmaKind::SigPage);
-        assert_eq!(vmas[3].kind, VmaKind::Stack);
-        assert_eq!(vmas[3].end, STACK_TOP);
+        assert_eq!(vmas.len(), 5);
+        assert_eq!(vmas[2].kind, VmaKind::Vdso);
+        assert_eq!(vmas[3].kind, VmaKind::SigPage);
+        assert_eq!(vmas[4].kind, VmaKind::Stack);
+        assert_eq!(vmas[4].end, STACK_TOP);
         // The trampoline: `mov x8, #139; svc #0`, read-only and executable.
         let mut trampoline = [0; 8];
         mm.read_user(loaded.sigreturn_trampoline, &mut trampoline)
             .unwrap();
         assert_eq!(u64::from_le_bytes(trampoline), 0xd400_0001_d280_1168);
+        assert!(vmas[3].prot == Prot::RX);
+        // The vDSO, where the auxiliary vector says.
         assert!(vmas[2].prot == Prot::RX);
+        let mut magic = [0; 4];
+        mm.read_user(vmas[2].start, &mut magic).unwrap();
+        assert_eq!(&magic, b"\x7fELF");
+        let pairs = auxv(&mut mm, loaded.stack_pointer);
+        assert_eq!(aux_value(&pairs, auxv::AT_SYSINFO_EHDR), vmas[2].start);
 
         let mut argc = [0; 8];
         mm.read_user(loaded.stack_pointer, &mut argc).unwrap();

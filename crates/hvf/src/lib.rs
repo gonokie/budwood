@@ -343,12 +343,18 @@ impl<'vm> Vcpu<'vm> {
             call: "hv_vcpu_create",
             code: HvError::Error,
         })?;
-        Ok(Self {
+        let vcpu = Self {
             id,
             exit,
             _vm: PhantomData,
             _thread_bound: PhantomData,
-        })
+        };
+        // The guest's virtual counter is the host's `mach_absolute_time`.
+        // SAFETY: `id` is this thread's vCPU.
+        check("hv_vcpu_set_vtimer_offset", unsafe {
+            ffi::hv_vcpu_set_vtimer_offset(id, 0)
+        })?;
+        Ok(vcpu)
     }
 
     /// A handle for stopping this vCPU from another thread.

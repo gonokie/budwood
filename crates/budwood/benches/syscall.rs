@@ -46,6 +46,7 @@ fn main() {
     let run = support::run(&["--memory", &memory_mib], &exe, &[&iterations_arg]).success();
 
     let guest_syscall = field(&run.stdout, "syscall_ns");
+    let guest_clock = field(&run.stdout, "clock_ns");
     let guest_fault = field(&run.stdout, "fault_ns");
     let native = native_getppid_ns(iterations);
     println!("iterations:                {iterations}");
@@ -54,5 +55,6 @@ fn main() {
         "guest getppid round trip:  {guest_syscall:8.1} ns  ({:.1}x native)",
         guest_syscall / native
     );
+    println!("guest vDSO clock_gettime:  {guest_clock:8.1} ns");
     println!("guest page fault:          {guest_fault:8.1} ns");
 }

@@ -200,3 +200,9 @@ pub(crate) fn stat_fields(st: &libc::stat) -> (u64, u32, u32, u64, i32) {
         i32::try_from(st.st_blksize).unwrap_or(i32::MAX),
     )
 }
+
+/// Nanoseconds in a tick of the counter programs read, as a fraction: on
+/// Linux nothing runs them, so any will do.
+pub(crate) fn counter_ratio() -> Option<(u16, u16)> {
+    Some((1, 1))
+}

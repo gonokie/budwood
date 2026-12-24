@@ -42,6 +42,7 @@ pub mod signal;
 pub mod stack;
 pub mod syscall;
 pub mod userfaultfd;
+mod vdso;
 pub mod vendor;
 pub mod vma;
 pub mod wait;

@@ -13,8 +13,9 @@ mod imp;
 pub use imp::system_number;
 
 pub(crate) use imp::{
-    CLOCK_BOOTTIME, CLOCK_MONOTONIC, available_memory, chmod_nofollow, discard_host_pages, fd_name,
-    open_host, pwrite_at, rename_with_flags, reuse_host_pages, stat_fields, sync_fd,
+    CLOCK_BOOTTIME, CLOCK_MONOTONIC, available_memory, chmod_nofollow, counter_ratio,
+    discard_host_pages, fd_name, open_host, pwrite_at, rename_with_flags, reuse_host_pages,
+    stat_fields, sync_fd,
 };
 
 /// What an extended attribute call works on: a host path, whose last
@@ -196,5 +197,11 @@ mod tests {
         ] {
             assert_eq!(translate_statfs_flags(host_bit), ST_VALID | linux_bit);
         }
+    }
+
+    #[test]
+    fn a_tick_of_the_counter_takes_time() {
+        let (numer, denom) = counter_ratio().unwrap();
+        assert!(numer > 0 && denom > 0);
     }
 }

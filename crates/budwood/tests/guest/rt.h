@@ -162,6 +162,18 @@ static inline u64 getauxval(u64 type) {
     return 0;
 }
 
+typedef int clock_gettime_fn(int clock, i64 *time);
+
+/* The vDSO's clock_gettime, found by its only symbol, or 0. */
+static inline clock_gettime_fn *vdso_clock_gettime(void) {
+    const u8 *elf = (const u8 *)getauxval(33);
+    if (!elf) return 0;
+    const u8 *section = elf + *(const u64 *)(elf + 40);
+    while (*(const u32 *)(section + 4) != 11) section += 64;
+    const u8 *symbol = elf + *(const u64 *)(section + 24) + 24;
+    return (clock_gettime_fn *)(elf + *(const u64 *)(symbol + 8));
+}
+
 int main(int argc, char **argv, char **envp);
 
 __attribute__((used, noreturn)) void start_c(u64 *sp) {

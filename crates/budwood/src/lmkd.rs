@@ -19,7 +19,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use lx::fs::{SocketType, StreamConnection, StreamService, Ucred};
+use lx::fs::{Answers, SocketType, StreamConnection, StreamService, Ucred};
 use lx::layout::PAGE_SIZE;
 
 /// Where system_server connects.
@@ -169,7 +169,7 @@ impl StreamService for Lmkd {
         SocketType::SeqPacket
     }
 
-    fn connect(&self, _client: Ucred) -> Box<dyn StreamConnection> {
+    fn connect(&self, _client: Ucred, _answers: Answers) -> Box<dyn StreamConnection> {
         Box::new(self.clone())
     }
 }
@@ -230,7 +230,8 @@ mod tests {
 
     fn tell(lmkd: &Lmkd, words: &[i32]) -> Vec<u8> {
         let message: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
-        lmkd.connect(Ucred::default()).receive(&message)
+        lmkd.connect(Ucred::default(), Answers::default())
+            .receive(&message)
     }
 
     #[test]
@@ -251,7 +252,11 @@ mod tests {
         ] {
             assert_eq!(tell(&lmkd, silent), [], "{silent:?}");
         }
-        assert_eq!(lmkd.connect(Ucred::default()).receive(&[0, 0]), []);
+        assert_eq!(
+            lmkd.connect(Ucred::default(), Answers::default())
+                .receive(&[0, 0]),
+            []
+        );
     }
 
     /// Everything chosen for `pressure`, in order.

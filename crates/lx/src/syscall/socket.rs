@@ -59,6 +59,7 @@ const SOL_SOCKET: u64 = 1;
 const SCM_RIGHTS: i32 = 1;
 const SCM_CREDENTIALS: i32 = 2;
 /// Socket options.
+const SO_REUSEADDR: u64 = 2;
 const SO_TYPE: u64 = 3;
 const SO_ERROR: u64 = 4;
 const SO_SNDBUF: u64 = 7;
@@ -1335,6 +1336,7 @@ impl Process {
             // These need CAP_NET_ADMIN.
             SO_SNDBUFFORCE | SO_RCVBUFFORCE => return Err(Errno::EPERM.into()),
             SO_PASSCRED => socket.set_pass_credentials(int != 0),
+            SO_REUSEADDR => socket.set_reuse_address(int != 0),
             _ => return Err(SysError::Unsupported(format!("socket option {name}"))),
         }
         Ok(0)
@@ -1397,6 +1399,7 @@ fn unix_option(socket: &UnixSocket, name: u64) -> Result<Vec<u8>, SysError> {
         SO_SNDBUF => int(u32::try_from(send_buffer).expect("small")),
         SO_RCVBUF => int(u32::try_from(receive_buffer).expect("small")),
         SO_PASSCRED => int(socket.passes_credentials().into()),
+        SO_REUSEADDR => int(socket.reuses_address().into()),
         SO_ACCEPTCONN => int(socket.is_listening().into()),
         SO_PEERCRED => {
             let creds = socket.peer_creds().unwrap_or(Ucred {
@@ -1513,7 +1516,7 @@ mod tests {
 
     use super::*;
     use crate::fs::testing::TempDir;
-    use crate::fs::{DatagramService, StreamConnection, StreamService};
+    use crate::fs::{Answers, DatagramService, StreamConnection, StreamService};
     use crate::syscall::table::nr;
     use crate::syscall::testing::{IDS, err, process, process_in, ret, run_blocking};
 
@@ -2326,7 +2329,7 @@ mod tests {
         };
         assert_eq!(get(&mut p, a, SO_TYPE), 1u32.to_le_bytes());
         assert_eq!(get(&mut p, a, SO_DOMAIN), 1u32.to_le_bytes());
-        for name in [SO_ERROR, SO_PROTOCOL, SO_ACCEPTCONN] {
+        for name in [SO_ERROR, SO_PROTOCOL, SO_ACCEPTCONN, SO_REUSEADDR] {
             assert_eq!(get(&mut p, a, name), 0u32.to_le_bytes(), "{name}");
         }
         assert_eq!(get(&mut p, a, SO_RCVBUF), 212_992u32.to_le_bytes());
@@ -2357,6 +2360,12 @@ mod tests {
             p.syscall(nr::SETSOCKOPT, [a, 6, 1, value, 4, 0]),
             err(Errno::EOPNOTSUPP)
         );
+        for on in [1u32, 0] {
+            p.mm.write_user(value, &on.to_le_bytes()).unwrap();
+            let args = [a, 1, SO_REUSEADDR, value, 4, 0];
+            assert_eq!(p.syscall(nr::SETSOCKOPT, args), ret(0));
+            assert_eq!(get(&mut p, a, SO_REUSEADDR), on.to_le_bytes());
+        }
         // SO_PASSCRED: credentials come with what is received.
         p.mm.write_user(value, &1u32.to_le_bytes()).unwrap();
         assert_eq!(
@@ -2554,7 +2563,7 @@ mod tests {
         #[derive(Debug)]
         struct Connection(u32, u8);
         impl StreamService for Echo {
-            fn connect(&self, client: Ucred) -> Box<dyn StreamConnection> {
+            fn connect(&self, client: Ucred, _answers: Answers) -> Box<dyn StreamConnection> {
                 Box::new(Connection(client.pid, 0))
             }
         }

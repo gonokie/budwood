@@ -48,8 +48,8 @@ pub use owner::chown_path;
 pub use path::{Follow, PATH_MAX, Resolved, Root, Tmpfs};
 pub use pipe::{PIPE_BUF, PipeEnd, pipe};
 pub use socket::{
-    AF_UNIX, Address, DatagramService, Lookup, Name, Namespace, Peer, Received, SCM_MAX_FD,
-    Shutdown, SocketType, StreamConnection, StreamService, Ucred, UnixSocket,
+    AF_UNIX, Address, Answers, DatagramService, Lookup, Name, Namespace, Peer, Received,
+    SCM_MAX_FD, Shutdown, SocketType, StreamConnection, StreamService, Ucred, UnixSocket,
 };
 pub use socket_file::{Node, create_socket_file, socket_at};
 pub use table::{FdTable, MAX_FDS, fd_arg};

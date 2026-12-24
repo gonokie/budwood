@@ -9,7 +9,10 @@
 mod support;
 
 use std::collections::BTreeSet;
+use std::io::Write as _;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::OnceLock;
 
 use support::{Run, run_with};
@@ -72,13 +75,29 @@ fn android_with(
     program: &str,
     args: &[&str],
 ) -> Run {
+    android_without(&[], root, options, environment, program, args)
+}
+
+/// [`android_with`], for a program that can do without the system calls
+/// `spared`.
+fn android_without(
+    spared: &[&str],
+    root: &Path,
+    options: &[&str],
+    environment: &[(String, String)],
+    program: &str,
+    args: &[&str],
+) -> Run {
     let root = root.to_str().expect("a UTF-8 root path");
     let r = run_with(
         &[&["--root", root, "--permissive"], options].concat(),
         Path::new(program),
         args,
         |command| {
+            // Kept open: some programs stop when their input ends, and what
+            // the tests themselves were started with may have.
             command
+                .stdin(Stdio::piped())
                 .env_clear()
                 .envs(environment.iter().map(|(k, v)| (k, v)));
         },
@@ -88,6 +107,7 @@ fn android_with(
         .lines()
         .filter_map(|line| line.strip_prefix("budwood: warning: system call "))
         .filter_map(|rest| rest.split_once(' ').map(|(name, _)| name))
+        .filter(|name| !spared.contains(name))
         .collect();
     assert!(
         missing.is_empty(),
@@ -155,6 +175,41 @@ fn toybox_runs_through_the_dynamic_linker() {
     )
     .success();
     assert_eq!(r.stdout, "hello android\n");
+}
+
+/// Android's C library asks budwood for names, which asks macOS, and its
+/// tools connect to what they are told.
+#[test]
+fn names_are_looked_up_by_the_mac() {
+    let Some(root) = android_root() else { return };
+    let server = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let port = server.local_addr().expect("an address").port();
+    let greeter = std::thread::spawn(move || {
+        let (mut client, _) = server.accept().expect("a client");
+        client.write_all(b"hello from the Mac\n").expect("written");
+    });
+    let allow = ["--network-allow", &format!("127.0.0.1:{port}")];
+    // `nc` gives up after a time, if it can.
+    let spared = ["setitimer"];
+    let nc = |name: &str, port: &str| {
+        let args = ["nc", "-4", name, port];
+        android_without(&spared, &root, &allow, &[], "/system/bin/toybox", &args)
+    };
+    let r = nc("localhost", &port.to_string()).success();
+    assert_eq!(r.stdout, "hello from the Mac\n");
+    greeter.join().expect("greeted");
+    // A name that cannot be.
+    let r = nc("nobody.invalid", "80");
+    assert_ne!(r.code, 0);
+    assert!(r.stderr.contains("nobody.invalid"), "{}", r.stderr);
+
+    // Two of Android's programs, on a loopback of their own.
+    let script = "echo hello from a program | nc -l -p 4000 &
+        until nc -4 localhost 4000; do sleep 0.1; done";
+    let args = ["-c", script];
+    let shell = "/system/bin/sh";
+    let r = android_without(&spared, &root, &["--network"], &[], shell, &args).success();
+    assert_eq!(r.stdout, "hello from a program\n");
 }
 
 #[test]

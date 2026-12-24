@@ -9,6 +9,7 @@
 //! programs instead (see [`Loopback`]).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -154,7 +155,11 @@ fn own_addresses() -> Result<Vec<IpAddr>, Errno> {
     let mut at = list;
     // SAFETY: the list is valid until freed, and ends with a null pointer.
     while let Some(interface) = unsafe { at.as_ref() } {
-        addresses.extend(address_of(interface).map(|a| plain_ip(a.ip())));
+        if let Some(address) = NonNull::new(interface.ifa_addr) {
+            // SAFETY: an interface's address is a valid one of its family.
+            let address = unsafe { address_at(address) };
+            addresses.extend(address.map(|address| plain_ip(address.ip())));
+        }
         at = interface.ifa_next;
     }
     // SAFETY: from `getifaddrs`, and not used again.
@@ -190,10 +195,13 @@ pub(crate) fn from_host(address: &libc::sockaddr_storage) -> Option<SocketAddr> 
     }
 }
 
-/// The address of `interface`, if it has one of the internet's.
-fn address_of(interface: &libc::ifaddrs) -> Option<SocketAddr> {
-    let address = std::ptr::NonNull::new(interface.ifa_addr)?;
-    // SAFETY: an interface's address is a valid one of its family.
+/// The address at `address`, if it is one of the internet's.
+///
+/// # Safety
+///
+/// `address` must be a valid address of its family.
+pub unsafe fn address_at(address: NonNull<libc::sockaddr>) -> Option<SocketAddr> {
+    // SAFETY: as the caller promises.
     let family = unsafe { address.as_ref() }.sa_family;
     let size = match i32::from(family) {
         libc::AF_INET => size_of::<libc::sockaddr_in>(),
@@ -214,7 +222,7 @@ fn family(value: i32) -> libc::sa_family_t {
 }
 
 /// `address` for the host, and its size.
-pub(crate) fn to_host(address: SocketAddr) -> HostAddress {
+pub fn to_host(address: SocketAddr) -> HostAddress {
     // SAFETY: an all-zero `sockaddr_storage` is a valid value.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let at = &raw mut storage;
@@ -247,7 +255,7 @@ pub(crate) fn to_host(address: SocketAddr) -> HostAddress {
 
 /// `address` as a Linux program sees it: a `struct sockaddr_in` or
 /// `sockaddr_in6`.
-pub(crate) fn to_linux(address: SocketAddr) -> Vec<u8> {
+pub fn to_linux(address: SocketAddr) -> Vec<u8> {
     let port = address.port().to_be_bytes();
     match address {
         SocketAddr::V4(address) => {

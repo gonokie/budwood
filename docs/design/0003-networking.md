@@ -1,8 +1,9 @@
 # 3. Networking: guests' sockets are the Mac's, and loopback is budwood's
 
-- **Status:** proposed. Nothing is written yet.
+- **Status:** accepted. Nothing is written yet.
 - **Date:** 2026-12-24
-- **Issues:** #1 (network sockets), #285 (a Wi-Fi service)
+- **Issues:** #1 (network sockets), #376, #377, #378 and #379 (the steps), #285 (a
+  Wi-Fi service)
 
 ## Context
 
@@ -107,17 +108,17 @@ should become the default for Android.
 Each is its own issue and pull request, with tests on loopback or against a
 server the test starts, never the internet.
 
-1. **Sockets on the Mac:** TCP and UDP to outside addresses, the `kqueue`
+1. **Sockets on the Mac** (#376): TCP and UDP to outside addresses, the `kqueue`
    thread, `--network`, and the blocked list. *Done when* a guest program
    talks to a test server on the Mac, which a test lets through, and one
    thread waits for many sockets.
-2. **Loopback and names:** guests reach each other on `127.0.0.1`,
+2. **Loopback and names** (#377): guests reach each other on `127.0.0.1`,
    `getifaddrs` works, and `getaddrinfo` works through `dnsproxyd`. *Done
    when* Android's own tools resolve a name and connect to it.
-3. **Android's network:** the experiment, then registration, the `INTERNET`
+3. **Android's network** (#378): the experiment, then registration, the `INTERNET`
    permission and the network going away. *Done when* an app sees a working
    connection, and one without the permission is refused.
-4. **Speed and gaps:** `sendmmsg` and `recvmmsg`, the options real apps ask
+4. **Speed and gaps** (#379): `sendmmsg` and `recvmmsg`, the options real apps ask
    for, and measurements of throughput, delay and idle CPU use against a
    native Mac program. *Done when* a web page loads in Android's WebView and
    the third-party app above gets past its connection check.

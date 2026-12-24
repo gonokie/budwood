@@ -33,8 +33,43 @@ pub trait Vendor: Send + Sync + fmt::Debug {
 pub trait VendorProcess: Send + fmt::Debug {
     /// Does the call numbered [`FIRST`]` + number`, and gives what it
     /// returns.
-    fn call(&mut self, caller: Caller<'_>, number: u32, args: [u64; 6]) -> u64;
+    fn call(&mut self, caller: Caller<'_>, number: u32, args: [u64; 6]) -> Answer;
 }
+
+/// What a call gives.
+#[derive(Debug)]
+pub enum Answer {
+    /// This, now.
+    Now(u64),
+    /// What this gives, once it has waited.
+    Later(Arc<dyn Later>),
+}
+
+/// The last part of a call, which waits for something and needs nothing of
+/// the process's.
+pub trait Later: Send + Sync + fmt::Debug {
+    /// Waits, and gives what the call returns.
+    fn run(&self) -> u64;
+}
+
+/// A [`Later`] for the runtime to run with the process unlocked.
+#[derive(Debug, Clone)]
+pub struct Rest(pub(crate) Arc<dyn Later>);
+
+impl Rest {
+    /// Waits, and gives what the call returns.
+    pub fn run(self) -> u64 {
+        self.0.run()
+    }
+}
+
+impl PartialEq for Rest {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Rest {}
 
 /// A process that makes a call.
 #[derive(Debug)]
@@ -112,13 +147,25 @@ mod tests {
     }
 
     impl VendorProcess for Counted {
-        fn call(&mut self, caller: Caller<'_>, number: u32, args: [u64; 6]) -> u64 {
+        fn call(&mut self, caller: Caller<'_>, number: u32, args: [u64; 6]) -> Answer {
             self.calls += 1;
+            if number == 1 {
+                return Answer::Later(Arc::new(Doubles(args[5])));
+            }
             caller
                 .mm
                 .write_user(args[0], &number.to_le_bytes())
                 .unwrap();
-            100 * self.calls + args[5]
+            Answer::Now(100 * self.calls + args[5])
+        }
+    }
+
+    #[derive(Debug)]
+    struct Doubles(u64);
+
+    impl Later for Doubles {
+        fn run(&self) -> u64 {
+            2 * self.0
         }
     }
 
@@ -152,8 +199,16 @@ mod tests {
         assert_eq!(vendor.connected.load(Ordering::Relaxed), 1);
         // A child is another process.
         let mut child = p.fork_process(None, 0).unwrap();
-        assert_eq!(child.vendor_call(0, args), Some(107));
+        assert!(matches!(child.vendor_call(0, args), Some(Answer::Now(107))));
         assert_eq!(vendor.connected.load(Ordering::Relaxed), 2);
+        // The rest of a call is the runtime's to do.
+        let mut later = || match child.syscall(first + 1, args) {
+            Ok(SyscallResult::Wait(rest)) => rest,
+            other => panic!("{other:?}"),
+        };
+        let (one, other) = (later(), later());
+        assert!(one == one.clone() && one != other);
+        assert_eq!(one.run(), 14);
         drop(child);
         assert_eq!(vendor.gone.load(Ordering::Relaxed), 1);
     }

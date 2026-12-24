@@ -47,7 +47,7 @@ use crate::loader::Loaded;
 use crate::process::Process;
 use crate::procfs::ProcessFile;
 use crate::signal::Signal;
-use crate::vendor;
+use crate::vendor::{self, Answer, Rest};
 use pending::Sender;
 use table::nr;
 
@@ -107,6 +107,8 @@ pub enum SyscallResult {
     /// The call waits for the disk: the runtime runs this with the process
     /// unlocked, and the guest gets what it gives in `x0`.
     Flush(Flush),
+    /// A vendor's call waits: as for [`SyscallResult::Flush`].
+    Wait(Rest),
 }
 
 /// A system call the runtime cannot perform faithfully.
@@ -181,10 +183,11 @@ impl Process {
     ) -> Result<SyscallResult, SyscallError> {
         let [a0, a1, a2, a3, a4, a5] = args;
         if let Some(call) = vendor::call(number) {
-            let done = self.vendor_call(call, args);
-            return done
-                .map(SyscallResult::Return)
-                .ok_or(SyscallError::Unimplemented);
+            return match self.vendor_call(call, args) {
+                Some(Answer::Now(value)) => Ok(SyscallResult::Return(value)),
+                Some(Answer::Later(rest)) => Ok(SyscallResult::Wait(Rest(rest))),
+                None => Err(SyscallError::Unimplemented),
+            };
         }
         if let Some(result) = self.credentials_call(number, [a0, a1, a2]) {
             return outcome(result.map(SyscallResult::Return));

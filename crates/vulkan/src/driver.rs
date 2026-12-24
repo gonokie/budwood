@@ -1,6 +1,7 @@
 //! What the guest's driver has budwood do, for each process.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::host::{Arguments, Entry, Library};
@@ -8,6 +9,7 @@ use crate::marshal::{Call, Handles, HostMemory, Memory};
 use crate::memory::{self, Host, Shared, has_memory};
 use crate::registry::{EXTENSIONS, FUNCTIONS, Object};
 use crate::table::{Function, Gives, Param, To};
+use crate::wait::{Wait, Waits};
 
 /// `VK_SUCCESS`.
 const SUCCESS: i32 = 0;
@@ -167,6 +169,10 @@ pub struct Driver {
     /// The graphics buffers that images are of, by the image, with the
     /// host's `VkDeviceMemory` of each.
     buffers: HashMap<u64, (u64, Box<dyn HostMemory>)>,
+    /// What the last call has still to wait for.
+    wait: Option<Wait>,
+    /// Those waits that go on.
+    waits: Arc<Waits>,
 }
 
 impl Driver {
@@ -179,6 +185,8 @@ impl Driver {
             objects: Objects::default(),
             shared: HashMap::new(),
             buffers: HashMap::new(),
+            wait: None,
+            waits: Arc::default(),
         }
     }
 
@@ -235,6 +243,25 @@ impl Driver {
             })
     }
 
+    /// What the last call has still to wait for, if anything, before it
+    /// returns. The process may go on meanwhile. If it fails, the call gives
+    /// [`Driver::failed`] and not what it gave.
+    pub fn wait(&mut self) -> Option<Wait> {
+        self.wait.take()
+    }
+
+    /// Returns once no thread waits for the GPU.
+    fn end_waits(&mut self) {
+        // One that nobody took ends as it goes.
+        self.wait = None;
+        self.waits.end();
+    }
+
+    /// What a call gives that could not be done.
+    pub fn failed() -> u64 {
+        result(UNKNOWN)
+    }
+
     fn done(
         &mut self,
         memory: &mut dyn Memory,
@@ -286,6 +313,8 @@ impl Driver {
             "vkCreateDevice" if !known(memory, given[1].checked_add(48)?)? => {
                 return Some(result(EXTENSION_NOT_PRESENT));
             }
+            // Nothing may go while a thread waits for it.
+            "vkDestroyDevice" | "vkDestroyInstance" => self.end_waits(),
             _ => {}
         }
         let entry = self.entry(index)?;
@@ -374,8 +403,8 @@ impl Driver {
     }
 
     /// `vkQueueSignalReleaseImageANDROID`: the program has drawn in a
-    /// window's image. It is done when this returns, so there is no fence to
-    /// wait for.
+    /// window's image. The call returns once it is done ([`Driver::wait`]), so
+    /// the program gets no fence to wait for.
     fn release(
         &mut self,
         memory: &mut dyn Memory,
@@ -389,9 +418,14 @@ impl Driver {
         if count != 0 && semaphores == 0 {
             return None;
         }
-        let done = host.settle(queue, semaphores, count);
+        let device = self.objects.owned.get(&given[0])?.parent;
+        let device = self.objects.host(Object::Device, device)?;
+        let wait = Wait::new(host, device, queue, (semaphores, count), &self.waits)?;
         let written = memory.write(given[4], &(-1i32).to_le_bytes());
-        (done && written).then_some(result(SUCCESS))
+        written.then(|| {
+            self.wait = Some(wait);
+            result(SUCCESS)
+        })
     }
 
     /// What a call to `function` changes here.
@@ -544,6 +578,7 @@ impl Drop for Driver {
     /// Destroys what the process left, the newest first, as Vulkan wants
     /// objects gone before those they came from.
     fn drop(&mut self) {
+        self.end_waits();
         let mut owned: Vec<(u64, Owned)> = self.objects.owned.drain().collect();
         let all: HashMap<u64, Owned> = owned.iter().copied().collect();
         let devices = owned.iter().filter(|(_, o)| o.object == Object::Device);
@@ -1042,9 +1077,22 @@ mod tests {
         if fence == 0xe001 { -4 } else { 0 }
     }
 
-    extern "C" fn idle(queue: u64) -> i32 {
-        ask(format!("idle {queue:x}"));
+    extern "C" fn create_fence(device: u64, info: u64, _: u64, to: u64) -> i32 {
+        assert_eq!((peek::<u32>(info), peek::<u32>(info + 16)), (8, 0));
+        ask(format!("fence of {device:x}"));
+        poke(to, 0xf000u64);
         0
+    }
+
+    extern "C" fn wait_for(device: u64, count: u32, fences: u64, all: u32, time: u64) -> i32 {
+        assert_eq!(count, 1);
+        let fence: u64 = peek(fences);
+        ask(format!("wait for {fence:x} of {device:x}, {all} {time}"));
+        0
+    }
+
+    extern "C" fn destroy_fence(device: u64, fence: u64, _: u64) {
+        ask(format!("destroy fence {fence:x} of {device:x}"));
     }
 
     unsafe extern "C" fn get(instance: *const c_void, name: *const c_char) -> *const c_void {
@@ -1066,7 +1114,9 @@ mod tests {
             b"vkGetDeviceQueue" => queue as *const c_void,
             b"vkCreateSemaphore" => semaphore as *const c_void,
             b"vkQueueSubmit" => submit as *const c_void,
-            b"vkQueueWaitIdle" => idle as *const c_void,
+            b"vkCreateFence" => create_fence as *const c_void,
+            b"vkWaitForFences" => wait_for as *const c_void,
+            b"vkDestroyFence" => destroy_fence as *const c_void,
             b"vkEnumerateInstanceVersion" => version as *const c_void,
             b"vkEnumeratePhysicalDeviceGroups" => groups as *const c_void,
             b"vkResetDescriptorPool" => reset as *const c_void,
@@ -1665,12 +1715,30 @@ mod tests {
         let release = "vkQueueSignalReleaseImageANDROID";
         let list = p.words(&[semaphore, semaphore]);
         assert_eq!(p.call(release, &[queue, 2, list, image, to]), 0);
-        assert_eq!(asked(), ["submit 1 c000 [d000, d000] [] 0", "idle c000"]);
         assert_eq!(p.word(to), u32::MAX, "no fence");
+        let fence = "fence of 3000";
+        assert_eq!(asked(), [fence, "submit 1 c000 [d000, d000] [] f000"]);
+        let wait = p.driver.wait().unwrap();
+        assert!(p.driver.wait().is_none());
+        assert!(wait.run());
+        let waited = "wait for f000 of 3000, 1 18446744073709551615";
+        assert_eq!(asked(), [waited]);
+        drop(wait);
+        assert_eq!(asked(), [waited, "destroy fence f000 of 3000"]);
         assert_eq!(p.call(release, &[queue, 0, 0, image, to]), 0);
-        assert_eq!(asked(), ["idle c000"]);
+        assert_eq!(asked(), [fence, "submit 1 c000 [] [] f000"]);
+        // One that is not waited for ends before its device does.
+        assert_eq!(p.call("vkDestroyDevice", &[device, 0]), 0);
+        let gone = [waited, "destroy fence f000 of 3000", "destroy device 3000"];
+        assert_eq!(asked(), gone);
+        let mut p = Program::new();
+        let device = p.device();
+        p.call("vkGetDeviceQueue", &[device, 0, 0, to]);
+        let queue = p.long(to);
         assert_eq!(p.call(release, &[queue, 1, 0, image, to]), failed);
         assert_eq!(p.call(release, &[queue, 0, 0, image, 1]), failed);
+        assert!(p.driver.wait().is_none());
+        assert_eq!(Driver::failed(), failed);
     }
 
     #[test]

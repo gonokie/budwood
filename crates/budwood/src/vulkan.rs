@@ -8,15 +8,17 @@
 //! Vulkan library.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use lx::mm::Placement;
 use lx::shared::HostMapping;
-use lx::vendor::{Caller, FIRST, Vendor, VendorProcess};
+use lx::vendor::{Answer, Caller, FIRST, Later, Vendor, VendorProcess};
 use lx::vma::{Prot, VmaKind};
 use vulkan::driver::{Driver, FRAME_SIZE};
 use vulkan::host::Library as HostLibrary;
 use vulkan::marshal::{HostMemory, Memory, Pixels};
 use vulkan::registry::FUNCTIONS;
+use vulkan::wait::Wait;
 
 use crate::elf::{Library, SEGMENT, Symbol, Target, asm};
 
@@ -177,20 +179,40 @@ impl Vendor for Host {
 struct Process(Driver);
 
 impl VendorProcess for Process {
-    fn call(&mut self, caller: Caller<'_>, number: u32, [frame, ..]: [u64; 6]) -> u64 {
+    fn call(&mut self, caller: Caller<'_>, number: u32, [frame, ..]: [u64; 6]) -> Answer {
         let mut memory = Guest(caller);
         let index = number as usize;
         if !FUNCTIONS.get(index).is_some_and(|f| finds(f.name)) {
-            return self.0.call(&mut memory, index, frame);
+            let gives = self.0.call(&mut memory, index, frame);
+            return match self.0.wait() {
+                Some(wait) => Answer::Later(Arc::new(Gpu { wait, gives })),
+                None => Answer::Now(gives),
+            };
         }
         // The second argument is the name.
         let mut name = [0; 8];
         if !memory.read(frame + 8, &mut name) {
-            return 0;
+            return Answer::Now(0);
         }
-        self.0
-            .offered(&mut memory, u64::from_le_bytes(name))
-            .map_or(0, |found| (STUB_SIZE * (found + 1)) as u64)
+        let found = self.0.offered(&mut memory, u64::from_le_bytes(name));
+        Answer::Now(found.map_or(0, |found| (STUB_SIZE * (found + 1)) as u64))
+    }
+}
+
+/// A call that gives `gives` once the GPU is done.
+#[derive(Debug)]
+struct Gpu {
+    wait: Wait,
+    gives: u64,
+}
+
+impl Later for Gpu {
+    fn run(&self) -> u64 {
+        if self.wait.run() {
+            self.gives
+        } else {
+            Driver::failed()
+        }
     }
 }
 

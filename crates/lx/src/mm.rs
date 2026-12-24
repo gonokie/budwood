@@ -517,25 +517,27 @@ impl AddressSpace {
         }
     }
 
-    /// Checks that `start..end` is mapped (`ENOMEM` if not), and with
-    /// `wait` writes the shared file pages in it, and maybe others of the
-    /// same windows, to stable storage, as `msync(MS_SYNC)` does; the
-    /// mapped parts are synced even when there is a gap, as on Linux.
-    /// Private and anonymous pages have no file to go to.
-    pub fn sync(&self, start: u64, end: u64, wait: bool) -> Result<(), Errno> {
+    /// The windows of the shared file pages in `start..end`, each once, and
+    /// whether all of it is mapped (`ENOMEM` if not).
+    pub fn windows_in(&self, start: u64, end: u64) -> (Vec<Arc<Window>>, Result<(), Errno>) {
+        let mut windows: Vec<Arc<Window>> = Vec::new();
         let mut covered = start;
         let mut gap = false;
         for vma in self.vmas.overlapping(start, end) {
             gap |= vma.start > covered;
             covered = vma.end;
-            if let (true, Backing::Shared { window, .. }) = (wait, &vma.backing) {
-                window.sync()?;
+            if let Backing::Shared { window, .. } = &vma.backing
+                && !windows.iter().any(|other| Arc::ptr_eq(other, window))
+            {
+                windows.push(Arc::clone(window));
             }
         }
-        if gap || covered < end {
-            return Err(Errno::ENOMEM);
-        }
-        Ok(())
+        let mapped = if gap || covered < end {
+            Err(Errno::ENOMEM)
+        } else {
+            Ok(())
+        };
+        (windows, mapped)
     }
 
     /// Identity-maps runtime memory at guest physical address `base`

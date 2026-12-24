@@ -1141,7 +1141,8 @@ impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
                         | SyscallResult::Fork(_)
                         | SyscallResult::Exec(_)
                         | SyscallResult::Signal(_)
-                        | SyscallResult::ProcessFile(_),
+                        | SyscallResult::ProcessFile(_)
+                        | SyscallResult::Flush(_),
                     )
                     | Err(_) => {
                         unreachable!(
@@ -1360,6 +1361,21 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
         }
         process.switch_to(self.tid);
         Some(process)
+    }
+
+    /// Does `work` for a call with the process unlocked and this thread not
+    /// counted as running, as for a signal to another process. `None` when
+    /// the thread should leave the vCPU after it.
+    fn unlocked<T>(
+        &mut self,
+        process: MutexGuard<'a, Process>,
+        work: impl FnOnce() -> T,
+    ) -> Option<(MutexGuard<'a, Process>, T)> {
+        self.unmark_running();
+        drop(process);
+        let done = work();
+        self.mark_running();
+        Some((self.relock_live()?, done))
     }
 
     /// Parks this thread while its process is stopped by job control (caller
@@ -1785,18 +1801,20 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             None => process.syscall_at(sp, number, args),
         };
         while let Ok(SyscallResult::ProcessFile(file)) = result {
-            // The other process is read with this one unlocked, and not
-            // counted as running, as for a signal below.
-            self.unmark_running();
-            drop(process);
-            let contents = self.shared.kernel.process_file(&file);
-            self.mark_running();
-            let Some(relocked) = self.relock_live() else {
+            let read = || self.shared.kernel.process_file(&file);
+            let Some((relocked, contents)) = self.unlocked(process, read) else {
                 return Ok(Next::Leave);
             };
             process = relocked;
             process.answer(file, contents);
             result = process.syscall_at(sp, number, args);
+        }
+        if let Ok(SyscallResult::Flush(flush)) = result {
+            let Some((relocked, value)) = self.unlocked(process, || flush.run()) else {
+                return Ok(Next::Leave);
+            };
+            process = relocked;
+            result = Ok(SyscallResult::Return(value));
         }
         if let Ok(SyscallResult::Block(block)) = result {
             self.unmark_running();
@@ -1832,7 +1850,9 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             }
             Ok(SyscallResult::Spawn(thread)) => self.spawn(&process, thread)?,
             Ok(SyscallResult::Block(_)) => unreachable!("sleeps are parked above"),
-            Ok(SyscallResult::ProcessFile(_)) => unreachable!("answered above"),
+            Ok(SyscallResult::ProcessFile(_) | SyscallResult::Flush(_)) => {
+                unreachable!("done above")
+            }
             Ok(SyscallResult::SigReturn) => {
                 let mut regs = self.read_user_regs()?;
                 let delivery = process.sigreturn(&mut regs);
@@ -2368,6 +2388,7 @@ fn format_trace(
         Ok(SyscallResult::Spawn(thread)) => format!("{:#x} (new thread)", thread.tid),
         Ok(SyscallResult::Block(_)) => "blocked".into(),
         Ok(SyscallResult::ProcessFile(_)) => "asks another process".into(),
+        Ok(SyscallResult::Flush(_)) => "flushes".into(),
         Ok(SyscallResult::SigReturn) => "registers restored".into(),
         Ok(SyscallResult::Membarrier | SyscallResult::Signal(_)) => "0x0".into(),
         Ok(SyscallResult::Fork(child)) => format!("{:#x} (new process)", child.pid),

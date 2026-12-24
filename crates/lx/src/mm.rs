@@ -138,7 +138,10 @@ pub fn userfault_range(start: u64, len: u64, aligned: bool) -> Result<u64, Errno
 /// anonymous memory only.
 fn can_userfault(vma: &Vma) -> bool {
     matches!(vma.backing, Backing::Anonymous)
-        && !matches!(vma.kind, VmaKind::Reserved | VmaKind::SigPage)
+        && !matches!(
+            vma.kind,
+            VmaKind::Reserved | VmaKind::SigPage | VmaKind::Vdso
+        )
 }
 
 /// The memory behind a page, for a copy.

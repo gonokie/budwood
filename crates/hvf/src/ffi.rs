@@ -57,6 +57,7 @@ unsafe extern "C" {
     pub(crate) fn hv_vcpu_set_reg(vcpu: u64, reg: u32, value: u64) -> HvReturn;
     pub(crate) fn hv_vcpu_get_sys_reg(vcpu: u64, reg: u16, value: *mut u64) -> HvReturn;
     pub(crate) fn hv_vcpu_set_sys_reg(vcpu: u64, reg: u16, value: u64) -> HvReturn;
+    pub(crate) fn hv_vcpu_set_vtimer_offset(vcpu: u64, offset: u64) -> HvReturn;
     pub(crate) fn hv_vcpu_get_simd_fp_reg(vcpu: u64, reg: u32, value: *mut SimdFp) -> HvReturn;
     pub(crate) fn hv_vcpus_exit(vcpus: *const u64, vcpu_count: u32) -> HvReturn;
 }

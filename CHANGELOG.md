@@ -14,6 +14,9 @@ then beta.
   which the mouse touches, and a keyboard, on which Escape is Back; and it is
   told where its windows are, so that touches and keys reach them
   ([#304](https://github.com/gonokie/budwood/issues/304)).
+- A vDSO, as Linux has: programs read `CLOCK_MONOTONIC` without a system call.
+  Android's programs did that for half of all their calls
+  ([#104](https://github.com/gonokie/budwood/issues/104)).
 - `seccomp` filters: a program can limit the system calls it makes, which
   Android's media services do before they start
   ([#335](https://github.com/gonokie/budwood/issues/335)).

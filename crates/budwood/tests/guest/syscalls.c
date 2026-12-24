@@ -21,6 +21,24 @@ static int test_info(void) {
     CHECK(later[0] > ts[0] || (later[0] == ts[0] && later[1] >= ts[1]));
     CHECK(syscall2(NR_clock_gettime, 100, ts) == -EINVAL);
 
+    /* The vDSO's times are between those of the calls before and after. */
+    clock_gettime_fn *vdso = vdso_clock_gettime();
+    CHECK(vdso);
+    const int clocks[] = {1, 4, 6, 0, 5, 7, 2, 3}; /* the first three without a call */
+    for (int i = 0; i < 8; i++) {
+        for (int n = 0; n < (i < 3 ? 2000 : 10); n++) {
+            i64 between[2] = {0};
+            CHECK(syscall2(NR_clock_gettime, clocks[i], ts) == 0);
+            CHECK(vdso(clocks[i], between) == 0);
+            CHECK(syscall2(NR_clock_gettime, clocks[i], later) == 0);
+            CHECK(between[1] >= 0 && between[1] < 1000000000);
+            i64 before = ts[0] * 1000000000 + ts[1];
+            i64 now = between[0] * 1000000000 + between[1];
+            CHECK(before <= now && now <= later[0] * 1000000000 + later[1]);
+        }
+    }
+    CHECK(vdso(100, ts) == -EINVAL);
+
     u8 random[64] = {0};
     CHECK(syscall3(NR_getrandom, random, sizeof random, 0) == sizeof random);
     u8 any = 0;

@@ -223,3 +223,25 @@ pub(crate) fn stat_fields(st: &libc::stat) -> (u64, u32, u32, u64, i32) {
         st.st_blksize,
     )
 }
+
+/// Nanoseconds in a tick of the counter programs read, as a fraction, if it
+/// is a simple one. The counter is `mach_absolute_time`, which
+/// `CLOCK_UPTIME_RAW` ([`CLOCK_MONOTONIC`]) gives in nanoseconds.
+pub(crate) fn counter_ratio() -> Option<(u16, u16)> {
+    #[repr(C)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+    unsafe extern "C" {
+        fn mach_timebase_info(info: *mut Timebase) -> libc::c_int;
+    }
+    let mut info = Timebase { numer: 0, denom: 0 };
+    // SAFETY: `info` is a valid out-pointer.
+    if unsafe { mach_timebase_info(&mut info) } != 0 || info.denom == 0 {
+        return None;
+    }
+    // A larger one could overflow after some years of uptime.
+    let numer = u16::try_from(info.numer).ok().filter(|&n| n <= 1000)?;
+    Some((numer, u16::try_from(info.denom).ok()?))
+}

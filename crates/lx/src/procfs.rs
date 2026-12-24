@@ -42,6 +42,7 @@ fn maps_line(vma: &Vma) -> Option<String> {
         (VmaKind::Heap, _) => (0, Some("[heap]".into())),
         (VmaKind::Stack, _) => (0, Some("[stack]".into())),
         (VmaKind::SigPage, _) => (0, Some("[sigpage]".into())),
+        (VmaKind::Vdso, _) => (0, Some("[vdso]".into())),
         _ => (0, vma.name.as_ref().map(|name| format!("[anon:{name}]"))),
     };
     let flag = |on: bool, c: char| if on { c } else { '-' };
@@ -705,6 +706,8 @@ mod tests {
         );
         let stack = vma(VmaKind::Stack, Prot::RW, Backing::Anonymous);
         assert!(maps_line(&stack).unwrap().ends_with(" [stack]"));
+        let vdso = vma(VmaKind::Vdso, Prot::RX, Backing::Anonymous);
+        assert!(maps_line(&vdso).unwrap().ends_with(" [vdso]"));
         let heap = vma(VmaKind::Heap, Prot::NONE, Backing::Anonymous);
         assert!(maps_line(&heap).unwrap().contains("---p"));
         assert!(maps_line(&vma(VmaKind::Reserved, Prot::RX, Backing::Anonymous)).is_none());

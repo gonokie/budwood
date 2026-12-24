@@ -1,7 +1,9 @@
 /*
  * Measures, from inside the guest, the round-trip cost of one system call
- * (getppid) and one demand-paging fault, using the virtual counter.
- * Usage: bench <iterations>. Prints "syscall_ns=<n>" and "fault_ns=<n>".
+ * (getppid), one read of the clock in the vDSO and one demand-paging fault,
+ * using the virtual counter.
+ * Usage: bench <iterations>. Prints "syscall_ns=<n>", "clock_ns=<n>" and
+ * "fault_ns=<n>".
  */
 #include "rt.h"
 
@@ -39,6 +41,13 @@ int main(int argc, char **argv, char **envp) {
     u64 t0 = counter();
     for (u64 i = 0; i < n; i++) syscall0(NR_getppid);
     report("syscall_ns", counter() - t0, n);
+
+    clock_gettime_fn *clock = vdso_clock_gettime();
+    i64 time[2];
+    CHECK(clock && clock(1, time) == 0);
+    t0 = counter();
+    for (u64 i = 0; i < n; i++) clock(1, time);
+    report("clock_ns", counter() - t0, n);
 
     i64 area = sys_mmap(0, n * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
     CHECK(area > 0);

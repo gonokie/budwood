@@ -117,6 +117,8 @@ pub enum VmaKind {
     Reserved,
     /// The page holding the `rt_sigreturn` trampoline.
     SigPage,
+    /// The page holding the vDSO.
+    Vdso,
 }
 
 /// The contents of a mapped file, as the address space needs them: pages

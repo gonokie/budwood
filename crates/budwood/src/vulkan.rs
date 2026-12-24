@@ -189,12 +189,13 @@ impl VendorProcess for Process {
                 None => Answer::Now(gives),
             };
         }
-        // The second argument is the name.
-        let mut name = [0; 8];
-        if !memory.read(frame + 8, &mut name) {
+        // An instance or a device, then the name.
+        let (mut of, mut name) = ([0; 8], [0; 8]);
+        if !memory.read(frame, &mut of) || !memory.read(frame + 8, &mut name) {
             return Answer::Now(0);
         }
-        let found = self.0.offered(&mut memory, u64::from_le_bytes(name));
+        let [of, name] = [of, name].map(u64::from_le_bytes);
+        let found = self.0.offered(&mut memory, of, name);
         Answer::Now(found.map_or(0, |found| (STUB_SIZE * (found + 1)) as u64))
     }
 }

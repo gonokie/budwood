@@ -149,6 +149,18 @@ impl Objects {
     }
 }
 
+/// The host's instance that the program's object `guest` came from, or 0 if
+/// it is none of `owned`.
+fn instance_of(owned: &HashMap<u64, Owned>, mut guest: u64) -> u64 {
+    while let Some(own) = owned.get(&guest) {
+        if own.object == Object::Instance {
+            return own.host;
+        }
+        guest = own.parent;
+    }
+    0
+}
+
 /// The function `name`, by its index.
 fn index(name: &str) -> Option<usize> {
     FUNCTIONS
@@ -160,9 +172,10 @@ fn index(name: &str) -> Option<usize> {
 #[derive(Debug)]
 pub struct Driver {
     library: Library,
-    /// The host's instance made last, for its functions.
+    /// The host's instance that the call is of, for its functions, or 0.
     instance: u64,
-    found: HashMap<usize, Option<Entry>>,
+    /// The functions looked up, by the instance they are of.
+    found: HashMap<(u64, usize), Option<Entry>>,
     objects: Objects,
     /// The memory that programs may map, by its `VkDeviceMemory`.
     shared: HashMap<u64, Shared>,
@@ -206,8 +219,9 @@ impl Driver {
     }
 
     /// The index of the function whose name is at `name`, if the driver
-    /// offers it.
-    pub fn offered(&mut self, memory: &mut dyn Memory, name: u64) -> Option<usize> {
+    /// offers it for the instance or device `of`, or with neither (0).
+    pub fn offered(&mut self, memory: &mut dyn Memory, of: u64, name: u64) -> Option<usize> {
+        self.instance = instance_of(&self.objects.owned, of);
         let index = index(&text(memory, name)?)?;
         let whole = !FUNCTIONS[index]
             .params
@@ -227,7 +241,7 @@ impl Driver {
     fn entry(&mut self, index: usize) -> Option<Entry> {
         let (library, instance) = (self.library, self.instance);
         let find = || library.find(instance, FUNCTIONS[index].name);
-        *self.found.entry(index).or_insert_with(find)
+        *self.found.entry((instance, index)).or_insert_with(find)
     }
 
     /// Does the function numbered `index`, whose arguments the program left
@@ -270,6 +284,10 @@ impl Driver {
         frame: u64,
     ) -> Option<u64> {
         let given = given(memory, function, frame)?;
+        self.instance = match function.params.first() {
+            Some(Param::Handle(..)) => instance_of(&self.objects.owned, given[0]),
+            _ => 0,
+        };
         match function.name {
             "vkEnumerateInstanceExtensionProperties" => {
                 return self.extensions(memory, index, 0, &given);
@@ -461,21 +479,14 @@ impl Driver {
                     self.host().free(device, buffer);
                 }
             }
+            if name == "vkDestroyInstance" {
+                // Another may get its address.
+                self.found.retain(|&(of, _), _| of != self.instance);
+            }
             return;
         }
         match name {
             "vkResetDescriptorPool" => self.objects.empty(given[1], &mut Vec::new()),
-            "vkCreateInstance" => {
-                let mut made = [0; 8];
-                if memory.read(given[2], &mut made)
-                    && let Some(host) = self
-                        .objects
-                        .host(Object::Instance, u64::from_le_bytes(made))
-                {
-                    self.instance = host;
-                    self.found.clear();
-                }
-            }
             "vkEnumerateInstanceVersion" => limit(memory, given[0]),
             "vkGetPhysicalDeviceProperties" => limit(memory, given[1]),
             "vkGetPhysicalDeviceProperties2" | "vkGetPhysicalDeviceProperties2KHR" => {
@@ -581,10 +592,11 @@ impl Drop for Driver {
         self.end_waits();
         let mut owned: Vec<(u64, Owned)> = self.objects.owned.drain().collect();
         let all: HashMap<u64, Owned> = owned.iter().copied().collect();
-        let devices = owned.iter().filter(|(_, o)| o.object == Object::Device);
-        let devices: Vec<u64> = devices.map(|(_, owned)| owned.host).collect();
-        for device in devices {
-            self.destroy("vkDeviceWaitIdle", &[device]);
+        for (guest, own) in &owned {
+            if own.object == Object::Device {
+                self.instance = instance_of(&all, *guest);
+                self.destroy("vkDeviceWaitIdle", &[own.host]);
+            }
         }
         // Most are numbered past every address, so a device goes after all
         // it made. An instance goes after all else.
@@ -592,6 +604,7 @@ impl Drop for Driver {
             (own.object == Object::Instance, std::cmp::Reverse(guest))
         });
         for (guest, own) in owned {
+            self.instance = instance_of(&all, guest);
             let name = match own.object {
                 // Gone with what they came from.
                 Object::PhysicalDevice
@@ -797,6 +810,8 @@ mod tests {
     thread_local! {
         /// What the host's library was asked, by the test on this thread.
         static ASKED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        /// The host's instances there are.
+        static LIVE: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     }
 
     fn ask(what: String) {
@@ -838,7 +853,12 @@ mod tests {
             .map(|i| host_text(peek(names + 8 * i)))
             .collect();
         ask(format!("instance {names:?} {allocator}"));
-        poke(to, INSTANCE);
+        let made = LIVE.with_borrow_mut(|live| {
+            let free = (INSTANCE..).find(|at| !live.contains(at)).unwrap();
+            live.push(free);
+            free
+        });
+        poke(to, made);
         0
     }
 
@@ -958,6 +978,7 @@ mod tests {
 
     extern "C" fn destroy_instance(instance: u64, _: u64) {
         ask(format!("destroy instance {instance:x}"));
+        LIVE.with_borrow_mut(|live| live.retain(|&at| at != instance));
     }
 
     extern "C" fn bias(_: u64, a: f32, b: f32, c: f32) {
@@ -1099,7 +1120,12 @@ mod tests {
         // SAFETY: the driver gives a C string.
         let name = unsafe { CStr::from_ptr(name) }.to_bytes();
         let global = name == b"vkCreateInstance" || name.starts_with(b"vkEnumerateInstance");
-        if !global && instance.addr() as u64 != INSTANCE {
+        let instance = instance.addr() as u64;
+        let live = LIVE.with_borrow(|live| live.contains(&instance));
+        assert!(live || instance == 0, "the host would crash");
+        // The second has not enabled what groups need.
+        let lacks = instance != INSTANCE && name == b"vkEnumeratePhysicalDeviceGroups";
+        if !global && !live || lacks {
             return std::ptr::null();
         }
         match name {
@@ -1264,9 +1290,9 @@ mod tests {
             [self.long(to), self.long(to + 8)]
         }
 
-        fn offered(&mut self, name: &str) -> bool {
+        fn offered(&mut self, of: u64, name: &str) -> bool {
             let name = self.text(name);
-            self.driver.offered(&mut self.memory, name).is_some()
+            self.driver.offered(&mut self.memory, of, name).is_some()
         }
     }
 
@@ -1382,8 +1408,8 @@ mod tests {
     #[test]
     fn functions_are_offered_that_the_host_has() {
         let mut p = Program::new();
-        assert!(p.offered("vkCreateInstance") && !p.offered("vkEndCommandBuffer"));
-        p.instance();
+        assert!(p.offered(0, "vkCreateInstance") && !p.offered(0, "vkEndCommandBuffer"));
+        let device = p.device();
         for name in [
             "vkEndCommandBuffer",
             "vkMapMemory",
@@ -1391,7 +1417,7 @@ mod tests {
             "vkAcquireImageANDROID",
             "vkQueueSignalReleaseImageANDROID",
         ] {
-            assert!(p.offered(name), "{name}");
+            assert!(p.offered(device, name), "{name}");
         }
         // The host's lacks it; the tables cannot describe it; none is so
         // called.
@@ -1401,11 +1427,39 @@ mod tests {
             "vkNothing",
             "",
         ] {
-            assert!(!p.offered(name), "{name}");
+            assert!(!p.offered(device, name), "{name}");
         }
-        assert_eq!(p.driver.offered(&mut p.memory, 0), None);
+        assert_eq!(p.driver.offered(&mut p.memory, device, 0), None);
         let unended = p.put(&[b'v'; 300]);
-        assert_eq!(p.driver.offered(&mut p.memory, unended), None);
+        assert_eq!(p.driver.offered(&mut p.memory, device, unended), None);
+    }
+
+    #[test]
+    fn instances_have_their_own_functions() {
+        let mut p = Program::new();
+        let (first, second) = (p.instance(), p.instance());
+        let groups = "vkEnumeratePhysicalDeviceGroups";
+        assert!(p.offered(first, groups) && !p.offered(second, groups));
+        let gpus = "vkEnumeratePhysicalDevices";
+        let count = p.words(&[0]);
+        assert!(p.offered(second, gpus));
+        // The one made last goes: the other goes on.
+        assert_eq!(p.call("vkDestroyInstance", &[second, 0]), 0);
+        asked();
+        assert_eq!(p.call(gpus, &[first, count, 0]), 0);
+        assert_eq!(asked(), ["gpus of 1000"]);
+        assert!(!p.offered(second, gpus));
+        assert_eq!(p.call(gpus, &[second, count, 0]), result(UNKNOWN));
+        // Another in its place finds its functions anew, and with none left
+        // there are only those that need none.
+        let third = p.instance();
+        assert!(p.offered(third, gpus));
+        for gone in [first, third] {
+            assert_eq!(p.call("vkDestroyInstance", &[gone, 0]), 0);
+            assert!(!p.offered(gone, gpus));
+        }
+        assert!(p.offered(0, "vkCreateInstance"));
+        assert!(p.driver.found.keys().all(|&(of, _)| of == 0));
     }
 
     #[test]

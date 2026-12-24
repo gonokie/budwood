@@ -16,6 +16,7 @@ impl Signal {
     pub const SIGKILL: Self = Self(9);
     pub const SIGSEGV: Self = Self(11);
     pub const SIGPIPE: Self = Self(13);
+    pub const SIGALRM: Self = Self(14);
     pub const SIGCHLD: Self = Self(17);
     pub const SIGCONT: Self = Self(18);
     pub const SIGSTOP: Self = Self(19);

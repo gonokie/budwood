@@ -329,6 +329,15 @@ impl Filters {
         Ok(())
     }
 
+    /// Whether these are `others`, and perhaps more added since.
+    pub fn start_with(&self, others: &Self) -> bool {
+        let mut own = self.0.iter();
+        others
+            .0
+            .iter()
+            .all(|other| own.next().is_some_and(|p| Arc::ptr_eq(p, other)))
+    }
+
     /// What they say of `call`: the strictest answer, and of equally strict
     /// ones the newest filter's.
     pub fn check(&self, call: &Call) -> Action {

@@ -12,6 +12,7 @@ mod key_socket;
 mod loopback;
 mod owner;
 mod path;
+mod pidfd;
 mod pipe;
 pub(crate) mod record_lock;
 mod route_socket;
@@ -47,6 +48,8 @@ pub(crate) use loopback::among_programs;
 pub use loopback::{Loopback, OWN_V4, OWN_V6};
 pub use owner::chown_path;
 pub use path::{Follow, PATH_MAX, Resolved, Root, Tmpfs};
+pub(crate) use pidfd::Ending;
+pub(crate) use pipe::{CAPACITY as PIPE_CAPACITY, MAX_CAPACITY as MAX_PIPE_CAPACITY};
 pub use pipe::{PIPE_BUF, PipeEnd, pipe};
 pub use route_socket::{AF_NETLINK, IFREQ, RouteSocket, ask_interface, asks_of_interface};
 pub use socket::{

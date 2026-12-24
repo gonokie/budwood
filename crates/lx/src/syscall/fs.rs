@@ -5,11 +5,11 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::sync::Arc;
 
 use super::{SysError, SysResult, SyscallResult};
-use crate::creds::Credentials;
+use crate::creds::{Credentials, cap};
 use crate::errno::Errno;
 use crate::fs::{
-    Description, Follow, Name, Node, Object, OpenFile, OpenFlags, PATH_MAX, Resolved, STAT_SIZE,
-    access, fd_arg, host_stat, stat_path, statx_of,
+    Description, Follow, MAX_PIPE_CAPACITY, Name, Node, Object, OpenFile, OpenFlags, PATH_MAX,
+    PIPE_CAPACITY, Resolved, STAT_SIZE, access, fd_arg, host_stat, stat_path, statx_of,
 };
 use crate::fuse::Want;
 use crate::layout::{PAGE_SIZE, align_down, to_usize};
@@ -42,7 +42,12 @@ const F_SETFD: u64 = 2;
 const F_GETFL: u64 = 3;
 const F_SETFL: u64 = 4;
 const F_DUPFD_CLOEXEC: u64 = 1030;
+const F_SETPIPE_SZ: u64 = 1031;
+const F_GETPIPE_SZ: u64 = 1032;
 const FD_CLOEXEC: u64 = 1;
+/// The requests of fs-verity, which seals a file with a hash of it.
+const FS_IOC_ENABLE_VERITY: u64 = 0x4080_6685;
+const FS_IOC_MEASURE_VERITY: u64 = 0xc004_6686;
 
 /// Size of the arm64 `struct statfs`.
 const STATFS_SIZE: usize = 120;
@@ -342,10 +347,7 @@ impl Process {
         }
         // The host applies its own umask too; it is normally no stricter.
         let mode = u32::try_from(mode & 0o7777).expect("masked") & !self.umask;
-        let mut file = match &resolved.kept {
-            Some(kept) => self.open_kept(kept, &resolved, flags, mode)?,
-            None => self.open_or_create(&resolved, flags, mode)?,
-        };
+        let mut file = self.open_resolved(&resolved, flags, mode)?;
         // Reopened through its link, a memfd keeps its seals: they are the
         // file's.
         if follow == Follow::Yes
@@ -358,6 +360,34 @@ impl Process {
             .fds
             .insert(Arc::new(file.into()), flags.has(OpenFlags::CLOEXEC))?;
         Ok(fd as u64)
+    }
+
+    /// Opens the file at `path` for `truncate`, which takes only regular
+    /// files this process may write.
+    pub(super) fn open_to_truncate(&mut self, path: &[u8]) -> Result<OpenFile, Errno> {
+        let resolved = self.resolve_at(CWD, path, Follow::Yes)?;
+        if resolved.kept.is_none() {
+            // Not opened to find out: opening a FIFO waits for a reader.
+            match host_stat(&resolved.host, false)?.st_mode & libc::S_IFMT {
+                libc::S_IFREG => {}
+                libc::S_IFDIR => return Err(Errno::EISDIR),
+                _ => return Err(Errno::EINVAL),
+            }
+        }
+        self.open_resolved(&resolved, OpenFlags(OpenFlags::WRONLY), 0)
+    }
+
+    /// Opens what a path was found to name, from where it is kept.
+    fn open_resolved(
+        &mut self,
+        resolved: &Resolved,
+        flags: OpenFlags,
+        mode: u32,
+    ) -> Result<OpenFile, Errno> {
+        match &resolved.kept {
+            Some(kept) => self.open_kept(kept, resolved, flags, mode),
+            None => self.open_or_create(resolved, flags, mode),
+        }
     }
 
     /// Opens `resolved` if this process may, or makes it, its own, if
@@ -1098,8 +1128,43 @@ impl Process {
                 let host = file.host_or(Errno::EINVAL)?;
                 self.seals_fcntl(host, cmd, arg)
             }
+            F_GETPIPE_SZ => Ok(match file.object_ref() {
+                Some(Object::Pipe(end)) => end.capacity() as u64,
+                _ if file.host().is_some_and(|host| host.is_fifo()) => PIPE_CAPACITY as u64,
+                _ => return Err(Errno::EBADF.into()),
+            }),
+            F_SETPIPE_SZ => self.set_pipe_size(&file, arg),
             _ => Err(SysError::Unsupported(format!("fcntl command {cmd}"))),
         }
+    }
+
+    /// `F_SETPIPE_SZ`: has a pipe hold at least `size` bytes, and gives how
+    /// many it does: whole pages, and a power of two of them.
+    fn set_pipe_size(&self, file: &Description, size: u64) -> SysResult {
+        let size = to_usize(size & 0xffff_ffff);
+        let pipe = match file.object_ref() {
+            Some(Object::Pipe(end)) => Some(end),
+            _ if file.host().is_some_and(|host| host.is_fifo()) => None,
+            _ => return Err(Errno::EBADF.into()),
+        };
+        if size > 1 << 31 {
+            return Err(Errno::EINVAL.into());
+        }
+        let capacity = size.max(to_usize(PAGE_SIZE)).next_power_of_two();
+        // One of the Mac's is as big as it is.
+        let limit = match pipe {
+            None => PIPE_CAPACITY,
+            Some(_) if self.credentials().capable(cap::SYS_RESOURCE) => usize::MAX,
+            Some(end) => MAX_PIPE_CAPACITY.max(end.capacity()),
+        };
+        if capacity > limit {
+            return Err(Errno::EPERM.into());
+        }
+        let Some(end) = pipe else {
+            return Ok(PIPE_CAPACITY as u64);
+        };
+        end.set_capacity(capacity)?;
+        Ok(capacity as u64)
     }
 
     /// `FIONREAD`: writes how many bytes `file` has to read, in the 32 bits
@@ -1173,6 +1238,10 @@ impl Process {
             // every program must handle.
             // And no file system here is F2FS.
             TCGETS | TIOCGWINSZ | F2FS_IOC_GET_FEATURES => Err(Errno::ENOTTY.into()),
+            // As an ext4 made without fs-verity.
+            FS_IOC_ENABLE_VERITY | FS_IOC_MEASURE_VERITY if file.host().is_some() => {
+                Err(Errno::EOPNOTSUPP.into())
+            }
             FIONREAD => self.bytes_to_read(&file, arg),
             _ if crate::fs::asks_of_interface(request)
                 && file.is_socket()

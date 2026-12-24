@@ -16,12 +16,13 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 
+use crate::alarm::Alarms;
 use crate::binder;
 use crate::bpf;
 use crate::cgroup::Cgroups;
 use crate::errno::Errno;
 use crate::fs::record_lock::RecordLocks;
-use crate::fs::{DatagramService, Name, Namespace, OpenFile, StreamService};
+use crate::fs::{DatagramService, Ending, Name, Namespace, OpenFile, StreamService};
 use crate::fs::{FileId, Inotify};
 use crate::network::Network;
 use crate::process::{Process, Tid};
@@ -266,6 +267,8 @@ struct ProcessNode {
     job_event: Option<JobEvent>,
     exited: Option<ExitStatus>,
     waiters: Vec<Arc<Waiter>>,
+    /// What its pidfds watch.
+    ending: Arc<Ending>,
 }
 
 #[derive(Debug, Default)]
@@ -326,6 +329,8 @@ pub struct Kernel {
     bpf_pins: Mutex<BTreeMap<FileId, bpf::Object>>,
     /// The control groups, and which each process is in.
     cgroups: Arc<Cgroups>,
+    /// The processes' `setitimer` timers.
+    alarms: Alarms,
 }
 
 /// A file the runtime provides and changes: the host file each open opens,
@@ -404,6 +409,7 @@ impl Kernel {
                 job_event: None,
                 exited: None,
                 waiters: Vec::new(),
+                ending: Arc::new(Ending::of(pid)),
             },
         );
         drop(tree);
@@ -501,7 +507,8 @@ impl Kernel {
             let mut tree = lock(&self.tree);
             match tree.nodes.get(&pid) {
                 Some(node) if node.exited.is_some() => false,
-                Some(_) => {
+                Some(node) => {
+                    node.ending.ended();
                     tree.nodes.remove(&pid);
                     true
                 }
@@ -509,6 +516,7 @@ impl Kernel {
             }
         };
         if release {
+            self.alarms.remove(pid);
             self.cgroups.leave(pid);
             lock(&self.processes).remove(&pid);
             lock(&self.ids).release(pid);
@@ -521,6 +529,7 @@ impl Kernel {
     /// parent should receive an exit signal (such as `SIGCHLD`).
     pub fn record_exit(&self, pid: u32, status: ExitStatus) -> Option<ExitNotice> {
         lock(&self.processes).remove(&pid);
+        self.alarms.remove(pid);
         self.cgroups.leave(pid);
         let mut released_id = None;
         let notice = {
@@ -553,6 +562,7 @@ impl Kernel {
             node.stopped = None;
             node.job_event = None;
             node.waiters.clear();
+            node.ending.ended();
             let ppid = node.ppid;
             let uid = node.uid;
             let exit_signal = node.exit_signal;
@@ -839,6 +849,17 @@ impl Kernel {
         if let Some(node) = lock(&self.tree).nodes.get_mut(&pid) {
             node.name = name;
         }
+    }
+
+    /// What tells of the end of process `pid`, running or a zombie.
+    pub(crate) fn ending(&self, pid: u32) -> Option<Arc<Ending>> {
+        let tree = lock(&self.tree);
+        tree.nodes.get(&pid).map(|node| Arc::clone(&node.ending))
+    }
+
+    /// The timers that send processes `SIGALRM`.
+    pub fn alarms(&self) -> &Alarms {
+        &self.alarms
     }
 
     /// What is left of process `pid`, if it ended and was not collected.

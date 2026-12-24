@@ -339,6 +339,24 @@ fn seccomp_filters_fail_trap_and_kill() {
 }
 
 #[test]
+fn timers_send_signals_to_busy_and_sleeping_programs() {
+    let r = run(&[], &guest("peers", Link::Static), &["timer"]).success();
+    assert_eq!(r.stdout, "alarmed\n");
+}
+
+#[test]
+fn a_pidfd_tells_of_the_end_of_its_process() {
+    let r = run(&[], &guest("peers", Link::Static), &["pidfd"]).success();
+    assert_eq!(r.stdout, "watched\n");
+}
+
+#[test]
+fn processes_read_and_write_each_others_memory() {
+    let r = run(&[], &guest("peers", Link::Static), &["memory"]).success();
+    assert_eq!(r.stdout, "copied\n");
+}
+
+#[test]
 fn handlers_run_and_return_with_every_register() {
     let r = run(&[], &guest("signals", Link::Static), &["handler"]).success();
     assert_eq!(r.stdout, "handled\n");

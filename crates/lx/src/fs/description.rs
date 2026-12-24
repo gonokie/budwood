@@ -15,6 +15,7 @@ use super::file::{OpenFile, OpenFlags, STAT_SIZE};
 use super::ids::IdMap;
 use super::inotify::Inotify;
 use super::internet::InternetSocket;
+use super::pidfd::Ending;
 use super::pipe::PipeEnd;
 use super::socket::{SocketHandle, UnixSocket};
 use super::timerfd::TimerFd;
@@ -52,6 +53,8 @@ pub enum Object {
     Inotify(Arc<Inotify>),
     /// A timerfd.
     Timer(TimerFd),
+    /// A process (`pidfd_open`).
+    Pid(Arc<Ending>),
     /// An epoll instance.
     Epoll(Epoll),
     /// A Unix domain socket.
@@ -136,6 +139,14 @@ impl Description {
     pub fn timer(timer: TimerFd, flags: u32) -> Self {
         Self::object(
             Object::Timer(timer),
+            OpenFlags::RDWR | flags & OpenFlags::NONBLOCK,
+        )
+    }
+
+    /// A process, with `O_NONBLOCK` from `flags`.
+    pub(crate) fn pid(ending: Arc<Ending>, flags: u32) -> Self {
+        Self::object(
+            Object::Pid(ending),
             OpenFlags::RDWR | flags & OpenFlags::NONBLOCK,
         )
     }
@@ -290,6 +301,7 @@ impl Description {
                 Object::EventFd(_) => b"anon_inode:[eventfd]".to_vec(),
                 Object::Inotify(_) => b"anon_inode:inotify".to_vec(),
                 Object::Timer(_) => b"anon_inode:[timerfd]".to_vec(),
+                Object::Pid(_) => b"anon_inode:[pidfd]".to_vec(),
                 Object::Epoll(_) => b"anon_inode:[eventpoll]".to_vec(),
                 Object::Userfaultfd(_) => b"anon_inode:[userfaultfd]".to_vec(),
                 Object::Socket(socket) => format!("socket:[{}]", socket.ino()).into_bytes(),
@@ -354,6 +366,7 @@ impl Description {
             Object::EventFd(_)
             | Object::Inotify(_)
             | Object::Timer(_)
+            | Object::Pid(_)
             | Object::Epoll(_)
             | Object::Userfaultfd(_)
             | Object::Bpf(_) => (0o600, 0),
@@ -389,7 +402,9 @@ impl Description {
                 Object::Input(device) => device.read(buf),
                 Object::Fuse(device) => device.read(buf),
                 Object::Userfaultfd(uffd) => uffd.read(buf),
-                Object::Epoll(_) | Object::Binder(_) | Object::Bpf(_) => Err(Errno::EINVAL),
+                Object::Epoll(_) | Object::Pid(_) | Object::Binder(_) | Object::Bpf(_) => {
+                    Err(Errno::EINVAL)
+                }
                 Object::KeySocket(socket) => socket.message(),
                 Object::Attr(attr) => Ok(attr.read(buf)),
                 Object::Cgroup(file) => file.read(buf),
@@ -414,6 +429,7 @@ impl Description {
                 Object::Input(device) => device.write(data),
                 Object::Fuse(device) => device.write(data),
                 Object::Timer(_)
+                | Object::Pid(_)
                 | Object::Inotify(_)
                 | Object::Epoll(_)
                 | Object::Userfaultfd(_)
@@ -469,6 +485,7 @@ impl Description {
                 Object::EventFd(eventfd) => eventfd.poll(),
                 Object::Inotify(inotify) => inotify.poll(),
                 Object::Timer(timer) => timer.poll(),
+                Object::Pid(ending) => ending.poll(),
                 Object::Epoll(epoll) => epoll.poll(),
                 Object::Socket(socket) => socket.poll(),
                 Object::Internet(socket) => socket.poll(),
@@ -497,6 +514,7 @@ impl Description {
             Some(Object::EventFd(eventfd)) => eventfd.wait(waiter, events),
             Some(Object::Inotify(inotify)) => inotify.wait(waiter, events),
             Some(Object::Timer(timer)) => timer.wait(waiter, events),
+            Some(Object::Pid(ending)) => ending.wait(waiter, events),
             Some(Object::Socket(socket)) => socket.wait(waiter, events),
             Some(Object::Internet(socket)) => socket.wait(waiter, events),
             Some(Object::Route(socket)) => socket.wait(waiter, events),
@@ -520,6 +538,7 @@ impl Description {
             Some(Object::EventFd(eventfd)) => eventfd.watch(waiter, events),
             Some(Object::Inotify(inotify)) => inotify.watch(waiter, events),
             Some(Object::Timer(timer)) => timer.watch(waiter, events),
+            Some(Object::Pid(ending)) => ending.watch(waiter, events),
             Some(Object::Socket(socket)) => {
                 socket.watch(waiter, events);
             }

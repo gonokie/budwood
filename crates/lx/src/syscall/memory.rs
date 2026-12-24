@@ -192,10 +192,10 @@ impl Process {
             }
             MADV_DONTNEED | MADV_DONTNEED_LOCKED => self.mm.discard(addr, len)?,
             MADV_FREE => self.mm.discard_anonymous(addr, len)?,
+            MADV_REMOVE => self.mm.remove(addr, len)?,
             // Pass the rest of Linux's on as missing rather than silently
             // ignore them.
-            MADV_REMOVE
-            | MADV_MERGEABLE
+            MADV_MERGEABLE
             | MADV_UNMERGEABLE
             | MADV_POPULATE_READ
             | MADV_POPULATE_WRITE
@@ -336,7 +336,7 @@ mod tests {
             assert_eq!(madvise(advice), err(Errno::EINVAL), "{advice}");
         }
         // What Linux has and lx lacks is reported as missing.
-        for advice in [9, 12, 13, 22, 23, 25, 100, 101, 102, 103] {
+        for advice in [12, 13, 22, 23, 25, 100, 101, 102, 103] {
             assert_eq!(
                 madvise(advice),
                 Err(SyscallError::Unsupported(format!(
@@ -442,8 +442,8 @@ mod tests {
             "past the mapping"
         );
         assert_eq!(
-            p.syscall(nr::MADVISE, [addr, PAGE_SIZE, 9, 0, 0, 0]),
-            Err(SyscallError::Unsupported("madvise advice 9".into()))
+            p.syscall(nr::MADVISE, [addr, PAGE_SIZE, 12, 0, 0, 0]),
+            Err(SyscallError::Unsupported("madvise advice 12".into()))
         );
         for (advice, dont_copy, wipe) in [
             (MADV_DONTFORK, true, false),

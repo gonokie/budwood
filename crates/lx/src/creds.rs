@@ -42,6 +42,8 @@ pub mod cap {
     pub const SETPCAP: u64 = 8;
     /// Mark files immutable.
     pub const LINUX_IMMUTABLE: u64 = 9;
+    /// Use other processes' memory.
+    pub const SYS_PTRACE: u64 = 19;
     /// Administer the system: mounts and namespaces.
     pub const SYS_ADMIN: u64 = 21;
     /// Bind ports below 1024.

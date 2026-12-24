@@ -68,6 +68,10 @@ pub trait SharedFile: fmt::Debug + Send + Sync {
     /// Flushes the file to stable storage, as `fsync`.
     fn sync(&self) -> Result<(), Errno>;
 
+    /// Makes `len` bytes at `offset` zeros, as punching a hole leaves them.
+    /// What of them is past the file's end stays so.
+    fn punch(&self, offset: u64, len: u64) -> Result<(), Errno>;
+
     /// Whether it is memory with no file of its own, as a memfd is.
     fn is_memory(&self) -> bool;
 

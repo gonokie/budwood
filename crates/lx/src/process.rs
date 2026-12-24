@@ -379,6 +379,11 @@ impl Process {
         self.threads.get_mut(&tid).expect("a live thread")
     }
 
+    /// The IDs of its threads.
+    pub fn thread_ids(&self) -> Vec<Tid> {
+        self.threads.keys().copied().collect()
+    }
+
     /// Whether `tid` is one of this process's live threads.
     pub fn has_thread(&self, tid: Tid) -> bool {
         self.threads.contains_key(&tid)

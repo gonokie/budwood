@@ -34,6 +34,7 @@ const WAITID_VALID_OPTIONS: u64 = WAITID_EVENTS | WNOHANG | WNOWAIT;
 const P_ALL: u64 = 0;
 const P_PID: u64 = 1;
 const P_PGID: u64 = 2;
+const P_PIDFD: u64 = 3;
 
 /// Size of arm64 `struct rusage` (2 `timeval` + 14 `long`).
 const RUSAGE_SIZE: usize = 144;
@@ -218,6 +219,7 @@ impl Process {
         if options & !WAITID_VALID_OPTIONS != 0 || options & WAITID_EVENTS == 0 {
             return Err(Errno::EINVAL.into());
         }
+        let mut never_waits = false;
         let target = match idtype {
             P_ALL => WaitTarget::Any,
             P_PID => {
@@ -234,6 +236,11 @@ impl Process {
                 }
                 WaitTarget::Pgid(raw.cast_unsigned())
             }
+            P_PIDFD => {
+                let file = Arc::clone(self.fds.get(fd_arg(id)?)?);
+                never_waits = file.is_nonblocking();
+                WaitTarget::Pid(super::pidfd::pid_of(&file)?)
+            }
             _ => return Err(Errno::EINVAL.into()),
         };
         let events = WaitEvents {
@@ -241,10 +248,21 @@ impl Process {
             stopped: options & WSTOPPED != 0,
             continued: options & WCONTINUED != 0,
         };
+        let nohang = options & WNOHANG != 0;
+        if never_waits && !nohang {
+            let pid = self.ids().pid;
+            if self
+                .kernel()
+                .reap_child(pid, target, events, false)?
+                .is_none()
+            {
+                return Err(Errno::EAGAIN.into());
+            }
+        }
         self.wait_for_child(
             target,
             events,
-            options & WNOHANG != 0,
+            nohang,
             options & WNOWAIT == 0,
             true,
             infop,

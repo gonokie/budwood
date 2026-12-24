@@ -123,6 +123,18 @@ impl Process {
         }
     }
 
+    /// `truncate(path, length)`.
+    pub(super) fn sys_truncate(&mut self, path: u64, length: u64) -> SysResult {
+        if length.cast_signed() < 0 {
+            return Err(Errno::EINVAL.into());
+        }
+        let path = self.read_path(path)?;
+        let file = self.open_to_truncate(&path)?;
+        file.truncate(length)?;
+        self.mm.truncate_shared(file.identity(), length);
+        Ok(0)
+    }
+
     /// `ftruncate(fd, length)`. Pages of shared mappings that end up past
     /// the end of the file go, as on Linux.
     pub(super) fn sys_ftruncate(&mut self, fd: u64, length: u64) -> SysResult {

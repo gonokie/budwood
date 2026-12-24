@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::errno::Errno;
+use crate::fs::TCP_INFO_SIZE;
 use crate::platform::{
     HostAddress, done, host_connect, host_name, host_send, internet_kind, opened,
-    set_socket_option, socket_option,
+    set_socket_option, socket_bytes, socket_option,
 };
 use crate::wait::events;
 
@@ -368,6 +369,66 @@ pub(crate) fn reuse_address(fd: RawFd, stream: bool, on: bool) -> Result<(), Err
 /// UDP, as on Linux. macOS's `FIONREAD` counts more.
 pub(crate) fn unread(fd: RawFd) -> Result<u32, Errno> {
     socket_option(fd, libc::SOL_SOCKET, libc::SO_NREAD).map(i32::unsigned_abs)
+}
+
+/// Whether UDP socket `fd` never has its datagrams sent in pieces.
+pub(crate) fn send_whole(fd: RawFd, ipv6: bool, on: bool) -> Result<(), Errno> {
+    /// `IPV6_DONTFRAG`.
+    const IPV6_DONTFRAG: libc::c_int = 62;
+    let (level, name) = if ipv6 {
+        (libc::IPPROTO_IPV6, IPV6_DONTFRAG)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_DONTFRAG)
+    };
+    set_socket_option(fd, level, name, i32::from(on))
+}
+
+/// How TCP socket `fd` fares, as Linux's `struct tcp_info` says it. What
+/// macOS does not tell is 0.
+pub(crate) fn tcp_info(fd: RawFd) -> Result<[u8; TCP_INFO_SIZE], Errno> {
+    /// Linux's number for each of macOS's `TCPS_*` states.
+    const STATES: [u8; 11] = [7, 10, 2, 3, 1, 8, 4, 11, 9, 5, 6];
+    // A `struct tcp_connection_info`, whose bit fields `libc` has wrong.
+    let mut host = [0; 112];
+    socket_bytes(fd, libc::IPPROTO_TCP, libc::TCP_CONNECTION_INFO, &mut host)?;
+    let word = |at: usize| u32::from_ne_bytes(host[at..at + 4].try_into().expect("4 bytes"));
+    let long = |at: usize| u64::from_ne_bytes(host[at..at + 8].try_into().expect("8 bytes"));
+    let [state, send_scale, receive_scale, _, options, ..] = host;
+    let mut info = [0; TCP_INFO_SIZE];
+    info[0] = STATES.get(usize::from(state)).copied().unwrap_or(7);
+    // Time stamps, selective acknowledgements and window scales: the same
+    // bits.
+    info[5] = options & 7;
+    info[6] = (send_scale & 15) + (receive_scale << 4);
+    let (segment, unsent) = (word(16), word(32));
+    let few = |count: u64| u32::try_from(count).unwrap_or(u32::MAX);
+    // Linux counts microseconds and segments, macOS milliseconds and bytes.
+    let micros = |ms: u32| ms.saturating_mul(1000);
+    let segments = |bytes: u32| bytes / segment.max(1);
+    for (at, value) in [
+        (8, micros(word(12))),
+        (16, segment),
+        (20, segment),
+        // The window it offers.
+        (64, word(36)),
+        // The time there and back, and how much that varies.
+        (68, micros(word(44))),
+        (72, micros(word(48))),
+        // The slow start threshold, and the congestion window.
+        (76, segments(word(20))),
+        (80, segments(word(24))),
+        (84, segment),
+        // Segments sent again, sent, and received.
+        (100, few(long(104))),
+        (136, few(long(56))),
+        (140, few(long(80))),
+    ] {
+        info[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let acknowledged = long(64).saturating_sub(unsent.into());
+    info[120..128].copy_from_slice(&acknowledged.to_le_bytes());
+    info[128..136].copy_from_slice(&long(88).to_le_bytes());
+    Ok(info)
 }
 
 fn poll_for(fd: RawFd, wanted: libc::c_short) -> libc::c_short {

@@ -41,7 +41,7 @@ pub use file::{
 };
 pub(crate) use file::{seal, unlinked_temp_file};
 pub use ids::{IdMap, OVERFLOW_ID};
-pub use internet::InternetSocket;
+pub use internet::{InternetSocket, TCP_INFO_SIZE};
 pub use key_socket::KeySocket;
 pub(crate) use loopback::among_programs;
 pub use loopback::{Loopback, OWN_V4, OWN_V6};

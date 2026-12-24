@@ -65,6 +65,7 @@ const SO_TYPE: u64 = 3;
 const SO_ERROR: u64 = 4;
 const SO_SNDBUF: u64 = 7;
 const SO_RCVBUF: u64 = 8;
+pub(super) const SO_LINGER: u64 = 13;
 const SO_PASSCRED: u64 = 16;
 const SO_PEERCRED: u64 = 17;
 const SO_RCVTIMEO: u64 = 20;
@@ -1351,12 +1352,13 @@ impl Process {
         if level != SOL_SOCKET {
             return Err(Errno::EOPNOTSUPP.into());
         }
-        if len < 4 {
+        let wanted = if name == SO_LINGER { 8 } else { 4 };
+        if len < wanted {
             return Err(Errno::EINVAL.into());
         }
-        let mut raw = [0u8; 4];
-        self.mm.read_user(value, &mut raw)?;
-        let int = i32::from_le_bytes(raw);
+        let mut raw = [0u8; 8];
+        self.mm.read_user(value, &mut raw[..to_usize(wanted)])?;
+        let [int, second] = two_ints(raw);
         match name {
             // As Linux does, read as unsigned: a negative size asks for the most.
             SO_SNDBUF | SO_RCVBUF => {
@@ -1366,6 +1368,7 @@ impl Process {
             SO_SNDBUFFORCE | SO_RCVBUFFORCE => return Err(Errno::EPERM.into()),
             SO_PASSCRED => socket.set_pass_credentials(int != 0),
             SO_REUSEADDR => socket.set_reuse_address(int != 0),
+            SO_LINGER => socket.set_linger((int != 0).then_some(second)),
             _ => return Err(SysError::Unsupported(format!("socket option {name}"))),
         }
         Ok(0)
@@ -1417,6 +1420,17 @@ impl Process {
     }
 }
 
+/// The two C `int`s in `raw`.
+pub(super) fn two_ints(raw: [u8; 8]) -> [i32; 2] {
+    [0, 4].map(|at| i32::from_le_bytes(raw[at..at + 4].try_into().expect("4 bytes")))
+}
+
+/// A `struct linger`: whether to, and for how many seconds.
+pub(super) fn linger_bytes(linger: Option<i32>) -> Vec<u8> {
+    let ints = [i32::from(linger.is_some()), linger.unwrap_or(0)];
+    ints.iter().flat_map(|int| int.to_le_bytes()).collect()
+}
+
 /// `SOL_SOCKET` option `name` of a Unix socket.
 fn unix_option(socket: &UnixSocket, name: u64) -> Result<Vec<u8>, SysError> {
     let int = |value: u32| value.to_le_bytes().to_vec();
@@ -1431,6 +1445,7 @@ fn unix_option(socket: &UnixSocket, name: u64) -> Result<Vec<u8>, SysError> {
         SO_PASSCRED => int(socket.passes_credentials().into()),
         SO_REUSEADDR => int(socket.reuses_address().into()),
         SO_ACCEPTCONN => int(socket.is_listening().into()),
+        SO_LINGER => linger_bytes(socket.linger()),
         SO_PEERCRED => {
             let creds = socket.peer_creds().unwrap_or(Ucred {
                 pid: 0,
@@ -2528,6 +2543,15 @@ mod tests {
             let args = [a, 1, SO_REUSEADDR, value, 4, 0];
             assert_eq!(p.syscall(nr::SETSOCKOPT, args), ret(0));
             assert_eq!(get(&mut p, a, SO_REUSEADDR), on.to_le_bytes());
+        }
+        // Not lingering, for 9 seconds, and not again.
+        for (set, read) in [([0u32, 0], [0u32, 0]), ([5, 9], [1, 9]), ([0, 9], [0, 0])] {
+            let bytes = |ints: [u32; 2]| ints.map(u32::to_le_bytes).concat();
+            p.mm.write_user(value, &bytes(set)).unwrap();
+            let args = |len| [a, 1, SO_LINGER, value, len, 0];
+            assert_eq!(p.syscall(nr::SETSOCKOPT, args(7)), err(Errno::EINVAL));
+            assert_eq!(p.syscall(nr::SETSOCKOPT, args(8)), ret(0));
+            assert_eq!(get(&mut p, a, SO_LINGER), bytes(read));
         }
         // SO_PASSCRED: credentials come with what is received.
         p.mm.write_user(value, &1u32.to_le_bytes()).unwrap();

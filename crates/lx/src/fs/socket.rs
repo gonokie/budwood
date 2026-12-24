@@ -466,6 +466,8 @@ struct State {
     pass_credentials: bool,
     /// `SO_REUSEADDR`, which changes nothing for Unix sockets.
     reuse_address: bool,
+    /// `SO_LINGER`, which changes nothing for them either.
+    linger: Option<i32>,
     send_buffer: usize,
     receive_buffer: usize,
     receive_timeout: Option<Duration>,
@@ -490,6 +492,7 @@ impl Default for State {
             closed: false,
             pass_credentials: false,
             reuse_address: false,
+            linger: None,
             send_buffer: DEFAULT_BUFFER,
             receive_buffer: DEFAULT_BUFFER,
             receive_timeout: None,
@@ -687,6 +690,16 @@ impl UnixSocket {
     /// Sets `SO_REUSEADDR`, only to be read back.
     pub fn set_reuse_address(&self, on: bool) {
         self.lock().reuse_address = on;
+    }
+
+    /// `SO_LINGER`, as it was set: for how many seconds, if at all.
+    pub fn linger(&self) -> Option<i32> {
+        self.lock().linger
+    }
+
+    /// Sets `SO_LINGER`, only to be read back.
+    pub fn set_linger(&self, seconds: Option<i32>) {
+        self.lock().linger = seconds;
     }
 
     /// The buffer sizes, send and receive (`SO_SNDBUF`, `SO_RCVBUF`).

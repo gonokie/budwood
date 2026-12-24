@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::socket::{SOCK_CLOEXEC, SOCK_NONBLOCK, deadline};
+use super::socket::{SO_LINGER, SOCK_CLOEXEC, SOCK_NONBLOCK, deadline, linger_bytes, two_ints};
 use super::{SysError, SysResult, SyscallResult};
 use crate::creds::cap;
 use crate::errno::Errno;
@@ -35,7 +35,8 @@ const SOL_SOCKET: u64 = 1;
 const SOL_IP: u64 = 0;
 const SO_TYPE: u64 = 3;
 const SO_ERROR: u64 = 4;
-const SO_LINGER: u64 = 13;
+/// Of `TCP`'s level.
+const TCP_INFO: u64 = 11;
 const SO_PEERCRED: u64 = 17;
 const SO_ACCEPTCONN: u64 = 30;
 const SO_SNDBUFFORCE: u64 = 32;
@@ -217,8 +218,7 @@ impl Process {
             return Err(Errno::EINVAL.into());
         }
         self.mm.read_user(value, &mut raw[..to_usize(wanted)])?;
-        let [first, second] =
-            [0, 4].map(|at| i32::from_le_bytes(raw[at..at + 4].try_into().expect("4 bytes")));
+        let [first, second] = two_ints(raw);
         match (level, name) {
             (SOL_SOCKET, SO_LINGER) => socket.set_linger((first != 0).then_some(second))?,
             // These need `CAP_NET_ADMIN`, and so does the next.
@@ -256,10 +256,8 @@ pub(super) fn internet_option(
         ),
         (SOL_SOCKET, SO_ERROR) => int(socket.take_error().map_or(0, Errno::get)),
         (SOL_SOCKET, SO_ACCEPTCONN) => int(socket.is_listening().into()),
-        (SOL_SOCKET, SO_LINGER) => {
-            let linger = socket.linger();
-            [int(linger.is_some().into()), int(linger.unwrap_or(0))].concat()
-        }
+        (SOL_SOCKET, SO_LINGER) => linger_bytes(socket.linger()),
+        (TCP, TCP_INFO) if stream => socket.tcp_info()?.to_vec(),
         // Linux knows no process at the other end: ID 0, and users of -1.
         (SOL_SOCKET, SO_PEERCRED) => [0, u32::MAX, u32::MAX].map(u32::to_le_bytes).concat(),
         _ => int(socket.option(as_u32(level), as_u32(name))?),

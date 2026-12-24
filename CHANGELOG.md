@@ -35,6 +35,9 @@ then beta.
   is a loopback of their own: the Mac's `localhost` is out of reach, and a
   port taken on the Mac is free for them
   ([#377](https://github.com/gonokie/budwood/issues/377)).
+- With `--network`, programs see two network interfaces, loopback and one
+  network. They are made up, and tell nothing of the Mac's
+  ([#377](https://github.com/gonokie/budwood/issues/377)).
 - With `--network`, macOS looks names up for Android's programs, so the Mac's
   name servers, VPN and `/etc/hosts` apply
   ([#377](https://github.com/gonokie/budwood/issues/377)).

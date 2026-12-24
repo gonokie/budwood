@@ -72,7 +72,7 @@ impl Process {
     }
 
     /// The bytes of the address of `len` bytes at `addr`.
-    fn read_address_bytes(&mut self, addr: u64, len: u64) -> Result<Vec<u8>, Errno> {
+    pub(super) fn read_address_bytes(&mut self, addr: u64, len: u64) -> Result<Vec<u8>, Errno> {
         let len = len & 0xffff_ffff;
         if len > SOCKADDR_MAX {
             return Err(Errno::EINVAL);
@@ -508,7 +508,11 @@ mod tests {
                 assert_eq!(socket(domain, kind, protocol), errno, "{kind} {protocol}");
             }
         }
-        assert_eq!(socket(16, SOCK_RAW, 0), Some(Errno::ENOSYS), "netlink");
+        assert_eq!(
+            socket(17, SOCK_RAW, 0),
+            Some(Errno::EAFNOSUPPORT),
+            "packets"
+        );
         let fd = g.socket(INET, SOCK_STREAM + SOCK_NONBLOCK + SOCK_CLOEXEC);
         assert!(g.file(fd).is_nonblocking());
         assert_eq!(g.call(nr::FCNTL, [fd, 1, 0, 0, 0, 0]), ret(1), "FD_CLOEXEC");

@@ -1174,6 +1174,16 @@ impl Process {
             // And no file system here is F2FS.
             TCGETS | TIOCGWINSZ | F2FS_IOC_GET_FEATURES => Err(Errno::ENOTTY.into()),
             FIONREAD => self.bytes_to_read(&file, arg),
+            _ if crate::fs::asks_of_interface(request)
+                && file.is_socket()
+                && self.kernel().network().is_some() =>
+            {
+                let mut ifreq = [0; crate::fs::IFREQ];
+                self.mm.read_user(arg, &mut ifreq)?;
+                crate::fs::ask_interface(request, &mut ifreq)?;
+                self.mm.write_user(arg, &ifreq)?;
+                Ok(0)
+            }
             FIOCLEX | FIONCLEX => {
                 self.fds.set_cloexec(fd, request == FIOCLEX)?;
                 Ok(0)

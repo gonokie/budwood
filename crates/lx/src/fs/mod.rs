@@ -14,6 +14,7 @@ mod owner;
 mod path;
 mod pipe;
 pub(crate) mod record_lock;
+mod route_socket;
 mod socket;
 mod socket_file;
 mod table;
@@ -47,6 +48,7 @@ pub(crate) use loopback::among_programs;
 pub use owner::chown_path;
 pub use path::{Follow, PATH_MAX, Resolved, Root, Tmpfs};
 pub use pipe::{PIPE_BUF, PipeEnd, pipe};
+pub use route_socket::{AF_NETLINK, IFREQ, RouteSocket, ask_interface, asks_of_interface};
 pub use socket::{
     AF_UNIX, Address, Answers, DatagramService, Lookup, Name, Namespace, Peer, Received,
     SCM_MAX_FD, Shutdown, SocketType, StreamConnection, StreamService, Ucred, UnixSocket,

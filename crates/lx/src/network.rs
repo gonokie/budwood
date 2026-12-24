@@ -144,8 +144,17 @@ pub(crate) fn plain_ip(address: IpAddr) -> IpAddr {
     Ipv6Addr::from(segments).into()
 }
 
+/// Whether a machine with addresses `own` has IPv6 on its network, as one
+/// that is not only for the machine or the link says.
+pub(crate) fn has_ipv6(own: &[IpAddr]) -> bool {
+    own.iter().any(|address| match address {
+        IpAddr::V4(_) => false,
+        IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unicast_link_local(),
+    })
+}
+
 /// The addresses of the Mac's interfaces, in [`plain_ip`] form.
-fn own_addresses() -> Result<Vec<IpAddr>, Errno> {
+pub(crate) fn own_addresses() -> Result<Vec<IpAddr>, Errno> {
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: `list` is a valid place for the list's address.
     if unsafe { libc::getifaddrs(&raw mut list) } != 0 {
@@ -352,6 +361,16 @@ mod tests {
             assert_eq!(network.route(at(other)), led);
             assert_eq!(network.route_datagram(at(other)), led);
         }
+    }
+
+    #[test]
+    fn ipv6_on_the_network_shows_in_the_addresses() {
+        let has = |own: &[&str]| {
+            let own: Vec<IpAddr> = own.iter().map(|own| own.parse().unwrap()).collect();
+            has_ipv6(&own)
+        };
+        assert!(!has(&["127.0.0.1", "192.0.2.1", "::1", "fe80::1"]));
+        assert!(has(&["::1", "2001:db8::1"]));
     }
 
     #[test]

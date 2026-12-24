@@ -402,8 +402,39 @@ pub struct Received {
     pub creds: Option<Ucred>,
     /// The sender's address, if it has one.
     pub from: Option<Address>,
-    /// Or, of a UDP datagram, its internet address.
-    pub internet: Option<std::net::SocketAddr>,
+    /// Or, of a sender that is not a Unix socket, its address as Linux has
+    /// it. Empty if there is none to tell.
+    pub address: Vec<u8>,
+}
+
+impl Received {
+    /// Copies the bytes to the start of `buf`, which has room for them, and
+    /// says how many there are.
+    pub(super) fn copy_to(&self, buf: &mut [u8]) -> usize {
+        buf[..self.data.len()].copy_from_slice(&self.data);
+        self.data.len()
+    }
+}
+
+/// How long receiving and sending on a socket may wait, if not forever.
+#[derive(Debug, Default)]
+pub(super) struct Timeouts(Mutex<(Option<Duration>, Option<Duration>)>);
+
+impl Timeouts {
+    /// Both.
+    pub(super) fn get(&self) -> (Option<Duration>, Option<Duration>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Changes one of them: receiving's if `receive`.
+    pub(super) fn set(&self, receive: bool, timeout: Option<Duration>) {
+        let mut both = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if receive {
+            both.0 = timeout;
+        } else {
+            both.1 = timeout;
+        }
+    }
 }
 
 #[derive(Debug)]

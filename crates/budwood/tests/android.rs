@@ -212,6 +212,35 @@ fn names_are_looked_up_by_the_mac() {
     assert_eq!(r.stdout, "hello from a program\n");
 }
 
+/// Android's `ip` and its C library's `getifaddrs` see one network, and
+/// nothing of the Mac's.
+#[test]
+fn network_interfaces_are_made_up() {
+    let Some(root) = android_root() else { return };
+    let r = android_with(
+        &root,
+        &["--network"],
+        &[],
+        "/system/bin/ip",
+        &["-4", "addr"],
+    )
+    .success();
+    let addresses: Vec<&str> = r
+        .stdout
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("inet "))
+        .collect();
+    let expected = [
+        "127.0.0.1/8 scope host lo",
+        "10.0.2.15/24 brd 10.0.2.255 scope global eth0",
+    ];
+    assert_eq!(addresses, expected, "{}", r.stdout);
+    let args = ["link", "show", "eth0"];
+    let r = android_with(&root, &["--network"], &[], "/system/bin/ip", &args).success();
+    assert!(r.stdout.contains("mtu 1500"), "{}", r.stdout);
+    assert!(r.stdout.contains("qlen 1000"), "{}", r.stdout);
+}
+
 #[test]
 fn art_reports_a_missing_class() {
     let Some(root) = android_root() else { return };

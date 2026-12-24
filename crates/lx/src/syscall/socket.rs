@@ -16,6 +16,7 @@ use super::fs::CWD;
 use super::internet::{internet, internet_option};
 use super::io::Io;
 use super::pending::Sender;
+use super::route::{route, route_option, set_route_option};
 use super::signal::Target;
 use super::thread::{Block, Resume};
 use super::{SysError, SysResult, SyscallResult};
@@ -24,11 +25,11 @@ use crate::creds::cap;
 use crate::errno::Errno;
 use crate::fs::{
     AF_UNIX, Address, Description, Follow, InternetSocket, Lookup, Name, OVERFLOW_ID, Object,
-    OpenFlags, Peer, Received, Resolved, SCM_MAX_FD, Shutdown, SocketType, Ucred, UnixSocket,
-    access, create_socket_file, fd_arg, socket_at,
+    OpenFlags, Peer, Received, Resolved, RouteSocket, SCM_MAX_FD, Shutdown, SocketType, Ucred,
+    UnixSocket, access, create_socket_file, fd_arg, socket_at,
 };
 use crate::layout::to_usize;
-use crate::network::{Route, to_linux};
+use crate::network::{Route, own_addresses, to_linux};
 use crate::process::Process;
 use crate::signal::Signal;
 use crate::vma::Access;
@@ -41,7 +42,7 @@ const AF_INET: u64 = crate::network::AF_INET as u64;
 const AF_INET6: u64 = crate::network::AF_INET6 as u64;
 /// `AF_KEY`, IPsec's key management.
 const AF_KEY: u64 = 15;
-/// Netlink, which budwood does not have yet.
+/// Netlink, of which there are only route sockets.
 const AF_NETLINK: u64 = 16;
 /// `SOCK_RAW`, the only type of a `PF_KEY` socket.
 const SOCK_RAW: u64 = 3;
@@ -133,14 +134,18 @@ fn cmsg_align(len: usize) -> usize {
 enum AnySocket<'a> {
     Unix(&'a Arc<UnixSocket>),
     Internet(&'a InternetSocket),
+    Route(&'a RouteSocket),
 }
 
 impl<'a> AnySocket<'a> {
     /// The socket `file` is.
     fn of(file: &'a Description) -> Self {
-        match file.as_internet() {
-            Some(socket) => Self::Internet(socket),
-            None => Self::Unix(file.as_socket().expect("a socket")),
+        if let Some(socket) = file.as_internet() {
+            Self::Internet(socket)
+        } else if let Some(socket) = file.as_route() {
+            Self::Route(socket)
+        } else {
+            Self::Unix(file.as_socket().expect("a socket"))
         }
     }
 
@@ -148,6 +153,7 @@ impl<'a> AnySocket<'a> {
         match self {
             Self::Unix(socket) => socket.kind(),
             Self::Internet(socket) => socket.kind(),
+            Self::Route(_) => SocketType::Datagram,
         }
     }
 
@@ -156,6 +162,7 @@ impl<'a> AnySocket<'a> {
         match self {
             Self::Unix(socket) => socket.timeouts(),
             Self::Internet(socket) => socket.timeouts(),
+            Self::Route(socket) => socket.timeouts(),
         }
     }
 
@@ -163,6 +170,7 @@ impl<'a> AnySocket<'a> {
         match self {
             Self::Unix(socket) => socket.set_timeout(receive, timeout),
             Self::Internet(socket) => socket.set_timeout(receive, timeout),
+            Self::Route(socket) => socket.set_timeout(receive, timeout),
         }
     }
 
@@ -170,6 +178,7 @@ impl<'a> AnySocket<'a> {
         match self {
             Self::Unix(socket) => socket.recv(room, peek),
             Self::Internet(socket) => socket.recv(room, peek),
+            Self::Route(socket) => socket.recv(room, peek),
         }
     }
 }
@@ -230,7 +239,7 @@ impl Incoming {
 impl Process {
     /// The credentials this process's sockets carry: the effective IDs,
     /// as `SO_PEERCRED` shows them.
-    fn ucred(&self) -> Ucred {
+    pub(super) fn ucred(&self) -> Ucred {
         let creds = self.credentials();
         Ucred {
             pid: self.ids().pid,
@@ -316,6 +325,9 @@ impl Process {
         }
         if matches!(domain & 0xffff_ffff, AF_INET | AF_INET6) && self.kernel().network().is_some() {
             return self.internet_socket(domain & 0xffff_ffff == AF_INET6, kind, protocol);
+        }
+        if domain & 0xffff_ffff == AF_NETLINK && self.kernel().network().is_some() {
+            return self.route_socket(kind, protocol);
         }
         let (kind, flags) = Self::socket_args(domain, kind, protocol)?;
         let socket = UnixSocket::new(kind, self.ucred());
@@ -440,6 +452,11 @@ impl Process {
     pub(super) fn sys_bind(&mut self, fd: u64, addr: u64, len: u64) -> SysResult {
         if let Some(file) = self.internet_of(fd) {
             return self.internet_bind(&file, addr, len);
+        }
+        if let Some(file) = self.route_of(fd) {
+            let raw = self.read_address_bytes(addr, len)?;
+            route(&file).bind(&raw)?;
+            return Ok(0);
         }
         let (_, socket) = self.socket_of(fd)?;
         let address = match self.read_sockaddr(addr, len)? {
@@ -665,6 +682,10 @@ impl Process {
             self.write_sockaddr(addr, addrlen, &to_linux(address))?;
             return Ok(0);
         }
+        if let Some(file) = self.route_of(fd) {
+            self.write_sockaddr(addr, addrlen, &route(&file).address(peer))?;
+            return Ok(0);
+        }
         let (_, socket) = self.socket_of(fd)?;
         let address = if peer {
             socket.peer_address()?
@@ -747,6 +768,8 @@ impl Process {
                 let to = self.internet_destination(socket, addr, len)?;
                 return Ok(to.map(Destination::Internet));
             }
+            // There is only the kernel to send to.
+            AnySocket::Route(_) => return Ok(None),
             AnySocket::Unix(socket) => socket,
         };
         let to = self.read_sockaddr(addr, len)?;
@@ -819,6 +842,7 @@ impl Process {
                 };
                 socket.send(left, to)
             }
+            AnySocket::Route(socket) => Ok(socket.send(left, &own_addresses()?)),
         };
         match sent {
             Ok(n) if done + n == send.data.len() || !send.blocking => {
@@ -1081,11 +1105,8 @@ impl Process {
         } else {
             got.data.len()
         };
-        let from = match (&got.from, got.internet) {
-            (Some(from), _) => from.sockaddr(),
-            (None, Some(from)) => to_linux(from),
-            (None, None) => Vec::new(),
-        };
+        let from = got.from.as_ref().map(Address::sockaddr);
+        let from = from.unwrap_or(got.address);
         match recv.out {
             Out::Data => {}
             Out::From { addr, addrlen } => self.write_sockaddr(addr, addrlen, &from)?,
@@ -1317,6 +1338,7 @@ impl Process {
             AnySocket::Internet(socket) => {
                 return self.set_internet_option(socket, (level, name), value, len);
             }
+            AnySocket::Route(_) => return set_route_option(level, name),
             AnySocket::Unix(socket) => socket,
         };
         if level != SOL_SOCKET {
@@ -1372,6 +1394,7 @@ impl Process {
                 raw
             }
             (AnySocket::Internet(socket), _) => internet_option(socket, level, name)?,
+            (AnySocket::Route(_), _) => route_option(level, name)?,
             (AnySocket::Unix(socket), _) => {
                 if level != SOL_SOCKET {
                     return Err(Errno::EOPNOTSUPP.into());

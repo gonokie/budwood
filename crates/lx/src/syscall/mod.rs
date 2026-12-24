@@ -37,6 +37,7 @@ mod thread;
 mod time;
 mod trace;
 mod userfaultfd;
+mod vfork;
 mod xattr;
 
 use core::fmt;
@@ -63,6 +64,7 @@ pub use signal::{ExternalSignal, SigAction, SignalOutcome, SignalState};
 pub(crate) use thread::RestartBlock;
 pub use thread::{Block, NewThread};
 pub(crate) use thread::{FutexQueue, wake_futex_queue};
+pub(crate) use vfork::Borrower;
 
 /// What a system call did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,8 +92,10 @@ pub enum SyscallResult {
     /// this process through a host-side barrier and context-synchronizing
     /// exit/entry before returning 0 to the caller.
     Membarrier,
-    /// `clone` without `CLONE_VM`: a new child process was created (take it
-    /// with [`Process::take_forked_child`]); the parent gets `pid` in `x0`.
+    /// `clone` without `CLONE_VM`, or `vfork`: a new child process was created
+    /// (take it with [`Process::take_forked_child`]); the parent gets `pid` in
+    /// `x0`, once [`Process::await_borrower`] says so if it has a
+    /// [`Process::borrow`].
     Fork(NewProcess),
     /// `execve` / `execveat`: the process's image was replaced in place; the
     /// runtime must reset registers to this entry point and stack pointer.

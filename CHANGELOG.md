@@ -23,6 +23,9 @@ then beta.
   Android's media services do before they start
   ([#335](https://github.com/gonokie/budwood/issues/335)).
 - The `sysinfo` call, which Android's media services make.
+- `vfork`, with which programs start others. The child gets a copy of its
+  parent's memory rather than the memory itself
+  ([#369](https://github.com/gonokie/budwood/issues/369)).
 - Apps open the shared files Android lets them, such as photos in Gallery:
   budwood asks Android's media service, over the FUSE device it answers, before
   an app opens, makes, renames or removes one. The file itself is then read

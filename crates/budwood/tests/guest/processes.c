@@ -50,6 +50,7 @@
 #define CLONE_FS 0x200
 #define CLONE_FILES 0x400
 #define CLONE_SIGHAND 0x800
+#define CLONE_VFORK 0x4000
 #define CLONE_THREAD 0x10000
 #define THREAD_FLAGS (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD)
 #define FUTEX_WAIT 0
@@ -1256,6 +1257,73 @@ static int test_read_each_other(void) {
     return 0;
 }
 
+static i64 do_vfork(void) {
+    return syscall6(NR_clone, CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0, 0);
+}
+
+static volatile int vfork_hits;
+static void on_vfork_signal(int sig) {
+    (void)sig;
+    vfork_hits++;
+}
+
+/* The parent goes on only once its child runs a program or ends, whatever
+ * signals come: then the child has closed its end of the pipe. */
+static int test_vfork(const char *self) {
+    struct sigaction_k act = {.handler = (u64)on_vfork_signal};
+    CHECK(syscall4(NR_rt_sigaction, SIGTERM, &act, 0, 8) == 0);
+    i64 parent = syscall0(NR_getpid);
+    const struct {
+        const char *path;
+        i32 status;
+    } runs[] = {{self, 2 << 8}, {"/missing", 127 << 8}};
+    for (int i = 0; i < 2; i++) {
+        int fds[2] = {-1, -1};
+        CHECK(syscall2(NR_pipe2, fds, O_CLOEXEC | 04000 /* O_NONBLOCK */) == 0);
+        i64 child = do_vfork();
+        CHECK(child >= 0);
+        if (child == 0) {
+            CHECK(syscall2(NR_kill, parent, SIGTERM) == 0);
+            i64 pause[2] = {0, 20000000};
+            CHECK(syscall2(NR_nanosleep, pause, 0) == 0);
+            CHECK(syscall3(NR_write, fds[1], "x", 1) == 1);
+            const char *argv[3] = {self, "no-such-test", 0};
+            const char *envp[1] = {0};
+            CHECK(syscall3(NR_execve, runs[i].path, argv, envp) == -ENOENT);
+            exit_group(127);
+        }
+        CHECK(syscall1(NR_close, fds[1]) == 0);
+        u8 byte = 0;
+        CHECK(syscall3(NR_read, fds[0], &byte, 1) == 1 && byte == 'x');
+        CHECK(syscall3(NR_read, fds[0], &byte, 1) == 0);
+        CHECK(syscall1(NR_close, fds[0]) == 0);
+        CHECK(vfork_hits == i + 1);
+        i32 status = 0;
+        CHECK(syscall4(NR_wait4, child, &status, 0, 0) == child && status == runs[i].status);
+    }
+
+    /* One that waits can be killed, and its child goes on. */
+    int fds[2] = {-1, -1};
+    CHECK(syscall2(NR_pipe2, fds, 0) == 0);
+    i64 waits = do_fork();
+    CHECK(waits >= 0);
+    if (waits == 0) {
+        i64 child = do_vfork();
+        CHECK(child == 0);
+        CHECK(syscall3(NR_write, fds[1], "x", 1) == 1);
+        i64 pause[2] = {60, 0};
+        syscall2(NR_nanosleep, pause, 0);
+        exit_group(1);
+    }
+    u8 byte = 0;
+    CHECK(syscall3(NR_read, fds[0], &byte, 1) == 1);
+    CHECK(syscall2(NR_kill, waits, SIGKILL) == 0);
+    i32 status = 0;
+    CHECK(syscall4(NR_wait4, waits, &status, 0, 0) == waits && status == SIGKILL);
+    put("vfork ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc >= 2);
@@ -1270,6 +1338,7 @@ int main(int argc, char **argv, char **envp) {
         CHECK(argc >= 3);
         return test_mt_fork_exec(argv[2]);
     }
+    if (str_eq(argv[1], "vfork")) return test_vfork(argv[0]);
     if (str_eq(argv[1], "sigchld")) return test_sigchld();
     if (str_eq(argv[1], "exit-closes")) return test_exit_closes();
     if (str_eq(argv[1], "signal-sleeper")) return test_signal_sleeper();

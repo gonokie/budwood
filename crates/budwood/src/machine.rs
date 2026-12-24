@@ -1890,6 +1890,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                 let child = process
                     .take_forked_child()
                     .ok_or_else(|| RunError::Internal("fork produced no child process".into()))?;
+                let borrow = child.borrow();
                 let multi_threaded = process.thread_count() > 1;
                 let flush = process.mm.take_flush_request(self.last_flush);
                 drop(process);
@@ -1898,6 +1899,16 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                     return Ok(Next::Leave);
                 };
                 process = relocked;
+                if let Some(borrow) = borrow
+                    && let SyscallResult::Block(block) =
+                        process.await_borrower(borrow, child_info.pid)
+                {
+                    self.unmark_running();
+                    drop(process);
+                    let ctx = self.save_context()?;
+                    park_syscall(&self.shared.scheduler, ctx, block, args[0], None);
+                    return Ok(Next::Leave);
+                }
                 u64::from(child_info.pid)
             }
             Ok(SyscallResult::Exec(loaded)) => {

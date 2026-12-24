@@ -16,7 +16,7 @@ use crate::kernel::Kernel;
 use crate::loader::{self, AuxInfo, Exec, LoadError, Loaded};
 use crate::mm::AddressSpace;
 use crate::signal::Signal;
-use crate::syscall::{FutexQueue, Limits, RestartBlock, SignalState, ThreadSignals};
+use crate::syscall::{Borrower, FutexQueue, Limits, RestartBlock, SignalState, ThreadSignals};
 use crate::vendor::{Answer, Caller, VendorProcess};
 use crate::wait::Waiter;
 
@@ -101,6 +101,9 @@ pub struct Process {
     exit_signal: Option<Signal>,
     /// `AT_HWCAP` preserved for subsequent `execve` calls.
     hwcap: u64,
+    /// Its use of its parent's memory, if `vfork` made it and it has not run
+    /// a program.
+    pub(crate) borrower: Option<Borrower>,
     /// Newly forked child awaiting handover to the runtime via `take_forked_child`.
     pub(crate) forked_child: Option<Box<Self>>,
     /// Replaced address space from `execve` awaiting safe drop by the runtime.
@@ -185,6 +188,7 @@ impl Process {
             initial_sid: ids.pid,
             exit_signal: Some(Signal::SIGCHLD),
             hwcap: 0,
+            borrower: None,
             forked_child: None,
             retired_mm: None,
             futexes: BTreeMap::new(),
@@ -458,9 +462,10 @@ impl Process {
 
     /// Closes every descriptor, as an exiting process does before its
     /// parent hears of it: nothing it held open keeps an object alive once
-    /// it can be reaped.
+    /// it can be reaped. A parent that waits in `vfork` goes on.
     pub fn close_files(&mut self) {
         self.fds.close_all();
+        self.borrower = None;
         self.kernel().record_locks().release_all(self.ids.pid);
         // Some of them may have been sockets' last outside a queue.
         self.kernel().names().collect();
@@ -586,6 +591,7 @@ impl Process {
             initial_sid: self.sid(),
             exit_signal,
             hwcap: self.hwcap,
+            borrower: None,
             forked_child: None,
             retired_mm: None,
             futexes: BTreeMap::new(),
@@ -669,6 +675,7 @@ impl Process {
         for file in self.fds.close_cloexec() {
             self.drop_record_locks(&file);
         }
+        self.borrower = None;
         self.signals.reset_for_exec();
         self.apply_exec_metadata(named, loaded, resolved_guest, cmdline);
         self.kernel.mark_exec(self.ids.pid);

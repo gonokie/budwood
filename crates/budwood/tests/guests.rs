@@ -570,6 +570,12 @@ fn record_locks_keep_processes_apart_as_sqlites_need() {
 }
 
 #[test]
+fn vfork_waits_for_the_childs_program_or_end() {
+    let r = run(&[], &guest("processes", Link::Static), &["vfork"]).success();
+    assert_eq!(r.stdout, "vfork ok\n");
+}
+
+#[test]
 fn an_exec_runs_as_the_selinux_context_set_for_it() {
     let r = run(&[], &guest("processes", Link::Static), &["exec-context"]).success();
     assert_eq!(

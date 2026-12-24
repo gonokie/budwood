@@ -28,6 +28,7 @@ const CLONE_FS: u64 = 0x200;
 const CLONE_FILES: u64 = 0x400;
 const CLONE_SIGHAND: u64 = 0x800;
 const CLONE_PIDFD: u64 = 0x1000;
+const CLONE_VFORK: u64 = 0x4000;
 const CLONE_THREAD: u64 = 0x1_0000;
 const CLONE_NEWNS: u64 = 0x2_0000;
 const CLONE_SYSVSEM: u64 = 0x4_0000;
@@ -277,12 +278,13 @@ impl Process {
         {
             return Err(Errno::EINVAL.into());
         }
-        if flags & CLONE_VM == 0 {
-            return self.sys_fork(flags, stack, parent_tid, tls, child_tid);
+        const BORROWS: u64 = CLONE_VM | CLONE_VFORK;
+        if flags & CLONE_VM == 0 || flags & (BORROWS | CLONE_THREAD) == BORROWS {
+            return self.sys_fork(flags & !CLONE_VM, stack, parent_tid, tls, child_tid);
         }
         if flags & THREAD_FLAGS != THREAD_FLAGS {
             return Err(SysError::Unsupported(format!(
-                "clone with flags {flags:#x}: only fork (without CLONE_VM) and threads \
+                "clone with flags {flags:#x}: only fork (without CLONE_VM), vfork and threads \
                  (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD) are supported"
             )));
         }
@@ -314,7 +316,7 @@ impl Process {
         }))
     }
 
-    /// Creates a new process (`clone` without `CLONE_VM`).
+    /// Creates a new process (`clone` without `CLONE_VM`, or `vfork`).
     fn sys_fork(
         &mut self,
         flags: u64,
@@ -323,7 +325,7 @@ impl Process {
         tls: u64,
         child_tid: u64,
     ) -> Result<SyscallResult, SysError> {
-        let unknown = flags & !(FORK_EXTRAS + CSIGNAL);
+        let unknown = flags & !(FORK_EXTRAS | CLONE_VFORK | CSIGNAL);
         if unknown != 0 {
             return Err(SysError::Unsupported(format!(
                 "clone flags {unknown:#x} for a process"
@@ -341,6 +343,9 @@ impl Process {
             0
         };
         let mut child = self.fork_process(exit_signal, clear_child_tid)?;
+        if flags & CLONE_VFORK != 0 {
+            child.borrow_memory();
+        }
         let pid = child.ids().pid;
         let id = pid.to_le_bytes();
         if flags & CLONE_PARENT_SETTID != 0 {

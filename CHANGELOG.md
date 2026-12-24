@@ -28,8 +28,7 @@ then beta.
   ([#369](https://github.com/gonokie/budwood/issues/369)).
 - `--network` lets programs use the Mac's network: TCP and UDP, over IPv4 and
   IPv6. They cannot reach the Mac itself, but for the addresses given with
-  `--network-allow`, and nothing outside can connect to them. Android's apps
-  do not see a network yet
+  `--network-allow`, and nothing outside can connect to them
   ([#376](https://github.com/gonokie/budwood/issues/376)).
 - With `--network`, programs reach each other on `127.0.0.1` and `::1`. That
   is a loopback of their own: the Mac's `localhost` is out of reach, and a
@@ -41,6 +40,11 @@ then beta.
 - With `--network`, macOS looks names up for Android's programs, so the Mac's
   name servers, VPN and `/etc/hosts` apply
   ([#377](https://github.com/gonokie/budwood/issues/377)).
+- With `--network`, Android's apps see a network, which comes and goes with
+  the Mac's, and which Android finds to lead to the internet. An app without
+  the `INTERNET` permission gets no internet sockets. DNS queries that apps
+  write themselves are answered by macOS too
+  ([#378](https://github.com/gonokie/budwood/issues/378)).
 - `/proc/self/task` lists a program's threads. Some apps ended without it
   ([#373](https://github.com/gonokie/budwood/issues/373)).
 - Apps open the shared files Android lets them, such as photos in Gallery:

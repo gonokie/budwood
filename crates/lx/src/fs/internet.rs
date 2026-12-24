@@ -154,6 +154,9 @@ fn host_option(level: u32, name: u32, ipv6: bool, stream: bool) -> Option<HostOp
     })
 }
 
+/// The port of what throws away all it is sent.
+const DISCARD: u16 = 9;
+
 /// The addresses of a socket's two ends, as far as they are known here and
 /// not only to the host.
 #[derive(Debug, Clone, Copy, Default)]
@@ -164,6 +167,9 @@ struct Ends {
     program: Option<SocketAddr>,
     /// Whether a UDP socket asked for this was shut down.
     ended: bool,
+    /// Whether a UDP socket is connected to port 0 outside, which only
+    /// chooses its own address.
+    portless: bool,
 }
 
 /// A TCP or UDP socket.
@@ -208,6 +214,7 @@ impl InternetSocket {
             bound: Some(socket.seen(local)),
             program: Some(peer),
             ended: false,
+            portless: false,
         };
         Ok(socket)
     }
@@ -470,12 +477,19 @@ impl InternetSocket {
         Ok(())
     }
 
-    fn connect_outside(&self, to: SocketAddr) -> Result<(), Errno> {
+    fn connect_outside(&self, mut to: SocketAddr) -> Result<(), Errno> {
         self.check_outside(to)?;
         if !self.stream {
             self.ensure_bound()?;
             self.door.take_from(Senders::Outside);
-            lock(&self.ends).program = None;
+            let mut ends = lock(&self.ends);
+            ends.program = None;
+            ends.portless = to.port() == 0;
+            if ends.portless {
+                // macOS refuses that port. Its own address is the same with
+                // any other.
+                to.set_port(DISCARD);
+            }
         }
         let mut phase = lock(&self.phase);
         match *phase {
@@ -513,7 +527,10 @@ impl InternetSocket {
             };
         }
         self.door.take_from(Senders::Anyone);
-        lock(&self.ends).program = None;
+        let mut ends = lock(&self.ends);
+        ends.program = None;
+        ends.portless = false;
+        drop(ends);
         *lock(&self.phase) = Phase::Open;
         // SAFETY: an all-zero address is valid, and of family `AF_UNSPEC`.
         let nowhere: libc::sockaddr = unsafe { std::mem::zeroed() };
@@ -569,8 +586,12 @@ impl InternetSocket {
 
     /// The address it is connected to.
     pub fn peer_address(&self) -> Result<SocketAddr, Errno> {
-        if let Some(program) = lock(&self.ends).program {
+        let ends = *lock(&self.ends);
+        if let Some(program) = ends.program {
             return Ok(self.seen(program));
+        }
+        if ends.portless {
+            return Err(Errno::ENOTCONN);
         }
         platform::socket_name(self.host.as_raw_fd(), true)?.ok_or(Errno::ENOTCONN)
     }
@@ -656,6 +677,10 @@ impl InternetSocket {
             None => {
                 // It has a port from then on, even if it is not connected.
                 self.ensure_bound()?;
+                if lock(&self.ends).portless {
+                    // Nothing has that port to get it.
+                    return Ok(data.len());
+                }
                 self.send_outside(data, None)
             }
         }
@@ -908,6 +933,29 @@ mod tests {
         *lock(&socket.phase) = Phase::Connecting;
         let other = socket.while_connecting(Errno::ECONNRESET);
         assert_eq!(other, Errno::ECONNRESET);
+    }
+
+    #[test]
+    fn a_connection_to_port_0_only_chooses_an_address() {
+        let socket = InternetSocket::new(false, false, &Arc::default()).unwrap();
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = peer.local_addr().unwrap();
+        let nowhere = SocketAddr::new(at.ip(), 0);
+        socket.connect(Route::Mac(nowhere)).unwrap();
+        let host = platform::socket_name(socket.host.as_raw_fd(), false).unwrap();
+        assert_eq!(host.unwrap().ip(), at.ip());
+        assert_eq!(socket.peer_address(), Err(Errno::ENOTCONN));
+        assert_eq!(socket.send(b"lost", None), Ok(4));
+        // It can be connected again.
+        socket.connect(Route::Mac(at)).unwrap();
+        assert_eq!(socket.peer_address(), Ok(at));
+        socket.send(b"kept", None).unwrap();
+        let mut data = [0; 9];
+        assert_eq!(peer.recv(&mut data).unwrap(), 4);
+        assert_eq!(&data[..4], b"kept");
+        socket.connect(Route::Mac(nowhere)).unwrap();
+        socket.disconnect().unwrap();
+        assert_eq!(socket.send(b"", None), Err(Errno::EDESTADDRREQ));
     }
 
     #[test]

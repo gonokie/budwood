@@ -41,9 +41,9 @@ const TYPE_NAME: &str = "Ethernet";
 /// `NetworkCapabilities.TRANSPORT_ETHERNET`.
 const TRANSPORT_ETHERNET: i64 = 3;
 /// `NetworkCapabilities.NET_CAPABILITY_*`: not metered, the internet, not
-/// restricted, trusted, not a VPN, not roaming, foreground, not congested,
-/// not suspended, not managed by a carrier, and not short of bandwidth.
-const CAPABILITIES: [i64; 11] = [11, 12, 13, 14, 15, 18, 19, 20, 21, 28, 37];
+/// restricted, trusted, not a VPN, not roaming, not congested, not
+/// suspended, not managed by a carrier, and not short of bandwidth.
+const CAPABILITIES: [i64; 10] = [11, 12, 13, 14, 15, 18, 20, 21, 28, 37];
 /// How good the network is, as Android's own Ethernet says.
 const SCORE: i32 = 70;
 /// The network's interface, as netlink has it.
@@ -580,8 +580,9 @@ mod tests {
         for capability in [11, 12] {
             assert_ne!(has & 1 << capability, 0, "{capability}");
         }
-        // Not validated, nor behind a portal: Android finds out.
-        for capability in [16, 17] {
+        // Whether it is validated, behind a portal or in the foreground is
+        // Android's to say.
+        for capability in [16, 17, 19] {
             assert_eq!(has & 1 << capability, 0, "{capability}");
         }
         assert_eq!([(); 2].map(|()| data.i64()), [0, 1 << 3].map(Some));

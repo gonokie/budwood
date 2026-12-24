@@ -31,6 +31,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1
+  # What to mutate: not the macOS-only FFI shim, which Linux does not compile.
+  MUTANTS: --package lx --in-diff pr.diff --exclude crates/lx/src/platform/macos.rs
 
 jobs:
   lint:
@@ -164,10 +166,53 @@ jobs:
           tool: cargo-machete
       - run: cargo machete
 
-  mutants:
-    name: Mutation testing
+  # Every mutant of the lines a pull request changes in lx is tested, in
+  # several jobs side by side if there are many. lx's behaviour is covered by
+  # unit tests, which run here; the other crates' by VM tests, which hosted
+  # runners cannot run.
+  mutation-plan:
+    name: Plan mutation testing
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      count: ${{ steps.plan.outputs.count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-mutants
+      - id: plan
+        # One job for every 50 mutants, and at most 10.
+        run: |
+          git diff "origin/$GITHUB_BASE_REF...HEAD" -- crates/lx >pr.diff
+          mutants=0
+          if [ -s pr.diff ]; then
+            # shellcheck disable=SC2086 # several options
+            cargo mutants $MUTANTS --list --json >mutants.json
+            mutants=$(jq length mutants.json)
+          fi
+          count=$(((mutants + 49) / 50))
+          count=$((count > 10 ? 10 : count))
+          echo "$mutants mutants, in $count jobs" | tee -a "$GITHUB_STEP_SUMMARY"
+          {
+            echo "count=$count"
+            echo "shards=$(jq --null-input --compact-output "[range($count)]")"
+          } >>"$GITHUB_OUTPUT"
+
+  mutation-shard:
+    name: Mutants (${{ matrix.shard }})
+    needs: mutation-plan
+    if: needs.mutation-plan.outputs.count > 0
+    runs-on: ubuntu-latest
+    strategy:
+      # One run tells of every mutant that is missed.
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.mutation-plan.outputs.shards) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -179,23 +224,39 @@ jobs:
         with:
           tool: cargo-mutants
       - name: Mutate the changed lines of lx
-        # lx's behaviour is covered by unit tests, which run here; the
-        # other crates' by VM tests, which hosted runners cannot run.
+        env:
+          SHARD: ${{ matrix.shard }}/${{ needs.mutation-plan.outputs.count }}
         run: |
           git diff "origin/$GITHUB_BASE_REF...HEAD" -- crates/lx >pr.diff
-          if [ ! -s pr.diff ]; then
-            echo "No changes to crates/lx."
-            exit 0
-          fi
-          # Exit status 3 means only timeouts: a mutant that hangs a test
-          # was caught. Exclude the macOS-only FFI shim file not compiled on Linux.
-          cargo mutants --package lx --in-diff pr.diff --exclude crates/lx/src/platform/macos.rs --no-shuffle --jobs 4 --timeout 30 || [ $? -eq 3 ]
+          # Dealt out in turn, as slow mutants come together. Exit status 3
+          # means only timeouts: a mutant that hangs a test was caught.
+          # shellcheck disable=SC2086 # several options
+          cargo mutants $MUTANTS --shard "$SHARD" --sharding round-robin \
+            --no-shuffle --jobs 4 --timeout 30 || [ $? -eq 3 ]
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mutants
+          name: mutants-${{ matrix.shard }}
           path: mutants.out
           if-no-files-found: ignore
+
+  mutants:
+    name: Mutation testing
+    needs: [mutation-plan, mutation-shard]
+    # Even if one failed or was cancelled: a required check that is skipped
+    # counts as passed.
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every job passed, or there was nothing to test
+        env:
+          PLAN: ${{ needs.mutation-plan.result }}
+          COUNT: ${{ needs.mutation-plan.outputs.count }}
+          SHARDS: ${{ needs.mutation-shard.result }}
+        run: |
+          echo "plan: $PLAN; $COUNT jobs: $SHARDS"
+          [ "$PLAN" = success ]
+          [ "$SHARDS" = success ] || [ "$COUNT/$SHARDS" = 0/skipped ]
 
   scripts:
     name: Scripts

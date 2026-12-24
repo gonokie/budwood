@@ -673,16 +673,12 @@ impl AddressSpace {
 
     /// Unmaps every page in `start..end` and drops the VMAs.
     fn release(&mut self, start: u64, end: u64) {
-        let mut windows: Vec<Arc<Window>> = Vec::new();
-        let mut pieces = Vec::new();
-        for vma in self.vmas.overlapping(start, end) {
-            pieces.push((vma.start.max(start), vma.end.min(end)));
-            if let Backing::Shared { window, .. } = &vma.backing
-                && !windows.iter().any(|other| Arc::ptr_eq(other, window))
-            {
-                windows.push(Arc::clone(window));
-            }
-        }
+        let (windows, _) = self.windows_in(start, end);
+        let pieces: Vec<(u64, u64)> = self
+            .vmas
+            .overlapping(start, end)
+            .map(|v| (v.start.max(start), v.end.min(end)))
+            .collect();
         for (from, to) in pieces {
             self.drop_pages(from, to);
         }

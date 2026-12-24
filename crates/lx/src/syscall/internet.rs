@@ -66,7 +66,12 @@ impl Process {
             (SOCK_RAW, _) => return Err(Errno::EPERM.into()),
             _ => return Err(Errno::ESOCKTNOSUPPORT.into()),
         };
-        let loopback = self.network()?.loopback();
+        let uid = self.credentials().uid.real;
+        let network = self.network()?;
+        if !network.lets(uid) {
+            return Err(Errno::EPERM.into());
+        }
+        let loopback = network.loopback();
         let socket = InternetSocket::new(ipv6, stream, loopback)?;
         Ok(self.install(|status| Description::internet(socket, status), flags)?)
     }
@@ -479,6 +484,54 @@ mod tests {
         for domain in [INET, INET6, 16] {
             let made = p.syscall(nr::SOCKET, [domain, SOCK_STREAM, 0, 0, 0, 0]);
             assert!(matches!(made, Err(SyscallError::Unsupported(_))));
+        }
+    }
+
+    #[test]
+    fn who_androids_map_says_may_have_one() {
+        use crate::bpf::{Map, MapSpec, map_type};
+        use crate::process::Identity;
+        let map = Map::new(
+            MapSpec {
+                kind: map_type::HASH,
+                key_size: 4,
+                value_size: 1,
+                max_entries: 9,
+                flags: 0,
+                name: [0; crate::bpf::NAME_LEN],
+            },
+            1,
+        )
+        .unwrap();
+        // The bit for the internet is 4.
+        for (app, permissions) in [(10_001u32, 0), (10_002, 4), (10_003, 12), (10_004, 8)] {
+            map.update(&app.to_le_bytes(), &[permissions], 0).unwrap();
+        }
+        for (uid, allowed) in [
+            (10_001, false),
+            (10_002, true),
+            (10_003, true),
+            (10_004, false),
+            (1_010_001, false),
+            (1_010_002, true),
+            // Not in the map.
+            (10_005, true),
+        ] {
+            let kernel = crate::kernel::Kernel::new();
+            kernel.set_network(Network::default().with_permissions(Arc::clone(&map)));
+            let ids = Identity {
+                pid: 1,
+                ppid: 0,
+                uid,
+                gid: uid,
+            };
+            let (mut p, _) = process_of(&kernel, ids, std::path::Path::new("/"));
+            for domain in [INET, INET6] {
+                let made = p.syscall(nr::SOCKET, [domain, SOCK_STREAM, 0, 0, 0, 0]);
+                assert_eq!(made != err(Errno::EPERM), allowed, "{uid}");
+            }
+            let unix = p.syscall(nr::SOCKET, [1, SOCK_STREAM, 0, 0, 0, 0]);
+            assert!(unix.is_ok(), "only the internet's");
         }
     }
 

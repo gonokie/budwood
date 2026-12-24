@@ -49,6 +49,7 @@ use lx::syscall::{
 use lx::vendor::Vendor;
 use lx::wait::Waiter;
 
+use crate::bpfloader::PERMISSIONS;
 use crate::init::{Request, Services};
 use crate::lmkd::{Apps, Pressure, Victim};
 use crate::names::{self, Names};
@@ -318,7 +319,12 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
         kernel.add_input(Arc::clone(device));
     }
     if let Some(reachable) = &config.network {
-        kernel.set_network(Network::new(reachable.clone()));
+        let permissions = |pin: &crate::bpfloader::Ready| pin.map(PERMISSIONS).cloned();
+        let network = Network::new(reachable.clone());
+        kernel.set_network(match launch.bpf.iter().find_map(permissions) {
+            Some(permissions) => network.with_permissions(permissions),
+            None => network,
+        });
         kernel.serve_streams(names::SOCKET_PATH, Arc::new(Names::default()));
     }
     if let Some(vendor) = &launch.vendor {

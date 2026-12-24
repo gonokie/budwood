@@ -8,6 +8,10 @@
 //! A request ends with a zero byte. The answer to one that worked is the
 //! code 222 and what was found, and to another the code 401. Numbers are
 //! 32 bits, big-endian, and strings follow their length.
+//!
+//! `resnsend` is another matter: a whole DNS message, in base64 (see
+//! [`dns`](crate::dns)). Its answer has no code, but the DNS status, or a
+//! negative error number, and then the message that answers.
 
 use std::ffi::{CStr, CString};
 use std::net::{IpAddr, SocketAddr};
@@ -18,14 +22,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use lx::fs::{Answers, StreamConnection, StreamService, Ucred};
 use lx::network::{address_at, to_host, to_linux};
 
+use crate::dns;
+
 /// Where programs ask.
 pub const SOCKET_PATH: &[u8] = b"/dev/socket/dnsproxyd";
 
 /// The codes answers start with (netd's `ResponseCode.h`).
 const FOUND: &[u8] = b"222\0";
 const FAILED: &[u8] = b"401\0";
-/// The longest request: a name has at most 255 bytes.
-const REQUEST_MAX: usize = 1024;
+/// The longest request, as netd has it.
+const REQUEST_MAX: usize = 4096;
+/// Linux's `EIO`.
+const EIO: i32 = 5;
 /// The most lookups at once, for all programs. Each has a thread, as macOS
 /// may take seconds for one.
 const LOOKUPS_MAX: usize = 128;
@@ -85,7 +93,11 @@ impl StreamConnection for Client {
                 .and_then(Request::parse)
                 .is_some_and(|request| self.names.start(request, self.answers.clone()));
             if !started {
-                refused.extend(failed());
+                refused.extend(if line.starts_with(b"resnsend ") {
+                    (-EIO).to_be_bytes().to_vec()
+                } else {
+                    failed()
+                });
             }
         }
         if self.asked.len() > REQUEST_MAX {
@@ -151,6 +163,10 @@ enum Request {
     Host { name: CString, ipv6: bool },
     /// `gethostbyaddr`: whose address this is.
     Owner(IpAddr),
+    /// `resnsend`: a DNS message.
+    Message(Vec<u8>),
+    /// `getdnsnetid`: the network whose names are used for one.
+    Network(u32),
 }
 
 impl Request {
@@ -189,6 +205,8 @@ impl Request {
                 },
             }),
             ["gethostbyaddr", address, _, _, _] => address.parse().ok().map(Self::Owner),
+            ["resnsend", _, _, message] => from_base64(message.as_bytes()).map(Self::Message),
+            ["getdnsnetid", network] => network.parse().ok().map(Self::Network),
             _ => None,
         }
     }
@@ -230,9 +248,49 @@ impl Request {
                 let name = owner(*address)?;
                 put_host(&mut answer, &name, &[*address]);
             }
+            Self::Message(message) => {
+                answer.clear();
+                match dns::answer(message) {
+                    Ok(message) => {
+                        // `NOERROR`.
+                        put_number(&mut answer, 0);
+                        put(&mut answer, &message);
+                    }
+                    Err(errno) => put_number(&mut answer, (-errno).cast_unsigned()),
+                }
+            }
+            // Every network's names are the Mac's.
+            Self::Network(network) => put_number(&mut answer, *network),
         }
         Some(answer)
     }
+}
+
+/// What `text` says in base64, with or without its `=`s.
+fn from_base64(text: &[u8]) -> Option<Vec<u8>> {
+    let end = text.iter().rposition(|&byte| byte != b'=')? + 1;
+    let mut bytes = Vec::with_capacity(end / 4 * 3 + 2);
+    for group in text[..end].chunks(4) {
+        let mut bits = 0;
+        for &byte in group {
+            let value = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            };
+            bits = bits << 6 | u32::from(value);
+        }
+        bits <<= 6 * (4 - group.len());
+        // One digit alone is less than a byte.
+        if group.len() == 1 {
+            return None;
+        }
+        bytes.extend(&bits.to_be_bytes()[1..group.len()]);
+    }
+    Some(bytes)
 }
 
 fn put_number(answer: &mut Vec<u8>, number: u32) {
@@ -368,6 +426,38 @@ mod tests {
     }
 
     #[test]
+    fn base64_is_read() {
+        for (text, bytes) in [
+            ("AQID", Some(&[1, 2, 3][..])),
+            ("AQI=", Some(&[1, 2])),
+            ("AQ==", Some(&[1])),
+            ("AQ", Some(&[1])),
+            ("+/+/az09", Some(&[251, 255, 191, 107, 61, 61])),
+            ("AQIDA", None),
+            ("A-==", None),
+            ("", None),
+        ] {
+            assert_eq!(from_base64(text.as_bytes()).as_deref(), bytes, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_whole_message_is_answered() {
+        // `localhost`'s IPv4 address.
+        let message = b"\xab\xcd\x01\0\0\x01\0\0\0\0\0\0\x09localhost\0\0\x01\0\x01";
+        let answer = Request::Message(message.to_vec()).answer().unwrap();
+        assert_eq!(answer[..4], [0; 4], "no error");
+        let size = u32::from_be_bytes(answer[4..8].try_into().unwrap());
+        assert_eq!(answer.len(), 8 + usize::try_from(size).unwrap());
+        assert_eq!(answer[8..10], message[..2]);
+        assert_eq!(answer[answer.len() - 4..], [127, 0, 0, 1]);
+        let answer = Request::Message(vec![1]).answer().unwrap();
+        assert_eq!(answer, (-22i32).to_be_bytes());
+        let answer = Request::Network(100).answer().unwrap();
+        assert_eq!(answer, b"222\0\0\0\0\x64");
+    }
+
+    #[test]
     fn requests_as_androids_library_writes_them() {
         for (line, request) in [
             (
@@ -409,7 +499,10 @@ mod tests {
             ("gethostbyname 0 localhost 3", None),
             ("getaddrinfo a b c 0 0 0 0", None),
             ("getaddrinfo a", None),
-            ("resnsend 0 0 AAAA", None),
+            ("resnsend 0 0 AAA=", Some(Request::Message(vec![0, 0]))),
+            ("resnsend 0 0 A?==", None),
+            ("getdnsnetid 100", Some(Request::Network(100))),
+            ("getdnsnetid x", None),
             ("", None),
         ] {
             assert_eq!(Request::parse(line), request, "{line}");

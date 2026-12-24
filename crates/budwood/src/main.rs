@@ -15,6 +15,7 @@ use budwood::audio;
 use budwood::bpfloader;
 use budwood::cli::{self, Command};
 use budwood::compositor::{self, Compositor, Display, HEADLESS};
+use budwood::connectivity::Connectivity;
 use budwood::data;
 use budwood::dnsresolver;
 use budwood::gatekeeper;
@@ -293,7 +294,8 @@ fn run(
             // Nor are its disks anything but macOS's.
             binder_services.extend(vold::services(&root, owners, Arc::clone(&shared_system)));
             // And its network macOS's.
-            binder_services.push(netd::service());
+            let network = config.network.as_ref().map(|_| Connectivity::default());
+            binder_services.push(netd::service(network));
             // And its names macOS's to resolve.
             binder_services.push(dnsresolver::service());
             // Its user is the Mac's, with no lock screen of Android's.

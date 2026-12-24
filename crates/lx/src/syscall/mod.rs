@@ -16,6 +16,7 @@ mod futex;
 pub mod gralloc;
 mod info;
 mod inotify;
+mod internet;
 mod io;
 mod kept;
 mod limits;

@@ -31,6 +31,7 @@ pub mod loader;
 pub mod mem;
 pub mod mm;
 pub mod mmu;
+pub mod network;
 mod platform;
 pub mod process;
 pub mod procfs;

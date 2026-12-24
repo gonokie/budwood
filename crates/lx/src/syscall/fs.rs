@@ -1108,6 +1108,7 @@ impl Process {
         let bytes = match (file.object_ref(), file.host()) {
             (Some(Object::Pipe(end)), _) => Some(end.available() as u64),
             (Some(Object::Inotify(inotify)), _) => Some(inotify.available() as u64),
+            (Some(Object::Internet(socket)), _) => Some(socket.available()?.into()),
             (_, Some(host)) => match host.left()? {
                 None if !host.is_fifo() => return Err(Errno::ENOTTY.into()),
                 left => left.map(i64::cast_unsigned),

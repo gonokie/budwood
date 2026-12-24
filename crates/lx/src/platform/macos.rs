@@ -1,11 +1,17 @@
 //! macOS host implementations for [`crate::platform`].
 
 use std::ffi::CStr;
-use std::os::fd::RawFd;
+use std::net::SocketAddr;
+use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::errno::Errno;
+use crate::platform::{
+    HostAddress, done, host_connect, host_name, host_send, internet_kind, opened,
+    set_socket_option, socket_option,
+};
+use crate::wait::events;
 
 /// Host clock backing Linux `CLOCK_MONOTONIC` (stops during suspend).
 pub(crate) const CLOCK_MONOTONIC: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
@@ -270,4 +276,225 @@ pub(crate) fn counter_ratio() -> Option<(u16, u16)> {
     // A larger one could overflow after some years of uptime.
     let numer = u16::try_from(info.numer).ok().filter(|&n| n <= 1000)?;
     Some((numer, u16::try_from(info.denom).ok()?))
+}
+
+/// `SO_LINGER` with its time in seconds, as Linux's is.
+pub(crate) const SO_LINGER_SECONDS: libc::c_int = libc::SO_LINGER_SEC;
+/// How long a connection is idle before its first keep-alive probe.
+pub(crate) const TCP_KEEPIDLE: libc::c_int = libc::TCP_KEEPALIVE;
+
+/// A new TCP (`stream`) or UDP socket over IPv6 or IPv4, which never
+/// blocks, raises no signal, and is closed in programs budwood starts.
+pub(crate) fn internet_socket(ipv6: bool, stream: bool) -> Result<OwnedFd, Errno> {
+    let (family, kind) = internet_kind(ipv6, stream);
+    // SAFETY: `socket` has no memory-safety preconditions.
+    let fd = unsafe { libc::socket(family, kind, 0) };
+    // SAFETY: just opened, and owned by nothing else.
+    let socket = unsafe { opened(fd) }?;
+    // SAFETY: changing the flags of a descriptor we own.
+    let closed = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    // SAFETY: as above.
+    let waits_not = unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
+    if (closed, waits_not) != (0, 0) {
+        return Err(Errno::last_host());
+    }
+    set_socket_option(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1i32)?;
+    if !stream {
+        // Room for the largest datagram: macOS's own allows 9 KiB.
+        set_socket_option(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, 1i32 << 17)?;
+    }
+    Ok(socket)
+}
+
+/// Connects socket `fd`, or says how that goes if it was `connecting`:
+/// macOS says it is connected already, even when connecting failed, where
+/// Linux says how it went.
+pub(crate) fn connect(fd: RawFd, to: &HostAddress, connecting: bool) -> Result<(), Errno> {
+    match host_connect(fd, to) {
+        Err(Errno::EISCONN) if connecting => {
+            match socket_option(fd, libc::SOL_SOCKET, libc::SO_ERROR)? {
+                0 => Ok(()),
+                error => Err(Errno::from_host(error)),
+            }
+        }
+        done => done,
+    }
+}
+
+/// Sends `data`, to an address if given. macOS takes none on a connected
+/// socket, even its own; and it says when a datagram finds no room on its
+/// way out, where Linux loses it, as may happen to any. A `stream` loses
+/// nothing.
+pub(crate) fn send(
+    fd: RawFd,
+    data: &[u8],
+    to: Option<&HostAddress>,
+    stream: bool,
+) -> Result<usize, Errno> {
+    let mut sent = host_send(fd, data, to, 0);
+    if let (Err(Errno::EISCONN), Some((to, _))) = (sent, to)
+        && host_name(fd, true)? == crate::network::from_host(to)
+    {
+        sent = host_send(fd, data, None, 0);
+    }
+    match sent {
+        Err(Errno::ENOBUFS) if !stream => Ok(data.len()),
+        sent => sent,
+    }
+}
+
+/// The address socket `fd` has, or if `peer` is connected to. macOS forgets
+/// them when the connection ends, and says `EINVAL`.
+pub(crate) fn socket_name(fd: RawFd, peer: bool) -> Result<Option<SocketAddr>, Errno> {
+    match host_name(fd, peer) {
+        Err(Errno::EINVAL) => Ok(None),
+        name => name,
+    }
+}
+
+/// Lets a socket bind an address in use, as Linux's `SO_REUSEADDR` does.
+/// For UDP, macOS wants `SO_REUSEPORT` as well.
+pub(crate) fn reuse_address(fd: RawFd, stream: bool, on: bool) -> Result<(), Errno> {
+    let on = i32::from(on);
+    set_socket_option(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, on)?;
+    if stream {
+        Ok(())
+    } else {
+        set_socket_option(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, on)
+    }
+}
+
+/// How many bytes socket `fd` has to read: of the next message only, for
+/// UDP, as on Linux. macOS's `FIONREAD` counts more.
+pub(crate) fn unread(fd: RawFd) -> Result<u32, Errno> {
+    socket_option(fd, libc::SOL_SOCKET, libc::SO_NREAD).map(i32::unsigned_abs)
+}
+
+fn poll_for(fd: RawFd, wanted: libc::c_short) -> libc::c_short {
+    let mut entry = libc::pollfd {
+        fd,
+        events: wanted,
+        revents: 0,
+    };
+    // SAFETY: one valid `pollfd`; it does not wait.
+    if unsafe { libc::poll(&raw mut entry, 1, 0) } < 0 {
+        return 0;
+    }
+    entry.revents
+}
+
+/// What Linux's `poll` would say of connected or connecting socket `fd`.
+///
+/// macOS says less: once either direction ends it reports `POLLHUP`, and
+/// no longer whether there is room to write; and it never reports a failed
+/// connection as `POLLERR`. Asking about each direction by itself tells
+/// which has ended, and a peek shows an error without taking it.
+pub(crate) fn socket_readiness(fd: RawFd) -> u32 {
+    const READ: u32 = events::IN | events::RDNORM;
+    const WRITE: u32 = events::OUT | events::WRNORM;
+    let both = poll_for(fd, libc::POLLIN | libc::POLLOUT);
+    let mut ready = 0;
+    if both & libc::POLLIN != 0 {
+        ready |= READ;
+    }
+    if both & libc::POLLOUT != 0 {
+        ready |= WRITE;
+    }
+    if both & libc::POLLHUP == 0 {
+        return ready;
+    }
+    let mut byte = 0u8;
+    // SAFETY: `byte` is valid for the one byte asked for.
+    let peeked = unsafe { libc::recv(fd, (&raw mut byte).cast(), 1, libc::MSG_PEEK) };
+    if peeked < 0 && Errno::last_host() != Errno::EAGAIN {
+        return READ | WRITE | events::RDHUP | events::HUP | events::ERR;
+    }
+    let write = poll_for(fd, libc::POLLOUT);
+    if write != 0 {
+        // Writing after the end fails at once, so it does not wait.
+        ready |= WRITE;
+    }
+    if poll_for(fd, libc::POLLIN) & libc::POLLHUP != 0 {
+        ready |= READ | events::RDHUP;
+        if write & libc::POLLHUP != 0 {
+            ready |= events::HUP;
+        }
+    }
+    ready
+}
+
+/// Hears of changes to many sockets, for one thread: a `kqueue`.
+#[derive(Debug)]
+pub(crate) struct SocketWatcher(OwnedFd);
+
+impl SocketWatcher {
+    /// One that watches nothing yet.
+    pub(crate) fn new() -> Result<Self, Errno> {
+        // SAFETY: `kqueue` has no preconditions. macOS does not pass one on
+        // to programs budwood starts.
+        let fd = unsafe { libc::kqueue() };
+        // SAFETY: just opened, and owned by nothing else.
+        unsafe { opened(fd) }.map(Self)
+    }
+
+    /// Reports `fd`'s changes as `id`'s, until it is closed.
+    pub(crate) fn add(&self, fd: RawFd, id: u64) -> Result<(), Errno> {
+        let change = |filter| libc::kevent64_s {
+            ident: fd.cast_unsigned().into(),
+            filter,
+            // Changes, not states: nothing has to be asked for again.
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: 0,
+            data: 0,
+            udata: id,
+            ext: [0; 2],
+        };
+        let changes = [change(libc::EVFILT_READ), change(libc::EVFILT_WRITE)];
+        // SAFETY: `changes` holds two valid changes; no events are asked for.
+        done(unsafe {
+            libc::kevent64(
+                self.0.as_raw_fd(),
+                changes.as_ptr(),
+                2,
+                std::ptr::null_mut(),
+                0,
+                0,
+                std::ptr::null(),
+            )
+        })
+    }
+
+    /// Waits for changes, and gives each with its socket's `id`.
+    pub(crate) fn wait(&self) -> Vec<(u64, u32)> {
+        const MOST: i32 = 64;
+        // SAFETY: an all-zero `kevent64_s` is a valid value for the call
+        // to fill.
+        let mut changed: [libc::kevent64_s; MOST as usize] = unsafe { std::mem::zeroed() };
+        // SAFETY: `changed` has room for the events asked for.
+        let count = unsafe {
+            libc::kevent64(
+                self.0.as_raw_fd(),
+                std::ptr::null(),
+                0,
+                changed.as_mut_ptr(),
+                MOST,
+                0,
+                std::ptr::null(),
+            )
+        };
+        changed[..usize::try_from(count).unwrap_or(0)]
+            .iter()
+            .map(|event| {
+                let mut what = if event.filter == libc::EVFILT_READ {
+                    events::IN | events::RDNORM
+                } else {
+                    events::OUT | events::WRNORM
+                };
+                if event.flags & libc::EV_EOF != 0 {
+                    what |= events::RDHUP | events::HUP | events::ERR;
+                }
+                (event.udata, what)
+            })
+            .collect()
+    }
 }

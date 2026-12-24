@@ -55,12 +55,21 @@ impl Errno {
     pub const EOPNOTSUPP: Self = Self(95);
     pub const EAFNOSUPPORT: Self = Self(97);
     pub const EADDRINUSE: Self = Self(98);
+    pub const EADDRNOTAVAIL: Self = Self(99);
+    pub const ENETDOWN: Self = Self(100);
+    pub const ENETUNREACH: Self = Self(101);
+    pub const ENETRESET: Self = Self(102);
+    pub const ECONNABORTED: Self = Self(103);
     pub const ECONNRESET: Self = Self(104);
     pub const ENOBUFS: Self = Self(105);
     pub const EISCONN: Self = Self(106);
     pub const ENOTCONN: Self = Self(107);
     pub const ETIMEDOUT: Self = Self(110);
     pub const ECONNREFUSED: Self = Self(111);
+    pub const EHOSTDOWN: Self = Self(112);
+    pub const EHOSTUNREACH: Self = Self(113);
+    pub const EALREADY: Self = Self(114);
+    pub const EINPROGRESS: Self = Self(115);
     pub const EDQUOT: Self = Self(122);
     // Linux's codes for a call a signal cut short, which never reach the
     // program: delivering the signal turns them into a restart or `EINTR`.
@@ -133,6 +142,15 @@ impl Errno {
             libc::EISCONN => Self::EISCONN,
             libc::ENOTCONN => Self::ENOTCONN,
             libc::ECONNREFUSED => Self::ECONNREFUSED,
+            libc::EADDRNOTAVAIL => Self::EADDRNOTAVAIL,
+            libc::ENETDOWN => Self::ENETDOWN,
+            libc::ENETUNREACH => Self::ENETUNREACH,
+            libc::ENETRESET => Self::ENETRESET,
+            libc::ECONNABORTED => Self::ECONNABORTED,
+            libc::EHOSTDOWN => Self::EHOSTDOWN,
+            libc::EHOSTUNREACH => Self::EHOSTUNREACH,
+            libc::EALREADY => Self::EALREADY,
+            libc::EINPROGRESS => Self::EINPROGRESS,
             _ => Self::EIO,
         }
     }
@@ -253,6 +271,19 @@ mod tests {
         assert_eq!(Errno::from_host(libc::ENOTCONN), Errno(107));
         assert_eq!(Errno::from_host(libc::ENOTSOCK), Errno(88));
         assert_eq!(Errno::from_host(libc::EMSGSIZE), Errno(90));
+        for (host, linux) in [
+            (libc::EADDRNOTAVAIL, 99),
+            (libc::ENETDOWN, 100),
+            (libc::ENETUNREACH, 101),
+            (libc::ENETRESET, 102),
+            (libc::ECONNABORTED, 103),
+            (libc::EHOSTDOWN, 112),
+            (libc::EHOSTUNREACH, 113),
+            (libc::EALREADY, 114),
+            (libc::EINPROGRESS, 115),
+        ] {
+            assert_eq!(Errno::from_host(host), Errno(linux));
+        }
         #[cfg(target_os = "macos")]
         let unmapped = libc::EAUTH;
         #[cfg(not(target_os = "macos"))]

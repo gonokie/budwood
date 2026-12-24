@@ -1,4 +1,5 @@
-//! Socket calls, for Unix domain sockets: `socket`, `socketpair`, `bind`,
+//! Socket calls, for Unix domain sockets and, with `internet.rs`, for
+//! internet ones: `socket`, `socketpair`, `bind`,
 //! `listen`, `accept4`, `connect`, `getsockname`, `getpeername`, `sendto`,
 //! `recvfrom`, `sendmsg`, `recvmsg`, `shutdown`, `setsockopt` and
 //! `getsockopt`, and `read` and `write` on sockets.
@@ -7,11 +8,13 @@
 //! [`Resume`] that tries again, keeping what it has done; `SO_RCVTIMEO` and
 //! `SO_SNDTIMEO` bound the sleep.
 
+use std::net::SocketAddr;
 use std::os::unix::fs::FileTypeExt as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::fs::CWD;
+use super::internet::{internet, internet_option};
 use super::io::Io;
 use super::pending::Sender;
 use super::signal::Target;
@@ -21,11 +24,12 @@ use crate::clock::Deadline;
 use crate::creds::cap;
 use crate::errno::Errno;
 use crate::fs::{
-    AF_UNIX, Address, Description, Follow, Lookup, Name, OVERFLOW_ID, OpenFlags, Peer, Received,
-    Resolved, SCM_MAX_FD, Shutdown, SocketType, Ucred, UnixSocket, access, create_socket_file,
-    fd_arg, socket_at,
+    AF_UNIX, Address, Description, Follow, InternetSocket, Lookup, Name, OVERFLOW_ID, Object,
+    OpenFlags, Peer, Received, Resolved, SCM_MAX_FD, Shutdown, SocketType, Ucred, UnixSocket,
+    access, create_socket_file, fd_arg, socket_at,
 };
 use crate::layout::to_usize;
+use crate::network::to_linux;
 use crate::process::Process;
 use crate::signal::Signal;
 use crate::vma::Access;
@@ -33,11 +37,12 @@ use crate::wait::{WaitEnd, Waiter, events};
 
 /// `AF_UNSPEC`, which disconnects a datagram socket.
 const AF_UNSPEC: u16 = 0;
-/// Address families budwood does not have yet.
-const AF_INET: u64 = 2;
-const AF_INET6: u64 = 10;
+/// The internet's address families.
+const AF_INET: u64 = crate::network::AF_INET as u64;
+const AF_INET6: u64 = crate::network::AF_INET6 as u64;
 /// `AF_KEY`, IPsec's key management.
 const AF_KEY: u64 = 15;
+/// Netlink, which budwood does not have yet.
 const AF_NETLINK: u64 = 16;
 /// `SOCK_RAW`, the only type of a `PF_KEY` socket.
 const SOCK_RAW: u64 = 3;
@@ -46,8 +51,8 @@ const PF_KEY_V2: u64 = 2;
 /// The largest `struct sockaddr_un`.
 const SOCKADDR_UN_SIZE: u64 = 110;
 /// `SOCK_NONBLOCK` and `SOCK_CLOEXEC`, which `socket`'s type may carry.
-const SOCK_NONBLOCK: u64 = OpenFlags::NONBLOCK as u64;
-const SOCK_CLOEXEC: u64 = OpenFlags::CLOEXEC as u64;
+pub(super) const SOCK_NONBLOCK: u64 = OpenFlags::NONBLOCK as u64;
+pub(super) const SOCK_CLOEXEC: u64 = OpenFlags::CLOEXEC as u64;
 /// The flags a socket's type may carry.
 const SOCK_FLAGS: u64 = SOCK_NONBLOCK | SOCK_CLOEXEC;
 /// `SOL_SOCKET`, and the control message types at that level.
@@ -123,12 +128,67 @@ fn cmsg_align(len: usize) -> usize {
     len.next_multiple_of(8)
 }
 
+/// A socket of either kind, for what both do alike.
+#[derive(Debug, Clone, Copy)]
+enum AnySocket<'a> {
+    Unix(&'a Arc<UnixSocket>),
+    Internet(&'a InternetSocket),
+}
+
+impl<'a> AnySocket<'a> {
+    /// The socket `file` is.
+    fn of(file: &'a Description) -> Self {
+        match file.as_internet() {
+            Some(socket) => Self::Internet(socket),
+            None => Self::Unix(file.as_socket().expect("a socket")),
+        }
+    }
+
+    fn kind(self) -> SocketType {
+        match self {
+            Self::Unix(socket) => socket.kind(),
+            Self::Internet(socket) => socket.kind(),
+        }
+    }
+
+    /// How long receiving and sending may wait, if not forever.
+    fn timeouts(self) -> (Option<Duration>, Option<Duration>) {
+        match self {
+            Self::Unix(socket) => socket.timeouts(),
+            Self::Internet(socket) => socket.timeouts(),
+        }
+    }
+
+    fn set_timeout(self, receive: bool, timeout: Option<Duration>) {
+        match self {
+            Self::Unix(socket) => socket.set_timeout(receive, timeout),
+            Self::Internet(socket) => socket.set_timeout(receive, timeout),
+        }
+    }
+
+    fn recv(self, room: usize, peek: bool) -> Result<Received, Errno> {
+        match self {
+            Self::Unix(socket) => socket.recv(room, peek),
+            Self::Internet(socket) => socket.recv(room, peek),
+        }
+    }
+}
+
+/// Where a send goes, if not where its socket is connected to.
+#[derive(Debug, Clone)]
+enum Destination {
+    /// A Unix socket or service.
+    Peer(Peer),
+    /// An internet address, which was checked.
+    Internet(SocketAddr),
+}
+
 /// A send in progress.
 struct Outgoing {
     file: Arc<Description>,
     data: Vec<u8>,
     rights: Vec<Arc<Description>>,
-    to: Option<Peer>,
+    to: Option<Destination>,
     /// Whether to sleep while nothing fits.
     blocking: bool,
     /// Whether a broken connection raises `SIGPIPE`.
@@ -183,12 +243,28 @@ impl Process {
     /// `PF_KEY` socket, whose messages are refused, and `ENOTSOCK` for
     /// anything else.
     fn socket_of(&self, fd: u64) -> Result<(Arc<Description>, Arc<UnixSocket>), Errno> {
-        let file = Arc::clone(self.fds.get(fd_arg(fd)?)?);
-        if let Some(crate::fs::Object::KeySocket(_)) = file.object_ref() {
-            return Err(Errno::EOPNOTSUPP);
-        }
-        let socket = Arc::clone(file.as_socket().ok_or(Errno::ENOTSOCK)?);
+        let file = self.socket_file(fd)?;
+        let socket = Arc::clone(file.as_socket().ok_or(Errno::EOPNOTSUPP)?);
         Ok((file, socket))
+    }
+
+    /// The description behind `fd`, a Unix or an internet socket; see
+    /// [`Process::socket_of`].
+    fn socket_file(&self, fd: u64) -> Result<Arc<Description>, Errno> {
+        let file = self.fds.get(fd_arg(fd)?)?;
+        if let Some(Object::KeySocket(_)) = file.object_ref() {
+            Err(Errno::EOPNOTSUPP)
+        } else if file.is_socket() {
+            Ok(Arc::clone(file))
+        } else {
+            Err(Errno::ENOTSOCK)
+        }
+    }
+
+    /// The description behind `fd`, if it is an internet socket.
+    fn internet_of(&self, fd: u64) -> Option<Arc<Description>> {
+        let file = self.fds.get(fd_arg(fd).ok()?).ok()?;
+        file.as_internet().map(|_| Arc::clone(file))
     }
 
     /// Checks `socket` and `socketpair` arguments: the type and the
@@ -222,7 +298,11 @@ impl Process {
 
     /// Installs the description `make` makes, with `O_NONBLOCK` and the
     /// descriptor's `FD_CLOEXEC` from `flags`.
-    fn install(&mut self, make: impl FnOnce(u32) -> Description, flags: u64) -> Result<u64, Errno> {
+    pub(super) fn install(
+        &mut self,
+        make: impl FnOnce(u32) -> Description,
+        flags: u64,
+    ) -> Result<u64, Errno> {
         let status = u32::try_from(flags & SOCK_NONBLOCK).expect("one flag");
         Ok(self
             .fds
@@ -233,6 +313,9 @@ impl Process {
     pub(super) fn sys_socket(&mut self, domain: u64, kind: u64, protocol: u64) -> SysResult {
         if domain & 0xffff_ffff == AF_KEY {
             return self.key_socket(kind, protocol);
+        }
+        if matches!(domain & 0xffff_ffff, AF_INET | AF_INET6) && self.kernel().network().is_some() {
+            return self.internet_socket(domain & 0xffff_ffff == AF_INET6, kind, protocol);
         }
         let (kind, flags) = Self::socket_args(domain, kind, protocol)?;
         let socket = UnixSocket::new(kind, self.ucred());
@@ -355,6 +438,9 @@ impl Process {
 
     /// `bind(fd, addr, addrlen)`.
     pub(super) fn sys_bind(&mut self, fd: u64, addr: u64, len: u64) -> SysResult {
+        if let Some(file) = self.internet_of(fd) {
+            return self.internet_bind(&file, addr, len);
+        }
         let (_, socket) = self.socket_of(fd)?;
         let address = match self.read_sockaddr(addr, len)? {
             SockAddr::Unnamed => None,
@@ -428,6 +514,10 @@ impl Process {
 
     /// `listen(fd, backlog)`.
     pub(super) fn sys_listen(&mut self, fd: u64, backlog: u64) -> SysResult {
+        if let Some(file) = self.internet_of(fd) {
+            internet(&file).listen()?;
+            return Ok(0);
+        }
         let (_, socket) = self.socket_of(fd)?;
         // A C `int`; a negative backlog asks for the most.
         let backlog =
@@ -443,6 +533,9 @@ impl Process {
         addr: u64,
         len: u64,
     ) -> Result<SyscallResult, SysError> {
+        if let Some(file) = self.internet_of(fd) {
+            return self.internet_connect(file, addr, len);
+        }
         let (file, socket) = self.socket_of(fd)?;
         let addr = self.read_sockaddr(addr, len)?;
         if addr == SockAddr::Unspec && socket.kind() == SocketType::Datagram {
@@ -492,6 +585,10 @@ impl Process {
     ) -> Result<SyscallResult, SysError> {
         if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
             return Err(Errno::EINVAL.into());
+        }
+        if let Some(file) = self.internet_of(fd) {
+            let until = deadline(internet(&file).timeouts().0);
+            return self.internet_accept(file, until);
         }
         let (file, socket) = self.socket_of(fd)?;
         let until = deadline(socket.timeouts().0);
@@ -553,6 +650,16 @@ impl Process {
         addrlen: u64,
         peer: bool,
     ) -> SysResult {
+        if let Some(file) = self.internet_of(fd) {
+            let socket = internet(&file);
+            let address = if peer {
+                socket.peer_address()?
+            } else {
+                socket.address()?
+            };
+            self.write_sockaddr(addr, addrlen, &to_linux(address))?;
+            return Ok(0);
+        }
         let (_, socket) = self.socket_of(fd)?;
         let address = if peer {
             socket.peer_address()?
@@ -571,6 +678,10 @@ impl Process {
             2 => Shutdown::Both,
             _ => return Err(Errno::EINVAL.into()),
         };
+        if let Some(file) = self.internet_of(fd) {
+            internet(&file).shutdown(how)?;
+            return Ok(0);
+        }
         let (_, socket) = self.socket_of(fd)?;
         socket.shutdown(how);
         Ok(0)
@@ -587,14 +698,10 @@ impl Process {
         addrlen: u64,
     ) -> Result<SyscallResult, SysError> {
         let flags = send_flags(flags)?;
-        let (file, socket) = self.socket_of(fd)?;
-        let to = if addr != 0 && addrlen & 0xffff_ffff != 0 {
-            Some(self.read_sockaddr(addr, addrlen)?)
-        } else {
-            None
-        };
+        let file = self.socket_file(fd)?;
+        let to = self.read_destination(&file, addr, addrlen & 0xffff_ffff)?;
         let data = self.gather(&[(buf, len.min(super::io::MAX_RW_COUNT))])?;
-        self.start_send(file, &socket, data, Vec::new(), to.as_ref(), flags)
+        self.start_send(file, data, Vec::new(), to, flags)
     }
 
     /// `sendmsg(fd, msg, flags)`.
@@ -605,13 +712,9 @@ impl Process {
         flags: u64,
     ) -> Result<SyscallResult, SysError> {
         let flags = send_flags(flags)?;
-        let (file, socket) = self.socket_of(fd)?;
+        let file = self.socket_file(fd)?;
         let header = self.read_msghdr(msg)?;
-        let to = if header.name != 0 && header.namelen != 0 {
-            Some(self.read_sockaddr(header.name, header.namelen)?)
-        } else {
-            None
-        };
+        let to = self.read_destination(&file, header.name, header.namelen)?;
         let vectors = self.read_iovecs(header.iov, header.iovlen)?;
         let rights = self.read_control(header.control, header.controllen)?;
         let mut names = self.kernel().names();
@@ -620,7 +723,35 @@ impl Process {
         }
         drop(names);
         let data = self.gather(&vectors)?;
-        self.start_send(file, &socket, data, rights, to.as_ref(), flags)
+        self.start_send(file, data, rights, to, flags)
+    }
+
+    /// Where a send on `file` to the address at `addr`, of `len` bytes, goes:
+    /// `None` without one, or where the socket takes none.
+    fn read_destination(
+        &mut self,
+        file: &Description,
+        addr: u64,
+        len: u64,
+    ) -> Result<Option<Destination>, Errno> {
+        if addr == 0 || len == 0 {
+            return Ok(None);
+        }
+        let socket = match AnySocket::of(file) {
+            AnySocket::Internet(socket) => {
+                let to = self.internet_destination(socket, addr, len)?;
+                return Ok(to.map(Destination::Internet));
+            }
+            AnySocket::Unix(socket) => socket,
+        };
+        let to = self.read_sockaddr(addr, len)?;
+        match socket.kind() {
+            SocketType::Datagram => Ok(Some(Destination::Peer(self.find_peer(&to)?.0))),
+            SocketType::Stream if socket.peer_address().is_ok() => Err(Errno::EISCONN),
+            SocketType::Stream => Err(Errno::EOPNOTSUPP),
+            // It ignores one.
+            SocketType::SeqPacket => Ok(None),
+        }
     }
 
     /// Copies the bytes of `vectors` out of the guest: `EFAULT` if any
@@ -638,25 +769,12 @@ impl Process {
     fn start_send(
         &mut self,
         file: Arc<Description>,
-        socket: &Arc<UnixSocket>,
         data: Vec<u8>,
         rights: Vec<Arc<Description>>,
-        to: Option<&SockAddr>,
+        to: Option<Destination>,
         flags: u32,
     ) -> Result<SyscallResult, SysError> {
-        let to = match (socket.kind(), to) {
-            (SocketType::Datagram, Some(addr)) => Some(self.find_peer(addr)?.0),
-            // A stream takes no address; a sequenced-packet socket ignores one.
-            (SocketType::Stream, Some(_)) => {
-                return Err(if socket.peer_address().is_ok() {
-                    Errno::EISCONN
-                } else {
-                    Errno::EOPNOTSUPP
-                }
-                .into());
-            }
-            _ => None,
-        };
+        let until = deadline(AnySocket::of(&file).timeouts().1);
         let send = Arc::new(Outgoing {
             blocking: !file.is_nonblocking() && flags & MSG_DONTWAIT == 0,
             file,
@@ -665,7 +783,6 @@ impl Process {
             to,
             raise_sigpipe: flags & MSG_NOSIGNAL == 0,
         });
-        let until = deadline(socket.timeouts().1);
         self.try_send(send, 0, until)
     }
 
@@ -676,13 +793,29 @@ impl Process {
         done: usize,
         until: Option<Instant>,
     ) -> Result<SyscallResult, SysError> {
-        let socket = Arc::clone(send.file.as_socket().expect("a socket"));
-        let rights = if done == 0 {
-            send.rights.clone()
-        } else {
-            Vec::new()
+        let left = &send.data[done..];
+        let sent = match AnySocket::of(&send.file) {
+            AnySocket::Unix(socket) => {
+                let rights = if done == 0 {
+                    send.rights.clone()
+                } else {
+                    Vec::new()
+                };
+                let to = match &send.to {
+                    Some(Destination::Peer(peer)) => Some(peer.clone()),
+                    _ => None,
+                };
+                socket.send(left, rights, to)
+            }
+            AnySocket::Internet(socket) => {
+                let to = match send.to {
+                    Some(Destination::Internet(to)) => Some(to),
+                    _ => None,
+                };
+                socket.send(left, to)
+            }
         };
-        match socket.send(&send.data[done..], rights, send.to.clone()) {
+        match sent {
             Ok(n) if done + n == send.data.len() || !send.blocking => {
                 Ok(SyscallResult::Return((done + n) as u64))
             }
@@ -712,7 +845,7 @@ impl Process {
         until: Option<Instant>,
     ) -> SyscallResult {
         let target = match &send.to {
-            Some(Peer::Socket(target)) => Some(Arc::clone(target)),
+            Some(Destination::Peer(Peer::Socket(target))) => Some(Arc::clone(target)),
             _ => None,
         };
         let file = Arc::clone(&send.file);
@@ -736,7 +869,7 @@ impl Process {
     /// (as Linux's `sock_intr_errno`), and fails with `EINTR` otherwise; the
     /// `until` deadline ends it with `done` or else `timed_out`. If a
     /// signal is already due, it does not sleep.
-    fn sleep_then(
+    pub(super) fn sleep_then(
         &mut self,
         until: Option<Instant>,
         done: usize,
@@ -784,7 +917,7 @@ impl Process {
         addrlen: u64,
     ) -> Result<SyscallResult, SysError> {
         let flags = recv_flags(flags)?;
-        let (file, _) = self.socket_of(fd)?;
+        let file = self.socket_file(fd)?;
         let out = if addr == 0 {
             Out::Data
         } else {
@@ -801,7 +934,7 @@ impl Process {
         flags: u64,
     ) -> Result<SyscallResult, SysError> {
         let flags = recv_flags(flags)?;
-        let (file, _) = self.socket_of(fd)?;
+        let file = self.socket_file(fd)?;
         let header = self.read_msghdr(msg)?;
         let vectors = self.read_iovecs(header.iov, header.iovlen)?;
         let out = Out::Msg {
@@ -840,7 +973,7 @@ impl Process {
         if recv.capacity() == 0 && wanted > 0 {
             return Err(Errno::EFAULT.into());
         }
-        let until = deadline(recv.file.as_socket().expect("a socket").timeouts().0);
+        let until = deadline(AnySocket::of(&recv.file).timeouts().0);
         self.try_recv(recv, Received::default(), until)
     }
 
@@ -852,7 +985,8 @@ impl Process {
         mut got: Received,
         until: Option<Instant>,
     ) -> Result<SyscallResult, SysError> {
-        let socket = Arc::clone(recv.file.as_socket().expect("a socket"));
+        let file = Arc::clone(&recv.file);
+        let socket = AnySocket::of(&file);
         let room = recv.capacity() - got.data.len();
         let peek = recv.flags & MSG_PEEK != 0;
         match socket.recv(room, peek) {
@@ -919,7 +1053,7 @@ impl Process {
     }
 
     fn deliver_result(&mut self, recv: &Incoming, got: Received) -> SyscallResult {
-        let kind = recv.file.as_socket().expect("a socket").kind();
+        let kind = AnySocket::of(&recv.file).kind();
         match self.deliver(recv, kind, got) {
             Ok(n) => SyscallResult::Return(n),
             Err(errno) => SyscallResult::Return(errno.as_syscall_return()),
@@ -942,7 +1076,11 @@ impl Process {
         } else {
             got.data.len()
         };
-        let from = got.from.as_ref().map(Address::sockaddr).unwrap_or_default();
+        let from = match (&got.from, got.internet) {
+            (Some(from), _) => from.sockaddr(),
+            (None, Some(from)) => to_linux(from),
+            (None, None) => Vec::new(),
+        };
         match recv.out {
             Out::Data => {}
             Out::From { addr, addrlen } => self.write_sockaddr(addr, addrlen, &from)?,
@@ -1122,9 +1260,8 @@ impl Process {
     pub(super) fn socket_io(&mut self, io: Io) -> Result<SyscallResult, SysError> {
         let (file, vectors, write) = io.into_parts();
         if write {
-            let socket = Arc::clone(file.as_socket().expect("a socket"));
             let data = self.gather(&vectors)?;
-            self.start_send(file, &socket, data, Vec::new(), None, 0)
+            self.start_send(file, data, Vec::new(), None, 0)
         } else {
             self.start_recv(file, &vectors, 0, Out::Data)
         }
@@ -1139,14 +1276,13 @@ impl Process {
         value: u64,
         len: u64,
     ) -> SysResult {
-        let (_, socket) = self.socket_of(fd)?;
-        if level & 0xffff_ffff != SOL_SOCKET {
-            return Err(Errno::EOPNOTSUPP.into());
-        }
+        let file = self.socket_file(fd)?;
         let len = len & 0xffff_ffff;
-        let name = name & 0xffff_ffff;
+        let (level, name) = (level & 0xffff_ffff, name & 0xffff_ffff);
         match name {
-            SO_RCVTIMEO | SO_SNDTIMEO | SO_RCVTIMEO_NEW | SO_SNDTIMEO_NEW => {
+            SO_RCVTIMEO | SO_SNDTIMEO | SO_RCVTIMEO_NEW | SO_SNDTIMEO_NEW
+                if level == SOL_SOCKET =>
+            {
                 if len < 16 {
                     return Err(Errno::EINVAL.into());
                 }
@@ -1166,10 +1302,20 @@ impl Process {
                             + Duration::from_micros(usec.unsigned_abs()),
                     ),
                 };
-                socket.set_timeout(matches!(name, SO_RCVTIMEO | SO_RCVTIMEO_NEW), timeout);
+                let receive = matches!(name, SO_RCVTIMEO | SO_RCVTIMEO_NEW);
+                AnySocket::of(&file).set_timeout(receive, timeout);
                 return Ok(0);
             }
             _ => {}
+        }
+        let socket = match AnySocket::of(&file) {
+            AnySocket::Internet(socket) => {
+                return self.set_internet_option(socket, (level, name), value, len);
+            }
+            AnySocket::Unix(socket) => socket,
+        };
+        if level != SOL_SOCKET {
+            return Err(Errno::EOPNOTSUPP.into());
         }
         if len < 4 {
             return Err(Errno::EINVAL.into());
@@ -1199,37 +1345,15 @@ impl Process {
         value: u64,
         len: u64,
     ) -> SysResult {
-        let (_, socket) = self.socket_of(fd)?;
-        if level & 0xffff_ffff != SOL_SOCKET {
-            return Err(Errno::EOPNOTSUPP.into());
-        }
+        let file = self.socket_file(fd)?;
         let mut room = [0u8; 4];
         self.mm.read_user(len, &mut room)?;
         let room = usize::try_from(i32::from_le_bytes(room)).map_err(|_| Errno::EINVAL)?;
-        let int = |value: u32| value.to_le_bytes().to_vec();
-        let (send_buffer, receive_buffer) = socket.buffers();
-        let name = name & 0xffff_ffff;
-        let out = match name {
-            SO_TYPE => int(socket.kind().linux()),
-            // Errors are reported by the calls that meet them.
-            SO_ERROR | SO_PROTOCOL => int(0),
-            SO_DOMAIN => int(u32::from(AF_UNIX)),
-            SO_SNDBUF => int(u32::try_from(send_buffer).expect("small")),
-            SO_RCVBUF => int(u32::try_from(receive_buffer).expect("small")),
-            SO_PASSCRED => int(socket.passes_credentials().into()),
-            SO_ACCEPTCONN => int(socket.is_listening().into()),
-            SO_PEERCRED => {
-                let creds = socket.peer_creds().unwrap_or(Ucred {
-                    pid: 0,
-                    uid: OVERFLOW_ID,
-                    gid: OVERFLOW_ID,
-                });
-                [creds.pid, creds.uid, creds.gid]
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect()
-            }
-            SO_RCVTIMEO | SO_SNDTIMEO | SO_RCVTIMEO_NEW | SO_SNDTIMEO_NEW => {
+        let (level, name) = (level & 0xffff_ffff, name & 0xffff_ffff);
+        let out = match (AnySocket::of(&file), name) {
+            (socket, SO_RCVTIMEO | SO_SNDTIMEO | SO_RCVTIMEO_NEW | SO_SNDTIMEO_NEW)
+                if level == SOL_SOCKET =>
+            {
                 let (receive, send) = socket.timeouts();
                 let timeout = if matches!(name, SO_RCVTIMEO | SO_RCVTIMEO_NEW) {
                     receive
@@ -1241,7 +1365,13 @@ impl Process {
                 raw.extend_from_slice(&u64::from(timeout.subsec_micros()).to_le_bytes());
                 raw
             }
-            _ => return Err(SysError::Unsupported(format!("socket option {name}"))),
+            (AnySocket::Internet(socket), _) => internet_option(socket, level, name)?,
+            (AnySocket::Unix(socket), _) => {
+                if level != SOL_SOCKET {
+                    return Err(Errno::EOPNOTSUPP.into());
+                }
+                unix_option(socket, name)?
+            }
         };
         let n = out.len().min(room);
         self.mm.write_user(value, &out[..n])?;
@@ -1249,6 +1379,34 @@ impl Process {
             .write_user(len, &u32::try_from(n).expect("small").to_le_bytes())?;
         Ok(0)
     }
+}
+
+/// `SOL_SOCKET` option `name` of a Unix socket.
+fn unix_option(socket: &UnixSocket, name: u64) -> Result<Vec<u8>, SysError> {
+    let int = |value: u32| value.to_le_bytes().to_vec();
+    let (send_buffer, receive_buffer) = socket.buffers();
+    Ok(match name {
+        SO_TYPE => int(socket.kind().linux()),
+        // Errors are reported by the calls that meet them.
+        SO_ERROR | SO_PROTOCOL => int(0),
+        SO_DOMAIN => int(u32::from(AF_UNIX)),
+        SO_SNDBUF => int(u32::try_from(send_buffer).expect("small")),
+        SO_RCVBUF => int(u32::try_from(receive_buffer).expect("small")),
+        SO_PASSCRED => int(socket.passes_credentials().into()),
+        SO_ACCEPTCONN => int(socket.is_listening().into()),
+        SO_PEERCRED => {
+            let creds = socket.peer_creds().unwrap_or(Ucred {
+                pid: 0,
+                uid: OVERFLOW_ID,
+                gid: OVERFLOW_ID,
+            });
+            [creds.pid, creds.uid, creds.gid]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect()
+        }
+        _ => return Err(SysError::Unsupported(format!("socket option {name}"))),
+    })
 }
 
 /// The fields of a `struct msghdr` a call uses.
@@ -1307,7 +1465,7 @@ pub(super) fn lexical_path(cwd: &[u8], path: &[u8]) -> Vec<u8> {
 }
 
 /// When a socket timeout set now runs out.
-fn deadline(timeout: Option<Duration>) -> Option<Instant> {
+pub(super) fn deadline(timeout: Option<Duration>) -> Option<Instant> {
     timeout.and_then(|timeout| Deadline::After(timeout).instant())
 }
 
@@ -2129,6 +2287,24 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_takes_no_address() {
+        let (mut p, scratch) = process();
+        let (connected, _peer) = pair(&mut p, STREAM, scratch);
+        let new = socket(&mut p, STREAM);
+        let len = sockaddr(&mut p, scratch, b"\0name");
+        let mut send = |fd, addr, len| {
+            let args = [fd, scratch + 256, 1, 0, addr, len];
+            p.syscall(nr::SENDTO, args)
+        };
+        assert_eq!(send(connected, scratch, len), err(Errno::EISCONN));
+        assert_eq!(send(new, scratch, len), err(Errno::EOPNOTSUPP));
+        // One of no bytes, or none with a length, is none.
+        assert_eq!(send(connected, scratch, 0), ret(1));
+        assert_eq!(send(connected, 0, len), ret(1));
+        assert_eq!(send(new, scratch, 0), err(Errno::ENOTCONN));
+    }
+
+    #[test]
     fn credentials_and_options() {
         let (mut p, scratch) = process();
         let (a, b) = pair(&mut p, STREAM, scratch);
@@ -2146,6 +2322,10 @@ mod tests {
         };
         assert_eq!(get(&mut p, a, SO_TYPE), 1u32.to_le_bytes());
         assert_eq!(get(&mut p, a, SO_DOMAIN), 1u32.to_le_bytes());
+        for name in [SO_ERROR, SO_PROTOCOL, SO_ACCEPTCONN] {
+            assert_eq!(get(&mut p, a, name), 0u32.to_le_bytes(), "{name}");
+        }
+        assert_eq!(get(&mut p, a, SO_RCVBUF), 212_992u32.to_le_bytes());
         let creds: Vec<u8> = [IDS.pid, IDS.uid, IDS.gid]
             .iter()
             .flat_map(|v| v.to_le_bytes())

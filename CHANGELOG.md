@@ -26,6 +26,11 @@ then beta.
 - `vfork`, with which programs start others. The child gets a copy of its
   parent's memory rather than the memory itself
   ([#369](https://github.com/gonokie/budwood/issues/369)).
+- `--network` lets programs use the Mac's network: TCP and UDP, over IPv4 and
+  IPv6. They cannot reach the Mac itself, but for the addresses given with
+  `--network-allow`, and nothing can connect to them. Names are not looked up
+  yet, and Android's apps do not see a network
+  ([#376](https://github.com/gonokie/budwood/issues/376)).
 - `/proc/self/task` lists a program's threads. Some apps ended without it
   ([#373](https://github.com/gonokie/budwood/issues/373)).
 - Apps open the shared files Android lets them, such as photos in Gallery:

@@ -14,6 +14,7 @@ use super::eventfd::EventFd;
 use super::file::{OpenFile, OpenFlags, STAT_SIZE};
 use super::ids::IdMap;
 use super::inotify::Inotify;
+use super::internet::InternetSocket;
 use super::pipe::PipeEnd;
 use super::socket::{SocketHandle, UnixSocket};
 use super::timerfd::TimerFd;
@@ -54,6 +55,8 @@ pub enum Object {
     Epoll(Epoll),
     /// A Unix domain socket.
     Socket(SocketHandle),
+    /// A TCP or UDP socket.
+    Internet(InternetSocket),
     /// A userfaultfd.
     Userfaultfd(Arc<Userfaultfd>),
     /// An open Binder device.
@@ -192,6 +195,14 @@ impl Description {
         )
     }
 
+    /// A TCP or UDP socket, with `O_NONBLOCK` from `flags`.
+    pub fn internet(socket: InternetSocket, flags: u32) -> Self {
+        Self::object(
+            Object::Internet(socket),
+            OpenFlags::RDWR + (flags & OpenFlags::NONBLOCK),
+        )
+    }
+
     /// A `PF_KEY` socket, with `O_NONBLOCK` from `flags`.
     pub fn key_socket(flags: u32) -> Self {
         Self::object(
@@ -206,6 +217,19 @@ impl Description {
             Some(Object::Socket(handle)) => Some(handle.socket()),
             _ => None,
         }
+    }
+
+    /// The TCP or UDP socket, if it is one.
+    pub fn as_internet(&self) -> Option<&InternetSocket> {
+        match self.object_ref() {
+            Some(Object::Internet(socket)) => Some(socket),
+            _ => None,
+        }
+    }
+
+    /// Whether it is a Unix or an internet socket.
+    pub fn is_socket(&self) -> bool {
+        self.as_socket().is_some() || self.as_internet().is_some()
     }
 
     /// The runtime object, if it is one.
@@ -249,6 +273,7 @@ impl Description {
                 Object::Epoll(_) => b"anon_inode:[eventpoll]".to_vec(),
                 Object::Userfaultfd(_) => b"anon_inode:[userfaultfd]".to_vec(),
                 Object::Socket(socket) => format!("socket:[{}]", socket.ino()).into_bytes(),
+                Object::Internet(socket) => format!("socket:[{}]", socket.ino()).into_bytes(),
                 Object::Binder(binder) => binder.path().to_vec(),
                 Object::Input(device) => device.path().to_vec(),
                 Object::Fuse(_) => b"/dev/fuse".to_vec(),
@@ -312,6 +337,7 @@ impl Description {
             | Object::Userfaultfd(_)
             | Object::Bpf(_) => (0o600, 0),
             Object::Socket(socket) => (to_mode(S_IFSOCK + 0o777), socket.ino()),
+            Object::Internet(socket) => (to_mode(S_IFSOCK + 0o777), socket.ino()),
             Object::KeySocket(socket) => (to_mode(S_IFSOCK + 0o777), socket.ino()),
             // Android's `/dev/binder` and `/dev/fuse` are open to everyone.
             Object::Binder(_) | Object::Fuse(_) => (to_mode(S_IFCHR + 0o666), 0),
@@ -352,6 +378,11 @@ impl Description {
                     buf[..data.len()].copy_from_slice(&data);
                     Ok(data.len())
                 }
+                Object::Internet(socket) => {
+                    let data = socket.recv(buf.len(), false)?.data;
+                    buf[..data.len()].copy_from_slice(&data);
+                    Ok(data.len())
+                }
             },
         }
     }
@@ -374,6 +405,7 @@ impl Description {
                 | Object::Binder(_)
                 | Object::Bpf(_) => Err(Errno::EINVAL),
                 Object::Socket(socket) => socket.socket().send(data, Vec::new(), None),
+                Object::Internet(socket) => socket.send(data, None),
                 Object::KeySocket(socket) => socket.message(),
                 Object::Attr(attr) => attr.write(data),
                 Object::Cgroup(file) => file.write(data),
@@ -423,6 +455,7 @@ impl Description {
                 Object::Timer(timer) => timer.poll(),
                 Object::Epoll(epoll) => epoll.poll(),
                 Object::Socket(socket) => socket.poll(),
+                Object::Internet(socket) => socket.poll(),
                 Object::Userfaultfd(uffd) => uffd.poll(self.is_nonblocking()),
                 Object::Binder(binder) => binder.poll(),
                 Object::Input(device) => device.poll(),
@@ -448,6 +481,7 @@ impl Description {
             Some(Object::Inotify(inotify)) => inotify.wait(waiter, events),
             Some(Object::Timer(timer)) => timer.wait(waiter, events),
             Some(Object::Socket(socket)) => socket.wait(waiter, events),
+            Some(Object::Internet(socket)) => socket.wait(waiter, events),
             Some(Object::Userfaultfd(uffd)) => uffd.wait(waiter, events),
             Some(Object::Binder(binder)) => binder.wait(waiter, events),
             Some(Object::Input(device)) => device.wait(waiter, events),
@@ -471,6 +505,7 @@ impl Description {
             Some(Object::Socket(socket)) => {
                 socket.watch(waiter, events);
             }
+            Some(Object::Internet(socket)) => socket.watch(waiter, events),
             Some(Object::Userfaultfd(uffd)) => uffd.watch(waiter, events),
             Some(Object::Binder(binder)) => binder.watch(waiter, events),
             Some(Object::Input(device)) => device.watch(waiter, events),

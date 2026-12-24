@@ -245,7 +245,7 @@ impl Process {
     /// Makes one try at `io`, and sleeps if a pipe or eventfd is not ready
     /// for all of it (unless the descriptor is non-blocking).
     pub(super) fn transfer(&mut self, io: Io) -> SyscallOutcome {
-        if io.file.as_socket().is_some() {
+        if io.file.is_socket() {
             // Keeps a datagram whole, and passes the socket's own options.
             return self.socket_io(io);
         }

@@ -1,6 +1,7 @@
 # 3. Networking: guests' sockets are the Mac's, and loopback is budwood's
 
-- **Status:** accepted. Nothing is written yet.
+- **Status:** accepted. Step 1 is written; loopback between guests, names and
+  Android's network are not.
 - **Date:** 2026-12-24
 - **Issues:** #1 (network sockets), #376, #377, #378 and #379 (the steps), #285 (a
   Wi-Fi service)

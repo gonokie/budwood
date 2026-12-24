@@ -54,7 +54,7 @@ impl Process {
     /// `socket(AF_INET or AF_INET6, kind, protocol)`.
     pub(super) fn internet_socket(&mut self, ipv6: bool, kind: u64, protocol: u64) -> SysResult {
         let flags = kind & 0xffff_fff0;
-        if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
+        if flags & !(SOCK_NONBLOCK + SOCK_CLOEXEC) != 0 {
             return Err(Errno::EINVAL.into());
         }
         let stream = match (kind & 0xf, protocol & 0xffff_ffff) {
@@ -945,8 +945,8 @@ mod tests {
         ];
         for (fd, option) in kept {
             assert_eq!(g.get(fd, option), Ok(vec![0]), "{option:?}");
-            assert_eq!(g.set(fd, option, &[4]), ret(0), "{option:?}");
-            assert_eq!(g.get(fd, option), Ok(vec![4]), "{option:?}");
+            assert_eq!(g.set(fd, option, &[300]), ret(0), "{option:?}");
+            assert_eq!(g.get(fd, option), Ok(vec![300]), "{option:?}");
         }
         assert!(g.get(tcp, (6, 2)).unwrap()[0] > 0, "TCP_MAXSEG");
         // A single byte does for the IP ones.

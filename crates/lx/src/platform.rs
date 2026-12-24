@@ -90,8 +90,7 @@ fn host_name(
     let mut len = socklen(&address);
     // SAFETY: `address` has room for any address, as `len` says.
     done(unsafe { ask(fd, (&raw mut address).cast(), &raw mut len) })?;
-    // SAFETY: the host filled in an address, or left zeroes.
-    Ok(unsafe { crate::network::from_host((&raw const address).cast()) })
+    Ok(crate::network::from_host(&address))
 }
 
 /// The host's family and type of a TCP (`stream`) or UDP socket over IPv6

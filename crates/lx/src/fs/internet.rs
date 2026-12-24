@@ -431,12 +431,7 @@ impl InternetSocket {
         // SAFETY: the host wrote that many bytes, at most `most`.
         unsafe { data.set_len(size) };
         data.truncate(room);
-        let from = if self.stream {
-            None
-        } else {
-            // SAFETY: the host filled in an address, or left zeroes.
-            unsafe { from_host((&raw const from).cast()) }
-        };
+        let from = if self.stream { None } else { from_host(&from) };
         Ok(Received {
             data,
             size,
@@ -453,7 +448,7 @@ impl InternetSocket {
     /// Its readiness, as Linux's `poll` reports it.
     pub fn poll(&self) -> u32 {
         match self.phase() {
-            Phase::Fresh => events::OUT | events::WRNORM | events::HUP,
+            Phase::Fresh => events::OUT + events::WRNORM + events::HUP,
             Phase::Listening => 0,
             _ => platform::socket_readiness(self.host.as_raw_fd()),
         }
@@ -603,6 +598,26 @@ mod tests {
         *lock(&socket.phase) = Phase::Connecting;
         let other = socket.while_connecting(Errno::ECONNRESET);
         assert_eq!(other, Errno::ECONNRESET);
+    }
+
+    #[test]
+    fn options_reach_the_hosts_socket() {
+        let socket = InternetSocket::new(false, true).unwrap();
+        let host = |name| socket.host_number(libc::SOL_SOCKET, name).unwrap();
+        for (name, host_name) in [(SO_SNDBUF, libc::SO_SNDBUF), (SO_RCVBUF, libc::SO_RCVBUF)] {
+            // Not the other's.
+            for size in [40_000, 80_000] {
+                socket.set_option(SOL_SOCKET, name, size).unwrap();
+                // Linux doubles it.
+                assert!([size, 2 * size].contains(&host(host_name)));
+            }
+            socket.set_option(SOL_SOCKET, name, 8192).unwrap();
+        }
+        assert_eq!(host(libc::SO_REUSEADDR), 0);
+        socket.set_option(SOL_SOCKET, SO_REUSEADDR, 1).unwrap();
+        assert_ne!(host(libc::SO_REUSEADDR), 0);
+        socket.set_option(SOL_SOCKET, SO_REUSEADDR, 0).unwrap();
+        assert_eq!(host(libc::SO_REUSEADDR), 0);
     }
 
     #[test]

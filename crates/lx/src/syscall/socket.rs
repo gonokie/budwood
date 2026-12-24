@@ -2287,6 +2287,24 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_takes_no_address() {
+        let (mut p, scratch) = process();
+        let (connected, _peer) = pair(&mut p, STREAM, scratch);
+        let new = socket(&mut p, STREAM);
+        let len = sockaddr(&mut p, scratch, b"\0name");
+        let mut send = |fd, addr, len| {
+            let args = [fd, scratch + 256, 1, 0, addr, len];
+            p.syscall(nr::SENDTO, args)
+        };
+        assert_eq!(send(connected, scratch, len), err(Errno::EISCONN));
+        assert_eq!(send(new, scratch, len), err(Errno::EOPNOTSUPP));
+        // One of no bytes, or none with a length, is none.
+        assert_eq!(send(connected, scratch, 0), ret(1));
+        assert_eq!(send(connected, 0, len), ret(1));
+        assert_eq!(send(new, scratch, 0), err(Errno::ENOTCONN));
+    }
+
+    #[test]
     fn credentials_and_options() {
         let (mut p, scratch) = process();
         let (a, b) = pair(&mut p, STREAM, scratch);
@@ -2304,6 +2322,10 @@ mod tests {
         };
         assert_eq!(get(&mut p, a, SO_TYPE), 1u32.to_le_bytes());
         assert_eq!(get(&mut p, a, SO_DOMAIN), 1u32.to_le_bytes());
+        for name in [SO_ERROR, SO_PROTOCOL, SO_ACCEPTCONN] {
+            assert_eq!(get(&mut p, a, name), 0u32.to_le_bytes(), "{name}");
+        }
+        assert_eq!(get(&mut p, a, SO_RCVBUF), 212_992u32.to_le_bytes());
         let creds: Vec<u8> = [IDS.pid, IDS.uid, IDS.gid]
             .iter()
             .flat_map(|v| v.to_le_bytes())

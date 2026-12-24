@@ -135,9 +135,7 @@ fn own_addresses() -> Result<Vec<IpAddr>, Errno> {
     let mut at = list;
     // SAFETY: the list is valid until freed, and ends with a null pointer.
     while let Some(interface) = unsafe { at.as_ref() } {
-        // SAFETY: an interface's address is null or a valid socket address
-        // of its family's size.
-        addresses.extend(unsafe { from_host(interface.ifa_addr) }.map(|a| plain_ip(a.ip())));
+        addresses.extend(address_of(interface).map(|a| plain_ip(a.ip())));
         at = interface.ifa_next;
     }
     // SAFETY: from `getifaddrs`, and not used again.
@@ -145,24 +143,20 @@ fn own_addresses() -> Result<Vec<IpAddr>, Errno> {
     Ok(addresses)
 }
 
-/// The internet address at `address`, if it is one.
-///
-/// # Safety
-///
-/// `address` must be null, or valid for reads of its family's size.
-pub(crate) unsafe fn from_host(address: *const libc::sockaddr) -> Option<SocketAddr> {
-    // SAFETY: as the caller promises.
-    let family = i32::from(unsafe { address.as_ref() }?.sa_family);
-    match family {
+/// The internet address the host left in `address`, if it is one.
+pub(crate) fn from_host(address: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    let at = std::ptr::from_ref(address);
+    match i32::from(address.ss_family) {
         libc::AF_INET => {
-            // SAFETY: as the caller promises, for this family.
-            let v4 = unsafe { address.cast::<libc::sockaddr_in>().read_unaligned() };
+            // SAFETY: the storage has room and alignment for any address,
+            // and any bytes are a valid `sockaddr_in`.
+            let v4 = unsafe { &*at.cast::<libc::sockaddr_in>() };
             let ip = Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr));
             Some(SocketAddrV4::new(ip, u16::from_be(v4.sin_port)).into())
         }
         libc::AF_INET6 => {
-            // SAFETY: as the caller promises, for this family.
-            let v6 = unsafe { address.cast::<libc::sockaddr_in6>().read_unaligned() };
+            // SAFETY: as above, for a `sockaddr_in6`.
+            let v6 = unsafe { &*at.cast::<libc::sockaddr_in6>() };
             Some(
                 SocketAddrV6::new(
                     Ipv6Addr::from(v6.sin6_addr.s6_addr),
@@ -175,6 +169,25 @@ pub(crate) unsafe fn from_host(address: *const libc::sockaddr) -> Option<SocketA
         }
         _ => None,
     }
+}
+
+/// The address of `interface`, if it has one of the internet's.
+fn address_of(interface: &libc::ifaddrs) -> Option<SocketAddr> {
+    let address = std::ptr::NonNull::new(interface.ifa_addr)?;
+    // SAFETY: an interface's address is a valid one of its family.
+    let family = unsafe { address.as_ref() }.sa_family;
+    let size = match i32::from(family) {
+        libc::AF_INET => size_of::<libc::sockaddr_in>(),
+        libc::AF_INET6 => size_of::<libc::sockaddr_in6>(),
+        _ => return None,
+    };
+    // SAFETY: an all-zero `sockaddr_storage` is a valid value.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let to = (&raw mut storage).cast::<u8>();
+    // SAFETY: an address of that family is `size` bytes, for which the
+    // storage has room.
+    unsafe { to.copy_from_nonoverlapping(address.as_ptr().cast(), size) };
+    from_host(&storage)
 }
 
 fn family(value: i32) -> libc::sa_family_t {
@@ -295,7 +308,9 @@ mod tests {
             assert_eq!(network.check_send(at(own)), Err(Errno::ECONNREFUSED));
         }
         let own = own_addresses().unwrap();
-        assert!(own.contains(&at("127.0.0.1:0").ip()));
+        for loopback in ["127.0.0.1:0", "[::1]:0"] {
+            assert!(own.contains(&at(loopback).ip()), "{loopback}");
+        }
         for own in own {
             let own = SocketAddr::new(own, 80);
             assert_eq!(network.check_connect(own), Err(Errno::ECONNREFUSED));
@@ -375,12 +390,10 @@ mod tests {
         for address in [v4, v6.into()] {
             let (host, size) = to_host(address);
             assert!(size as usize <= size_of_val(&host));
-            // SAFETY: a valid address.
-            let back = unsafe { from_host((&raw const host).cast()) };
-            assert_eq!(back, Some(address));
+            assert_eq!(from_host(&host), Some(address));
         }
-        // SAFETY: null is allowed.
-        assert_eq!(unsafe { from_host(std::ptr::null()) }, None);
+        // SAFETY: an all-zero `sockaddr_storage` is a valid value.
+        assert_eq!(from_host(&unsafe { std::mem::zeroed() }), None);
         // Without its scope, as old programs have it.
         let short = SocketAddrV6::new(*v6.ip(), 258, 0x0102_0304, 0);
         assert_eq!(from_linux(&raw[..24], true, false), Ok(short.into()));

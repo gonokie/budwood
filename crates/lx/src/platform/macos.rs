@@ -332,12 +332,10 @@ pub(crate) fn send(
     stream: bool,
 ) -> Result<usize, Errno> {
     let mut sent = host_send(fd, data, to, 0);
-    if let (Err(Errno::EISCONN), Some((to, _))) = (sent, to) {
-        // SAFETY: a valid address.
-        let to = unsafe { crate::network::from_host(std::ptr::from_ref(to).cast()) };
-        if host_name(fd, true)? == to {
-            sent = host_send(fd, data, None, 0);
-        }
+    if let (Err(Errno::EISCONN), Some((to, _))) = (sent, to)
+        && host_name(fd, true)? == crate::network::from_host(to)
+    {
+        sent = host_send(fd, data, None, 0);
     }
     match sent {
         Err(Errno::ENOBUFS) if !stream => Ok(data.len()),

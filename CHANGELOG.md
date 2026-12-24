@@ -17,6 +17,8 @@ then beta.
 - A vDSO, as Linux has: programs read `CLOCK_MONOTONIC` without a system call.
   Android's programs did that for half of all their calls
   ([#104](https://github.com/gonokie/budwood/issues/104)).
+- `utimensat`: programs set a file's times. Android's installer does for each
+  library it unpacks from an APK, and failed without it.
 - `seccomp` filters: a program can limit the system calls it makes, which
   Android's media services do before they start
   ([#335](https://github.com/gonokie/budwood/issues/335)).

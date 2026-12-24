@@ -79,7 +79,11 @@ fn host_ok(result: libc::c_int) -> Result<(), Errno> {
 
 /// The flags `newfstatat` takes, and `statx` with its own.
 const STAT_FLAGS: u64 = AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH;
-/// The flags `fchownat` takes.
+/// The nanoseconds that mean now in `utimensat`, and those that leave a
+/// time as it is.
+const UTIME_NOW: i64 = 0x3fff_ffff;
+const UTIME_OMIT: i64 = 0x3fff_fffe;
+/// The flags `fchownat` and `utimensat` take.
 const PATH_FLAGS: u64 = AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH;
 
 /// Sets the owner of a host path to host IDs `uid` and `gid`, not following
@@ -447,21 +451,7 @@ impl Process {
         if flags & !PATH_FLAGS != 0 {
             return Err(Errno::EINVAL.into());
         }
-        let path = self.read_path(path)?;
-        let host = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
-            self.empty_path_host(dirfd, "fchownat")?
-        } else {
-            // What the runtime makes up belongs to nobody to give away.
-            if path.starts_with(b"/") && self.is_generated(&path) {
-                return Err(Errno::EPERM.into());
-            }
-            let follow = if flags & AT_SYMLINK_NOFOLLOW == 0 {
-                Follow::Yes
-            } else {
-                Follow::No
-            };
-            self.resolve_at(dirfd, &path, follow)?.host
-        };
+        let host = self.changed_host(dirfd, path, flags, "fchownat")?;
         let (uid, gid) = Self::owner_args(uid, gid);
         let (ids, path) = (self.root().ids(), c_path(&host)?);
         let target = XattrTarget::Path(&path);
@@ -469,6 +459,104 @@ impl Process {
         crate::fs::chown_path(ids, &host, uid, gid)?;
         access::drop_set_ids(target, mode)?;
         Ok(0)
+    }
+
+    /// The host path of a file whose owner or times `call` changes.
+    fn changed_host(
+        &mut self,
+        dirfd: u64,
+        path: u64,
+        flags: u64,
+        call: &str,
+    ) -> Result<std::path::PathBuf, SysError> {
+        let path = self.read_path(path)?;
+        if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+            return self.empty_path_host(dirfd, call);
+        }
+        // What the runtime makes up belongs to nobody to change.
+        if path.starts_with(b"/") && self.is_generated(&path) {
+            return Err(Errno::EPERM.into());
+        }
+        let follow = if flags & AT_SYMLINK_NOFOLLOW == 0 {
+            Follow::Yes
+        } else {
+            Follow::No
+        };
+        Ok(self.resolve_at(dirfd, &path, follow)?.host)
+    }
+
+    /// `utimensat(dirfd, path, times, flags)`: sets when a file was last
+    /// read and written, to now without `times`. Without a path, the file
+    /// is `dirfd` itself (`futimens`).
+    pub(super) fn sys_utimensat(
+        &mut self,
+        dirfd: u64,
+        path: u64,
+        times: u64,
+        flags: u64,
+    ) -> SysResult {
+        let mut set = [(0, UTIME_NOW); 2];
+        if times != 0 {
+            let mut words = [0; 32];
+            self.mm.read_user(times, &mut words)?;
+            let word = |i| i64::from_le_bytes(words.as_chunks().0[i]);
+            set = [(word(0), word(1)), (word(2), word(3))];
+            if set.iter().all(|&(_, nanos)| nanos == UTIME_OMIT) {
+                // Linux does not even look for the file.
+                return Ok(0);
+            }
+        }
+        if path == 0 && dirfd_arg(dirfd) != AT_FDCWD {
+            if flags != 0 {
+                return Err(Errno::EINVAL.into());
+            }
+            let file = self.host_file(dirfd, "utimensat")?;
+            if file.is_path_only() {
+                return Err(Errno::EBADF.into());
+            }
+            self.set_times(XattrTarget::Fd(file.host_fd()), set)?;
+            return Ok(0);
+        }
+        if flags & !PATH_FLAGS != 0 {
+            return Err(Errno::EINVAL.into());
+        }
+        let host = c_path(&self.changed_host(dirfd, path, flags, "utimensat")?)?;
+        self.set_times(XattrTarget::Path(&host), set)?;
+        Ok(0)
+    }
+
+    /// Sets when `target` was last read and written, each as seconds and
+    /// nanoseconds, if this process may.
+    fn set_times(&self, target: XattrTarget<'_>, times: [(i64, i64); 2]) -> Result<(), Errno> {
+        let mut host = [libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        }; 2];
+        for (host, (seconds, nanos)) in host.iter_mut().zip(times) {
+            host.tv_sec = seconds;
+            host.tv_nsec = match nanos {
+                UTIME_NOW => libc::UTIME_NOW,
+                UTIME_OMIT => libc::UTIME_OMIT,
+                0..1_000_000_000 => nanos,
+                _ => return Err(Errno::EINVAL),
+            };
+        }
+        let touch = times.iter().all(|&(_, nanos)| nanos == UTIME_NOW);
+        access::check_times(self.root().ids(), self.credentials(), target, touch)?;
+        // The guest's links were resolved already.
+        host_ok(match target {
+            // SAFETY: the path is NUL-terminated, and there are two times.
+            XattrTarget::Path(path) => unsafe {
+                libc::utimensat(
+                    libc::AT_FDCWD,
+                    path.as_ptr(),
+                    host.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            },
+            // SAFETY: there are two times.
+            XattrTarget::Fd(fd) => unsafe { libc::futimens(fd, host.as_ptr()) },
+        })
     }
 
     pub(super) fn sys_fchmod(&mut self, fd: u64, mode: u64) -> SysResult {
@@ -2215,6 +2303,134 @@ mod tests {
             g.call(nr::FCHOWNAT, [CWD, maps, 0, 0, 0, 0]),
             err(Errno::EPERM)
         );
+    }
+
+    /// When the file at `path` (a guest string) was last read and written.
+    fn times_of(g: &mut Guest, path: u64) -> [(i64, i64); 2] {
+        let buf = g.scratch + 4096;
+        let nofollow = AT_SYMLINK_NOFOLLOW;
+        assert_eq!(
+            g.call(nr::NEWFSTATAT, [CWD, path, buf, nofollow, 0, 0]),
+            ret(0)
+        );
+        let words = g.read_bytes(buf + 72, 32);
+        let word = |i| i64::from_le_bytes(words.as_chunks().0[i]);
+        [(word(0), word(1)), (word(2), word(3))]
+    }
+
+    /// Puts two times in the guest's memory.
+    fn put_times(g: &mut Guest, times: [(i64, i64); 2]) -> u64 {
+        let at = g.scratch + 8192;
+        let words = times.iter().flat_map(|&(s, n)| [s, n]);
+        let bytes: Vec<u8> = words.flat_map(i64::to_le_bytes).collect();
+        g.p.mm.write_user(at, &bytes).unwrap();
+        at
+    }
+
+    #[test]
+    fn a_files_times_are_set() {
+        let mut g = rooted_guest();
+        let hosts = g.string(0, "/etc/hosts");
+        let set = [(1_000, 5), (2_000, 999_999_999)];
+        let times = put_times(&mut g, set);
+        // Another user's, who does not let others write to it.
+        for (times, errno) in [(times, Errno::EPERM), (0, Errno::EACCES)] {
+            assert_eq!(
+                g.call(nr::UTIMENSAT, [CWD, hosts, times, 0, 0, 0]),
+                err(errno)
+            );
+        }
+        g.p.set_ids_for_test(0);
+        assert_eq!(g.call(nr::UTIMENSAT, [CWD, hosts, times, 0, 0, 0]), ret(0));
+        assert_eq!(times_of(&mut g, hosts), set);
+        // Either can stay, or be now.
+        let times = put_times(&mut g, [(9, UTIME_OMIT), (3_000, 0)]);
+        assert_eq!(g.call(nr::UTIMENSAT, [CWD, hosts, times, 0, 0, 0]), ret(0));
+        assert_eq!(times_of(&mut g, hosts), [(1_000, 5), (3_000, 0)]);
+        let times = put_times(&mut g, [(9, UTIME_NOW), (9, UTIME_OMIT)]);
+        assert_eq!(g.call(nr::UTIMENSAT, [CWD, hosts, times, 0, 0, 0]), ret(0));
+        let now = times_of(&mut g, hosts);
+        assert!(now[0].0 > 1_000_000_000);
+        assert_eq!(now[1], (3_000, 0));
+        // Without times, both are now.
+        assert_eq!(g.call(nr::UTIMENSAT, [CWD, hosts, 0, 0, 0, 0]), ret(0));
+        assert!(times_of(&mut g, hosts)[1].0 > 1_000_000_000);
+
+        // An open file, by its number alone or with an empty path.
+        let fd = g.open("/etc/hosts", 0);
+        let times = put_times(&mut g, set);
+        assert_eq!(g.call(nr::UTIMENSAT, [fd, 0, times, 0, 0, 0]), ret(0));
+        assert_eq!(times_of(&mut g, hosts), set);
+        let empty = g.string(1, "");
+        let other = [(7, 0), (8, 0)];
+        let times = put_times(&mut g, other);
+        assert_eq!(
+            g.call(nr::UTIMENSAT, [fd, empty, times, AT_EMPTY_PATH, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(times_of(&mut g, hosts), other);
+
+        // A link's own times, or its file's.
+        let link = g.string(2, "/etc/link");
+        let name = g.string(3, "hosts");
+        assert_eq!(g.call(nr::SYMLINKAT, [name, CWD, link, 0, 0, 0]), ret(0));
+        let times = put_times(&mut g, set);
+        let nofollow = AT_SYMLINK_NOFOLLOW;
+        assert_eq!(
+            g.call(nr::UTIMENSAT, [CWD, link, times, nofollow, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(times_of(&mut g, link), set);
+        assert_eq!(times_of(&mut g, hosts), other);
+        assert_eq!(g.call(nr::UTIMENSAT, [CWD, link, times, 0, 0, 0]), ret(0));
+        assert_eq!(times_of(&mut g, hosts), set);
+    }
+
+    #[test]
+    fn times_that_cannot_be_set_are_refused() {
+        let mut g = rooted_guest();
+        g.p.set_ids_for_test(0);
+        let hosts = g.string(0, "/etc/hosts");
+        let missing = g.string(1, "/etc/missing");
+        let made_up = g.string(2, "/proc/self/maps");
+        let fd = g.open("/etc/hosts", 0);
+        let path_only = g.open("/etc/hosts", 0o10_000_000);
+        let before = times_of(&mut g, hosts);
+        // With neither to set, nothing is looked at.
+        let times = put_times(&mut g, [(0, UTIME_OMIT); 2]);
+        assert_eq!(
+            g.call(nr::UTIMENSAT, [CWD, missing, times, 1, 0, 0]),
+            ret(0)
+        );
+        for nanos in [-1, 1_000_000_000, UTIME_NOW + 1] {
+            for set in [[(1, nanos), (1, 0)], [(1, 0), (1, nanos)]] {
+                let times = put_times(&mut g, set);
+                assert_eq!(
+                    g.call(nr::UTIMENSAT, [CWD, hosts, times, 0, 0, 0]),
+                    err(Errno::EINVAL),
+                    "{nanos}"
+                );
+            }
+        }
+        let times = put_times(&mut g, [(1, 0); 2]);
+        for (args, errno) in [
+            ([CWD, missing, times, 0], Errno::ENOENT),
+            ([CWD, hosts, times, 1], Errno::EINVAL),
+            ([CWD, hosts, 8, 0], Errno::EFAULT),
+            ([CWD, 0, times, 0], Errno::EFAULT),
+            ([CWD, made_up, times, 0], Errno::EPERM),
+            ([fd, 0, times, AT_SYMLINK_NOFOLLOW], Errno::EINVAL),
+            ([path_only, 0, times, 0], Errno::EBADF),
+            ([99, 0, times, 0], Errno::EBADF),
+        ] {
+            let [a, b, c, d] = args;
+            assert_eq!(
+                g.call(nr::UTIMENSAT, [a, b, c, d, 0, 0]),
+                err(errno),
+                "{args:x?}"
+            );
+        }
+        assert_eq!(times_of(&mut g, hosts), before);
     }
 
     #[test]

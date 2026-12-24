@@ -232,6 +232,32 @@ impl Block {
         }
     }
 
+    /// This block of a call that finishes in its own way, with `next` given
+    /// its result once it has one, which may be another block.
+    pub(super) fn then(
+        self,
+        next: impl FnOnce(
+            &mut Process,
+            Result<SyscallResult, SysError>,
+        ) -> Result<SyscallResult, SysError>
+        + Send
+        + 'static,
+    ) -> Self {
+        let resume = match &self.on {
+            BlockOn::Retry(Retry(resume)) => {
+                let mut resume = resume.lock().unwrap_or_else(PoisonError::into_inner);
+                resume.take()
+            }
+            _ => None,
+        };
+        let resume = resume.expect("a call that finishes in its own way, not finished");
+        let both = move |p: &mut Process, end| {
+            let result = resume(p, end);
+            next(p, result)
+        };
+        Self::for_retry(self.waiter, self.deadline, Box::new(both))
+    }
+
     /// What to sleep on.
     pub fn waiter(&self) -> &Waiter {
         &self.waiter

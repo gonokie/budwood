@@ -81,7 +81,7 @@ const MSG_OOB: u32 = 0x1;
 const MSG_PEEK: u32 = 0x2;
 const MSG_CTRUNC: u32 = 0x8;
 const MSG_TRUNC: u32 = 0x20;
-const MSG_DONTWAIT: u32 = 0x40;
+pub(super) const MSG_DONTWAIT: u32 = 0x40;
 const MSG_EOR: u32 = 0x80;
 const MSG_WAITALL: u32 = 0x100;
 const MSG_CONFIRM: u32 = 0x800;
@@ -259,7 +259,7 @@ impl Process {
 
     /// The description behind `fd`, a Unix or an internet socket; see
     /// [`Process::socket_of`].
-    fn socket_file(&self, fd: u64) -> Result<Arc<Description>, Errno> {
+    pub(super) fn socket_file(&self, fd: u64) -> Result<Arc<Description>, Errno> {
         let file = self.fds.get(fd_arg(fd)?)?;
         if let Some(Object::KeySocket(_)) = file.object_ref() {
             Err(Errno::EOPNOTSUPP)
@@ -1231,6 +1231,13 @@ impl Process {
         })
     }
 
+    /// How many bytes the `struct msghdr` at `msg` has to send.
+    pub(super) fn message_size(&mut self, msg: u64) -> Result<u64, Errno> {
+        let header = self.read_msghdr(msg)?;
+        let vectors = self.read_iovecs(header.iov, header.iovlen)?;
+        Ok(vectors.iter().map(|&(_, len)| len).sum())
+    }
+
     /// Reads the control messages of a send: the descriptors to pass. Sent
     /// credentials must be the sender's own.
     fn read_control(&mut self, control: u64, len: u64) -> Result<Vec<Arc<Description>>, Errno> {
@@ -2196,6 +2203,139 @@ mod tests {
             ),
             err(Errno::ECONNREFUSED)
         );
+    }
+
+    /// Writes an `mmsghdr` for the 8 bytes at `scratch + 1024 + 8 * index`
+    /// to each of `scratch + 64 * index`.
+    fn mmsghdrs(p: &mut Process, scratch: u64, count: u64) {
+        for index in 0..count {
+            let data = (scratch + 1024 + 8 * index, 8);
+            let header = scratch + 64 * index;
+            msghdr(p, header, data, (0, 0), (0, 0));
+            // `msghdr` puts the vector where the next header goes.
+            let vector = scratch + 512 + 16 * index;
+            let (base, size) = data;
+            p.mm.write_user(vector, &base.to_le_bytes()).unwrap();
+            p.mm.write_user(vector + 8, &size.to_le_bytes()).unwrap();
+            p.mm.write_user(header + 16, &vector.to_le_bytes()).unwrap();
+        }
+    }
+
+    /// What `mmsghdrs` were told of the sizes of their messages.
+    fn sizes(p: &mut Process, scratch: u64, count: u64) -> Vec<u32> {
+        let at = (0..count).map(|index| scratch + 64 * index + 56);
+        at.map(|at| read_u32(p, at)).collect()
+    }
+
+    #[test]
+    fn several_messages_go_and_come_in_a_call() {
+        let (mut p, scratch) = process();
+        let (a, b) = pair(&mut p, SEQPACKET, scratch);
+        mmsghdrs(&mut p, scratch, 4);
+        p.mm.write_user(scratch + 1024, b"message0message1message2")
+            .unwrap();
+        // The third has no bytes that can be read.
+        p.mm.write_user(scratch + 4000, &9u64.to_le_bytes())
+            .unwrap();
+        p.mm.write_user(scratch + 4008, &8u64.to_le_bytes())
+            .unwrap();
+        p.mm.write_user(scratch + 128 + 16, &(scratch + 4000).to_le_bytes())
+            .unwrap();
+        let send = |p: &mut Process, at, count| p.syscall(nr::SENDMMSG, [a, at, count, 0, 0, 0]);
+        assert_eq!(send(&mut p, scratch, 4), ret(2), "as far as it goes");
+        assert_eq!(sizes(&mut p, scratch, 3), [8, 8, 0]);
+        assert_eq!(send(&mut p, scratch + 128, 2), err(Errno::EFAULT));
+        assert_eq!(send(&mut p, 9, 1), err(Errno::EFAULT));
+        assert_eq!(send(&mut p, scratch, 0), ret(0));
+        assert_eq!(
+            p.syscall(nr::SENDMMSG, [99, scratch, 0, 0, 0, 0]),
+            err(Errno::EBADF)
+        );
+
+        let recv = |p: &mut Process, count, flags, limit| {
+            p.mm.write_user(scratch + 1024, &[0; 32]).unwrap();
+            p.syscall(nr::RECVMMSG, [b, scratch, count, flags, limit, 0])
+        };
+        mmsghdrs(&mut p, scratch, 4);
+        let dontwait = u64::from(MSG_DONTWAIT);
+        assert_eq!(recv(&mut p, 4, dontwait, 0), ret(2));
+        assert_eq!(sizes(&mut p, scratch, 2), [8, 8]);
+        let mut data = [0; 16];
+        p.mm.read_user(scratch + 1024, &mut data).unwrap();
+        assert_eq!(&data, b"message0message1");
+        assert_eq!(recv(&mut p, 4, dontwait, 0), err(Errno::EAGAIN));
+        // It waits for the first only, if asked.
+        assert_eq!(send(&mut p, scratch, 2), ret(2));
+        assert_eq!(recv(&mut p, 4, 0x1_0000, 0), ret(2));
+        // A time limit is looked at after a message, and what is left told.
+        assert_eq!(send(&mut p, scratch, 3), ret(3));
+        let limit = scratch + 3000;
+        p.mm.write_user(limit, &[0; 16]).unwrap();
+        assert_eq!(recv(&mut p, 3, 0, limit), ret(1));
+        p.mm.write_user(limit, &100u64.to_le_bytes()).unwrap();
+        assert_eq!(recv(&mut p, 2, 0, limit), ret(2));
+        assert!((98..100).contains(&read_u64(&mut p, limit)));
+        p.mm.write_user(limit + 8, &u64::MAX.to_le_bytes()).unwrap();
+        assert_eq!(recv(&mut p, 1, dontwait, limit), err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn a_call_for_several_messages_sleeps_between_them() {
+        let (mut p, scratch) = process();
+        let (a, b) = pair(&mut p, SEQPACKET, scratch);
+        mmsghdrs(&mut p, scratch, 3);
+        let recv = [b, scratch, 3, 0, 0, 0];
+        let mut result = p.syscall(nr::RECVMMSG, recv);
+        for index in 0..3u64 {
+            let Ok(SyscallResult::Block(block)) = result else {
+                panic!("{index}: {result:?}");
+            };
+            let data = scratch + 2048;
+            p.mm.write_user(data, &index.to_le_bytes()).unwrap();
+            assert_eq!(p.syscall(nr::SENDTO, [a, data, 8, 0, 0, 0]), ret(8));
+            let end = block.waiter().wait(None);
+            result = Ok(p.finish_block(&block, end));
+        }
+        assert_eq!(result, ret(3));
+        let got = [0, 1, 2].map(|index| read_u64(&mut p, scratch + 1024 + 8 * index));
+        assert_eq!(got, [0, 1, 2]);
+        // An end it waited for does not take back what came before.
+        assert_eq!(p.syscall(nr::SENDTO, [a, scratch, 8, 0, 0, 0]), ret(8));
+        let result = p.syscall(nr::RECVMMSG, recv);
+        let Ok(SyscallResult::Block(block)) = result else {
+            panic!("{result:?}");
+        };
+        let end = p.finish_block(&block, WaitEnd::Interrupted);
+        assert_eq!(end, SyscallResult::Return(1));
+    }
+
+    #[test]
+    fn a_message_sent_in_part_is_the_last() {
+        let (mut p, scratch) = process();
+        let (a, _) = pair(&mut p, STREAM, scratch);
+        // Each sends the same bytes again and again.
+        let vectors = scratch + 2048;
+        for index in 0..64 {
+            p.mm.write_user(vectors + 16 * index, &scratch.to_le_bytes())
+                .unwrap();
+            p.mm.write_user(vectors + 16 * index + 8, &4096u64.to_le_bytes())
+                .unwrap();
+        }
+        mmsghdrs(&mut p, scratch, 4);
+        for index in 0..4 {
+            let header = scratch + 64 * index;
+            p.mm.write_user(header + 16, &vectors.to_le_bytes())
+                .unwrap();
+            p.mm.write_user(header + 24, &64u64.to_le_bytes()).unwrap();
+        }
+        let dontwait = u64::from(MSG_DONTWAIT);
+        let sent = p.syscall(nr::SENDMMSG, [a, scratch, 4, dontwait, 0, 0]);
+        let sizes = sizes(&mut p, scratch, 4);
+        let full = 64 * 4096;
+        let whole = sizes.iter().take_while(|&&size| size == full).count();
+        let part = usize::from(sizes[whole] > 0);
+        assert_eq!(sent, ret((whole + part) as u64), "{sizes:?}");
+        assert!(whole < 4 && sizes[whole + part..].iter().all(|&size| size == 0));
     }
 
     #[test]

@@ -370,28 +370,47 @@ impl Process {
     }
 
     /// The directory the runtime lists at canonical guest path `path`, or
-    /// `None` if it is not one.
-    pub(crate) fn generated_listing(&self, path: &[u8]) -> Option<Listing> {
-        let own = format!("/proc/{}/fd", self.ids().pid);
-        (path == b"/proc/self/fd" || path == own.as_bytes()).then_some(Listing::Fds)
+    /// `None` if it is not one. Slashes may follow a directory's name.
+    pub(crate) fn generated_listing(&self, mut path: &[u8]) -> Option<Listing> {
+        while let Some(rest) = path.strip_suffix(b"/") {
+            path = rest;
+        }
+        let own = format!("/proc/{}/", self.ids().pid);
+        match path
+            .strip_prefix(b"/proc/self/")
+            .or_else(|| path.strip_prefix(own.as_bytes()))?
+        {
+            b"fd" => Some(Listing::Fds),
+            b"task" => Some(Listing::Threads),
+            _ => None,
+        }
     }
 
     /// The entries of `listing` as this process sees it now: for
-    /// `/proc/self/fd`, a link for each open descriptor.
+    /// `/proc/self/fd`, a link for each open descriptor, and for
+    /// `/proc/self/task`, a directory for each thread.
     pub(crate) fn list(&self, listing: Listing) -> Vec<DirEntry> {
-        let Listing::Fds = listing;
         // Linux's procfs makes up inode numbers too; these only differ.
-        let dir = |ino: u64, name: &[u8]| DirEntry {
+        let entry = |ino: u64, kind: u8, name: String| DirEntry {
             ino,
-            kind: libc::DT_DIR,
-            name: name.to_vec(),
+            kind,
+            name: name.into_bytes(),
         };
-        let mut entries = vec![dir(1, b"."), dir(2, b"..")];
-        entries.extend(self.fds.open_fds().map(|fd| DirEntry {
-            ino: 3 + fd as u64,
-            kind: libc::DT_LNK,
-            name: fd.to_string().into_bytes(),
-        }));
+        let numbered = |number: u64, kind| entry(3 + number, kind, number.to_string());
+        let mut entries = vec![
+            entry(1, libc::DT_DIR, ".".into()),
+            entry(2, libc::DT_DIR, "..".into()),
+        ];
+        match listing {
+            Listing::Fds => {
+                let fds = self.fds.open_fds();
+                entries.extend(fds.map(|fd| numbered(fd as u64, libc::DT_LNK)));
+            }
+            Listing::Threads => {
+                let tids = self.tids();
+                entries.extend(tids.map(|tid| numbered(tid.into(), libc::DT_DIR)));
+            }
+        }
         entries
     }
 

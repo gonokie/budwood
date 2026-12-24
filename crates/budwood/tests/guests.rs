@@ -125,6 +125,12 @@ fn threads_share_memory_and_join() {
 }
 
 #[test]
+fn proc_self_task_lists_the_live_threads() {
+    let r = run(&[], &guest("threads", Link::Static), &["listed"]).success();
+    assert_eq!(r.stdout, "listed\n");
+}
+
+#[test]
 fn a_thread_takes_blocked_signals_with_sigtimedwait() {
     let r = run(&[], &guest("threads", Link::Static), &["signal-catcher"]).success();
     assert_eq!(r.stdout, "caught 100\n");

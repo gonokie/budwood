@@ -386,6 +386,9 @@ then beta.
   important, as Android asks, where all of Android ended. Programs' heaps are
   smaller with less memory
   ([#317](https://github.com/gonokie/budwood/issues/317)).
+- While a thread waits for the disk in `fsync`, `fdatasync`, `syncfs`, `msync`
+  or a `pwritev2` that syncs, the program's other threads go on
+  ([#40](https://github.com/gonokie/budwood/issues/40)).
 - With a window, macOS is told that the user waits for what Android does, so
   apps start in little more than half the time when the Mac is busy
   ([#317](https://github.com/gonokie/budwood/issues/317)).

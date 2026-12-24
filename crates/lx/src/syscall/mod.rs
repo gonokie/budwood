@@ -10,6 +10,7 @@ mod binder;
 mod bpf;
 mod creds;
 mod deliver;
+mod flush;
 mod fs;
 mod futex;
 pub mod gralloc;
@@ -51,6 +52,7 @@ use pending::Sender;
 use table::nr;
 
 pub use deliver::{Delivery, Fault};
+pub use flush::Flush;
 pub use info::KERNEL_RELEASE;
 pub(crate) use kept::Asking;
 pub(crate) use limits::Limits;
@@ -102,6 +104,9 @@ pub enum SyscallResult {
     /// after dropping the caller's lock, passes them to [`Process::answer`],
     /// and makes the call again.
     ProcessFile(ProcessFile),
+    /// The call waits for the disk: the runtime runs this with the process
+    /// unlocked, and the guest gets what it gives in `x0`.
+    Flush(Flush),
 }
 
 /// A system call the runtime cannot perform faithfully.
@@ -190,13 +195,13 @@ impl Process {
             nr::PREAD64 => self.sys_pread64(a0, a1, a2, a3),
             nr::PWRITE64 => self.sys_pwrite64(a0, a1, a2, a3),
             nr::FTRUNCATE => self.sys_ftruncate(a0, a1),
-            nr::FSYNC | nr::FDATASYNC => self.sys_fsync(a0),
+            nr::FSYNC | nr::FDATASYNC => return outcome(self.sys_fsync(a0)),
             nr::SYNC => Ok(storage::sys_sync()),
-            nr::SYNCFS => self.sys_syncfs(a0),
+            nr::SYNCFS => return outcome(self.sys_syncfs(a0)),
             nr::SYNC_FILE_RANGE => self.sys_sync_file_range(a0, a1, a2, a3),
             nr::FALLOCATE => self.sys_fallocate(a0, a1, a2, a3),
             nr::FLOCK => return outcome(self.sys_flock(a0, a1)),
-            nr::MSYNC => self.sys_msync(a0, a1, a2),
+            nr::MSYNC => return outcome(self.sys_msync(a0, a1, a2)),
             nr::PREADV => return outcome(self.sys_preadv(a0, a1, a2, a3, storage::NOT_V2)),
             nr::PWRITEV => return outcome(self.sys_pwritev(a0, a1, a2, a3, storage::NOT_V2)),
             nr::PREADV2 => return outcome(self.sys_preadv(a0, a1, a2, a3, a5)),

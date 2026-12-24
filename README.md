@@ -34,8 +34,9 @@ budwood grows one milestone and system call at a time, and today runs:
   Settings, Contacts, Gallery, Clock and a WebView browser;
 - Graphics on the Mac's GPU, through [MoltenVK](https://github.com/KhronosGroup/MoltenVK)
   (`--vulkan`), and the mouse and keyboard as Android's touchscreen and keys;
-- The internet, with `--network`: TCP and UDP, the Mac's name lookups, and
-  Android's `INTERNET` permission, which budwood enforces. A
+- The internet: TCP and UDP, the Mac's name lookups, and
+  Android's `INTERNET` permission, which budwood enforces. It is on by
+  default for Android, and `--network` turns it on for other programs. A
   [benchmark](docs/design/0003-networking.md#steps) compares its speed with a
   native program's;
 - APKs: Android's own installer installs them. A large third-party app, TikTok,
@@ -172,13 +173,13 @@ cargo build --release -p budwood
 codesign --force --sign - --entitlements entitlements.plist target/release/budwood
 root=~/android-root
 env -i $(sed -n 's/^ *export \([^ ]*\) \(.*\)/\1=\2/p' $root/init.environ.rc $root/data/system/environ/classpath) \
-  target/release/budwood --root $root --window --vulkan "$(brew --prefix)/lib/libMoltenVK.dylib" --network \
+  target/release/budwood --root $root --window --vulkan "$(brew --prefix)/lib/libMoltenVK.dylib" \
   --permissive --stdio null --socket zygote --socket usap_pool_primary:seqpacket \
   /system/bin/app_process64 -Xzygote /system/bin --zygote --start-system-server --socket-name=zygote
 ```
 
-The mouse is a finger: drag up for the app drawer. Escape is Back. Leave out
-`--network` to keep Android offline. Close the window or
+The mouse is a finger: drag up for the app drawer. Escape is Back. Apps can
+go online; add `--no-network` to keep Android offline. Close the window or
 press Ctrl-C to stop it.
 
 Android keeps its data in the root, so use a copy of it to try something out.
@@ -400,7 +401,6 @@ verifiable program or workload you can run.
 
 ### Up next
 
-- Turn the network on by default for Android ([#390](https://github.com/gonokie/budwood/issues/390)).
 - **M2d:** each app in its own macOS window, drawn only when something changes, rather than a virtual phone's screen ([#107](https://github.com/gonokie/budwood/issues/107)).
 - **M2c's follow-ups:** a test that builds an APK and runs it ([#69](https://github.com/gonokie/budwood/issues/69)), and starting apps from a saved Zygote, so that one opens in well under a second ([#158](https://github.com/gonokie/budwood/issues/158)).
 - **Later:** Wi-Fi ([#285](https://github.com/gonokie/budwood/issues/285)) and apps that need Google's services ([#340](https://github.com/gonokie/budwood/issues/340)).

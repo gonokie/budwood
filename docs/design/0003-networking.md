@@ -1,6 +1,6 @@
 # 3. Networking: guests' sockets are the Mac's, and loopback is budwood's
 
-- **Status:** accepted. All four steps are written; the network is still off by default.
+- **Status:** accepted. All four steps are written, and the network is on by default for Android (#390).
 - **Date:** 2026-12-24
 - **Issues:** #1 (network sockets), #376, #377, #378 and #379 (the steps), #285 (a
   Wi-Fi service)
@@ -71,9 +71,9 @@ budwood's own. Android is told of one network, which is always the Mac's.**
 The local network (printers, TVs) stays reachable, as on a phone. macOS may
 ask the user about it first.
 
-**On or off:** a `--network` option turns this on while it is being built.
-Without it, sockets fail as they do now. Once the steps below are done, it
-should become the default for Android.
+**On or off:** on with an Android root, whose apps expect it, unless
+`--no-network` is given. Other programs need `--network`, and without it their
+sockets fail.
 
 ## Alternatives
 

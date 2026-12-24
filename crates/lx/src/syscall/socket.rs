@@ -2327,30 +2327,59 @@ mod tests {
     #[test]
     fn a_message_sent_in_part_is_the_last() {
         let (mut p, scratch) = process();
-        let (a, _) = pair(&mut p, STREAM, scratch);
-        // Each sends the same bytes again and again.
-        let vectors = scratch + 2048;
-        for index in 0..64 {
-            p.mm.write_user(vectors + 16 * index, &scratch.to_le_bytes())
-                .unwrap();
-            p.mm.write_user(vectors + 16 * index + 8, &4096u64.to_le_bytes())
-                .unwrap();
-        }
+        let (a, b) = pair(&mut p, STREAM, scratch);
         mmsghdrs(&mut p, scratch, 4);
-        for index in 0..4 {
-            let header = scratch + 64 * index;
-            p.mm.write_user(header + 16, &vectors.to_le_bytes())
-                .unwrap();
-            p.mm.write_user(header + 24, &64u64.to_le_bytes()).unwrap();
+        // The second has 4 MiB, more than there is room for: the same page
+        // again and again. The last has nothing.
+        let vectors = scratch + 4096;
+        let page = [scratch.to_le_bytes(), 4096u64.to_le_bytes()].concat();
+        p.mm.write_user(vectors, &page.repeat(1024)).unwrap();
+        let vector = [vectors.to_le_bytes(), 1024u64.to_le_bytes()].concat();
+        p.mm.write_user(scratch + 64 + 16, &vector).unwrap();
+        for index in [2, 3] {
+            p.mm.write_user(scratch + 64 * index + 24, &[0; 8]).unwrap();
         }
         let dontwait = u64::from(MSG_DONTWAIT);
-        let sent = p.syscall(nr::SENDMMSG, [a, scratch, 4, dontwait, 0, 0]);
-        let sizes = sizes(&mut p, scratch, 4);
-        let full = 64 * 4096;
-        let whole = sizes.iter().take_while(|&&size| size == full).count();
-        let part = usize::from(sizes[whole] > 0);
-        assert_eq!(sent, ret((whole + part) as u64), "{sizes:?}");
-        assert!(whole < 4 && sizes[whole + part..].iter().all(|&size| size == 0));
+        let send =
+            |p: &mut Process, at, count| p.syscall(nr::SENDMMSG, [a, at, count, dontwait, 0, 0]);
+        assert_eq!(send(&mut p, scratch, 4), ret(2));
+        let sizes = sizes(&mut p, scratch, 2);
+        assert_eq!(sizes[0], 8);
+        assert!((1..4096 * 1024).contains(&sizes[1]), "{sizes:?}");
+        // Those with nothing are sent whole.
+        assert_eq!(send(&mut p, scratch + 128, 2), ret(2));
+
+        // Receiving, a part is no reason to end.
+        let (a, b2) = pair(&mut p, STREAM, scratch + 3000);
+        assert_eq!(p.syscall(nr::SENDTO, [a, scratch, 3, 0, 0, 0]), ret(3));
+        assert_eq!(p.syscall(nr::CLOSE, [a, 0, 0, 0, 0, 0]), ret(0));
+        mmsghdrs(&mut p, scratch, 2);
+        let recv = [b2, scratch, 2, dontwait, 0, 0];
+        assert_eq!(
+            p.syscall(nr::RECVMMSG, recv),
+            ret(2),
+            "3 bytes, and the end"
+        );
+        assert_eq!(p.syscall(nr::CLOSE, [b, 0, 0, 0, 0, 0]), ret(0));
+    }
+
+    #[test]
+    fn a_message_whose_size_cannot_be_told_does_not_count() {
+        let (mut p, scratch) = process();
+        let (a, _) = pair(&mut p, SEQPACKET, scratch);
+        // The second's size is on a page that cannot be written.
+        let page = scratch + 4096;
+        let headers = page - 56 - 64;
+        for index in 0..2 {
+            let header = headers + 64 * index;
+            let mut raw = [0; 56];
+            raw[16..24].copy_from_slice(&scratch.to_le_bytes());
+            p.mm.write_user(header, &raw).unwrap();
+        }
+        assert_eq!(p.syscall(nr::MPROTECT, [page, 4096, 1, 0, 0, 0]), ret(0));
+        let mut send = |at, count| p.syscall(nr::SENDMMSG, [a, at, count, 0, 0, 0]);
+        assert_eq!(send(headers, 2), ret(1));
+        assert_eq!(send(headers + 64, 1), err(Errno::EFAULT));
     }
 
     #[test]

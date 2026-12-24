@@ -915,6 +915,9 @@ impl InternetSocket {
 
     /// How a TCP connection fares: a `struct tcp_info` as Linux 5.4 has it.
     pub fn tcp_info(&self) -> Result<[u8; TCP_INFO_SIZE], Errno> {
+        if !self.stream {
+            return Err(Errno::ENOPROTOOPT);
+        }
         let state = match self.phase() {
             // Between programs nothing is lost or late.
             Phase::Joined => TCP_ESTABLISHED,
@@ -1030,6 +1033,9 @@ mod tests {
             assert_ne!(word(&info, at), 0, "{name}");
         }
         drop(peer);
+        let datagrams = InternetSocket::new(false, false, &Arc::default()).unwrap();
+        *lock(&datagrams.phase) = Phase::Joined;
+        assert_eq!(datagrams.tcp_info(), Err(Errno::ENOPROTOOPT));
         for (phase, state) in [(Phase::Joined, 1), (Phase::Listening, 10)] {
             let socket = new();
             *lock(&socket.phase) = phase;
@@ -1044,7 +1050,7 @@ mod tests {
         let get = |ipv6, stream, level, name| {
             let socket = InternetSocket::new(ipv6, stream, &Arc::default()).unwrap();
             let before = socket.option(level, name);
-            // More than any way out of here takes at once. No IPv6 address
+            // More than macOS's loopback takes at once. No IPv6 address
             // is sure to be here.
             let to = Route::Mac("127.0.0.1:9".parse().unwrap());
             let send = || (!ipv6 && !stream).then(|| socket.send(&[0; 40_000], Some(to)));
@@ -1060,7 +1066,12 @@ mod tests {
             Ok((before, after))
         };
         let nothing = Ok((Ok(1), vec![None; 4]));
-        let whole = Some(Err(Errno::EMSGSIZE));
+        // Linux's loopback takes them whole.
+        let whole = if cfg!(target_os = "macos") {
+            Some(Err(Errno::EMSGSIZE))
+        } else {
+            Some(Ok(40_000))
+        };
         let pieces = Some(Ok(40_000));
         assert_eq!(
             get(false, false, SOL_IP, IP_MTU_DISCOVER),

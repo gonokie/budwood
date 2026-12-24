@@ -257,7 +257,7 @@ pub(super) fn internet_option(
         (SOL_SOCKET, SO_ERROR) => int(socket.take_error().map_or(0, Errno::get)),
         (SOL_SOCKET, SO_ACCEPTCONN) => int(socket.is_listening().into()),
         (SOL_SOCKET, SO_LINGER) => linger_bytes(socket.linger()),
-        (TCP, TCP_INFO) if stream => socket.tcp_info()?.to_vec(),
+        (TCP, TCP_INFO) => socket.tcp_info()?.to_vec(),
         // Linux knows no process at the other end: ID 0, and users of -1.
         (SOL_SOCKET, SO_PEERCRED) => [0, u32::MAX, u32::MAX].map(u32::to_le_bytes).concat(),
         _ => int(socket.option(as_u32(level), as_u32(name))?),
@@ -483,6 +483,17 @@ mod tests {
             let made = p.syscall(nr::SOCKET, [domain, SOCK_STREAM, 0, 0, 0, 0]);
             assert!(matches!(made, Err(SyscallError::Unsupported(_))));
         }
+    }
+
+    #[test]
+    fn a_connection_tells_how_it_fares() {
+        let mut guest = Guest::new(&[]);
+        let tcp = guest.socket(INET, SOCK_STREAM);
+        let info = guest.get(tcp, (TCP, TCP_INFO)).unwrap();
+        // As much as there is room for: 64 bytes. The state is `TCP_CLOSE`.
+        assert_eq!((info.len(), info[0] & 0xff), (16, 7));
+        let udp = guest.socket(INET, SOCK_DGRAM);
+        assert_eq!(guest.get(udp, (TCP, TCP_INFO)), Err(Errno::ENOPROTOOPT));
     }
 
     #[test]

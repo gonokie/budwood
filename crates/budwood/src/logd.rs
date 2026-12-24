@@ -114,11 +114,17 @@ impl<W> fmt::Debug for Logd<W> {
 
 impl<W: Write + Send> DatagramService for Logd<W> {
     fn receive(&self, data: &[u8], sender: Ucred) {
-        if let Some(record) = Record::parse(data) {
-            let mut out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
-            // Logging that cannot be shown is dropped, as logd drops it.
-            let _ = record.write_brief(sender.pid, &mut *out);
-        }
+        let Some(record) = Record::parse(data) else {
+            return;
+        };
+        // The program waits for this, and the others that log meanwhile, so
+        // the lines go out in one write, made before the lock is taken.
+        let mut lines = Vec::new();
+        let made = record.write_brief(sender.pid, &mut lines);
+        made.expect("memory takes every write");
+        let mut out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
+        // Logging that cannot be shown is dropped, as logd drops it.
+        let _ = out.write_all(&lines);
     }
 }
 
@@ -161,6 +167,36 @@ mod tests {
              E/ActivityManager(   42): lines\n\
              F/libc    (   42): no terminator\n"
         );
+    }
+
+    /// The terminal takes far longer over many small writes.
+    #[test]
+    fn a_record_is_one_write() {
+        #[derive(Default)]
+        struct Writes(Vec<Vec<u8>>);
+        impl Write for Writes {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.push(data.to_vec());
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logd = Logd::new(Writes::default());
+        let sender = Ucred {
+            pid: 42,
+            uid: 0,
+            gid: 0,
+        };
+        logd.receive(&datagram(0, b"\x04a\0two\nlines\0"), sender);
+        logd.receive(&datagram(0, b"\x04b\0one\0"), sender);
+        let lines = [
+            "I/a       (   42): two\nI/a       (   42): lines\n",
+            "I/b       (   42): one\n",
+        ];
+        assert_eq!(logd.into_inner().0, lines.map(|l| l.as_bytes().to_vec()));
     }
 
     #[test]

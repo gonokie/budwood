@@ -376,6 +376,8 @@ then beta.
 - While macOS says the Mac is short of memory, budwood ends Android apps that
   are not in use, the least important first, and gives back their memory
   ([#317](https://github.com/gonokie/budwood/issues/317)).
+- Each record of Android's log is printed in one write, so programs that log
+  wait less ([#40](https://github.com/gonokie/budwood/issues/40)).
 - The display is drawn four to five times faster: a picture shown as large as
   it is, as most are, is copied a row at a time
   ([#312](https://github.com/gonokie/budwood/issues/312)).

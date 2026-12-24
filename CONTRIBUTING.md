@@ -34,7 +34,8 @@ You need:
   `BUDWOOD_GUEST_CC` and `BUDWOOD_GUEST_LD` to other tools).
 
 `cargo run` and `cargo test` sign the binaries with the hypervisor
-entitlement themselves. The README has the details.
+entitlement themselves. [docs/development.md](docs/development.md) has the
+details.
 
 ## Making a change
 
@@ -69,7 +70,9 @@ Every pull request must pass these checks, and they all block merging:
 - **Mutation testing**: every mutant of the lines you change in `lx` must be
   caught by a test. A mutant that no test could tell apart from the original
   goes in `.cargo/mutants.toml`, with the reason.
-- **Duplication**: at most 3% of the new lines duplicated.
+- **Duplication**: at most 3% of the new lines duplicated. This and the
+  coverage gate follow SonarCloud's default gate, and leave out changes under
+  20 new lines.
 - **Dependencies**: licences, advisories and sources (cargo-deny), dependency
   review, and unused dependencies (cargo-machete).
 - **Scripts**: ShellCheck, Ruff, and the scripts' own tests.

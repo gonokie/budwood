@@ -1,0 +1,101 @@
+# Run Android
+
+- [Build an Android root](#build-an-android-root), once
+- [Run Android in a window](#run-android-in-a-window)
+- [Run Android's programs](#run-androids-programs) in the terminal, one at a time
+
+## Build an Android root
+
+budwood runs Android's own binaries straight from a system image. With
+budwood [installed](install.md), build an Android root: Android 16's files,
+unpacked the way a device presents them, with the setup init does at boot
+(which runs under budwood). The script downloads Google's arm64 emulator
+image (810 MB, checked against its SHA-1) and unpacks it to about 1.4 GB:
+
+```sh
+brew install sevenzip e2fsprogs erofs-utils
+git clone https://github.com/gonokie/budwood && cd budwood
+scripts/android-rootfs.py ~/android-root
+```
+
+## Run Android in a window
+
+This starts all of Android: its services, then the launcher, in a window. It
+needs the Android root from [above](#build-an-android-root), MoltenVK, which
+draws on the Mac's GPU, and a budwood built from `main`, as the release is
+older ([what a build needs](development.md)):
+
+```sh
+brew install molten-vk
+cargo build --release -p budwood
+codesign --force --sign - --entitlements entitlements.plist target/release/budwood
+root=~/android-root
+env -i $(sed -n 's/^ *export \([^ ]*\) \(.*\)/\1=\2/p' $root/init.environ.rc $root/data/system/environ/classpath) \
+  target/release/budwood --root $root --window --vulkan "$(brew --prefix)/lib/libMoltenVK.dylib" \
+  --permissive --stdio null --socket zygote --socket usap_pool_primary:seqpacket \
+  /system/bin/app_process64 -Xzygote /system/bin --zygote --start-system-server --socket-name=zygote
+```
+
+The mouse is a finger: drag up for the app drawer. Escape is Back. Apps can
+go online; add `--no-network` to keep Android offline. Close the window or
+press Ctrl-C to stop it.
+
+Android keeps its data in the root, so use a copy of it to try something out.
+Apps act with your Mac user's permissions, and budwood is
+[not a sandbox](../SECURITY.md): do not run an APK you do not trust.
+
+## Run Android's programs
+
+Every command below runs from the `budwood` checkout.
+
+![budwood running a Linux program, with its system-call trace, then Android 16's toybox, then ART running Java code from a DEX file](demo/demo.gif)
+
+### linker64: Android's dynamic linker
+
+`linker64` loads every Android program and its libraries, from `/system` and
+from the APEX modules under `/apex`, following the namespaces in
+`/linkerconfig`.
+
+![linker64 listing toybox's libraries, then loading toybox itself](demo/linker64.gif)
+
+```sh
+budwood --root ~/android-root /system/bin/linker64 --list /system/bin/toybox
+budwood --root ~/android-root /system/bin/linker64 /system/bin/toybox echo hello from linker64
+```
+
+### toybox and other system tools
+
+`toybox` is Android's command-line toolbox. `getprop` reads Android's system
+properties, which budwood serves from the image's `build.prop` files.
+
+![toybox running uname, ls and sha256sum, then getprop reading system properties](demo/toybox.gif)
+
+```sh
+budwood --root ~/android-root /system/bin/toybox uname -a
+budwood --root ~/android-root /system/bin/toybox ls /apex | head -5
+budwood --root ~/android-root /system/bin/toybox sha256sum /system/build.prop
+budwood --root ~/android-root /system/bin/getprop ro.build.version.release
+budwood --root ~/android-root /system/bin/getprop ro.product.cpu.abi
+```
+
+### dalvikvm64: ART running Java
+
+ART, Android's Java runtime, runs a DEX file: compiled Java, as in an APK.
+[`docs/demo/Hello.dex`](demo/Hello.dex) is a 676-byte class whose `main`
+prints a line; a test checks it against the generator the tests use. ART
+needs the environment init gives every program (`BOOTCLASSPATH` and the
+others), which the `export` line reads from the root.
+
+![ART running Hello.dex and printing "Hello from Java, running on budwood"](demo/dalvikvm64.gif)
+
+```sh
+cp docs/demo/Hello.dex ~/android-root/data/local/tmp/
+export $(sed -n 's/^ *export \([^ ]*\) \(.*\)/\1=\2/p' ~/android-root/init.environ.rc ~/android-root/data/system/environ/classpath)
+time budwood --root ~/android-root /apex/com.android.art/bin/dalvikvm64 -cp /data/local/tmp/Hello.dex Hello 2>/dev/null
+```
+
+ART logs its start-up to standard error, which `2>/dev/null` hides; leave it
+off to see it. `time` shows how long the whole run takes, VM and ART
+start-up included. Each recording is made with
+[VHS](https://github.com/charmbracelet/vhs) from the `.tape` file of the same
+name in [`docs/demo`](demo), typing exactly these commands.

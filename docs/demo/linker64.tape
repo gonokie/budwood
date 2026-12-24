@@ -1,4 +1,4 @@
-# The README's linker64 recording: vhs docs/demo/linker64.tape
+# docs/android.md's linker64 recording: vhs docs/demo/linker64.tape
 
 Output docs/demo/linker64.gif
 Set Height 360

@@ -56,6 +56,9 @@ const PLATFORM: [(&str, &str, &[u32]); 3] = [
 ];
 /// Where the policy's file system labels are.
 pub const POLICY: &str = "system/etc/selinux/plat_sepolicy.cil";
+/// Under it, the map of what each app may do, by its user ID, which Android
+/// fills in.
+pub const PERMISSIONS: &str = "netd_shared/map_netd_uid_permission_map";
 /// Where the bpffs is mounted.
 pub const MOUNT: &[u8] = b"/sys/fs/bpf";
 
@@ -680,6 +683,16 @@ pub struct Ready {
     owner: (u32, u32),
     mode: u32,
     label: Option<String>,
+}
+
+impl Ready {
+    /// The map at `path` under the bpffs, if this is it.
+    pub fn map(&self, path: &str) -> Option<&Arc<Map>> {
+        match &self.object {
+            Object::Map(map) if self.host.ends_with(path) => Some(map),
+            _ => None,
+        }
+    }
 }
 
 fn io_error(errno: lx::errno::Errno) -> io::Error {

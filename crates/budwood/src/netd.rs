@@ -12,6 +12,7 @@
 //! - Networks, routes, interfaces, firewall and bandwidth rules,
 //!   permissions and DNS: accepted, as already as they should be.
 //! - No interfaces of its own to list, no forwarding and no tethering.
+//! - A network's mark for sockets is its number.
 //! - IPsec, the CLAT, tethering and its offload, an interface's
 //!   configuration, `/proc/sys/net` and the OEM extension are not
 //!   supported.
@@ -19,11 +20,13 @@
 //! Codes are the order of `INetd`'s methods, as the image's
 //! `services.jar` numbers them.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use lx::binder::Sender;
-use lx::binder::host::{HostService, UNKNOWN_TRANSACTION, Version};
-use lx::binder::parcel::Parcel;
+use lx::binder::host::{BAD_VALUE, Callbacks, HostService, UNKNOWN_TRANSACTION, Version};
+use lx::binder::parcel::{Parcel, Reader};
+
+use crate::connectivity::Connectivity;
 
 /// Why netd refuses what it does not do.
 const REFUSAL: &str = "macOS runs a Mac's network";
@@ -74,19 +77,40 @@ const IPSEC_MIGRATE: u32 = 108;
 /// not named here gives no answer, and is accepted.
 const LAST_CALL: u32 = 110;
 
+/// Which bits of a socket's mark say its network.
+const MARK_NETWORK: i32 = 0xffff;
 /// `NETID_UNSET`: there is no default network of netd's making.
 const NETID_UNSET: i32 = 0;
 
 /// `INetd`, with the Mac's network already set up.
 #[derive(Debug, Default)]
-pub struct Netd;
+pub struct Netd {
+    /// The network Android is to be told of, if there is one, and how, until
+    /// it is.
+    network: Option<Connectivity>,
+    callbacks: Mutex<Option<Callbacks>>,
+}
 
 impl HostService for Netd {
     fn descriptor(&self) -> &str {
         "android.net.INetd"
     }
 
-    fn call(&self, code: u32, _data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
+    fn served(&self, callbacks: Callbacks) {
+        *self
+            .callbacks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(callbacks);
+    }
+
+    fn call(&self, code: u32, data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
+        if let Some(network) = &self.network {
+            // The context manager is there, as the caller found this service.
+            let callbacks = self.callbacks.lock();
+            if let Some(callbacks) = callbacks.unwrap_or_else(PoisonError::into_inner).take() {
+                network.start(callbacks);
+            }
+        }
         match code {
             // Alive, and every rule is as asked.
             IS_ALIVE
@@ -111,6 +135,17 @@ impl HostService for Netd {
             NETWORK_GET_DEFAULT => Parcel::ok(|r| {
                 r.i32(NETID_UNSET);
             }),
+            GET_FWMARK_FOR_NETWORK => {
+                let mut data = Reader::new(data);
+                data.interface_token().ok_or(BAD_VALUE)?;
+                let network = data.i32().ok_or(BAD_VALUE)?;
+                // A `MarkMaskParcel`.
+                Parcel::ok(|r| {
+                    r.i32(1).parcelable(|mark| {
+                        mark.i32(network).i32(MARK_NETWORK);
+                    });
+                })
+            }
             // Sharing the connection, IPsec, the CLAT, and what only a
             // kernel's network stack could tell.
             GET_PROC_SYS_NET
@@ -125,7 +160,6 @@ impl HostService for Netd {
             | TETHER_ADD_FORWARD
             | GET_OEM_NETD
             | TETHER_START_WITH_CONFIGURATION
-            | GET_FWMARK_FOR_NETWORK
             | TETHER_OFFLOAD_RULE_ADD
             | TETHER_OFFLOAD_SET_INTERFACE_QUOTA
             | TETHER_OFFLOAD_GET_AND_CLEAR_STATS
@@ -143,19 +177,24 @@ impl HostService for Netd {
     }
 }
 
-/// netd, by its name in servicemanager.
-pub fn service() -> (String, Arc<dyn HostService>) {
-    (NAME.to_owned(), Arc::new(Netd))
+/// netd, by its name in servicemanager. Once Android runs, it is told of
+/// `network`.
+pub fn service(network: Option<Connectivity>) -> (String, Arc<dyn HostService>) {
+    let netd = Netd {
+        network,
+        ..Netd::default()
+    };
+    (NAME.to_owned(), Arc::new(netd))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{reply, words};
+    use crate::testing::{SENDER, reply, words};
 
     /// What netd replies to `code`.
     fn call(code: u32) -> Result<Vec<u8>, i32> {
-        reply(&Netd, code)
+        reply(&Netd::default(), code)
     }
 
     #[test]
@@ -182,9 +221,9 @@ mod tests {
         // routes, rules, permissions, DNS, the listener.
         let refused = [
             17, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 38, 41, 43, 54, 57, 81, 87, 94,
-            95, 96, 100, 103, 104, 108,
+            95, 100, 103, 104, 108,
         ];
-        let answering = [1, 2, 3, 13, 14, 39, 40, 56, 59, 61, 66, 75, 80, 102];
+        let answering = [1, 2, 3, 13, 14, 39, 40, 56, 59, 61, 66, 75, 80, 96, 102];
         for code in (1..=LAST_CALL).filter(|c| !refused.contains(c) && !answering.contains(c)) {
             assert_eq!(call(code), Ok(words(&[0])), "{code}");
         }
@@ -197,9 +236,22 @@ mod tests {
     }
 
     #[test]
+    fn a_networks_mark_is_its_number() {
+        let mut data = Parcel::new();
+        data.interface_token("android.net.INetd").i32(100);
+        let mark = |data: &[u8]| {
+            let reply = Netd::default().call(96, data, SENDER);
+            reply.map(Parcel::into_data)
+        };
+        assert_eq!(mark(data.data()), Ok(words(&[0, 1, 12, 100, 0xffff])));
+        assert_eq!(mark(&data.data()[4..]), Err(BAD_VALUE));
+        assert_eq!(call(96), Err(BAD_VALUE));
+    }
+
+    #[test]
     fn it_is_version_17_of_the_interface() {
-        assert_eq!(Netd.version().map(|v| v.number), Some(17));
-        assert_eq!(Netd.descriptor(), "android.net.INetd");
-        assert_eq!(service().0, NAME);
+        assert_eq!(Netd::default().version().map(|v| v.number), Some(17));
+        assert_eq!(Netd::default().descriptor(), "android.net.INetd");
+        assert_eq!(service(None).0, NAME);
     }
 }

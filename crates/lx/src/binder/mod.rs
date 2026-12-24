@@ -289,6 +289,8 @@ struct State {
     host: Option<u64>,
     /// The services it answers, by node.
     hosted: BTreeMap<u64, host::Hosted>,
+    /// Its calls that wait for a reply.
+    asked: host::Asked,
 }
 
 /// A Binder process's state.
@@ -789,6 +791,20 @@ impl State {
             self.forget(id);
             return Err((BR_FAILED_REPLY, Errno::EPROTO));
         }
+        // As on Linux, the completion comes after what sending the reply
+        // gave the replier to read: news of the nodes it sent, which it
+        // must take up while its reply still holds them.
+        let complete = |state: &mut Self| {
+            let todo = &mut state.thread(me, sender.tid).todo;
+            if let Some(complete) = todo.remove(complete_at) {
+                todo.push_back(complete);
+            }
+        };
+        if self.is_host(caller) {
+            self.forget(id);
+            self.take_reply((me, sender.tid), caller_tid, tr, payload, complete);
+            return Ok(());
+        }
         let copied = payload
             .map_err(|errno| (BR_FAILED_REPLY, errno))
             .and_then(|payload| {
@@ -802,13 +818,7 @@ impl State {
                 return Ok(());
             }
         };
-        // As on Linux, the completion comes after what sending the reply
-        // gave the replier to read: news of the nodes it sent, which it
-        // must take up while its reply still holds them.
-        let todo = &mut self.thread(me, sender.tid).todo;
-        if let Some(complete) = todo.remove(complete_at) {
-            todo.push_back(complete);
-        }
+        complete(self);
         self.forget(id);
         self.thread(caller, caller_tid).stack = from_parent;
         let reply = self.new_id();
@@ -839,6 +849,12 @@ impl State {
     /// it was serving in turn, as on Linux.
     fn fail_caller(&mut self, mut id: Option<u64>, command: u32, errno: Errno) {
         while let Some(txn) = id.and_then(|id| self.forget(id)) {
+            if let Some((caller, tid)) = txn.from
+                && self.is_host(caller)
+            {
+                self.host_reply_failed(tid);
+                return;
+            }
             if let Some((caller, tid)) = txn.from
                 && let Some(thread) = self.live_thread((caller, tid))
             {
@@ -3390,6 +3406,161 @@ mod tests {
         }
         assert_eq!(told, [9i32.to_le_bytes()]);
         assert!(node(&context.lock()).is_none(), "let go");
+    }
+
+    /// A reply to a call of the runtime's: its data, and its binders.
+    type Reply = (Vec<u8>, Vec<(usize, u32)>);
+    /// What the runtime was told of its calls: the code of each, and the
+    /// reply if one came.
+    type Told = Arc<Mutex<Vec<(u32, Option<Reply>)>>>;
+
+    /// Has the runtime call `handle` with `code`. It keeps the binders of the
+    /// reply, and sends each code 9.
+    fn ask(context: &Arc<Context>, told: &Told, handle: u32, code: u32) {
+        let mut data = parcel::Parcel::new();
+        data.i32(code.cast_signed());
+        let told = Arc::clone(told);
+        let on_reply = move |reply: Option<(&[u8], &host::Objects)>| {
+            let mut then = parcel::Parcel::new();
+            for &(_, handle) in reply.iter().flat_map(|(_, objects)| &objects.binders) {
+                then.keep(handle)
+                    .then_call(handle, 9, parcel::Parcel::new());
+            }
+            let reply = reply.map(|(data, objects)| (data.to_vec(), objects.binders.clone()));
+            told.lock().unwrap().push((code, reply));
+            then
+        };
+        host::Callbacks::new(context).ask(handle, code, data, Box::new(on_reply));
+    }
+
+    /// The call that `side`'s thread `tid` reads next.
+    fn next_call(side: &Side, tid: Tid) -> TransactionData {
+        while let Some(returns) = side.read(tid) {
+            for ret in returns {
+                if let Ret::Transaction(BR_TRANSACTION, tr) = ret {
+                    return tr;
+                }
+            }
+        }
+        panic!("no call");
+    }
+
+    /// Checks that the runtime waits for no reply.
+    fn nothing_is_asked(context: &Arc<Context>) {
+        let state = context.lock();
+        assert_eq!(state.transactions.len(), 0, "{:?}", state.transactions);
+        let host = &state.procs[&state.host.unwrap()];
+        assert!(host.threads.keys().all(|&tid| tid == 0));
+        assert_eq!(format!("{:?}", state.asked), "{}");
+    }
+
+    #[test]
+    fn the_runtime_makes_calls_and_takes_their_replies() {
+        let (context, manager, _) = manager_with_echo(true);
+        let told = Told::default();
+        manager.looper(11);
+        ask(&context, &told, 0, 7);
+        ask(&context, &told, 0, 8);
+        let first = next_call(&manager, 10);
+        let second = next_call(&manager, 11);
+        assert_eq!((first.code, second.code), (7, 8));
+        let sender = (first.sender_pid, first.sender_euid);
+        assert_eq!((first.flags, sender), (0, (0, 0)));
+        assert_eq!(manager.data(&first), 7i32.to_le_bytes());
+        assert_eq!(*told.lock().unwrap(), [], "it does not wait");
+        assert_eq!(format!("{:?}", context.lock().asked), "{1, 2}");
+        // The second is answered first, and with a binder.
+        let binder = [[kind(BINDER_TYPE_BINDER, 0), 0x77, 0x88]];
+        manager.send_objects(11, &call(0, 0), true, &binder, &no_files);
+        let answered = std::mem::take(&mut *told.lock().unwrap());
+        let (code, reply) = &answered[0];
+        let (data, binders) = reply.as_ref().expect("a reply");
+        assert_eq!((answered.len(), *code, data.len()), (1, 8, 24));
+        let handle = binders[0].1;
+        assert_eq!(binders[..], [(0, handle)]);
+        // The replier is told of the binder it sent before its reply is
+        // complete, and is then called at it.
+        let mut returns = manager.read(11).unwrap();
+        returns.extend(std::iter::from_fn(|| manager.read(11)).flatten());
+        let place = |wanted: fn(&Ret) -> bool| returns.iter().position(wanted);
+        let node = place(|ret| matches!(ret, Ret::Node(BR_ACQUIRE, 0x77, 0x88)));
+        let complete = place(|ret| *ret == Ret::Plain(BR_TRANSACTION_COMPLETE));
+        assert!(node.is_some() && node < complete, "{returns:?}");
+        let then = returns.iter().find_map(|ret| match ret {
+            Ret::Transaction(BR_TRANSACTION, tr) => Some((tr.target, tr.code, tr.flags)),
+            _ => None,
+        });
+        assert_eq!(then, Some((0x77, 9, TF_ONE_WAY)));
+        {
+            let state = context.lock();
+            assert!(state.ref_node(state.host.unwrap(), handle).is_some());
+        }
+
+        manager.send(10, &call(0, 0), true, b"done");
+        let answered = std::mem::take(&mut *told.lock().unwrap());
+        assert_eq!(answered, [(7, Some((b"done".to_vec(), Vec::new())))]);
+        assert_eq!(format!("{:?}", context.lock().asked), "{}");
+    }
+
+    #[test]
+    fn a_binder_in_a_reply_goes_unless_it_is_kept() {
+        let (context, manager, _) = manager_with_echo(true);
+        let told = Arc::new(Mutex::new(0));
+        let handle = Arc::clone(&told);
+        let on_reply = move |reply: Option<(&[u8], &host::Objects)>| {
+            *handle.lock().unwrap() = reply.unwrap().1.binder(0).unwrap();
+            parcel::Parcel::new()
+        };
+        let callbacks = host::Callbacks::new(&context);
+        callbacks.ask(0, 1, parcel::Parcel::new(), Box::new(on_reply));
+        next_call(&manager, 10);
+        let binder = [[kind(BINDER_TYPE_BINDER, 0), 0x77, 0x88]];
+        manager.send_objects(10, &call(0, 0), true, &binder, &no_files);
+        let state = context.lock();
+        let handle = *told.lock().unwrap();
+        assert_ne!(handle, 0);
+        assert!(state.ref_node(state.host.unwrap(), handle).is_none());
+    }
+
+    #[test]
+    fn the_runtime_hears_of_calls_that_fail() {
+        let (context, manager, _) = manager_with_echo(true);
+        let told = Told::default();
+        let failed = |code| {
+            assert_eq!(std::mem::take(&mut *told.lock().unwrap()), [(code, None)]);
+            nothing_is_asked(&context);
+        };
+        // No such handle.
+        ask(&context, &told, 99, 1);
+        failed(1);
+        // Only a status, as from a node that does not know the call.
+        ask(&context, &told, 0, 2);
+        next_call(&manager, 10);
+        let status = call(0, host::TF_STATUS_CODE);
+        manager.send(10, &status, true, &(-74i32).to_le_bytes());
+        failed(2);
+        // A reply that cannot be read.
+        ask(&context, &told, 0, 3);
+        next_call(&manager, 10);
+        let handle = [[kind(BINDER_TYPE_HANDLE, 0), 99, 0]];
+        manager.send_objects(10, &call(0, 0), true, &handle, &no_files);
+        failed(3);
+        // The thread that serves it goes, or the process before any does.
+        manager.looper(11);
+        ask(&context, &told, 0, 4);
+        next_call(&manager, 11);
+        manager.binder.thread_exit(11);
+        failed(4);
+        ask(&context, &told, 0, 5);
+        assert_eq!(*told.lock().unwrap(), []);
+        drop(manager);
+        failed(5);
+        // Nobody to call.
+        ask(&context, &told, 0, 6);
+        failed(6);
+        // Before the runtime serves anything it cannot call.
+        ask(&Context::new(DEVICES[0]), &told, 0, 7);
+        assert_eq!(*told.lock().unwrap(), []);
     }
 
     #[test]

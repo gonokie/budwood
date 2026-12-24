@@ -13,6 +13,7 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::bpf::Map;
 use crate::errno::Errno;
 use crate::fs::{Loopback, among_programs};
 use crate::platform::{HostAddress, socklen};
@@ -26,6 +27,10 @@ const SOCKADDR_IN: usize = 16;
 /// too, and with it.
 const SOCKADDR_IN6_SHORT: usize = 24;
 const SOCKADDR_IN6: usize = 28;
+/// How many user IDs each user of the device has (`AID_USER_OFFSET`).
+const PER_USER: u32 = 100_000;
+/// `BPF_PERMISSION_INTERNET`.
+const INTERNET: u8 = 4;
 /// How long the Mac's own addresses are remembered while sending datagrams.
 /// Asking for them takes longer than sending one.
 const REMEMBERED: Duration = Duration::from_secs(1);
@@ -64,6 +69,8 @@ pub enum Route {
 #[derive(Debug, Default)]
 pub struct Network {
     reachable: Vec<SocketAddr>,
+    /// What Android lets each of its users do, by user ID.
+    permissions: Option<Arc<Map>>,
     own: Mutex<Option<Own>>,
     loopback: Arc<Loopback>,
 }
@@ -74,9 +81,28 @@ impl Network {
     pub fn new(reachable: Vec<SocketAddr>) -> Self {
         Self {
             reachable: reachable.into_iter().map(plain).collect(),
+            permissions: None,
             own: Mutex::default(),
             loopback: Arc::default(),
         }
+    }
+
+    /// The network for those whom `permissions` lets have it, which is
+    /// Android's `map_netd_uid_permission_map`.
+    #[must_use]
+    pub fn with_permissions(mut self, permissions: Arc<Map>) -> Self {
+        self.permissions = Some(permissions);
+        self
+    }
+
+    /// Whether user `uid` may have internet sockets, as the program in
+    /// Android's kernel decides: an app has the same permissions for each of
+    /// the device's users, and who is not in the map may.
+    pub(crate) fn lets(&self, uid: u32) -> bool {
+        let app = (uid % PER_USER).to_le_bytes();
+        let map = self.permissions.as_ref();
+        let permissions = map.and_then(|map| map.lookup(&app).ok());
+        permissions.is_none_or(|bits| bits[0] & INTERNET != 0)
     }
 
     /// What programs send each other.

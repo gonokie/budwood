@@ -5,11 +5,13 @@
 //! sent, and its reply reaches the caller as any other would. Replies
 //! carry data, the runtime's services and files; the binders a call sends
 //! become the runtime's handles, which a service may keep and call back,
-//! one way: with a reply, or later, through [`Callbacks`]. Each service is registered with the context
+//! one way: with a reply, or later, through [`Callbacks`], which can also
+//! make a call that is replied to. Each service is registered with the context
 //! manager under its name, as a service would register itself, once a
 //! process becomes the manager (again, if one goes and another comes), so
 //! that guest processes find it through servicemanager like any other.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use super::objects::{self, BINDER_TYPE_BINDER, BINDER_TYPE_HANDLE, u32_at, u64_at};
@@ -132,6 +134,45 @@ impl Callbacks {
             state.update_ref(host, handle, RefChange::DecStrong);
         }
     }
+
+    /// Makes call `code`, with `parcel`, to `handle`, and gives the reply to
+    /// `on_reply` once it comes. It does not wait for that. As for
+    /// [`Callbacks::send`], a service must not use it while it answers.
+    pub fn ask(&self, handle: u32, code: u32, parcel: Parcel, on_reply: OnReply) {
+        let Some(context) = self.0.upgrade() else {
+            return;
+        };
+        let mut state = context.lock();
+        if state.host.is_some() {
+            state.ask_from_host(handle, code, parcel, on_reply);
+        }
+    }
+}
+
+/// What takes the reply to a call the runtime made: its data and objects, or
+/// nothing if the call failed. What it returns only asks the runtime to keep
+/// handles ([`Parcel::keep`]) and send one-way calls ([`Parcel::then_call`]);
+/// after a failure it is ignored. It runs with the device locked, as
+/// [`HostService::call`] does.
+pub type OnReply = Box<dyn FnOnce(Option<(&[u8], &Objects)>) -> Parcel + Send>;
+
+/// The calls the runtime waits for replies to, by the thread of its own
+/// process each is from: a thread waits for one at a time.
+#[derive(Default)]
+pub(super) struct Asked(BTreeMap<Tid, OnReply>);
+
+impl std::fmt::Debug for Asked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
+/// What a call or a reply to the runtime carries.
+struct Taken {
+    data: Vec<u8>,
+    objects: Objects,
+    /// What it holds until it is answered.
+    holds: Vec<objects::Hold>,
 }
 
 /// A service the runtime answers, on the host.
@@ -353,6 +394,33 @@ impl State {
         service: &dyn HostService,
     ) -> Result<(), Failure> {
         let host = self.host.expect("a service the runtime answers");
+        let taken = self.take_for_host((me, sender.tid), payload)?;
+        let answered = answer(service, tr.code, &taken.data, &taken.objects, sender);
+        self.bury(taken.objects);
+        let mut calls = Vec::new();
+        let result = self.reply_hosted(me, sender, tr, answered, &mut calls);
+        for (handle, code, parcel) in calls {
+            self.send_from_host(handle, code, parcel);
+        }
+        self.release_holds(host, taken.holds);
+        result
+    }
+
+    /// Lets go of the files among `objects` once the lock is released.
+    fn bury(&mut self, objects: Objects) {
+        let files = objects.files.into_iter().map(|(_, file)| file);
+        self.graveyard.extend(files);
+    }
+
+    /// Takes `payload`, sent to the runtime by thread `sender` of a Binder
+    /// process. It takes no buffer objects, which only HIDL sends
+    /// (`EINVAL`).
+    fn take_for_host(
+        &mut self,
+        sender: (u64, Tid),
+        payload: Payload<'_>,
+    ) -> Result<Taken, Failure> {
+        let host = self.host.expect("the runtime's own process");
         let Payload {
             mut data,
             offsets,
@@ -368,17 +436,9 @@ impl State {
             offsets: Vec::new(),
             at: 0,
         };
-        let translated = self.translate(
-            (me, sender.tid),
-            host,
-            &mut data,
-            &found,
-            &mut none,
-            files,
-            true,
-        )?;
+        let translated = self.translate(sender, host, &mut data, &found, &mut none, files, true)?;
         let nodes = &self.procs[&host].nodes;
-        let sent = Objects {
+        let objects = Objects {
             services: found
                 .iter()
                 .filter(|&&(at, _)| u32_at(&data, at) == Some(BINDER_TYPE_BINDER))
@@ -399,16 +459,88 @@ impl State {
                 .filter_map(|(fd, file)| Some((usize::try_from(fd).ok()? - 8, file)))
                 .collect(),
         };
-        let answered = answer(service, tr.code, &data, &sent, sender);
-        self.graveyard
-            .extend(sent.files.into_iter().map(|(_, file)| file));
-        let mut calls = Vec::new();
-        let result = self.reply_hosted(me, sender, tr, answered, &mut calls);
-        for (handle, code, parcel) in calls {
-            self.send_from_host(handle, code, parcel);
+        Ok(Taken {
+            data,
+            objects,
+            holds: translated.holds,
+        })
+    }
+
+    /// Makes a call that is replied to; see [`Callbacks::ask`].
+    fn ask_from_host(&mut self, handle: u32, code: u32, parcel: Parcel, on_reply: OnReply) {
+        let host = self.host.expect("the runtime's own process");
+        let mut free = HOST_TID + 1;
+        while self.asked.0.contains_key(&free) {
+            free += 1;
         }
-        self.release_holds(host, translated.holds);
-        result
+        self.asked.0.insert(free, on_reply);
+        let sender = Sender {
+            tid: free,
+            ..HOST_SENDER
+        };
+        match self.call_from_host(sender, handle, code, 0, parcel) {
+            // Nothing reads what the runtime's own thread is told.
+            Ok(()) => self.thread(host, free).todo.clear(),
+            Err(_) => self.host_reply_failed(free),
+        }
+    }
+
+    /// Whether `id` is the runtime's own Binder process.
+    pub(super) fn is_host(&self, id: u64) -> bool {
+        self.host == Some(id)
+    }
+
+    /// Takes the reply `tr` with `payload` from thread `replier` of a Binder
+    /// process, to the call the runtime's thread `tid` made. `complete` is
+    /// done once the replier was told of what it sent.
+    pub(super) fn take_reply(
+        &mut self,
+        replier: (u64, Tid),
+        tid: Tid,
+        tr: &TransactionData,
+        payload: Result<Payload<'_>, Errno>,
+        complete: impl FnOnce(&mut Self),
+    ) {
+        let taken = payload
+            .map_err(|errno| (BR_FAILED_REPLY, errno))
+            .and_then(|payload| self.take_for_host(replier, payload));
+        complete(self);
+        let host = self.host.expect("the runtime's own process");
+        // A reply that is only a status is a call that failed.
+        let failed = tr.flags & TF_STATUS_CODE != 0;
+        let Some(taken) = taken.ok() else {
+            self.host_reply_failed(tid);
+            return;
+        };
+        if failed {
+            self.host_reply_failed(tid);
+        } else if let Some(on_reply) = self.asked_by(tid) {
+            let mut then = on_reply(Some((&taken.data, &taken.objects)));
+            for handle in then.take_kept() {
+                self.update_ref(host, handle, RefChange::IncStrong);
+            }
+            for (handle, code, parcel) in then.take_calls() {
+                self.send_from_host(handle, code, parcel);
+            }
+        }
+        self.bury(taken.objects);
+        self.release_holds(host, taken.holds);
+    }
+
+    /// Who takes the reply to the call of the runtime's thread `tid`, which
+    /// is then done.
+    fn asked_by(&mut self, tid: Tid) -> Option<OnReply> {
+        let host = self.host.expect("the runtime's own process");
+        self.proc(host).threads.remove(&tid);
+        self.asked.0.remove(&tid)
+    }
+
+    /// Tells who waits for the reply to the call of the runtime's thread
+    /// `tid` that none comes.
+    pub(super) fn host_reply_failed(&mut self, tid: Tid) {
+        if let Some(on_reply) = self.asked_by(tid) {
+            on_reply(None);
+        }
     }
 
     /// Sends the reply `answered` to a call from thread `sender` of
@@ -507,11 +639,26 @@ impl State {
     /// a one-way call's failure tells its sender nothing it could act on.
     fn send_from_host(&mut self, handle: u32, code: u32, parcel: Parcel) {
         let host = self.host.expect("a service the runtime answers");
+        let _ = self.call_from_host(HOST_SENDER, handle, code, TF_ONE_WAY, parcel);
+        self.thread(host, HOST_TID).todo.clear();
+    }
+
+    /// Makes call `code` with `parcel` and `flags` from `sender`, a thread
+    /// of the runtime's own process, to its handle `handle`.
+    fn call_from_host(
+        &mut self,
+        sender: Sender,
+        handle: u32,
+        code: u32,
+        flags: u32,
+        parcel: Parcel,
+    ) -> Result<(), Failure> {
+        let host = self.host.expect("a service the runtime answers");
         let (data, offsets, files) = self.host_parts(parcel);
         let tr = TransactionData {
             target: u64::from(handle),
             code,
-            flags: TF_ONE_WAY,
+            flags,
             ..TransactionData::default()
         };
         let payload = Payload {
@@ -520,14 +667,30 @@ impl State {
             buffers: Vec::new(),
             files: &|number| files.get(usize::try_from(number).ok()?).cloned(),
         };
-        let _ = self.call(host, HOST_SENDER, &tr, Ok(payload));
-        self.thread(host, HOST_TID).todo.clear();
+        self.call(host, sender, &tr, Ok(payload))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_are_dropped_once_the_device_is_unlocked() {
+        let context = Context::new(crate::binder::DEVICES[0]);
+        // Dropping one of these locks the device.
+        let device = crate::binder::Binder::open(&context, 1);
+        let file = Arc::new(Description::binder(device, 0));
+        let held = Arc::downgrade(&file);
+        let mut state = context.lock();
+        state.bury(Objects {
+            files: vec![(0, file)],
+            ..Objects::default()
+        });
+        assert_eq!(held.strong_count(), 1);
+        drop(state);
+        assert_eq!(held.strong_count(), 0);
+    }
 
     #[test]
     fn stable_interfaces_end_with_their_version_and_hash() {

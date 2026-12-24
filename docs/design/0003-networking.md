@@ -1,6 +1,6 @@
 # 3. Networking: guests' sockets are the Mac's, and loopback is budwood's
 
-- **Status:** accepted. Steps 1 and 2 are written; Android's network is not.
+- **Status:** accepted. Steps 1 to 3 are written; speed and gaps are not.
 - **Date:** 2026-12-24
 - **Issues:** #1 (network sockets), #376, #377, #378 and #379 (the steps), #285 (a
   Wi-Fi service)
@@ -94,9 +94,9 @@ should become the default for Android.
 ## Risks
 
 - **Registering a network from the host.** Its arguments are large Android
-  structures that differ between versions. An experiment on Android 16 worked:
-  ConnectivityService took the network and made it the default. Taking it away
-  again is untried.
+  structures that differ between versions. On Android 16 it works:
+  ConnectivityService takes the network, makes it the default, finds that it
+  leads to the internet, and lets go of it. Another version needs its own look.
 - **macOS sockets are not Linux's.** Some options have no equivalent, such as
   UDP segmentation, which QUIC uses when it can. An unknown option must fail
   as it does on an older Linux, so that programs fall back.

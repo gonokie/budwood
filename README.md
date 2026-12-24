@@ -44,9 +44,10 @@ budwood grows one milestone and system call at a time, and today runs:
   finds and calls services through it.
 
 Not yet: the Android framework (Zygote, `system_server`, APKs), graphics and
-input, and all of IP networking ([#1](https://github.com/gonokie/budwood/issues/1)):
-`--network` gives programs TCP and UDP sockets, a loopback of their own and
-the Mac's name lookups, but Android's apps do not see a network yet.
+input, and IP networking ([#1](https://github.com/gonokie/budwood/issues/1)) by
+default: `--network` gives programs TCP and UDP sockets, a loopback of their
+own and the Mac's name lookups, and Android's apps a network, but it is slower
+than it should be and misses some calls apps make.
 An unimplemented system call stops the program with a message naming it (or
 returns `ENOSYS` under `--permissive`). See the [roadmap](#roadmap) and the
 [open issues](https://github.com/gonokie/budwood/issues).

@@ -22,16 +22,15 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lx::binder::Sender;
-use lx::binder::host::{
-    BAD_VALUE, Callbacks, HostService, Objects, SERVICE_MANAGER, UNKNOWN_TRANSACTION,
-};
+use lx::binder::host::{BAD_VALUE, Callbacks, HostService, Objects, UNKNOWN_TRANSACTION};
 use lx::binder::parcel::{Parcel, Reader};
 use lx::fs::{Description, SocketType};
 
 use crate::compositor::Layers;
+use crate::expected;
 use crate::scene::{Frame, Picture, Place, Rect, Scene, Screen};
 use crate::vsync::Vsync;
 use crate::windows::{self, Focus, WindowInfo};
@@ -822,11 +821,13 @@ impl Composer {
         let callbacks = lock(&self.callbacks).clone();
         if !self.asked.swap(true, Ordering::Relaxed) {
             // The context manager is there, as the program found this service.
-            let mut call = Parcel::new();
-            call.interface_token(SERVICE_MANAGER)
-                .string(Some(windows::INPUT_SERVICE))
-                .service(Arc::new(InputService(Arc::downgrade(self))));
-            callbacks.send(vec![(0, REGISTER_FOR_NOTIFICATIONS, call)], &[]);
+            let composer = Arc::downgrade(self);
+            let on_service = move |service| {
+                if let Some(composer) = composer.upgrade() {
+                    composer.input_service(service);
+                }
+            };
+            expected::expect(&callbacks, windows::INPUT_SERVICE, Box::new(on_service));
         }
         callbacks.send(news.calls, &news.done);
         // Before the next refresh, so before a buffer in it is given back.
@@ -834,44 +835,12 @@ impl Composer {
             screen.show(frame);
         }
     }
-}
 
-/// `IServiceManager.registerForNotifications`'s code, and
-/// `IServiceCallback.onRegistration`'s.
-const REGISTER_FOR_NOTIFICATIONS: u32 = 7;
-const ON_REGISTRATION: u32 = 1;
-
-/// Whom servicemanager tells once Android's input service is there.
-#[derive(Debug)]
-struct InputService(Weak<Composer>);
-
-impl HostService for InputService {
-    fn descriptor(&self) -> &str {
-        "android.os.IServiceCallback"
-    }
-
-    fn call(&self, code: u32, data: &[u8], sender: Sender) -> Result<Parcel, i32> {
-        self.call_with_binders(code, data, &[], sender)
-    }
-
-    fn call_with_binders(
-        &self,
-        code: u32,
-        _data: &[u8],
-        binders: &[u32],
-        _sender: Sender,
-    ) -> Result<Parcel, i32> {
-        if code != ON_REGISTRATION {
-            return Err(UNKNOWN_TRANSACTION);
-        }
-        let mut reply = Parcel::new();
-        if let (Some(composer), &[service]) = (self.0.upgrade(), binders) {
-            reply.keep(service);
-            lock(&composer.state).input = Some(service);
-            // What has the keyboard may have been decided before.
-            composer.queue(Transaction::default());
-        }
-        Ok(reply)
+    /// Android's input service is there, as `service`.
+    fn input_service(self: &Arc<Self>, service: u32) {
+        lock(&self.state).input = Some(service);
+        // What has the keyboard may have been decided before.
+        self.queue(Transaction::default());
     }
 }
 
@@ -1711,10 +1680,6 @@ mod tests {
         let layers = Arc::new(Layers::default());
         let service = Transactions::new(layers, Vsync::new(1, 5_000_000), None, (4, 1));
         let composer = &service.composer;
-        let registered = InputService(Arc::downgrade(composer));
-        assert_eq!(registered.descriptor(), "android.os.IServiceCallback");
-        let refused = registered.call(2, &[], SENDER).map(Parcel::into_data);
-        assert_eq!(refused, Err(UNKNOWN_TRANSACTION));
         let focus = |token: u32| {
             let mut sent = Sent::default();
             sent.i32(56).binder(Some(token)).string("a").words(3);
@@ -1743,9 +1708,7 @@ mod tests {
         assert_eq!(tell(&mut state, &[]), (vec![(70, 3)], vec![44]));
         assert_eq!(tell(&mut state, &[]), (vec![], vec![]), "once");
         assert_eq!(tell(&mut state, &[45]), (vec![(70, 3)], vec![45]));
-        // servicemanager gives its handle, which is kept.
-        let reply = registered.call_with_binders(1, &[], &[71], SENDER).unwrap();
-        assert_eq!(reply.kept(), [71]);
+        composer.input_service(71);
         assert_eq!(lock(&composer.state).input, Some(71));
         // It is asked for once, at the first refresh.
         assert!((0..1000).any(|_| {

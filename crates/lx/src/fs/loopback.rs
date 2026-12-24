@@ -14,10 +14,11 @@ use super::socket::{SocketHandle, SocketType, Ucred, UnixSocket};
 use crate::errno::Errno;
 use crate::wait::{WaitQueue, events};
 
-/// The addresses programs have on the network they are told of. They are
-/// made up: the Mac's are not theirs to know.
-pub(crate) const OWN_V4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
-pub(crate) const OWN_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0x15);
+/// The IPv4 address programs have on the network they are told of. It is
+/// made up, as the IPv6 one is: the Mac's are not theirs to know.
+pub const OWN_V4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
+/// Their IPv6 address there.
+pub const OWN_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0x15);
 
 /// The ports given to sockets that ask for none in particular
 /// (`net.ipv4.ip_local_port_range`).

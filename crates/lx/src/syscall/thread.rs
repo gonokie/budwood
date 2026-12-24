@@ -278,8 +278,8 @@ impl Process {
         {
             return Err(Errno::EINVAL.into());
         }
-        const BORROWS: u64 = CLONE_VM | CLONE_VFORK;
-        if flags & CLONE_VM == 0 || flags & (BORROWS | CLONE_THREAD) == BORROWS {
+        const BORROWS: u64 = CLONE_VM + CLONE_VFORK;
+        if flags & CLONE_VM == 0 || flags & (BORROWS + CLONE_THREAD) == BORROWS {
             return self.sys_fork(flags & !CLONE_VM, stack, parent_tid, tls, child_tid);
         }
         if flags & THREAD_FLAGS != THREAD_FLAGS {
@@ -325,7 +325,7 @@ impl Process {
         tls: u64,
         child_tid: u64,
     ) -> Result<SyscallResult, SysError> {
-        let unknown = flags & !(FORK_EXTRAS | CLONE_VFORK | CSIGNAL);
+        let unknown = flags & !(FORK_EXTRAS + CLONE_VFORK + CSIGNAL);
         if unknown != 0 {
             return Err(SysError::Unsupported(format!(
                 "clone flags {unknown:#x} for a process"

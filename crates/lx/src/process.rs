@@ -17,7 +17,7 @@ use crate::loader::{self, AuxInfo, Exec, LoadError, Loaded};
 use crate::mm::AddressSpace;
 use crate::signal::Signal;
 use crate::syscall::{FutexQueue, Limits, RestartBlock, SignalState, ThreadSignals};
-use crate::vendor::{Caller, VendorProcess};
+use crate::vendor::{Answer, Caller, VendorProcess};
 use crate::wait::Waiter;
 
 /// Who a process is. The runtime reports its own host IDs, so tools such as
@@ -532,7 +532,7 @@ impl Process {
     }
 
     /// Does the vendor's call `number`, if the runtime answers them.
-    pub(crate) fn vendor_call(&mut self, number: u32, args: [u64; 6]) -> Option<u64> {
+    pub(crate) fn vendor_call(&mut self, number: u32, args: [u64; 6]) -> Option<Answer> {
         if self.vendor.is_none() {
             self.vendor = Some(self.kernel.vendor()?.connect());
         }

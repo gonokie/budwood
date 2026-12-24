@@ -394,6 +394,8 @@ then beta.
 - While a thread waits for the disk in `fsync`, `fdatasync`, `syncfs`, `msync`
   or a `pwritev2` that syncs, the program's other threads go on
   ([#40](https://github.com/gonokie/budwood/issues/40)).
+- An app that finished drawing a frame waits for the GPU without holding up its
+  other threads ([#40](https://github.com/gonokie/budwood/issues/40)).
 - `fsync` hands data to the drive in order but no longer empties the drive's
   cache, which made every program's file calls wait for milliseconds. A power
   cut can lose the last saves. budwood empties it once, as it exits

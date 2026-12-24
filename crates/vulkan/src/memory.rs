@@ -96,8 +96,8 @@ impl Host {
 
     /// Submits nothing to `queue` but to wait for the semaphores at `waits`
     /// and signal `signal` and `fence`, those that are not 0. Whether it
-    /// could.
-    fn submit(self, queue: u64, waits: (u64, u32), signal: u64, fence: u64) -> bool {
+    /// could. The fence comes after all that was submitted before, too.
+    pub(crate) fn submit(self, queue: u64, waits: (u64, u32), signal: u64, fence: u64) -> bool {
         let stages = vec![ALL_COMMANDS; waits.1 as usize];
         let stages: Vec<u8> = stages.iter().flat_map(|s| s.to_ne_bytes()).collect();
         let stages = Block::new(&stages);
@@ -123,14 +123,6 @@ impl Host {
     /// Has `semaphore` and `fence` signalled, those that are not 0.
     pub(crate) fn signal(self, queue: u64, semaphore: u64, fence: u64) -> bool {
         self.submit(queue, (0, 0), semaphore, fence)
-    }
-
-    /// Waits for the `count` semaphores at `semaphores`, and for all that
-    /// `queue` has to do.
-    pub(crate) fn settle(self, queue: u64, semaphores: u64, count: u32) -> bool {
-        (count == 0 || self.submit(queue, (semaphores, count), 0, 0))
-            // SAFETY: the queue is a live one.
-            && succeeded(unsafe { self.call("vkQueueWaitIdle", &[queue]) })
     }
 
     /// Gives the host's new `image`, of `device`, the memory of `pixels`,

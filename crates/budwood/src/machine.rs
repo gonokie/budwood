@@ -1142,7 +1142,8 @@ impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
                         | SyscallResult::Exec(_)
                         | SyscallResult::Signal(_)
                         | SyscallResult::ProcessFile(_)
-                        | SyscallResult::Flush(_),
+                        | SyscallResult::Flush(_)
+                        | SyscallResult::Wait(_),
                     )
                     | Err(_) => {
                         unreachable!(
@@ -1816,6 +1817,13 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             process = relocked;
             result = Ok(SyscallResult::Return(value));
         }
+        if let Ok(SyscallResult::Wait(rest)) = result {
+            let Some((relocked, value)) = self.unlocked(process, || rest.run()) else {
+                return Ok(Next::Leave);
+            };
+            process = relocked;
+            result = Ok(SyscallResult::Return(value));
+        }
         if let Ok(SyscallResult::Block(block)) = result {
             self.unmark_running();
             drop(process);
@@ -1850,7 +1858,9 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             }
             Ok(SyscallResult::Spawn(thread)) => self.spawn(&process, thread)?,
             Ok(SyscallResult::Block(_)) => unreachable!("sleeps are parked above"),
-            Ok(SyscallResult::ProcessFile(_) | SyscallResult::Flush(_)) => {
+            Ok(
+                SyscallResult::ProcessFile(_) | SyscallResult::Flush(_) | SyscallResult::Wait(_),
+            ) => {
                 unreachable!("done above")
             }
             Ok(SyscallResult::SigReturn) => {
@@ -2389,6 +2399,7 @@ fn format_trace(
         Ok(SyscallResult::Block(_)) => "blocked".into(),
         Ok(SyscallResult::ProcessFile(_)) => "asks another process".into(),
         Ok(SyscallResult::Flush(_)) => "flushes".into(),
+        Ok(SyscallResult::Wait(_)) => "waits".into(),
         Ok(SyscallResult::SigReturn) => "registers restored".into(),
         Ok(SyscallResult::Membarrier | SyscallResult::Signal(_)) => "0x0".into(),
         Ok(SyscallResult::Fork(child)) => format!("{:#x} (new process)", child.pid),

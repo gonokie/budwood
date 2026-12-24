@@ -1,4 +1,4 @@
-# The README's ART recording: vhs docs/demo/dalvikvm64.tape
+# docs/android.md's ART recording: vhs docs/demo/dalvikvm64.tape
 
 Output docs/demo/dalvikvm64.gif
 Set Height 230

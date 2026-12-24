@@ -1,4 +1,4 @@
-# The README's opening recording: vhs docs/demo/demo.tape, from the
+# docs/android.md's opening recording: vhs docs/demo/demo.tape, from the
 # repository root, with BUDWOOD_ANDROID_ROOT set (see setup.sh).
 
 Output docs/demo/demo.gif

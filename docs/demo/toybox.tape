@@ -1,4 +1,4 @@
-# The README's toybox recording: vhs docs/demo/toybox.tape
+# docs/android.md's toybox recording: vhs docs/demo/toybox.tape
 
 Output docs/demo/toybox.gif
 Set Height 340

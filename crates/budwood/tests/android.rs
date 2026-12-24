@@ -130,7 +130,7 @@ fn dex_encodings() {
     assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
 }
 
-/// The README's DEX file is what the dex writer makes. Run with
+/// The documentation's DEX file is what the dex writer makes. Run with
 /// `BUDWOOD_UPDATE_DEMO=1` to rewrite it after changing either.
 #[test]
 fn demo_dex_is_current() {

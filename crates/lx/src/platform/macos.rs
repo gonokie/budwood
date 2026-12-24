@@ -198,10 +198,13 @@ pub(crate) fn available_memory() -> Option<u64> {
     Some(pages * system_number(c"hw.pagesize")?)
 }
 
-/// Flushes a host file descriptor, preferring `F_FULLFSYNC` on macOS.
+/// Hands a file's data to the drive, to be written before any that comes
+/// later. The drive may still have it in its cache: `F_FULLFSYNC` would
+/// empty that, but takes milliseconds, in which every other program's calls
+/// that change a file wait too.
 pub(crate) fn sync_fd(fd: RawFd) -> libc::c_int {
-    // SAFETY: `F_FULLFSYNC` takes no argument.
-    if unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } != 0 {
+    // SAFETY: `F_BARRIERFSYNC` takes no argument.
+    if unsafe { libc::fcntl(fd, libc::F_BARRIERFSYNC) } != 0 {
         // SAFETY: `fsync` has no memory-safety preconditions.
         return unsafe { libc::fsync(fd) };
     }

@@ -28,6 +28,7 @@ use budwood::netd;
 use budwood::power;
 use budwood::properties::PropertyService;
 use budwood::scene::Screen;
+use budwood::settle;
 use budwood::suspend;
 use budwood::vold;
 use budwood::{gralloc, mapper};
@@ -133,6 +134,13 @@ fn run(
         Ok(real) if real.is_dir() => real,
         _ => return fail(format!("root {} is not a directory", root.display())),
     };
+    // Without a root of its own, a program most likely writes where it
+    // starts.
+    settle::at_exit(if root == Path::new("/") {
+        Path::new(".")
+    } else {
+        &root
+    });
     // Init makes the directory its sockets go in.
     if !sockets.is_empty()
         && let Err(e) = std::fs::create_dir_all(root.join("dev/socket"))

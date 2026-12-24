@@ -2,29 +2,33 @@
 //! host's.
 //!
 //! The host's socket never blocks. A program that waits sleeps on the
-//! socket's [`WaitQueue`], as for any object the runtime implements, and
+//! socket's [`WaitQueue`](crate::wait::WaitQueue), as for any object the runtime implements, and
 //! one host thread waits for the changes of all of them ([`Changes`]).
 //!
-//! A socket may listen, but that is not passed on: the Mac opens no port
-//! for programs, so nothing connects to them.
+//! What programs send each other does not go through it, but through
+//! `loopback.rs`, where every socket has a [`Door`]. So a socket may listen,
+//! and only other programs can connect: the Mac opens no port for it.
 
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd as _, OwnedFd};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use super::socket::{Received, Shutdown, SocketType, next_ino};
+use super::loopback::{Claim, Connection, Door, Loopback, Queue, Senders, lock, source_for, told};
+use super::socket::{Received, Shutdown, SocketHandle, SocketType, Ucred, UnixSocket, next_ino};
 use crate::errno::Errno;
-use crate::network::{from_host, to_host};
+use crate::network::{Route, from_host, plain_ip, to_host};
 use crate::platform::{self, SocketWatcher};
-use crate::wait::{WaitQueue, Waiter, events};
+use crate::wait::{Waiter, events};
 
 /// The most one receive takes of a stream: programs that ask for more get
 /// the rest from the next.
 const STREAM_MAX: usize = 1 << 20;
 /// The size of the largest datagram.
 const DATAGRAM_MAX: usize = 1 << 16;
+/// The most data one carries over IPv4.
+const MAX_PAYLOAD: usize = 65_507;
 /// The least and most a send or receive buffer may be set to.
 const BUFFER_MIN: usize = 2048;
 const BUFFER_MAX: usize = 4 << 20;
@@ -39,13 +43,8 @@ const SO_REUSEADDR: u32 = 2;
 const SO_SNDBUF: u32 = 7;
 const SO_RCVBUF: u32 = 8;
 const SO_LINGER: u32 = 13;
-
-type Queue = Arc<Mutex<WaitQueue>>;
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    // Every update leaves the values here consistent.
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
+const SO_REUSEPORT: u32 = 15;
+const IPV6_V6ONLY: u32 = 26;
 
 /// Tells sockets' waiters of changes: one thread, waiting for all of them.
 struct Changes {
@@ -91,7 +90,8 @@ impl Changes {
     }
 }
 
-/// How far a socket has got. A UDP socket is always [`Phase::Open`].
+/// How far a socket has got. A UDP socket is [`Phase::Open`], or
+/// [`Phase::Joined`] when connected to another program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     /// Neither connected nor listening.
@@ -104,6 +104,8 @@ enum Phase {
     Open,
     /// Could not connect.
     Failed,
+    /// Connected to another program, now or once.
+    Joined,
 }
 
 /// How long a call may wait, if not forever: receiving and sending.
@@ -130,7 +132,7 @@ fn host_option(level: u32, name: u32, ipv6: bool, stream: bool) -> Option<HostOp
         (SOL_SOCKET, 10) => Flag(libc::SOL_SOCKET, libc::SO_OOBINLINE),
         // `SO_PRIORITY`, and `SO_MARK`, which routes sockets on a device.
         (SOL_SOCKET, 12 | 36) => Kept,
-        (SOL_SOCKET, 15) => Flag(libc::SOL_SOCKET, libc::SO_REUSEPORT),
+        (SOL_SOCKET, SO_REUSEPORT) => Flag(libc::SOL_SOCKET, libc::SO_REUSEPORT),
         (SOL_TCP, 1) if stream => Flag(libc::IPPROTO_TCP, libc::TCP_NODELAY),
         (SOL_TCP, 2) if stream => Number(libc::IPPROTO_TCP, libc::TCP_MAXSEG),
         // `TCP_CORK` and `TCP_QUICKACK`.
@@ -147,10 +149,22 @@ fn host_option(level: u32, name: u32, ipv6: bool, stream: bool) -> Option<HostOp
         (SOL_IPV6, 16) if ipv6 => Number(libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS),
         (SOL_IPV6, 18) if ipv6 => Number(libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_HOPS),
         (SOL_IPV6, 19) if ipv6 => Flag(libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_LOOP),
-        (SOL_IPV6, 26) if ipv6 => Flag(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY),
+        (SOL_IPV6, IPV6_V6ONLY) if ipv6 => Flag(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY),
         (SOL_IPV6, 67) if ipv6 => Number(libc::IPPROTO_IPV6, libc::IPV6_TCLASS),
         _ => return None,
     })
+}
+
+/// The addresses of a socket's two ends, as far as they are known here and
+/// not only to the host.
+#[derive(Debug, Clone, Copy, Default)]
+struct Ends {
+    /// Where it was bound. For a connection to another program, its own end.
+    bound: Option<SocketAddr>,
+    /// The other program's, in plain form.
+    program: Option<SocketAddr>,
+    /// Whether a UDP socket asked for this was shut down.
+    ended: bool,
 }
 
 /// A TCP or UDP socket.
@@ -165,7 +179,11 @@ pub struct InternetSocket {
     /// Options the host does not have, or has differently, by level and
     /// name.
     kept: Mutex<BTreeMap<(u32, u32), i32>>,
-    queue: Queue,
+    ends: Mutex<Ends>,
+    loopback: Arc<Loopback>,
+    door: Arc<Door>,
+    /// What carries a TCP connection to another program.
+    pipe: Option<SocketHandle>,
 }
 
 /// A host call's result: what it returned, or its error.
@@ -175,8 +193,33 @@ fn result(returned: libc::ssize_t) -> Result<usize, Errno> {
 
 impl InternetSocket {
     /// A new socket: TCP if `stream`, or UDP; over IPv6 if `ipv6`, or IPv4.
-    pub fn new(ipv6: bool, stream: bool) -> Result<Self, Errno> {
+    /// It meets other programs' in `loopback`.
+    pub fn new(ipv6: bool, stream: bool, loopback: &Arc<Loopback>) -> Result<Self, Errno> {
+        let pipe = stream
+            .then(|| SocketHandle::new(UnixSocket::new(SocketType::Stream, Ucred::default())));
+        Self::with_pipe(ipv6, pipe, loopback)
+    }
+
+    /// The accepting end of `connection`, on a socket like `listener`.
+    fn accepted(listener: &Self, connection: Connection) -> Result<Self, Errno> {
+        let Connection { pipe, local, peer } = connection;
+        let socket = Self::with_pipe(listener.ipv6, Some(pipe), &listener.loopback)?;
+        *lock(&socket.phase) = Phase::Joined;
+        *lock(&socket.ends) = Ends {
+            bound: Some(socket.seen(local)),
+            program: Some(peer),
+            ended: false,
+        };
+        Ok(socket)
+    }
+
+    fn with_pipe(
+        ipv6: bool,
+        pipe: Option<SocketHandle>,
+        loopback: &Arc<Loopback>,
+    ) -> Result<Self, Errno> {
         let changes = Changes::get()?;
+        let stream = pipe.is_some();
         let socket = Self {
             host: platform::internet_socket(ipv6, stream)?,
             ino: next_ino(),
@@ -185,11 +228,38 @@ impl InternetSocket {
             phase: Mutex::new(if stream { Phase::Fresh } else { Phase::Open }),
             timeouts: Mutex::default(),
             kept: Mutex::default(),
-            queue: Queue::default(),
+            ends: Mutex::default(),
+            loopback: Arc::clone(loopback),
+            door: Arc::default(),
+            pipe,
         };
-        lock(&changes.queues).insert(socket.ino, Arc::clone(&socket.queue));
+        lock(&changes.queues).insert(socket.ino, Arc::clone(&socket.door.queue));
         changes.watcher.add(socket.host.as_raw_fd(), socket.ino)?;
         Ok(socket)
+    }
+
+    fn pipe(&self) -> &Arc<UnixSocket> {
+        self.pipe.as_ref().expect("a TCP socket").socket()
+    }
+
+    /// `address`, in plain form, as a program sees it on this socket: an
+    /// IPv6 one has IPv4 addresses in IPv6 form.
+    fn seen(&self, address: SocketAddr) -> SocketAddr {
+        match address.ip() {
+            IpAddr::V4(v4) if self.ipv6 => {
+                SocketAddr::new(v4.to_ipv6_mapped().into(), address.port())
+            }
+            _ => address,
+        }
+    }
+
+    /// The address that stands for all.
+    fn unspecified(&self) -> IpAddr {
+        if self.ipv6 {
+            Ipv6Addr::UNSPECIFIED.into()
+        } else {
+            Ipv4Addr::UNSPECIFIED.into()
+        }
     }
 
     /// Its inode number, from the same count as other sockets'.
@@ -241,16 +311,99 @@ impl InternetSocket {
         }
     }
 
-    /// Binds it to `address`.
+    /// Binds it to `address`: any, a loopback one, or the one programs have
+    /// on the network; for UDP, also a group's.
     pub fn bind(&self, address: SocketAddr) -> Result<(), Errno> {
-        let (address, len) = to_host(address);
-        // SAFETY: `address` is a valid address of `len` bytes.
-        let done = unsafe { libc::bind(self.host.as_raw_fd(), (&raw const address).cast(), len) };
-        result(done as libc::ssize_t).map(drop)
+        let mut ends = lock(&self.ends);
+        if ends.bound.is_some() || !matches!(self.phase(), Phase::Fresh | Phase::Open) {
+            return Err(Errno::EINVAL);
+        }
+        let ip = plain_ip(address.ip());
+        let group = ip.is_multicast() && !self.stream;
+        let own = ip.is_unspecified() || super::among_programs(ip).is_some();
+        if !own && !group {
+            return Err(Errno::EADDRNOTAVAIL);
+        }
+        self.claim(&mut ends, address)
     }
 
-    /// Has it listen, for nothing: see the module's documentation. One that
-    /// is not bound gets a port, as on Linux.
+    /// Takes the port of `address`, or any if that is 0. A UDP socket has
+    /// the same one of the Mac's if it can, to be reached from outside.
+    fn claim(&self, ends: &mut Ends, address: SocketAddr) -> Result<(), Errno> {
+        let ip = plain_ip(address.ip());
+        let on = |level, name| self.option(level, name).is_ok_and(|value| value != 0);
+        let claim = Claim {
+            address: ip,
+            dual: !on(SOL_IPV6, IPV6_V6ONLY),
+            reuse_address: on(SOL_SOCKET, SO_REUSEADDR),
+            reuse_port: on(SOL_SOCKET, SO_REUSEPORT),
+        };
+        let port = address.port();
+        let port = self.loopback.claim(self.stream, &self.door, port, claim)?;
+        let mut address = address;
+        address.set_port(port);
+        if !self.stream
+            && !ip.is_loopback()
+            && let Err(errno) = self.bind_host(address)
+        {
+            self.loopback.leave(self.stream, &self.door, port);
+            return Err(errno);
+        }
+        ends.bound = Some(address);
+        Ok(())
+    }
+
+    /// Binds the host's socket to the port of `address`, or to another if
+    /// a program of the Mac's has that.
+    fn bind_host(&self, address: SocketAddr) -> Result<(), Errno> {
+        let ip = if plain_ip(address.ip()).is_multicast() {
+            address.ip()
+        } else {
+            self.unspecified()
+        };
+        let bind = |port| {
+            let (address, len) = to_host(SocketAddr::new(ip, port));
+            // SAFETY: `address` is a valid address of `len` bytes.
+            let done =
+                unsafe { libc::bind(self.host.as_raw_fd(), (&raw const address).cast(), len) };
+            result(done as libc::ssize_t).map(drop)
+        };
+        bind(address.port()).or_else(|_| bind(0))
+    }
+
+    /// Binds it if it is not yet, as Linux does when it first sends.
+    fn ensure_bound(&self) -> Result<SocketAddr, Errno> {
+        let mut ends = lock(&self.ends);
+        if ends.bound.is_none() {
+            self.claim(&mut ends, SocketAddr::new(self.unspecified(), 0))?;
+        }
+        Ok(ends.bound.expect("just bound"))
+    }
+
+    /// Checks that it can send outside: not from a loopback address.
+    fn check_outside(&self, to: SocketAddr) -> Result<(), Errno> {
+        let bound = lock(&self.ends).bound;
+        let inside = bound.is_some_and(|bound| plain_ip(bound.ip()).is_loopback());
+        if inside && !plain_ip(to.ip()).is_loopback() {
+            Err(Errno::EINVAL)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The address it sends from to a program at `to`, in plain form.
+    fn source(&self, bound: SocketAddr, to: SocketAddr) -> SocketAddr {
+        let ip = plain_ip(bound.ip());
+        let ip = if ip.is_unspecified() || ip.is_multicast() {
+            source_for(to.ip())
+        } else {
+            ip
+        };
+        SocketAddr::new(ip, bound.port())
+    }
+
+    /// Has it listen, for other programs: see the module's documentation.
+    /// One that is not bound gets a port, as on Linux.
     pub fn listen(&self) -> Result<(), Errno> {
         if !self.stream {
             return Err(Errno::EOPNOTSUPP);
@@ -261,33 +414,87 @@ impl InternetSocket {
             Phase::Listening => return Ok(()),
             _ => return Err(Errno::EINVAL),
         }
-        let address = self.address()?;
-        if address.port() == 0 {
-            self.bind(address)?;
-        }
+        let bound = self.ensure_bound()?;
+        self.loopback.listen(&self.door, bound.port())?;
         *phase = Phase::Listening;
         Ok(())
     }
 
-    /// Accepts a connection. None comes: `EAGAIN` if it listens.
-    pub fn accept(&self) -> Errno {
+    /// Accepts a connection: `EAGAIN` if none waits.
+    pub fn accept(&self) -> Result<Self, Errno> {
         if !self.stream {
-            Errno::EOPNOTSUPP
-        } else if self.is_listening() {
-            Errno::EAGAIN
-        } else {
-            Errno::EINVAL
+            return Err(Errno::EOPNOTSUPP);
+        }
+        if !self.is_listening() {
+            return Err(Errno::EINVAL);
+        }
+        let connection = self.door.accept().ok_or(Errno::EAGAIN)?;
+        Self::accepted(self, connection)
+    }
+
+    /// Connects to `to`. Another program is reached at once, or
+    /// `ECONNREFUSED`. Outside, `EINPROGRESS` says that it has started, and
+    /// `EALREADY` that it goes on; calling again says how it went.
+    pub fn connect(&self, to: Route) -> Result<(), Errno> {
+        match to {
+            Route::Program(to) if self.stream => self.join(to),
+            Route::Program(to) => {
+                self.ensure_bound()?;
+                self.disconnect()?;
+                self.door.take_from(Senders::Only(to));
+                lock(&self.ends).program = Some(to);
+                *lock(&self.phase) = Phase::Joined;
+                Ok(())
+            }
+            Route::Mac(to) => self.connect_outside(to),
         }
     }
 
-    /// Connects to `to`, which the caller checked: `EINPROGRESS` when that
-    /// has started, and `EALREADY` while it goes on. Calling again says how
-    /// it went.
-    pub fn connect(&self, to: SocketAddr) -> Result<(), Errno> {
+    /// Connects a TCP socket to the program that listens at `to`.
+    fn join(&self, to: SocketAddr) -> Result<(), Errno> {
+        let mut phase = lock(&self.phase);
+        match *phase {
+            Phase::Fresh => {}
+            Phase::Failed => return Err(Errno::ECONNABORTED),
+            Phase::Connecting => return Err(Errno::EALREADY),
+            Phase::Listening | Phase::Open | Phase::Joined => return Err(Errno::EISCONN),
+        }
+        let mut ends = lock(&self.ends);
+        let bound = match ends.bound {
+            Some(bound) => bound,
+            None => SocketAddr::new(self.unspecified(), self.loopback.free_port()?),
+        };
+        let from = self.source(bound, to);
+        self.loopback.connect(self.pipe(), from, to)?;
+        ends.bound = Some(self.seen(from));
+        ends.program = Some(to);
+        *phase = Phase::Joined;
+        drop(ends);
+        drop(phase);
+        // Whoever waits looks again, now at the connection.
+        lock(&self.door.queue).notify(u32::MAX);
+        Ok(())
+    }
+
+    fn connect_outside(&self, to: SocketAddr) -> Result<(), Errno> {
+        self.check_outside(to)?;
+        if !self.stream {
+            self.ensure_bound()?;
+            self.door.take_from(Senders::Outside);
+            lock(&self.ends).program = None;
+        }
         let mut phase = lock(&self.phase);
         match *phase {
             Phase::Listening => return Err(Errno::EISCONN),
+            Phase::Joined if self.stream => return Err(Errno::EISCONN),
             Phase::Failed => return Err(Errno::ECONNABORTED),
+            Phase::Fresh => {
+                let bound = lock(&self.ends).bound;
+                if let Some(bound) = bound {
+                    // Fails if an earlier attempt did it.
+                    let _ = self.bind_host(bound);
+                }
+            }
             _ => {}
         }
         let connecting = *phase == Phase::Connecting;
@@ -311,6 +518,9 @@ impl InternetSocket {
                 Err(Errno::EOPNOTSUPP)
             };
         }
+        self.door.take_from(Senders::Anyone);
+        lock(&self.ends).program = None;
+        *lock(&self.phase) = Phase::Open;
         // SAFETY: an all-zero address is valid, and of family `AF_UNSPEC`.
         let nowhere: libc::sockaddr = unsafe { std::mem::zeroed() };
         let len = platform::socklen(&nowhere);
@@ -341,41 +551,71 @@ impl InternetSocket {
         }
     }
 
-    /// The address it has: a port of 0 if none yet.
+    /// The address it has: a port of 0 if none yet. The Mac's own is not
+    /// given away.
     pub fn address(&self) -> Result<SocketAddr, Errno> {
-        let none = if self.ipv6 {
-            Ipv6Addr::UNSPECIFIED.into()
-        } else {
-            Ipv4Addr::UNSPECIFIED.into()
-        };
-        let none = SocketAddr::new(none, 0);
-        let address = platform::socket_name(self.host.as_raw_fd(), false)?;
-        Ok(address.unwrap_or(none))
+        let Ends { bound, program, .. } = *lock(&self.ends);
+        if let (Some(bound), Some(program)) = (bound, program) {
+            return Ok(self.seen(self.source(bound, program)));
+        }
+        if let Some(bound) = bound.filter(|bound| !plain_ip(bound.ip()).is_unspecified()) {
+            return Ok(bound);
+        }
+        let host = platform::socket_name(self.host.as_raw_fd(), false)?;
+        let mut address = host.unwrap_or(SocketAddr::new(self.unspecified(), 0));
+        address = self.seen(SocketAddr::new(
+            told(plain_ip(address.ip())),
+            address.port(),
+        ));
+        if let Some(bound) = bound {
+            address.set_port(bound.port());
+        }
+        Ok(address)
     }
 
     /// The address it is connected to.
     pub fn peer_address(&self) -> Result<SocketAddr, Errno> {
+        if let Some(program) = lock(&self.ends).program {
+            return Ok(self.seen(program));
+        }
         platform::socket_name(self.host.as_raw_fd(), true)?.ok_or(Errno::ENOTCONN)
     }
 
     /// Ends one direction, or both.
     pub fn shutdown(&self, how: Shutdown) -> Result<(), Errno> {
         let mut phase = lock(&self.phase);
-        let done = if *phase == Phase::Listening {
-            *phase = Phase::Fresh;
-            Ok(())
-        } else {
-            let how = match how {
-                Shutdown::Read => libc::SHUT_RD,
-                Shutdown::Write => libc::SHUT_WR,
-                Shutdown::Both => libc::SHUT_RDWR,
-            };
-            // SAFETY: `shutdown` has no memory-safety preconditions.
-            result(unsafe { libc::shutdown(self.host.as_raw_fd(), how) } as libc::ssize_t).map(drop)
+        let done = match *phase {
+            Phase::Listening => {
+                *phase = Phase::Fresh;
+                self.door.stop_listening();
+                Ok(())
+            }
+            Phase::Joined if self.stream => {
+                if how == Shutdown::Read {
+                    self.pipe().stop_reading();
+                } else {
+                    self.pipe().shutdown(how);
+                }
+                Ok(())
+            }
+            Phase::Joined => {
+                lock(&self.ends).ended |= how != Shutdown::Write;
+                Ok(())
+            }
+            _ => {
+                let how = match how {
+                    Shutdown::Read => libc::SHUT_RD,
+                    Shutdown::Write => libc::SHUT_WR,
+                    Shutdown::Both => libc::SHUT_RDWR,
+                };
+                // SAFETY: `shutdown` has no memory-safety preconditions.
+                let done = unsafe { libc::shutdown(self.host.as_raw_fd(), how) };
+                result(done as libc::ssize_t).map(drop)
+            }
         };
         drop(phase);
         // Whoever waits looks again, and sees the end.
-        lock(&self.queue).notify(u32::MAX);
+        lock(&self.door.queue).notify(u32::MAX);
         done
     }
 
@@ -390,12 +630,41 @@ impl InternetSocket {
     }
 
     /// Sends `data`, or as much of it as fits, for TCP; for UDP a datagram,
-    /// to `to` if given, which the caller checked.
-    pub fn send(&self, data: &[u8], to: Option<SocketAddr>) -> Result<usize, Errno> {
-        if matches!(self.phase(), Phase::Fresh | Phase::Listening) {
-            return Err(Errno::EPIPE);
+    /// to `to` if given.
+    pub fn send(&self, data: &[u8], to: Option<Route>) -> Result<usize, Errno> {
+        let phase = self.phase();
+        if self.stream {
+            return match phase {
+                Phase::Fresh | Phase::Listening => Err(Errno::EPIPE),
+                Phase::Joined => self.pipe().send(data, Vec::new(), None),
+                _ => self.send_outside(data, None),
+            };
         }
-        let to = to.filter(|_| !self.stream).map(to_host);
+        let program = lock(&self.ends).program;
+        match to.or(program.map(Route::Program)) {
+            Some(Route::Program(to)) => {
+                if data.len() > MAX_PAYLOAD {
+                    return Err(Errno::EMSGSIZE);
+                }
+                let from = self.source(self.ensure_bound()?, to);
+                // Linux says so to a connected socket only.
+                if self.loopback.send(from, to, data) || program != Some(to) {
+                    Ok(data.len())
+                } else {
+                    Err(Errno::ECONNREFUSED)
+                }
+            }
+            Some(Route::Mac(to)) => {
+                self.check_outside(to)?;
+                self.ensure_bound()?;
+                self.send_outside(data, Some(to))
+            }
+            None => self.send_outside(data, None),
+        }
+    }
+
+    fn send_outside(&self, data: &[u8], to: Option<SocketAddr>) -> Result<usize, Errno> {
+        let to = to.map(to_host);
         platform::send(self.host.as_raw_fd(), data, to.as_ref(), self.stream)
             .map_err(|errno| self.while_connecting(errno))
     }
@@ -403,6 +672,28 @@ impl InternetSocket {
     /// Receives up to `room` bytes, or a datagram cut to that, leaving it
     /// there if `peek`.
     pub fn recv(&self, room: usize, peek: bool) -> Result<Received, Errno> {
+        let joined = self.phase() == Phase::Joined;
+        if self.stream && joined {
+            return self.pipe().recv(room, peek);
+        }
+        if let Some(datagram) = self.door.datagram(peek) {
+            let size = datagram.data.len();
+            let mut data = datagram.data;
+            data.truncate(room);
+            return Ok(Received {
+                data,
+                size,
+                internet: Some(self.seen(datagram.from)),
+                ..Received::default()
+            });
+        }
+        if joined {
+            return if lock(&self.ends).ended {
+                Ok(Received::default())
+            } else {
+                Err(Errno::EAGAIN)
+            };
+        }
         let most = if self.stream {
             if room == 0 {
                 return Ok(Received::default());
@@ -442,15 +733,30 @@ impl InternetSocket {
 
     /// How many bytes there are to read, or for UDP in the next datagram.
     pub fn available(&self) -> Result<u32, Errno> {
-        platform::unread(self.host.as_raw_fd())
+        let joined = self.phase() == Phase::Joined;
+        let here = if self.stream && joined {
+            Some(self.pipe().available())
+        } else {
+            self.door.next_size().or(joined.then_some(0))
+        };
+        match here {
+            Some(bytes) => Ok(u32::try_from(bytes).expect("small")),
+            None => platform::unread(self.host.as_raw_fd()),
+        }
     }
 
     /// Its readiness, as Linux's `poll` reports it.
     pub fn poll(&self) -> u32 {
         match self.phase() {
             Phase::Fresh => events::OUT + events::WRNORM + events::HUP,
-            Phase::Listening => 0,
-            _ => platform::socket_readiness(self.host.as_raw_fd()),
+            Phase::Listening => self.door.poll(),
+            Phase::Joined if self.stream => self.pipe().poll(),
+            Phase::Joined => {
+                let ended = events::IN + events::RDNORM + events::RDHUP;
+                let ended = if lock(&self.ends).ended { ended } else { 0 };
+                (self.door.poll() | ended) + events::OUT + events::WRNORM
+            }
+            _ => self.door.poll() | platform::socket_readiness(self.host.as_raw_fd()),
         }
     }
 
@@ -466,7 +772,10 @@ impl InternetSocket {
 
     /// Wakes `waiter` when any of `wanted` may happen from now on.
     pub fn watch(&self, waiter: &Arc<Waiter>, wanted: u32) {
-        lock(&self.queue).add(waiter, events::watched(wanted));
+        lock(&self.door.queue).add(waiter, events::watched(wanted));
+        if let Some(pipe) = &self.pipe {
+            pipe.watch(waiter, wanted);
+        }
     }
 
     fn host_number(&self, level: i32, name: i32) -> Result<i32, Errno> {
@@ -573,6 +882,9 @@ impl Drop for InternetSocket {
     /// Closing the host's socket ends the watch on it; its waiters are
     /// forgotten here.
     fn drop(&mut self) {
+        if let Some(bound) = lock(&self.ends).bound {
+            self.loopback.leave(self.stream, &self.door, bound.port());
+        }
         if let Ok(changes) = Changes::get() {
             lock(&changes.queues).remove(&self.ino);
         }
@@ -586,7 +898,7 @@ mod tests {
 
     #[test]
     fn while_it_connects_a_transfer_may_be_tried_again() {
-        let socket = InternetSocket::new(false, true).unwrap();
+        let socket = InternetSocket::new(false, true, &Arc::default()).unwrap();
         // The host's is not connecting, and says so at once.
         for (phase, errno) in [
             (Phase::Connecting, Errno::EAGAIN),
@@ -602,7 +914,7 @@ mod tests {
 
     #[test]
     fn options_reach_the_hosts_socket() {
-        let socket = InternetSocket::new(false, true).unwrap();
+        let socket = InternetSocket::new(false, true, &Arc::default()).unwrap();
         let host = |name| socket.host_number(libc::SOL_SOCKET, name).unwrap();
         for (name, host_name) in [(SO_SNDBUF, libc::SO_SNDBUF), (SO_RCVBUF, libc::SO_RCVBUF)] {
             // Not the other's.
@@ -623,18 +935,21 @@ mod tests {
     #[test]
     fn only_a_connection_that_began_can_have_failed() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
-        let at = server.local_addr().unwrap();
-        let socket = InternetSocket::new(false, true).unwrap();
+        let at = Route::Mac(server.local_addr().unwrap());
+        let socket = InternetSocket::new(false, true, &Arc::default()).unwrap();
         // Refused before it begins: nobody can connect to everybody.
         assert!(
             socket
-                .connect("255.255.255.255:9".parse().unwrap())
+                .connect(Route::Mac("255.255.255.255:9".parse().unwrap()))
                 .is_err()
         );
         assert_eq!(socket.phase(), Phase::Fresh);
         assert_eq!(socket.connect(at), Err(Errno::EINPROGRESS));
 
-        let (dead, socket) = (at, InternetSocket::new(false, true).unwrap());
+        let (dead, socket) = (
+            at,
+            InternetSocket::new(false, true, &Arc::default()).unwrap(),
+        );
         drop(server);
         assert_eq!(socket.connect(dead), Err(Errno::EINPROGRESS));
         let waiter = Arc::new(Waiter::new());

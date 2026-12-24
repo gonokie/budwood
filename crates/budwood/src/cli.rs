@@ -51,8 +51,8 @@ Options:
       --window         Show Android's display in a macOS window. Needs an
                        Android root. The mouse is a finger on it
       --network        Let programs use the Mac's network: TCP and UDP. They
-                       cannot reach the Mac itself, and nothing can connect
-                       to them. Experimental
+                       reach each other on 127.0.0.1, but not the Mac itself,
+                       and nothing outside can connect to them. Experimental
       --network-allow <ADDRESS:PORT>
                        As --network, and let programs reach this address of
                        the Mac itself, such as 127.0.0.1:8080. May be given

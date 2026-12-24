@@ -5,13 +5,15 @@
 //! [`InternetSocket`](crate::fs::InternetSocket)), so whatever the Mac can
 //! reach, a program could. The exception is the Mac itself: what listens
 //! there, such as a developer's database, often trusts whoever can connect.
-//! So every address of the Mac's own is refused, not only `127.0.0.1`.
+//! So every address of the Mac's own is refused. `127.0.0.1` leads to other
+//! programs instead (see [`Loopback`]).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::errno::Errno;
+use crate::fs::{Loopback, among_programs};
 use crate::platform::{HostAddress, socklen};
 
 /// `AF_INET` and `AF_INET6`, as Linux numbers them.
@@ -48,11 +50,21 @@ impl Own {
     }
 }
 
+/// Where an address leads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// Outside, through the Mac.
+    Mac(SocketAddr),
+    /// To another program, at this address in plain form.
+    Program(SocketAddr),
+}
+
 /// The Mac's network, for programs to use.
 #[derive(Debug, Default)]
 pub struct Network {
     reachable: Vec<SocketAddr>,
     own: Mutex<Option<Own>>,
+    loopback: Arc<Loopback>,
 }
 
 impl Network {
@@ -62,34 +74,41 @@ impl Network {
         Self {
             reachable: reachable.into_iter().map(plain).collect(),
             own: Mutex::default(),
+            loopback: Arc::default(),
         }
     }
 
-    /// Whether a program may connect to `to`: `ECONNREFUSED`, as if nothing
-    /// listened there, if it is the Mac's own.
-    pub(crate) fn check_connect(&self, to: SocketAddr) -> Result<(), Errno> {
-        *self.lock() = Some(Own::now()?);
-        self.check_send(to)
+    /// What programs send each other.
+    pub(crate) fn loopback(&self) -> &Arc<Loopback> {
+        &self.loopback
     }
 
-    /// Whether a program may send a datagram to `to`, as
-    /// [`Network::check_connect`], but with the Mac's addresses as they were
-    /// up to a second ago.
-    pub(crate) fn check_send(&self, to: SocketAddr) -> Result<(), Errno> {
-        let to = plain(to);
-        if self.reachable.contains(&to) {
-            return Ok(());
+    /// Where a connection to `to` leads: `ECONNREFUSED`, as if nothing
+    /// listened there, if that is the Mac itself.
+    pub(crate) fn route(&self, to: SocketAddr) -> Result<Route, Errno> {
+        *self.lock() = None;
+        self.route_datagram(to)
+    }
+
+    /// Where a datagram to `to` leads, as [`Network::route`], but with the
+    /// Mac's addresses as they were up to a second ago.
+    pub(crate) fn route_datagram(&self, to: SocketAddr) -> Result<Route, Errno> {
+        let at = plain(to);
+        if self.reachable.contains(&at) {
+            return Ok(Route::Mac(to));
+        }
+        if let Some(address) = among_programs(at.ip()) {
+            return Ok(Route::Program(SocketAddr::new(address, at.port())));
         }
         let mut own = self.lock();
         let own = match own.take_if(|own| own.is_recent(Instant::now())) {
             Some(recent) => own.insert(recent),
             None => own.insert(Own::now()?),
         };
-        let address = to.ip();
-        if address.is_loopback() || address.is_unspecified() || own.addresses.contains(&address) {
+        if own.addresses.contains(&at.ip()) {
             Err(Errno::ECONNREFUSED)
         } else {
-            Ok(())
+            Ok(Route::Mac(to))
         }
     }
 
@@ -104,7 +123,7 @@ fn plain(address: SocketAddr) -> SocketAddr {
     SocketAddr::new(plain_ip(address.ip()), address.port())
 }
 
-fn plain_ip(address: IpAddr) -> IpAddr {
+pub(crate) fn plain_ip(address: IpAddr) -> IpAddr {
     let IpAddr::V6(v6) = address else {
         return address;
     };
@@ -292,33 +311,38 @@ mod tests {
     }
 
     #[test]
-    fn the_macs_own_addresses_are_refused_in_every_form() {
+    fn loopback_leads_to_programs_and_the_macs_own_addresses_nowhere() {
         let network = Network::default();
-        for own in [
-            "127.0.0.1:80",
-            "127.1.2.3:80",
-            "0.0.0.0:80",
-            "[::1]:80",
-            "[::]:80",
-            "[::ffff:127.0.0.1]:80",
-            "[::ffff:0.0.0.0]:80",
-            "[::127.0.0.1]:80",
+        for (to, led) in [
+            ("127.0.0.1:80", "127.0.0.1:80"),
+            ("127.1.2.3:80", "127.1.2.3:80"),
+            ("0.0.0.0:80", "127.0.0.1:80"),
+            ("10.0.2.15:80", "10.0.2.15:80"),
+            ("[::1]:80", "[::1]:80"),
+            ("[::]:80", "[::1]:80"),
+            ("[fd00::15]:80", "[fd00::15]:80"),
+            ("[::ffff:127.0.0.1]:80", "127.0.0.1:80"),
+            ("[::ffff:0.0.0.0]:80", "127.0.0.1:80"),
+            ("[::127.0.0.1]:80", "127.0.0.1:80"),
         ] {
-            assert_eq!(network.check_connect(at(own)), Err(Errno::ECONNREFUSED));
-            assert_eq!(network.check_send(at(own)), Err(Errno::ECONNREFUSED));
+            let led = Ok(Route::Program(at(led)));
+            assert_eq!(network.route(at(to)), led);
+            assert_eq!(network.route_datagram(at(to)), led);
         }
         let own = own_addresses().unwrap();
         for loopback in ["127.0.0.1:0", "[::1]:0"] {
             assert!(own.contains(&at(loopback).ip()), "{loopback}");
         }
-        for own in own {
+        for own in own.into_iter().filter(|own| !own.is_loopback()) {
             let own = SocketAddr::new(own, 80);
-            assert_eq!(network.check_connect(own), Err(Errno::ECONNREFUSED));
+            assert_eq!(network.route(own), Err(Errno::ECONNREFUSED));
+            assert_eq!(network.route_datagram(own), Err(Errno::ECONNREFUSED));
         }
         // Addresses for documentation, which no machine has.
         for other in ["192.0.2.1:80", "[2001:db8::1]:80", "[::ffff:192.0.2.1]:80"] {
-            assert_eq!(network.check_connect(at(other)), Ok(()));
-            assert_eq!(network.check_send(at(other)), Ok(()));
+            let led = Ok(Route::Mac(at(other)));
+            assert_eq!(network.route(at(other)), led);
+            assert_eq!(network.route_datagram(at(other)), led);
         }
     }
 
@@ -326,11 +350,12 @@ mod tests {
     fn an_address_let_through_is_let_through_by_its_port() {
         let network = Network::new(vec![at("127.0.0.1:80"), at("[::ffff:127.0.0.1]:81")]);
         for through in ["127.0.0.1:80", "127.0.0.1:81", "[::ffff:127.0.0.1]:80"] {
-            assert_eq!(network.check_connect(at(through)), Ok(()));
+            let through = at(through);
+            assert_eq!(network.route(through), Ok(Route::Mac(through)));
         }
-        for refused in ["127.0.0.1:82", "127.0.0.2:80", "[::1]:80"] {
-            let refused = network.check_connect(at(refused));
-            assert_eq!(refused, Err(Errno::ECONNREFUSED));
+        for not in ["127.0.0.1:82", "127.0.0.2:80", "[::1]:80"] {
+            let led = network.route(at(not));
+            assert_eq!(led, Ok(Route::Program(at(not))));
         }
     }
 
@@ -338,6 +363,7 @@ mod tests {
     fn datagrams_use_the_addresses_of_a_moment_ago_and_connections_do_not() {
         let network = Network::default();
         let (was_own, port) = (at("192.0.2.1:80"), 80);
+        let led = Ok(Route::Mac(was_own));
         let plant = |read| {
             *network.lock() = Some(Own {
                 read,
@@ -347,12 +373,12 @@ mod tests {
         let now = Instant::now();
         // Far enough ahead that the test's own speed does not matter.
         plant(now + Duration::from_secs(60));
-        assert_eq!(network.check_send(was_own), Err(Errno::ECONNREFUSED));
-        assert_eq!(network.check_send(was_own), Err(Errno::ECONNREFUSED));
-        assert_eq!(network.check_connect(was_own), Ok(()));
-        assert_eq!(network.check_send(was_own), Ok(()), "and remembered");
+        assert_eq!(network.route_datagram(was_own), Err(Errno::ECONNREFUSED));
+        assert_eq!(network.route_datagram(was_own), Err(Errno::ECONNREFUSED));
+        assert_eq!(network.route(was_own), led);
+        assert_eq!(network.route_datagram(was_own), led, "and remembered");
         plant(now.checked_sub(REMEMBERED).unwrap());
-        assert_eq!(network.check_send(was_own), Ok(()), "too old");
+        assert_eq!(network.route_datagram(was_own), led, "too old");
 
         let own = Own {
             read: now,

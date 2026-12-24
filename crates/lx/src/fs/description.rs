@@ -56,7 +56,7 @@ pub enum Object {
     /// A Unix domain socket.
     Socket(SocketHandle),
     /// A TCP or UDP socket.
-    Internet(InternetSocket),
+    Internet(Box<InternetSocket>),
     /// A userfaultfd.
     Userfaultfd(Arc<Userfaultfd>),
     /// An open Binder device.
@@ -198,7 +198,7 @@ impl Description {
     /// A TCP or UDP socket, with `O_NONBLOCK` from `flags`.
     pub fn internet(socket: InternetSocket, flags: u32) -> Self {
         Self::object(
-            Object::Internet(socket),
+            Object::Internet(Box::new(socket)),
             OpenFlags::RDWR + (flags & OpenFlags::NONBLOCK),
         )
     }

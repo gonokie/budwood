@@ -1,6 +1,6 @@
 /*
- * TCP and UDP to a server on the Mac. Arguments: what to do, and the server's
- * port on 127.0.0.1.
+ * TCP and UDP to a server on the Mac, and between programs. Arguments: what to
+ * do, and the server's port on 127.0.0.1, or how many MiB to send.
  */
 #include "rt.h"
 
@@ -9,17 +9,25 @@
 #define NR_epoll_pwait 22
 #define NR_close 57
 #define NR_read 63
+#define NR_exit 93
 #define NR_socket 198
+#define NR_bind 200
+#define NR_listen 201
+#define NR_accept 202
 #define NR_connect 203
+#define NR_getsockname 204
 #define NR_sendto 206
 #define NR_recvfrom 207
 #define NR_getsockopt 209
+#define NR_clone 220
+#define NR_wait4 260
 
 #define AF_INET 2
 #define SOCK_STREAM 1
 #define SOCK_DGRAM 2
 #define SOCK_RAW 3
 #define SOCK_NONBLOCK 04000
+#define SIGCHLD 17
 #define ECONNREFUSED 111
 #define EINPROGRESS 115
 #define EPOLLIN 1
@@ -118,7 +126,9 @@ static int refused(struct address to) {
     CHECK(syscall3(NR_connect, fd, &to, sizeof to) == -ECONNREFUSED);
     fd = syscall3(NR_socket, AF_INET, SOCK_DGRAM, 0);
     CHECK(fd >= 0);
-    CHECK(syscall6(NR_sendto, fd, (i64) "x", 1, 0, (i64)&to, sizeof to) == -ECONNREFUSED);
+    CHECK(syscall6(NR_sendto, fd, (i64) "x", 1, 0, (i64)&to, sizeof to) == 1);
+    CHECK(syscall3(NR_connect, fd, &to, sizeof to) == 0);
+    CHECK(syscall3(NR_write, fd, "x", 1) == -ECONNREFUSED);
     CHECK(syscall3(NR_socket, AF_INET, SOCK_RAW, 1) == -EPERM);
     put("refused ok\n");
     return 0;
@@ -136,6 +146,85 @@ static int drain(struct address to) {
     return 0;
 }
 
+/* A socket bound to a port of its own, whose address goes to `at`. */
+static i64 bound(int kind, struct address *at) {
+    u32 size = sizeof *at;
+    i64 fd = syscall3(NR_socket, AF_INET, kind, 0);
+    CHECK(fd >= 0);
+    CHECK(syscall3(NR_bind, fd, at, sizeof *at) == 0);
+    CHECK(syscall3(NR_getsockname, fd, at, &size) == 0);
+    CHECK(size == sizeof *at && at->port != 0);
+    return fd;
+}
+
+/* The other process: it asks over TCP and UDP, and reads until the end. */
+static int ask(struct address tcp, struct address udp) {
+    char got[16] = {0};
+    i64 fd = syscall3(NR_socket, AF_INET, SOCK_STREAM, 0);
+    CHECK(syscall3(NR_connect, fd, &tcp, sizeof tcp) == 0);
+    CHECK(syscall3(NR_write, fd, "stream", 6) == 6);
+    CHECK(syscall3(NR_read, fd, got, sizeof got) == 6);
+    CHECK(str_eq(got, "STREAM"));
+    CHECK(syscall3(NR_read, fd, got, sizeof got) == 0);
+    fd = syscall3(NR_socket, AF_INET, SOCK_DGRAM, 0);
+    CHECK(syscall6(NR_sendto, fd, (i64) "datagram", 8, 0, (i64)&udp, sizeof udp) == 8);
+    CHECK(syscall6(NR_recvfrom, fd, (i64)got, sizeof got, 0, 0, 0) == 8);
+    CHECK(str_eq(got, "DATAGRAM"));
+    return 0;
+}
+
+/* Two processes meet on 127.0.0.1. */
+static int between(struct address to) {
+    char got[16] = {0};
+    struct address tcp = to, udp = to, from;
+    u32 size = sizeof from;
+    int status = -1;
+    tcp.port = udp.port = 0;
+    i64 listener = bound(SOCK_STREAM, &tcp), server = bound(SOCK_DGRAM, &udp);
+    CHECK(syscall2(NR_listen, listener, 5) == 0);
+    i64 child = syscall6(NR_clone, SIGCHLD, 0, 0, 0, 0, 0);
+    CHECK(child >= 0);
+    if (child == 0) syscall1(NR_exit, ask(tcp, udp));
+
+    i64 fd = syscall3(NR_accept, listener, &from, &size);
+    CHECK(fd >= 0 && size == sizeof from);
+    CHECK(from.ip[0] == 127 && from.port != 0 && from.port != tcp.port);
+    CHECK(syscall3(NR_read, fd, got, sizeof got) == 6);
+    CHECK(str_eq(got, "stream"));
+    CHECK(syscall3(NR_write, fd, "STREAM", 6) == 6);
+    CHECK(syscall1(NR_close, fd) == 0);
+    CHECK(syscall6(NR_recvfrom, server, (i64)got, sizeof got, 0, (i64)&from, (i64)&size) == 8);
+    CHECK(str_eq(got, "datagram"));
+    CHECK(syscall6(NR_sendto, server, (i64) "DATAGRAM", 8, 0, (i64)&from, size) == 8);
+    CHECK(syscall4(NR_wait4, child, &status, 0, 0) == child);
+    CHECK(status == 0);
+    put("between ok\n");
+    return 0;
+}
+
+/* One process sends another some MiB, for measuring. */
+static int pour(struct address to, i64 mebibytes) {
+    static u8 buffer[256 * 1024];
+    i64 left = mebibytes << 20, n;
+    to.port = 0;
+    i64 listener = bound(SOCK_STREAM, &to);
+    CHECK(syscall2(NR_listen, listener, 5) == 0);
+    if (syscall6(NR_clone, SIGCHLD, 0, 0, 0, 0, 0) == 0) {
+        i64 fd = syscall3(NR_socket, AF_INET, SOCK_STREAM, 0);
+        CHECK(syscall3(NR_connect, fd, &to, sizeof to) == 0);
+        for (; left > 0; left -= n) {
+            n = syscall3(NR_write, fd, buffer, sizeof buffer);
+            CHECK(n > 0);
+        }
+        syscall1(NR_exit, 0);
+    }
+    i64 fd = syscall3(NR_accept, listener, 0, 0);
+    while ((n = syscall3(NR_read, fd, buffer, sizeof buffer)) > 0) left -= n;
+    CHECK(n == 0 && left <= 0);
+    put("pour ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc == 3);
@@ -144,6 +233,8 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(argv[1], "many")) return many(to);
     if (str_eq(argv[1], "refused")) return refused(to);
     if (str_eq(argv[1], "drain")) return drain(to);
+    if (str_eq(argv[1], "between")) return between(to);
+    if (str_eq(argv[1], "pour")) return pour(to, parse_dec(argv[2]));
     if (str_eq(argv[1], "none")) {
         CHECK(syscall3(NR_socket, AF_INET, SOCK_STREAM, 0) == -ENOSYS);
         put("none ok\n");

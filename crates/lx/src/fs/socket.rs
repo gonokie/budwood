@@ -535,13 +535,31 @@ impl UnixSocket {
     /// Two sockets connected to each other (`socketpair`).
     pub fn pair(kind: SocketType, creds: Ucred) -> (Arc<Self>, Arc<Self>) {
         let (a, b) = (Self::new(kind, creds), Self::new(kind, creds));
-        for (this, other) in [(&a, &b), (&b, &a)] {
+        Self::join(&a, &b);
+        (a, b)
+    }
+
+    /// Connects two new sockets of one type to each other.
+    pub(super) fn join(a: &Arc<Self>, b: &Arc<Self>) {
+        for (this, other) in [(a, b), (b, a)] {
             let mut state = this.lock();
             state.peer = Some(Peer::Socket(Arc::clone(other)));
-            state.peer_creds = Some(creds);
-            state.connected = kind.connection_oriented();
+            state.peer_creds = Some(other.creds);
+            state.connected = this.kind.connection_oriented();
         }
-        (a, b)
+    }
+
+    /// Stops reading, as TCP does it: the peer is not told, and what it
+    /// still sends can be read.
+    pub(super) fn stop_reading(&self) {
+        let mut state = self.lock();
+        state.shut_read = true;
+        state.queue.notify(u32::MAX);
+    }
+
+    /// How many bytes there are to read.
+    pub(super) fn available(&self) -> usize {
+        self.lock().inbox_bytes
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

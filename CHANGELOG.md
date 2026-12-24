@@ -471,6 +471,8 @@ then beta.
 
 ### Fixed
 
+- Programs that wait for `/dev/null` to be ready do not wait forever
+  ([#384](https://github.com/gonokie/budwood/issues/384)).
 - Android has shared storage, at `/storage/emulated/0`, so Files lists what is
   in it ([#335](https://github.com/gonokie/budwood/issues/335)).
 - Gallery opens. It waited without end for a camera service, which the device

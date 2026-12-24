@@ -1356,6 +1356,58 @@ static int copied_pages(void) {
     return 0;
 }
 
+/* /proc/self/task has a folder for each live thread, and no other. */
+
+#define LISTED 3
+
+static volatile u32 released;
+
+static int await_release(void *arg) {
+    (void)arg;
+    while (released == 0) futex(&released, FUTEX_WAIT, 0);
+    return 0;
+}
+
+/* How many threads the folder has, and in `sum` all their IDs added up. */
+static int list_threads(u64 *sum) {
+    char buf[1024] = {0};
+    int found = 0;
+    *sum = 0;
+    i64 fd = syscall4(56 /* openat */, -100, "/proc/self/task/", 040000 /* O_DIRECTORY */, 0);
+    CHECK(fd >= 0);
+    i64 n = syscall3(61 /* getdents64 */, fd, buf, sizeof buf);
+    CHECK(n > 0);
+    for (i64 at = 0; at < n; at += *(unsigned short *)(buf + at + 16)) {
+        const char *name = buf + at + 19;
+        if (*name == '.') continue;
+        CHECK(buf[at + 18] == 4 /* DT_DIR */);
+        u64 id = 0;
+        for (; *name; name++) id = id * 10 + (u64)(*name - '0');
+        *sum += id;
+        found++;
+    }
+    CHECK(syscall3(61, fd, buf, sizeof buf) == 0);
+    CHECK(syscall1(NR_close, fd) == 0);
+    return found;
+}
+
+static int listed(void) {
+    u64 sum = 0, expected = (u64)syscall0(NR_getpid);
+    CHECK(list_threads(&sum) == 1 && sum == expected);
+    struct thread threads[LISTED] = {0};
+    for (int i = 0; i < LISTED; i++) {
+        spawn(&threads[i], await_release, 0);
+        expected += threads[i].tid;
+    }
+    CHECK(list_threads(&sum) == 1 + LISTED && sum == expected);
+    released = 1;
+    futex(&released, FUTEX_WAKE, LISTED);
+    for (int i = 0; i < LISTED; i++) join(&threads[i]);
+    CHECK(list_threads(&sum) == 1 && sum == (u64)syscall0(NR_getpid));
+    put("listed\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     CHECK(argc == 2);
     const char *what = argv[1];
@@ -1382,6 +1434,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "membarrier")) return membarrier_test();
     if (str_eq(what, "bind-dev-socket")) return bind_dev_socket();
     if (str_eq(what, "copied-pages")) return copied_pages();
+    if (str_eq(what, "listed")) return listed();
     if (str_eq(what, "init-sockets")) return init_sockets(envp);
     put_fd(2, "unknown scenario\n");
     return 2;

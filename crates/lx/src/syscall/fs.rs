@@ -1796,7 +1796,7 @@ mod tests {
         let again = g.value(nr::OPENAT, [CWD, magic, 0, 0, 0, 0]);
         assert_eq!(g.call(nr::READ, [again, buf, 4, 0, 0, 0]), ret(4));
         assert_eq!(g.read_bytes(buf, 4), b"\x7fELF");
-        for bad in ["/proc/self/fd/+3", "/proc/self/fd/", "/proc/self/fd/99"] {
+        for bad in ["/proc/self/fd/+3", "/proc/self/fd/99"] {
             let path = g.string(2, bad);
             let result = g.call(nr::NEWFSTATAT, [CWD, path, buf, 0, 0, 0]);
             assert!(
@@ -1804,6 +1804,9 @@ mod tests {
                 "{bad}"
             );
         }
+        // The directory, however it is written.
+        let all = g.string(2, "/proc/self/fd/");
+        assert_eq!(g.call(nr::NEWFSTATAT, [CWD, all, buf, 0, 0, 0]), ret(0));
         // Nothing to follow when the link itself is asked about.
         let exe = g.string(3, "/proc/self/exe");
         assert_eq!(
@@ -2547,6 +2550,41 @@ mod tests {
             rest = &rest[len..];
         }
         out
+    }
+
+    #[test]
+    fn proc_self_task_lists_the_threads() {
+        // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD.
+        const THREAD: u64 = 0x1_0f00;
+        let mut g = Guest::new();
+        let buf = g.scratch + 4096;
+        let made = g.call(nr::CLONE, [THREAD, 0, 0, 0, 0, 0]);
+        let Ok(SyscallResult::Spawn(thread)) = made else {
+            panic!("{made:?}");
+        };
+        for path in ["/proc/self/task", "/proc/4242/task//"] {
+            let fd = g.open(path, u64::from(OpenFlags::DIRECTORY));
+            let n = g.value(nr::GETDENTS64, [fd, buf, 4096, 0, 0, 0]);
+            let (own, other) = (4242u64, u64::from(thread.tid));
+            let names = [".".into(), "..".into(), own.to_string(), other.to_string()];
+            let inos = [1, 2, 3 + own, 3 + other];
+            let expected: Vec<_> = inos.into_iter().zip(names).collect();
+            let entries = dirents(&g.read_bytes(buf, usize::try_from(n).unwrap()));
+            let folders = entries.into_iter().map(|(ino, name, kind)| {
+                assert_eq!(kind, libc::DT_DIR);
+                (ino, name)
+            });
+            assert_eq!(folders.collect::<Vec<_>>(), expected);
+            // Unlike its descriptors, anyone may see them: dr-xr-xr-x.
+            assert_eq!(g.call(nr::FSTAT, [fd, buf, 0, 0, 0, 0]), ret(0));
+            let mode = u32::from_le_bytes(g.read_bytes(buf + 16, 4).try_into().unwrap());
+            assert_eq!(mode, 0o40555);
+        }
+        let other = g.string(0, "/proc/self/tasks");
+        assert_eq!(
+            g.call(nr::OPENAT, [CWD, other, 0, 0, 0, 0]),
+            err(Errno::ENOENT)
+        );
     }
 
     #[test]

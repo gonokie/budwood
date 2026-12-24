@@ -229,6 +229,8 @@ pub struct DirEntry {
 pub enum Listing {
     /// `/proc/self/fd`: the reader's open descriptors.
     Fds,
+    /// `/proc/self/task`: the reader's threads.
+    Threads,
 }
 
 /// `d_type` values (the same on Linux and macOS).
@@ -542,7 +544,8 @@ impl OpenFile {
     /// A read-only directory at guest path `path` whose entries the
     /// runtime gives at each read ([`OpenFile::read_listing`]). It is an
     /// empty host directory, removed once open, so `fstat` and the rest see
-    /// a directory; like Linux's `/proc/self/fd`, it is `dr-x------`.
+    /// a directory. Its mode is as on Linux, where only the user sees its
+    /// descriptors.
     pub fn listing(path: &[u8], listing: Listing) -> Result<Self, Errno> {
         let mut template = std::env::temp_dir()
             .join("budwood-XXXXXX")
@@ -562,7 +565,11 @@ impl OpenFile {
         let opened = std::fs::File::open(&dir);
         std::fs::remove_dir(&dir).map_err(io)?;
         let host = opened.map_err(io)?;
-        host.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o500))
+        let mode = match listing {
+            Listing::Fds => 0o500,
+            Listing::Threads => 0o555,
+        };
+        host.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))
             .map_err(io)?;
         let mut file = Self::unnamed(host.into(), path, OpenFlags::RDONLY, None);
         file.listing = Some(listing);

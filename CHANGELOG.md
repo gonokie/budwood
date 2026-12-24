@@ -26,6 +26,8 @@ then beta.
 - `vfork`, with which programs start others. The child gets a copy of its
   parent's memory rather than the memory itself
   ([#369](https://github.com/gonokie/budwood/issues/369)).
+- `/proc/self/task` lists a program's threads. Some apps ended without it
+  ([#373](https://github.com/gonokie/budwood/issues/373)).
 - Apps open the shared files Android lets them, such as photos in Gallery:
   budwood asks Android's media service, over the FUSE device it answers, before
   an app opens, makes, renames or removes one. The file itself is then read

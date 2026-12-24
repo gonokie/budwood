@@ -38,8 +38,8 @@ budwood grows one milestone and system call at a time, and today runs:
   Android's `INTERNET` permission, which budwood enforces. A
   [benchmark](docs/design/0003-networking.md#steps) compares its speed with a
   native program's;
-- APKs: Android's own installer installs them. A large third-party app starts,
-  gets online and reaches its main screen, but ends soon after ([#391](https://github.com/gonokie/budwood/issues/391));
+- APKs: Android's own installer installs them. A large third-party app, TikTok,
+  starts, gets online and shows its sign-up page; nothing past that is tried yet;
 - AArch64 Linux programs, static or position-independent;
 - Android's own binaries, unmodified, through Android's dynamic linker
   (`linker64`): `toybox`, `getprop`, and `/system/bin/sh` running scripts and
@@ -401,7 +401,6 @@ verifiable program or workload you can run.
 ### Up next
 
 - Turn the network on by default for Android ([#390](https://github.com/gonokie/budwood/issues/390)).
-- Find out why a large third-party app ends once it has its feed ([#391](https://github.com/gonokie/budwood/issues/391)).
 - **M2d:** each app in its own macOS window, drawn only when something changes, rather than a virtual phone's screen ([#107](https://github.com/gonokie/budwood/issues/107)).
 - **M2c's follow-ups:** a test that builds an APK and runs it ([#69](https://github.com/gonokie/budwood/issues/69)), and starting apps from a saved Zygote, so that one opens in well under a second ([#158](https://github.com/gonokie/budwood/issues/158)).
 - **Later:** Wi-Fi ([#285](https://github.com/gonokie/budwood/issues/285)) and apps that need Google's services ([#340](https://github.com/gonokie/budwood/issues/340)).

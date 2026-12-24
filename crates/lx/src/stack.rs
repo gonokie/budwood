@@ -76,6 +76,8 @@ pub struct StackContents<'a> {
 pub struct InitialStack {
     /// The initial stack pointer (16-byte aligned).
     pub sp: u64,
+    /// Where the arguments' strings are, the environment's right after.
+    pub args: core::ops::Range<u64>,
     /// The memory from `sp` up to the stack top.
     pub bytes: Vec<u8>,
 }
@@ -157,7 +159,11 @@ pub fn build(top: u64, contents: &StackContents<'_>) -> Result<InitialStack, Sta
     {
         put(*addr, s);
     }
-    Ok(InitialStack { sp, bytes })
+    Ok(InitialStack {
+        sp,
+        args: arg_start..env_start,
+        bytes,
+    })
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@ use crate::creds::Credentials;
 use crate::errno::Errno;
 use crate::fs::{FdTable, Follow, OpenFile, Root, access};
 use crate::kernel::Kernel;
+use crate::layout::PAGE_SIZE;
 use crate::loader::{self, AuxInfo, Exec, LoadError, Loaded};
 use crate::mm::AddressSpace;
 use crate::signal::Signal;
@@ -131,8 +132,8 @@ pub struct Process {
     /// `/proc/self/stat`.
     start_stack: u64,
     exe: Vec<u8>,
-    /// `argv`, each argument NUL-terminated, as `/proc/self/cmdline` shows.
-    cmdline: Vec<u8>,
+    /// Where the strings of `argv` start and end in its memory.
+    args: (u64, u64),
     /// What the current call reads of other processes.
     pub(crate) others: crate::procfs::Others,
     pub(crate) keeper: crate::syscall::Asking,
@@ -202,7 +203,7 @@ impl Process {
             membarrier_registered: 0,
             start_stack: 0,
             exe: Vec::new(),
-            cmdline: Vec::new(),
+            args: (0, 0),
             others: crate::procfs::Others::default(),
             keeper: crate::syscall::Asking::default(),
         })
@@ -521,18 +522,30 @@ impl Process {
         self.creds = Credentials::new(id, id);
     }
 
-    /// `argv` as `/proc/self/cmdline` shows it.
-    pub fn cmdline(&self) -> &[u8] {
-        &self.cmdline
+    /// What `/proc/self/cmdline` shows: the arguments as they are in the
+    /// program's memory now. Programs write names there, as Android's Zygote
+    /// does each app's, which the app then takes for its process's.
+    pub fn cmdline(&self) -> Vec<u8> {
+        let (start, end) = self.args;
+        let args = self.mm.peek(start, end - start);
+        if args.last().is_none_or(|&last| last == 0) {
+            return args;
+        }
+        // A name longer than the arguments goes on into the environment.
+        let mut name = self.mm.peek(start, PAGE_SIZE);
+        if let Some(nul) = name.iter().position(|&b| b == 0) {
+            name.truncate(nul + 1);
+        }
+        name
     }
 
     /// Loads the program at guest path `path` (and its interpreter) into the
     /// address space, which must be empty apart from reserved regions.
     pub fn execve(&mut self, path: &[u8], exec: &ExecArgs<'_>) -> Result<Loaded, LoadError> {
         self.hwcap = exec.hwcap;
-        let (loaded, resolved_guest, cmdline) =
+        let (loaded, resolved_guest) =
             load_into(&self.root, &self.cwd, &mut self.mm, &self.creds, path, exec)?;
-        self.apply_exec_metadata(path, loaded, resolved_guest, cmdline);
+        self.apply_exec_metadata(path, loaded, resolved_guest);
         Ok(loaded)
     }
 
@@ -605,7 +618,7 @@ impl Process {
             membarrier_registered: self.membarrier_registered,
             start_stack: self.start_stack,
             exe: self.exe.clone(),
-            cmdline: self.cmdline.clone(),
+            args: self.args,
             others: crate::procfs::Others::default(),
             keeper: crate::syscall::Asking::default(),
         })
@@ -631,7 +644,7 @@ impl Process {
             hwcap: self.hwcap,
             random,
         };
-        let (loaded, resolved_guest, cmdline) =
+        let (loaded, resolved_guest) =
             load_into(&self.root, &self.cwd, &mut fresh, &self.creds, path, &exec)
                 .map_err(|err| err.to_errno())?;
 
@@ -677,18 +690,12 @@ impl Process {
         }
         self.borrower = None;
         self.signals.reset_for_exec();
-        self.apply_exec_metadata(named, loaded, resolved_guest, cmdline);
+        self.apply_exec_metadata(named, loaded, resolved_guest);
         self.kernel.mark_exec(self.ids.pid);
         Ok(loaded)
     }
 
-    fn apply_exec_metadata(
-        &mut self,
-        named: &[u8],
-        loaded: Loaded,
-        resolved_guest: Vec<u8>,
-        cmdline: Vec<u8>,
-    ) {
+    fn apply_exec_metadata(&mut self, named: &[u8], loaded: Loaded, resolved_guest: Vec<u8>) {
         self.creds.exec();
         self.thread().security.lock().exec();
         // Linux names the thread after the last component of the path it was
@@ -699,7 +706,7 @@ impl Process {
         name[..len].copy_from_slice(&base[..len]);
         self.name_thread(name);
         self.exe = resolved_guest;
-        self.cmdline = cmdline;
+        self.args = loaded.args;
         self.start_stack = loaded.stack_pointer;
         self.sigreturn_trampoline = loaded.sigreturn_trampoline;
         self.membarrier_registered = 0;
@@ -759,7 +766,7 @@ fn parse_shebang(image: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
 }
 
 /// Resolves and loads `path` (following `#!` scripts up to [`MAX_SHEBANG_DEPTH`])
-/// into `mm`, returning `(loaded, canonical_guest_exe, cmdline)`.
+/// into `mm`, returning `(loaded, canonical_guest_exe)`.
 fn load_into(
     root: &Root,
     cwd: &[u8],
@@ -767,7 +774,7 @@ fn load_into(
     creds: &Credentials,
     path: &[u8],
     exec: &ExecArgs<'_>,
-) -> Result<(Loaded, Vec<u8>, Vec<u8>), LoadError> {
+) -> Result<(Loaded, Vec<u8>), LoadError> {
     let mut cur_path = path.to_vec();
     let mut cur_args: Vec<Vec<u8>> = exec.args.to_vec();
     for depth in 0..=MAX_SHEBANG_DEPTH {
@@ -816,11 +823,7 @@ fn load_into(
             },
             &mut read_interpreter,
         )?;
-        let cmdline = cur_args
-            .iter()
-            .flat_map(|a| a.iter().copied().chain([0]))
-            .collect();
-        return Ok((loaded, resolved.guest, cmdline));
+        return Ok((loaded, resolved.guest));
     }
     Err(LoadError::Read(Errno::ELOOP))
 }

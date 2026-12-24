@@ -479,6 +479,11 @@ then beta.
 
 ### Fixed
 
+- `/proc/<pid>/cmdline` shows a program's arguments as they are in its memory
+  now, where programs write names. Android names each app so, and an app that
+  asks what its process is called was told Zygote's name: TikTok left out its
+  setup, and ended with "never init!"
+  ([#391](https://github.com/gonokie/budwood/issues/391)).
 - Programs that wait for `/dev/null` to be ready do not wait forever
   ([#384](https://github.com/gonokie/budwood/issues/384)).
 - Android has shared storage, at `/storage/emulated/0`, so Files lists what is

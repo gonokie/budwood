@@ -1239,17 +1239,27 @@ mod tests {
     fn who_waits_hears_of_other_programs() {
         let mut g = Guest::new(&[]);
         let (listener, to) = g.listener(INET, "127.0.0.1:0");
+        // The host tells of a new socket's first state a little later, which
+        // wakes who waits by then; those who wait look again.
+        let quiet = |queue: &dyn Fn(&Arc<Waiter>)| {
+            for _ in 0..100 {
+                let waiter = Arc::new(Waiter::new());
+                queue(&waiter);
+                std::thread::sleep(Duration::from_millis(1));
+                if waiter.ended().is_none() {
+                    return waiter;
+                }
+            }
+            panic!("woken again and again");
+        };
         let sleeper = |g: &Guest, fd, wanted| {
-            let waiter = Arc::new(Waiter::new());
-            g.file(fd).wait(&waiter, wanted);
-            assert_eq!(waiter.ended(), None);
-            waiter
+            let file = g.file(fd);
+            quiet(&|waiter| file.wait(waiter, wanted))
         };
         let accepts = sleeper(&g, listener, events::IN);
         let fd = g.socket(INET, SOCK_STREAM + NONBLOCK);
-        let connects = Arc::new(Waiter::new());
-        g.file(fd).watch(&connects, events::IN | events::OUT);
-        assert_eq!(connects.ended(), None);
+        let file = g.file(fd);
+        let connects = quiet(&|waiter| file.watch(waiter, events::IN | events::OUT));
         assert_eq!(g.connect(fd, to), ret(0));
         assert!(accepts.ended().is_some());
         assert!(connects.ended().is_some());
@@ -1517,11 +1527,17 @@ mod tests {
     fn a_bound_port_is_also_the_one_outside() {
         let (server, outside) = server("127.0.0.1:0");
         let mut g = Guest::new(&[outside]);
-        let (fd, own) = g.bound(INET, SOCK_STREAM, "0.0.0.0:0");
-        assert_eq!(g.connect(fd, outside), ret(0));
-        let (_peer, from) = server.accept().unwrap();
-        assert_eq!(from.port(), own.port());
-        assert_eq!(g.name(nr::GETSOCKNAME, fd), Ok(from));
+        // Unless something of the Mac's has that port, so a few are tried.
+        let same = (0..10).any(|_| {
+            let (fd, own) = g.bound(INET, SOCK_STREAM, "0.0.0.0:0");
+            assert_eq!(g.connect(fd, outside), ret(0));
+            let (_peer, from) = server.accept().unwrap();
+            // The program keeps to the port it was told of.
+            let name = SocketAddr::new(from.ip(), own.port());
+            assert_eq!(g.name(nr::GETSOCKNAME, fd), Ok(name));
+            from == name
+        });
+        assert!(same);
         // One connected to a program stays with it.
         let (_, to) = g.listener(INET, "127.0.0.1:0");
         let fd = g.socket(INET, SOCK_STREAM);

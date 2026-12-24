@@ -659,7 +659,11 @@ impl InternetSocket {
                 self.ensure_bound()?;
                 self.send_outside(data, Some(to))
             }
-            None => self.send_outside(data, None),
+            None => {
+                // It has a port from then on, even if it is not connected.
+                self.ensure_bound()?;
+                self.send_outside(data, None)
+            }
         }
     }
 

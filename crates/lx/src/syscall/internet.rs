@@ -809,7 +809,9 @@ mod tests {
             let mut g = Guest::new(&[at]);
             let fd = g.socket(domain, SOCK_DGRAM);
             assert_eq!(g.file(fd).poll(), OUT);
+            assert_eq!(g.name(nr::GETSOCKNAME, fd).unwrap().port(), 0);
             assert_eq!(g.send(fd, b"x", None), err(Errno::EDESTADDRREQ));
+            assert_ne!(g.name(nr::GETSOCKNAME, fd).unwrap().port(), 0);
             let nowhere = SocketAddr::new(at.ip(), 0);
             assert_eq!(g.send(fd, b"x", Some(nowhere)), err(Errno::EINVAL));
             assert_eq!(g.send(fd, b"hello", Some(at)), ret(5));

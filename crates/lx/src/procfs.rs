@@ -160,7 +160,7 @@ fn meminfo(ram: &GuestRam, available: Option<u64>) -> String {
 }
 
 /// A thread's name, up to its NUL.
-fn until_nul(name: &[u8; 16]) -> &[u8] {
+fn until_nul(name: &[u8]) -> &[u8] {
     let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
     &name[..len]
 }
@@ -460,16 +460,19 @@ impl Process {
     /// structure's total size, then the NUL-terminated text.
     pub fn abort_message(&mut self) -> Option<String> {
         const HEADER: u64 = 24;
-        let start = self
+        let vma = self
             .mm
             .vmas()
-            .find(|v| v.name.as_deref() == Some("abort message"))?
-            .start;
+            .find(|v| v.name.as_deref() == Some("abort message"))?;
+        let (start, mapped) = (vma.start, vma.end - vma.start);
         let mut size = [0u8; 8];
         self.mm.read_user(start + 16, &mut size).ok()?;
-        let len = u64::from_le_bytes(size).checked_sub(HEADER + 1)?;
+        // The program is crashing, and may have written anything there.
+        let size = Some(u64::from_le_bytes(size)).filter(|&size| size <= mapped)?;
+        let len = size.checked_sub(HEADER + 1)?;
         let mut text = vec![0u8; usize::try_from(len).ok()?];
         self.mm.read_user(start + HEADER, &mut text).ok()?;
+        text.truncate(until_nul(&text).len());
         Some(String::from_utf8_lossy(&text).into_owned())
     }
 
@@ -736,9 +739,20 @@ mod tests {
         p.mm.name_anonymous(scratch, 4096, Some(&Arc::from("abort message")))
             .unwrap();
         assert_eq!(p.abort_message().as_deref(), Some("Check failed: x == y"));
-        // A corrupt size shows nothing rather than garbage.
-        p.mm.write_user(scratch + 16, &3u64.to_le_bytes()).unwrap();
-        assert_eq!(p.abort_message(), None);
+        // The text ends at its NUL, whatever the size says.
+        let mut claim = |size: u64| {
+            p.mm.write_user(scratch + 16, &size.to_le_bytes()).unwrap();
+            p.abort_message()
+        };
+        let mapped = 4096;
+        assert_eq!(claim(mapped).as_deref(), Some("Check failed: x == y"));
+        // An empty one is only its NUL.
+        assert_eq!(claim(25).as_deref(), Some(""));
+        assert_eq!(claim(24), None);
+        // A corrupt size shows nothing, and is not allocated.
+        for size in [3, mapped + 1, 1 << 40, u64::MAX] {
+            assert_eq!(claim(size), None, "{size}");
+        }
     }
 
     #[test]

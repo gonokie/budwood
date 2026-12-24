@@ -541,6 +541,9 @@ then beta.
 - `write` and `writev` from unreadable guest pages fail with an error
   instead of stopping the runtime.
 - Signal frames: record bounds are checked before FPSIMD state is read.
+- A crashing program's damaged abort message no longer makes budwood allocate
+  whatever size it claims
+  ([#39](https://github.com/gonokie/budwood/issues/39)).
 - `sendfile` raises `SIGPIPE` on `EPIPE`.
 - `accept` and `recvmsg` close the descriptors they installed when
   copying the result out fails.

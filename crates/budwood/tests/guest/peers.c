@@ -133,19 +133,23 @@ static int pidfd(void) {
 }
 
 static volatile u64 letter[1024] __attribute__((aligned(4096)));
+/* On the second page, which the child never writes: it is its parent's
+ * until something is written there from outside, and then moves. */
+#define FLAG letter[512]
 
 static int memory(void) {
     int ends[2];
     CHECK(syscall2(NR_pipe2, (i64)ends, 0) == 0);
     letter[0] = 1;
+    FLAG = 1;
     i64 child = fork_process();
     if (child == 0) {
         letter[1] = 0xc41d;
         CHECK(syscall3(NR_write, ends[1], (i64) "x", 1) == 1);
         /* No call of its own tells it that its memory changed. */
-        while (letter[0] == 1) {
+        while (FLAG == 1) {
         }
-        exit_group((int)letter[0]);
+        exit_group((int)FLAG);
     }
     char byte;
     CHECK(syscall3(NR_read, ends[0], (i64)&byte, 1) == 1);
@@ -155,9 +159,10 @@ static int memory(void) {
     CHECK(got[0] == 1 && got[1] == 0xc41d && letter[1] == 0);
     got[0] = 42;
     here.length = there.length = 8;
+    there.at = (void *)&FLAG;
     CHECK(syscall6(NR_process_vm_writev, child, (i64)&here, 1, (i64)&there, 1, 0) == 8);
     CHECK(wait_for(child) == 42 << 8);
-    CHECK(letter[0] == 1);
+    CHECK(FLAG == 1);
     CHECK(syscall6(NR_process_vm_readv, child, (i64)&here, 1, (i64)&there, 1, 0) == -ESRCH);
     /* Its own, to learn that there is nothing. */
     there.at = (void *)8;

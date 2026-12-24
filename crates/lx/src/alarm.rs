@@ -15,8 +15,9 @@ use crate::fs::TimerSetting;
 /// kind that come faster than it takes them as one, so all that shorter ones
 /// would do is keep the Mac busy.
 const SHORTEST: Duration = Duration::from_micros(100);
-/// What stands for longer times than the Mac's clock can be asked for.
-const LONGEST: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+/// What stands for longer times than the Mac's clock can be asked for:
+/// 100 years.
+const LONGEST: Duration = Duration::from_secs(3_155_760_000);
 
 #[derive(Debug, Clone, Copy)]
 struct Alarm {
@@ -160,6 +161,7 @@ mod tests {
         assert_eq!(alarms.next_due(), Some(2));
         assert!(start.elapsed() >= ms(30));
         alarms.remove(2);
+        assert_eq!(alarms.get(2), TimerSetting::default());
         assert_eq!(alarms.next_due(), Some(1));
         assert!(start.elapsed() >= ms(40));
         assert_eq!(alarms.get(1), TimerSetting::default(), "it went off once");

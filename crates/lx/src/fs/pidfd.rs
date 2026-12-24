@@ -5,6 +5,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::wait::{WaitQueue, Waiter, events};
 
+/// The readiness of one whose process has ended.
+const READABLE: u32 = events::IN + events::RDNORM;
+
 #[derive(Debug, Default)]
 struct State {
     ended: bool,
@@ -41,16 +44,12 @@ impl Ending {
     pub(crate) fn ended(&self) {
         let mut state = self.lock();
         state.ended = true;
-        state.queue.notify(events::IN | events::RDNORM);
+        state.queue.notify(READABLE);
     }
 
     /// Its readiness, as `poll` reports it.
     pub(crate) fn poll(&self) -> u32 {
-        if self.lock().ended {
-            events::IN | events::RDNORM
-        } else {
-            0
-        }
+        if self.lock().ended { READABLE } else { 0 }
     }
 
     /// Wakes `waiter` when any of `wanted` may have happened, at once if

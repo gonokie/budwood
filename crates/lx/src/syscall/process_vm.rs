@@ -14,7 +14,7 @@ use crate::process::Process;
 use crate::vendor::{Later, Rest};
 
 /// The most copied at once, with the process it is read from locked.
-const CHUNK: u64 = 256 * 1024;
+const CHUNK: u64 = 0x4_0000;
 
 fn lock(process: &Mutex<Process>) -> MutexGuard<'_, Process> {
     process.lock().unwrap_or_else(PoisonError::into_inner)
@@ -372,6 +372,9 @@ mod tests {
         let ranges = ([(pair.at, 4)], [(pair.there, 4)]);
         let readv = |pid| call(&pair, nr::PROCESS_VM_READV, pid, &ranges.0, &ranges.1);
         assert_eq!(readv(999), failed(Errno::ESRCH));
+        // With nothing to copy, nobody is looked for.
+        let nothing = call(&pair, nr::PROCESS_VM_READV, 999, &[], &ranges.1);
+        assert_eq!(nothing, ret(0));
         assert_eq!(readv(OTHER), ret(4));
         lock(&pair.other).set_credentials(Credentials::new(10_123, IDS.gid));
         assert_eq!(readv(OTHER), failed(Errno::EPERM));

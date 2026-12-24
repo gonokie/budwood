@@ -303,6 +303,34 @@ mod tests {
     }
 
     #[test]
+    fn what_has_no_positions_takes_no_offset() {
+        let mut g = Guest::new();
+        let (from, into) = g.pipe;
+        let args = [7, OpenFlags::NONBLOCK.into(), 0, 0, 0, 0];
+        let Ok(SyscallResult::Return(count)) = g.p.syscall(nr::EVENTFD2, args) else {
+            panic!("eventfd2");
+        };
+        let at = g.offset(0);
+        assert_eq!(g.splice([count, at, into, 0, 8, 0]), err(Errno::EINVAL));
+        assert_eq!(g.splice([count, 0, into, 0, 8, 0]), ret(8));
+        assert_eq!(g.splice([from, 0, count, at, 8, 0]), err(Errno::EINVAL));
+        assert_eq!(g.splice([from, 0, count, 0, 8, 0]), ret(8));
+        assert_eq!(g.splice([count, 0, into, 0, 8, 0]), ret(8));
+        assert_eq!(g.drain(), 7u64.to_le_bytes());
+        assert_eq!(g.splice([count, 0, into, 0, 8, 0]), err(Errno::EAGAIN));
+        // Nor can the host's FIFOs be spliced.
+        let fifo = std::ffi::CString::new(g.path().to_str().unwrap()).unwrap();
+        // SAFETY: the path is a C string.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        g.p.mm.write_user(g.scratch, b"/f\0").unwrap();
+        let args = [0, g.scratch, 0o4002, 0, 0, 0];
+        let Ok(SyscallResult::Return(fifo)) = g.p.syscall(nr::OPENAT, args) else {
+            panic!("openat");
+        };
+        assert_eq!(g.splice([fifo, 0, into, 0, 8, 0]), err(Errno::EINVAL));
+    }
+
+    #[test]
     fn it_waits_for_bytes_and_for_room() {
         let mut g = Guest::new();
         let (from, into) = g.pipe;

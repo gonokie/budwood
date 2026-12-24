@@ -473,6 +473,9 @@ mod tests {
         ] {
             assert_eq!(set(&mut p, 0, bad, 0), err(Errno::EINVAL));
         }
+        // How it was is not asked for, and then it is.
+        assert_eq!(set(&mut p, 0, [7, 8, 100, 0], 0), ret(0));
+        p.mm.write_user(old, &[0; 32]).unwrap();
         // No setting stops it, as 0 does.
         assert_eq!(p.syscall(nr::SETITIMER, [0, 0, old, 0, 0, 0]), ret(0));
         assert_eq!(read(&mut p)[0], 7);

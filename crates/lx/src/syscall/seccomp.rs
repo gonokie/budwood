@@ -83,7 +83,7 @@ impl Process {
         match operation {
             // How programs see whether the call is there.
             SET_MODE_STRICT if flags != 0 || args != 0 => Err(Errno::EINVAL.into()),
-            SET_MODE_FILTER if flags & !(HARMLESS_FLAGS | TSYNC) == 0 => {
+            SET_MODE_FILTER if flags & !(HARMLESS_FLAGS + TSYNC) == 0 => {
                 self.add_filter(args, flags & TSYNC != 0)
             }
             GET_ACTION_AVAIL if flags == 0 => {

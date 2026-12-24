@@ -1589,6 +1589,15 @@ mod tests {
         assert_eq!(fcntl(read, SET, (1 << 31) + 1), err(Errno::EINVAL));
         assert_eq!(fcntl(file, SET, 4096), err(Errno::EBADF));
         assert_eq!(fcntl(file, GET, 0), err(Errno::EBADF));
+        // Never less than is in it.
+        f.p.mm.write_user(f.scratch, &[1; 4097]).unwrap();
+        let args = [write, f.scratch, 4097, 0, 0, 0];
+        assert_eq!(f.call(nr::WRITE, args), ret(4097));
+        let smallest = [read, SET, 4096, 0, 0, 0];
+        assert_eq!(f.call(nr::FCNTL, smallest), err(Errno::EBUSY));
+        let args = [read, f.scratch, 1, 0, 0, 0];
+        assert_eq!(f.call(nr::READ, args), ret(1));
+        assert_eq!(f.call(nr::FCNTL, smallest), ret(4096));
         // Root may ask for more, and keeps it from then on.
         let own = f.p.credentials().clone();
         f.p.set_credentials(crate::creds::Credentials::new(0, 0));
@@ -1603,6 +1612,10 @@ mod tests {
         );
         let more = f.call(nr::FCNTL, [read, SET, 4 * MIB, 0, 0, 0]);
         assert_eq!(more, err(Errno::EPERM));
+        f.p.set_credentials(crate::creds::Credentials::new(0, 0));
+        let most = f.call(nr::FCNTL, [read, SET, 1 << 31, 0, 0, 0]);
+        assert_eq!(most, ret(1 << 31));
+        f.p.set_credentials(crate::creds::Credentials::new(501, 20));
         // One of the host's is as big as it is.
         let name = std::ffi::CString::new(f.host("fifo").to_str().unwrap()).unwrap();
         // SAFETY: the path is a C string.

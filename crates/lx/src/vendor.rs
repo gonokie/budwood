@@ -219,7 +219,7 @@ mod tests {
         };
         let (one, other) = (later(), later());
         assert!(one == one.clone() && one != other);
-        assert_eq!(one.run(), 14);
+        assert_eq!((one.run(), one.writes_to()), (14, None));
         drop(child);
         assert_eq!(vendor.gone.load(Ordering::Relaxed), 1);
     }

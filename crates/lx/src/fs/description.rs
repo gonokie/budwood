@@ -147,7 +147,7 @@ impl Description {
     pub(crate) fn pid(ending: Arc<Ending>, flags: u32) -> Self {
         Self::object(
             Object::Pid(ending),
-            OpenFlags::RDWR | flags & OpenFlags::NONBLOCK,
+            OpenFlags::RDWR + (flags & OpenFlags::NONBLOCK),
         )
     }
 

@@ -186,6 +186,7 @@ mod tests {
             panic!("clone");
         };
         assert_eq!(call(&mut p, thread.tid.into(), 0), err(Errno::EINVAL));
+        assert_eq!(p.thread_ids(), [IDS.pid, thread.tid]);
     }
 
     #[test]
@@ -223,7 +224,7 @@ mod tests {
         assert_eq!(send(&mut p, other, 0, scratch, 0), ret(0));
         info(&mut p, 65, -1);
         assert_eq!(send(&mut p, other, 65, scratch, 0), err(Errno::EINVAL));
-        for code in [0, 1, SI_TKILL] {
+        for code in [0, 1, -6] {
             info(&mut p, 28, code);
             assert_eq!(send(&mut p, other, 28, scratch, 0), err(Errno::EPERM));
             // SIGWINCH, which it ignores.

@@ -383,6 +383,62 @@ fn poll_for(fd: RawFd, wanted: libc::c_short) -> libc::c_short {
     entry.revents
 }
 
+/// What Linux's `poll` would say of file `fd`, in the bits both systems have.
+///
+/// macOS's `poll` refuses devices such as `/dev/null` and `/dev/tty`, and its
+/// `select` does not.
+pub(crate) fn file_readiness(fd: RawFd) -> u32 {
+    let ready = poll_for(fd, libc::POLLIN | libc::POLLPRI | libc::POLLOUT);
+    if ready & libc::POLLNVAL == 0 {
+        ready.cast_unsigned().into()
+    } else {
+        select_for(fd)
+    }
+}
+
+/// What `select` says of `fd`, as `poll`'s bits.
+fn select_for(fd: RawFd) -> u32 {
+    unsafe extern "C" {
+        /// `select` for descriptors past `FD_SETSIZE` too, as
+        /// `_DARWIN_UNLIMITED_SELECT` gives C.
+        #[link_name = "select$DARWIN_EXTSN"]
+        fn select(
+            count: libc::c_int,
+            read: *mut u32,
+            write: *mut u32,
+            error: *mut u32,
+            timeout: *mut libc::timeval,
+        ) -> libc::c_int;
+    }
+    let Ok(number) = usize::try_from(fd) else {
+        return events::ERR;
+    };
+    let (word, bit) = (number / 32, 1 << (number % 32));
+    let mut read = vec![0; word + 1];
+    read[word] = bit;
+    let mut write = read.clone();
+    let mut now = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    // SAFETY: both sets have a bit for every descriptor up to `fd`, and `now`
+    // is valid; it does not wait.
+    let count = unsafe {
+        select(
+            fd + 1,
+            read.as_mut_ptr(),
+            write.as_mut_ptr(),
+            std::ptr::null_mut(),
+            &raw mut now,
+        )
+    };
+    if count < 0 {
+        return events::ERR;
+    }
+    let when = |set: &[u32], event| if set[word] & bit == 0 { 0 } else { event };
+    when(&read, events::IN) | when(&write, events::OUT)
+}
+
 /// What Linux's `poll` would say of connected or connecting socket `fd`.
 ///
 /// macOS says less: once either direction ends it reports `POLLHUP`, and
@@ -496,5 +552,33 @@ impl SocketWatcher {
                 (event.udata, what)
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::FromRawFd as _;
+
+    use super::*;
+
+    #[test]
+    fn select_takes_any_descriptor() {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limit` is valid; raising the soft limit harms nobody.
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
+        limit.rlim_cur = limit.rlim_cur.max(4096);
+        // SAFETY: as above.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
+        let null = std::fs::File::open("/dev/null").unwrap();
+        // SAFETY: `F_DUPFD_CLOEXEC` has no memory-safety preconditions.
+        let high = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3000) };
+        assert!(high >= 3000);
+        // SAFETY: just opened, and owned by nothing else.
+        let high = unsafe { OwnedFd::from_raw_fd(high) };
+        assert_eq!(select_for(high.as_raw_fd()), events::IN | events::OUT);
+        assert_eq!(select_for(-1), events::ERR);
     }
 }

@@ -266,6 +266,20 @@ fn epoll_eventfd_timerfd_and_ppoll_wake_a_loop() {
 }
 
 #[test]
+fn an_input_that_is_dev_null_is_ready() {
+    let r = run_with(
+        &[],
+        &guest("threads", Link::Static),
+        &["polls-input"],
+        |command| {
+            command.stdin(std::process::Stdio::null());
+        },
+    )
+    .success();
+    assert_eq!(r.stdout, "ready\n");
+}
+
+#[test]
 fn edge_triggered_epoll_reports_each_change_once() {
     let r = run(&[], &guest("threads", Link::Static), &["edge-triggered"]).success();
     assert_eq!(r.stdout, "edges\n");

@@ -1408,6 +1408,18 @@ static int listed(void) {
     return 0;
 }
 
+/* Its input is /dev/null, which is ready at once, for whoever waits forever. */
+static int polls_input(void) {
+    struct {
+        int fd;
+        short events, revents;
+    } entry = {0, POLLIN, 0};
+    CHECK(syscall4(NR_ppoll, (i64)&entry, 1, 0, 0) == 1);
+    CHECK(entry.revents == POLLIN);
+    put("ready\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     CHECK(argc == 2);
     const char *what = argv[1];
@@ -1424,6 +1436,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "sleeps")) return sleeps();
     if (str_eq(what, "pipes")) return pipes();
     if (str_eq(what, "looper")) return looper();
+    if (str_eq(what, "polls-input")) return polls_input();
     if (str_eq(what, "edge-triggered")) return edge_triggered();
     if (str_eq(what, "broken-pipe")) return broken_pipe();
     if (str_eq(what, "sockets")) return sockets();

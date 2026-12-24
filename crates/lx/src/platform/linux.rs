@@ -269,6 +269,18 @@ pub(crate) fn unread(fd: RawFd) -> Result<u32, Errno> {
     }
 }
 
+/// What `poll` says of file `fd`.
+pub(crate) fn file_readiness(fd: RawFd) -> u32 {
+    let mut entry = libc::pollfd {
+        fd,
+        events: libc::POLLIN + libc::POLLPRI + libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one valid `pollfd`; it does not wait.
+    unsafe { libc::poll(&raw mut entry, 1, 0) };
+    entry.revents.cast_unsigned().into()
+}
+
 /// What `poll` says of socket `fd`.
 pub(crate) fn socket_readiness(fd: RawFd) -> u32 {
     let mut entry = libc::pollfd {

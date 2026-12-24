@@ -850,18 +850,9 @@ impl OpenFile {
         if self.object.is_some() {
             return events::IN + events::OUT + events::RDNORM + events::WRNORM;
         }
-        let mut pollfd = libc::pollfd {
-            fd: self.host_fd(),
-            events: libc::POLLIN | libc::POLLPRI | libc::POLLOUT,
-            revents: 0,
-        };
-        // SAFETY: `pollfd` is one valid entry; a zero timeout never waits.
-        if unsafe { libc::poll(&raw mut pollfd, 1, 0) } < 0 {
-            return events::ERR;
-        }
         // The basic bits have the same values on both systems; the normal
         // data bits do not, so they are derived, as Linux sets them.
-        let host = u32::from(pollfd.revents.cast_unsigned());
+        let host = crate::platform::file_readiness(self.host_fd());
         let mut ready = host & (events::IN | events::PRI | events::OUT | events::ERR | events::HUP);
         if ready & events::IN != 0 {
             ready |= events::RDNORM;
@@ -1441,6 +1432,40 @@ mod tests {
         use crate::wait::events;
         let ready = events::IN | events::OUT | events::RDNORM | events::WRNORM;
         assert_eq!(file.poll(), ready);
+    }
+
+    #[test]
+    fn devices_are_ready_and_terminals_when_they_are() {
+        use crate::wait::events;
+        let write = events::OUT | events::WRNORM;
+        let read = events::IN | events::RDNORM;
+        let open = |path: &str| {
+            let file = std::fs::File::options().read(true).write(true).open(path);
+            let file = file.unwrap();
+            OpenFile::from_host_stdio(file.as_raw_fd(), b"/dev/fd").unwrap()
+        };
+        for path in ["/dev/null", "/dev/zero", "/dev/urandom"] {
+            assert_eq!(open(path).poll(), read | write, "{path}");
+        }
+        let (mut ours, mut theirs) = (-1, -1);
+        let none = std::ptr::null_mut();
+        // SAFETY: the two descriptors are written, and the rest may be null.
+        let made = unsafe {
+            libc::openpty(
+                &raw mut ours,
+                &raw mut theirs,
+                none,
+                none.cast(),
+                none.cast(),
+            )
+        };
+        assert_eq!(made, 0);
+        // SAFETY: just opened, and owned by nothing else.
+        let [ours, theirs] = [ours, theirs].map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        let terminal = OpenFile::from_host_stdio(theirs.as_raw_fd(), b"/dev/tty").unwrap();
+        assert_eq!(terminal.poll(), write);
+        std::io::Write::write_all(&mut std::fs::File::from(ours), b"typed\n").unwrap();
+        assert_eq!(terminal.poll() & read, read);
     }
 
     #[test]

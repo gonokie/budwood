@@ -1765,8 +1765,11 @@ mod tests {
         let path = dir.path().join("input");
         std::fs::write(&path, b"x").unwrap();
         let file = std::fs::File::open(&path).unwrap();
-        let canonical = std::fs::canonicalize(&path).unwrap();
-        assert_eq!(name(file.as_raw_fd()), canonical.as_os_str().as_bytes());
+        let real = match path.strip_prefix("/.nofollow") {
+            Ok(real) => Path::new("/").join(real),
+            Err(_) => path,
+        };
+        assert_eq!(name(file.as_raw_fd()), real.as_os_str().as_bytes());
         // Pipes and sockets by their inode, as Linux names them.
         let (reader, _writer) = std::io::pipe().unwrap();
         let fd = reader.as_raw_fd();

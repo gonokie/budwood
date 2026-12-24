@@ -12,6 +12,7 @@ mod imp;
 #[cfg(target_os = "macos")]
 pub use imp::system_number;
 
+pub use imp::no_links;
 pub(crate) use imp::{
     CLOCK_BOOTTIME, CLOCK_MONOTONIC, available_memory, chmod_nofollow, counter_ratio,
     discard_host_pages, fd_name, open_host, pwrite_at, rename_with_flags, reuse_host_pages,

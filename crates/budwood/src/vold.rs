@@ -313,7 +313,7 @@ impl Vold {
             volumes: Arc::default(),
             system,
             callbacks: Mutex::default(),
-            shared: root.join(SHARED_DATA.trim_start_matches('/')),
+            shared: lx::fs::no_links(root.to_path_buf()).join(SHARED_DATA.trim_start_matches('/')),
             owners,
         }
     }

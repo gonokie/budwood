@@ -7,8 +7,9 @@
 //! as Android's `/system/lib64/libc.so -> /apex/...` lands inside the root
 //! rather than in the host's `/apex`.
 //!
-//! Confinement is for correctness, not security: the guest is a program the
-//! user chose to run.
+//! The host walks the path found once more, and by then a directory on it may
+//! have become a link, which the host would follow out of the root. So every
+//! host path is one on which it follows none ([`no_links`]), if it can.
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
@@ -21,6 +22,7 @@ use super::ids::IdMap;
 use crate::creds::Credentials;
 use crate::errno::Errno;
 use crate::fuse::{FileSystem, Kept, Names};
+use crate::platform::no_links;
 
 /// Linux's `PATH_MAX`, including the terminating NUL.
 pub const PATH_MAX: usize = 4096;
@@ -144,6 +146,7 @@ impl Tmpfs {
         let prefix = format!("budwood-tmpfs-{}-", std::process::id());
         let dir = create_numbered(&std::env::temp_dir(), &prefix, &NEXT)
             .map_err(|e| Errno::from_io(&e))?;
+        let dir = no_links(dir);
         let tmpfs = Arc::new(Self { dir, kind });
         let permissions = std::fs::Permissions::from_mode(mode & 0o7777);
         std::fs::set_permissions(&tmpfs.dir, permissions).map_err(|e| Errno::from_io(&e))?;
@@ -202,7 +205,7 @@ impl Root {
     /// A guest hierarchy rooted at the host directory `host`.
     pub fn new(host: impl Into<PathBuf>) -> Self {
         Self {
-            host: host.into(),
+            host: no_links(host.into()),
             ids: IdMap::Identity,
             mounts: Arc::default(),
         }
@@ -297,7 +300,8 @@ impl Root {
         });
     }
 
-    fn push_mount(&self, mount: Mount) {
+    fn push_mount(&self, mut mount: Mount) {
+        mount.host = no_links(mount.host);
         self.mounts
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -871,6 +875,40 @@ mod tests {
             guest(&root, "/", "/lib/../lib/libc.so", Follow::Yes),
             Ok("/apex/rt/lib/libc.so".into())
         );
+    }
+
+    /// Between a path's resolution and its use, another program swaps a
+    /// directory for a link out of the root.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_put_there_later_leads_nowhere() {
+        use crate::fs::{OpenFile, OpenFlags, host_stat};
+        let (dir, root) = tree();
+        let outside = TempDir::new();
+        std::fs::write(outside.path().join("tool"), b"the user's").unwrap();
+        let tmpfs = Tmpfs::new(0o755).unwrap();
+        std::fs::create_dir(tmpfs.host().join("bin")).unwrap();
+        std::fs::write(tmpfs.host().join("bin/tool"), b"").unwrap();
+        root.mount(b"/lib", tmpfs.host().into(), Some(Arc::clone(&tmpfs)));
+        for (path, parent) in [
+            ("/bin/tool", dir.path().join("bin")),
+            ("/lib/bin/tool", tmpfs.host().join("bin")),
+        ] {
+            let found = root.resolve(b"/", path.as_bytes(), Follow::Yes).unwrap();
+            let open = |flags| OpenFile::open(&found, OpenFlags(flags), 0o600).map(|_| ());
+            assert_eq!(open(OpenFlags::RDWR), Ok(()));
+            std::fs::rename(&parent, parent.with_extension("old")).unwrap();
+            symlink(outside.path(), &parent).unwrap();
+            assert_eq!(open(OpenFlags::RDWR), Err(Errno::ELOOP), "{path}");
+            assert_eq!(open(OpenFlags::CREAT), Err(Errno::ELOOP), "{path}");
+            assert_eq!(host_stat(&found.host, true).err(), Some(Errno::ELOOP));
+            let removed = std::fs::remove_file(&found.host).unwrap_err();
+            assert_eq!(Errno::from_io(&removed), Errno::ELOOP);
+            // The guest's own walk takes the link for one of its own.
+            let again = root.resolve(b"/", path.as_bytes(), Follow::Yes);
+            assert_eq!(again.err(), Some(Errno::ENOENT));
+        }
+        assert!(outside.path().join("tool").exists());
     }
 
     #[test]

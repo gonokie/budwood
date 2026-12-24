@@ -31,6 +31,7 @@ pub(crate) type FileId = (u64, u64);
 pub(crate) fn file_id(st: &libc::stat) -> FileId {
     (crate::platform::stat_fields(st).0, st.st_ino)
 }
+pub use crate::platform::no_links;
 pub use file::{
     DirEntry, Listing, Lock, OpenFile, OpenFlags, STAT_SIZE, SYNCED, host_stat, linux_stat,
     stat_path, statx_of,
@@ -83,7 +84,7 @@ pub(crate) mod testing {
             let path = std::env::temp_dir().join(name);
             std::fs::create_dir(&path).unwrap();
             // Canonical, so tests can compare against resolved host paths.
-            Self(path.canonicalize().unwrap())
+            Self(crate::platform::no_links(path.canonicalize().unwrap()))
         }
 
         pub(crate) fn path(&self) -> &Path {

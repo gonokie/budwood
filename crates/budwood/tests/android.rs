@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::OnceLock;
 
 use support::{Run, run_with};
@@ -93,7 +94,10 @@ fn android_without(
         Path::new(program),
         args,
         |command| {
+            // Kept open: some programs stop when their input ends, and what
+            // the tests themselves were started with may have.
             command
+                .stdin(Stdio::piped())
                 .env_clear()
                 .envs(environment.iter().map(|(k, v)| (k, v)));
         },
@@ -200,7 +204,8 @@ fn names_are_looked_up_by_the_mac() {
     assert!(r.stderr.contains("nobody.invalid"), "{}", r.stderr);
 
     // Two of Android's programs, on a loopback of their own.
-    let script = "echo hello from a program | nc -l -p 4000 & sleep 0.5; nc -4 localhost 4000";
+    let script = "echo hello from a program | nc -l -p 4000 &
+        until nc -4 localhost 4000; do sleep 0.1; done";
     let args = ["-c", script];
     let shell = "/system/bin/sh";
     let r = android_without(&spared, &root, &["--network"], &[], shell, &args).success();

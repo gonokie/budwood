@@ -6,7 +6,7 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::{DirEntryExt as _, FileTypeExt as _, MetadataExt as _};
 use std::path::Path;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::ids::IdMap;
@@ -89,6 +89,10 @@ fn unlinked_memory_object(len: u64) -> Result<OwnedFd, Errno> {
     }
     Ok(host)
 }
+
+/// Whether a program has flushed a file ([`OpenFile::sync`]), so that the
+/// drive's cache may hold what it was told is saved.
+pub static SYNCED: AtomicBool = AtomicBool::new(false);
 
 /// `open(2)` flags, with Linux's arm64 values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -964,11 +968,12 @@ impl OpenFile {
         Ok(())
     }
 
-    /// Flushes the file to stable storage, as Linux's `fsync` promises:
-    /// with `F_FULLFSYNC`, which also empties the drive's write cache (a
-    /// plain `fsync` on macOS does not), or `fsync` where the file system
-    /// lacks it. Only regular files and directories can be synced
-    /// (`EINVAL`), and not through an `O_PATH` description (`EBADF`).
+    /// Flushes the file to the drive, in order: what is flushed later is
+    /// never there without it. Linux's `fsync` also promises that it is there
+    /// now. On macOS it may still be in the drive's cache, so a power cut can
+    /// lose the last of it; [`SYNCED`] tells the runtime to empty that as it
+    /// ends. Only regular files and directories can be synced (`EINVAL`), and
+    /// not through an `O_PATH` description (`EBADF`).
     pub fn sync(&self) -> Result<(), Errno> {
         if self.is_path_only() {
             return Err(Errno::EBADF);
@@ -983,6 +988,7 @@ impl OpenFile {
         if crate::platform::sync_fd(self.host_fd()) != 0 {
             return Err(Errno::last_host());
         }
+        SYNCED.store(true, Ordering::Relaxed);
         #[cfg(test)]
         super::testing::SYNCS.set(super::testing::SYNCS.get() + 1);
         Ok(())

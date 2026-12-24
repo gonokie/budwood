@@ -391,6 +391,10 @@ then beta.
 - While a thread waits for the disk in `fsync`, `fdatasync`, `syncfs`, `msync`
   or a `pwritev2` that syncs, the program's other threads go on
   ([#40](https://github.com/gonokie/budwood/issues/40)).
+- `fsync` hands data to the drive in order but no longer empties the drive's
+  cache, which made every program's file calls wait for milliseconds. A power
+  cut can lose the last saves. budwood empties it once, as it exits
+  ([#40](https://github.com/gonokie/budwood/issues/40)).
 - With a window, macOS is told that the user waits for what Android does, so
   apps start in little more than half the time when the Mac is busy
   ([#317](https://github.com/gonokie/budwood/issues/317)).

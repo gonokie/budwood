@@ -309,7 +309,7 @@ verifiable program or workload you can run.
 <summary><strong>M0 &amp; M1: Proof of concept, ART, and single-process Linux ABI (✅ Done)</strong></summary>
 
 - **Execution &amp; loading:** static and PIE AArch64 ELF binaries, Android `linker64`, APEX namespaces, system properties from `build.prop`.
-- **Files &amp; storage:** host-backed `--root` filesystem, `fsync`/`fdatasync` (`F_FULLFSYNC`), `msync`, `fallocate` (allocate, punch hole, zero range), `flock`, `ftruncate`, `pwrite64`, `preadv`/`pwritev` (`2` variants), `sendfile`, `copy_file_range`.
+- **Files &amp; storage:** host-backed `--root` filesystem, `fsync`/`fdatasync` (`F_BARRIERFSYNC`: in order, but a power cut can lose the last saves; one `F_FULLFSYNC` as budwood exits), `msync`, `fallocate` (allocate, punch hole, zero range), `flock`, `ftruncate`, `pwrite64`, `preadv`/`pwritev` (`2` variants), `sendfile`, `copy_file_range`.
 - **Threads &amp; synchronization:** `clone` threads, futexes (wait, wake, requeue, bitset).
 - **Signals:** handlers, fault handlers, alternate stacks, `rt_sigtimedwait`, `SA_RESTART`, `restart_syscall`.
 - **I/O &amp; IPC:** sleeps, pipes, `eventfd`, `timerfd`, `ppoll`, `epoll` (level/edge-triggered, one-shot), Unix domain sockets (stream, datagram, seqpacket, `SCM_RIGHTS`), and `logd` messages formatted as `logcat` lines on stderr.

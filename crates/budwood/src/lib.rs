@@ -28,6 +28,7 @@ mod priority;
 pub mod properties;
 pub mod scene;
 mod scheduler;
+pub mod settle;
 pub mod shim;
 pub mod suspend;
 #[cfg(test)]

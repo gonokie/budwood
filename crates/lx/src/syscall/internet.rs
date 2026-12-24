@@ -528,7 +528,7 @@ mod tests {
             let (mut p, _) = process_of(&kernel, ids, std::path::Path::new("/"));
             for domain in [INET, INET6] {
                 let made = p.syscall(nr::SOCKET, [domain, SOCK_STREAM, 0, 0, 0, 0]);
-                assert_eq!(made != err(Errno::EPERM), allowed, "{uid}");
+                assert_eq!(made != err(Errno::EPERM), allowed);
             }
             let unix = p.syscall(nr::SOCKET, [1, SOCK_STREAM, 0, 0, 0, 0]);
             assert!(unix.is_ok(), "only the internet's");

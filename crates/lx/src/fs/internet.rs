@@ -1045,6 +1045,44 @@ mod tests {
         }
     }
 
+    /// Whether the host was told never to send datagrams in pieces.
+    fn sends_whole(socket: &InternetSocket) -> bool {
+        // `IPV6_DONTFRAG` and `IP_DONTFRAG`, or `IPV6_MTU_DISCOVER` and
+        // `IP_MTU_DISCOVER`, where 2 is `IP_PMTUDISC_DO`.
+        let (names, on) = if cfg!(target_os = "macos") {
+            ([62, 28], 1..=i32::MAX)
+        } else {
+            ([23, 10], 2..=2)
+        };
+        let (level, name) = if socket.ipv6 {
+            (libc::IPPROTO_IPV6, names[0])
+        } else {
+            (libc::IPPROTO_IP, names[1])
+        };
+        on.contains(&socket.host_number(level, name).unwrap())
+    }
+
+    #[test]
+    fn the_host_is_told_that_datagrams_go_whole() {
+        for (ipv6, stream, level, name, told) in [
+            (false, false, SOL_IP, IP_MTU_DISCOVER, true),
+            (true, false, SOL_IPV6, IPV6_MTU_DISCOVER, true),
+            // For an IPv6 socket's IPv4 packets, and for TCP.
+            (true, false, SOL_IP, IP_MTU_DISCOVER, false),
+            (false, true, SOL_IP, IP_MTU_DISCOVER, false),
+        ] {
+            let socket = InternetSocket::new(ipv6, stream, &Arc::default()).unwrap();
+            for (value, whole) in [(2, true), (0, false), (3, true), (1, false)] {
+                socket.set_option(level, name, value).unwrap();
+                assert_eq!(
+                    sends_whole(&socket),
+                    whole && told,
+                    "{ipv6} {stream} {name} {value}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn datagrams_may_have_to_go_whole() {
         let get = |ipv6, stream, level, name| {

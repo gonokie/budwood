@@ -81,8 +81,8 @@ fn host_ok(result: libc::c_int) -> Result<(), Errno> {
 const STAT_FLAGS: u64 = AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH;
 /// The nanoseconds that mean now in `utimensat`, and those that leave a
 /// time as it is.
-const UTIME_NOW: i64 = (1 << 30) - 1;
-const UTIME_OMIT: i64 = (1 << 30) - 2;
+const UTIME_NOW: i64 = 0x3fff_ffff;
+const UTIME_OMIT: i64 = 0x3fff_fffe;
 /// The flags `fchownat` and `utimensat` take.
 const PATH_FLAGS: u64 = AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH;
 
@@ -2330,10 +2330,17 @@ mod tests {
     #[test]
     fn a_files_times_are_set() {
         let mut g = rooted_guest();
-        g.p.set_ids_for_test(0);
         let hosts = g.string(0, "/etc/hosts");
         let set = [(1_000, 5), (2_000, 999_999_999)];
         let times = put_times(&mut g, set);
+        // Another user's, who does not let others write to it.
+        for (times, errno) in [(times, Errno::EPERM), (0, Errno::EACCES)] {
+            assert_eq!(
+                g.call(nr::UTIMENSAT, [CWD, hosts, times, 0, 0, 0]),
+                err(errno)
+            );
+        }
+        g.p.set_ids_for_test(0);
         assert_eq!(g.call(nr::UTIMENSAT, [CWD, hosts, times, 0, 0, 0]), ret(0));
         assert_eq!(times_of(&mut g, hosts), set);
         // Either can stay, or be now.

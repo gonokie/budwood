@@ -19,8 +19,8 @@ pub(crate) use imp::{
     stat_fields, sync_fd,
 };
 pub(crate) use imp::{
-    SO_LINGER_SECONDS, SocketWatcher, TCP_KEEPIDLE, connect, internet_socket, reuse_address, send,
-    socket_name, socket_readiness, unread,
+    SO_LINGER_SECONDS, SocketWatcher, TCP_KEEPIDLE, connect, file_readiness, internet_socket,
+    reuse_address, send, socket_name, socket_readiness, unread,
 };
 
 /// The descriptor a host call just opened, or its error if it is negative.

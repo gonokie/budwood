@@ -13,12 +13,12 @@ Hypervisor.framework VM with no guest kernel, implementing Linux system calls
 in Rust on the host. The goal is APKs running as ordinary macOS apps and
 processes, without booting a virtual phone.
 
-![budwood running a Linux program, with its system-call trace, then Android 16's toybox, then ART running Java code from a DEX file](docs/demo/demo.gif)
+<p align="center"><img src="docs/demo/android.webp" width="320" alt="Android 16 in a macOS window: the app drawer, Settings, this repository's page and Wikipedia in a browser, and the clock"></p>
 
-<sub>Recorded with [VHS](https://github.com/charmbracelet/vhs) from
-[`docs/demo/demo.tape`](docs/demo/demo.tape); the Android programs come from
-Google's Android 16 emulator image, unmodified. Run them yourself with
-[the commands below](#run-androids-programs).</sub>
+<p align="center"><sub>Android 16 on budwood, on an M3 Max: Google's emulator image, with no Android
+or Linux kernel. Drawn by the Mac's GPU, online through the Mac's network. Driven by
+a script; pauses are cut short, nothing is sped up.
+<a href="#run-android-in-a-window">Run it yourself</a>.</sub></p>
 
 The name comes from grafting: budwood is the cutting of the variety you want
 to grow, joined onto a sturdy rootstock. Here Android is the budwood and
@@ -29,6 +29,17 @@ macOS is the rootstock.
 **Alpha**: for trying out and contributing, not yet for everyday app use.
 budwood grows one milestone and system call at a time, and today runs:
 
+- **Android 16 in a macOS window**, from Google's emulator image: Zygote,
+  `system_server`, SystemUI, the launcher and the image's apps, such as
+  Settings, Contacts, Gallery, Clock and a WebView browser;
+- Graphics on the Mac's GPU, through [MoltenVK](https://github.com/KhronosGroup/MoltenVK)
+  (`--vulkan`), and the mouse and keyboard as Android's touchscreen and keys;
+- The internet, with `--network`: TCP and UDP, the Mac's name lookups, and
+  Android's `INTERNET` permission, which budwood enforces. A
+  [benchmark](docs/design/0003-networking.md#steps) compares its speed with a
+  native program's;
+- APKs: Android's own installer installs them. A large third-party app starts,
+  gets online and reaches its main screen, but ends soon after ([#391](https://github.com/gonokie/budwood/issues/391));
 - AArch64 Linux programs, static or position-independent;
 - Android's own binaries, unmodified, through Android's dynamic linker
   (`linker64`): `toybox`, `getprop`, and `/system/bin/sh` running scripts and
@@ -43,10 +54,18 @@ budwood grows one milestone and system call at a time, and today runs:
   properties that programs set and wait for, so Android's `service` tool
   finds and calls services through it.
 
-Not yet: the Android framework (Zygote, `system_server`, APKs), graphics and
-input, and IP networking ([#1](https://github.com/gonokie/budwood/issues/1)) by
-default: `--network` gives programs TCP and UDP sockets, a loopback of their
-own and the Mac's name lookups, and Android's apps a network.
+Not yet:
+
+- **A Mac window for each app.** Android's whole screen is in one window, with
+  its launcher and navigation bar ([#107](https://github.com/gonokie/budwood/issues/107)).
+- **An easy way to install an APK.** It takes a script inside Android.
+- **Google Play services**, which the image does not have, so apps that need
+  them do not work ([#340](https://github.com/gonokie/budwood/issues/340)).
+- **Sound, a camera and Wi-Fi.** Apps find no audio device, and a wired
+  network rather than Wi-Fi ([#285](https://github.com/gonokie/budwood/issues/285)).
+- **Most third-party apps and games** are untested. Expect many to stop at
+  something budwood lacks.
+
 An unimplemented system call stops the program with a message naming it (or
 returns `ENOSYS` under `--permissive`). See the [roadmap](#roadmap) and the
 [open issues](https://github.com/gonokie/budwood/issues).
@@ -87,6 +106,8 @@ scripts/android-rootfs.py ~/android-root
 ```
 
 Every command below runs from the `budwood` checkout.
+
+![budwood running a Linux program, with its system-call trace, then Android 16's toybox, then ART running Java code from a DEX file](docs/demo/demo.gif)
 
 ### linker64: Android's dynamic linker
 
@@ -138,6 +159,32 @@ start-up included. Each recording is made with
 [VHS](https://github.com/charmbracelet/vhs) from the `.tape` file of the same
 name in [`docs/demo`](docs/demo), typing exactly these commands.
 
+## Run Android in a window
+
+This starts all of Android: its services, then the launcher, in a window. It
+needs the Android root from [above](#run-androids-programs), MoltenVK, which
+draws on the Mac's GPU, and a budwood built from `main`, as the release is
+older ([what a build needs](#building-and-testing)):
+
+```sh
+brew install molten-vk
+cargo build --release -p budwood
+codesign --force --sign - --entitlements entitlements.plist target/release/budwood
+root=~/android-root
+env -i $(sed -n 's/^ *export \([^ ]*\) \(.*\)/\1=\2/p' $root/init.environ.rc $root/data/system/environ/classpath) \
+  target/release/budwood --root $root --window --vulkan "$(brew --prefix)/lib/libMoltenVK.dylib" --network \
+  --permissive --stdio null --socket zygote --socket usap_pool_primary:seqpacket \
+  /system/bin/app_process64 -Xzygote /system/bin --zygote --start-system-server --socket-name=zygote
+```
+
+The mouse is a finger: drag up for the app drawer. Escape is Back. Leave out
+`--network` to keep Android offline. Close the window or
+press Ctrl-C to stop it.
+
+Android keeps its data in the root, so use a copy of it to try something out.
+Apps act with your Mac user's permissions, and budwood is
+[not a sandbox](SECURITY.md): do not run an APK you do not trust.
+
 ## How it compares
 
 | | Runs on | Runs | Kernel in the guest | Linux system calls handled by |
@@ -166,9 +213,9 @@ What it gives up:
 - **Every system call is written by hand.** Programs that need a call
   budwood lacks stop until it is added; compatibility grows issue by issue.
 - **What a kernel brings for free has to be built:** Binder
-  ([#8](https://github.com/gonokie/budwood/issues/8)) has been; framework services
-  ([#68](https://github.com/gonokie/budwood/issues/68), [#69](https://github.com/gonokie/budwood/issues/69)), graphics and input (M2d), and IP
-  networking ([#1](https://github.com/gonokie/budwood/issues/1)) are still to come; see the [roadmap](#roadmap).
+  ([#8](https://github.com/gonokie/budwood/issues/8)), Android's compositor, a Vulkan driver, input and
+  networking have been; sound and Wi-Fi ([#285](https://github.com/gonokie/budwood/issues/285)) are still to come. See the
+  [roadmap](#roadmap).
 - **It is not a sandbox.** Programs act with your permissions; see
   [SECURITY.md](SECURITY.md).
 
@@ -302,8 +349,8 @@ verifiable program or workload you can run.
 | **M1: ART & single-process Linux ABI** | ✅ Done | Unmodified `toybox`, `getprop`, and ART (including compacting GC and JIT) run end to end | Completed |
 | **M2a: Processes & scheduling** | ✅ Done | Multi-process `fork`/`execve`/`wait4`, >64 threads, job control, and Android `/system/bin/sh` pipelines work | [Milestone 1](https://github.com/gonokie/budwood/milestone/1) |
 | **M2b: Binder** | ✅ Done | `servicemanager` runs and Android's `service` tool finds and calls services through it; guest processes register, call and watch services of their own through `/dev/binder` | [Milestone 2](https://github.com/gonokie/budwood/milestone/2) |
-| **M2c: Framework without a screen** | 🔜 Next | Zygote and `system_server` start, and a first APK runs its `onCreate` | [Milestone 3](https://github.com/gonokie/budwood/milestone/3) |
-| **M2d: Screen, input & native windows** | 📋 Planned | An APK draws into a native macOS window and responds to mouse and keyboard input | [Milestone 4](https://github.com/gonokie/budwood/milestone/4) |
+| **M2c: Framework without a screen** | ✅ Goal met | Zygote and `system_server` start, and a first APK runs its `onCreate`. Follow-ups are open | [Milestone 3](https://github.com/gonokie/budwood/milestone/3) |
+| **M2d: Screen, input & native windows** | 🚧 In progress | An APK draws into a native macOS window and responds to mouse and keyboard input. Works for Android's whole screen; a window for each app is next | [Milestone 4](https://github.com/gonokie/budwood/milestone/4) |
 
 ### Completed milestones
 
@@ -330,7 +377,7 @@ verifiable program or workload you can run.
 
 </details>
 
-<details open>
+<details>
 <summary><strong>M2b: Binder (✅ Done)</strong></summary>
 
 - **`/dev/binder`:** `BINDER_VERSION`, `BINDER_SET_MAX_THREADS`, the mmap'd receive buffer, the context manager and looper ([#135](https://github.com/gonokie/budwood/issues/135)); calls, replies and one-way calls ([#136](https://github.com/gonokie/budwood/issues/136)); nodes, handles, reference counts, file descriptors and security contexts ([#137](https://github.com/gonokie/budwood/issues/137)); death notifications ([#138](https://github.com/gonokie/budwood/issues/138)).
@@ -340,16 +387,24 @@ verifiable program or workload you can run.
 
 </details>
 
+<details open>
+<summary><strong>M2c, M2d &amp; networking: what works so far</strong></summary>
+
+- **Android's framework:** Zygote and `system_server` ([#68](https://github.com/gonokie/budwood/issues/68)), with budwood answering for the daemons and hardware a phone would have, and the guest's own users, permissions, capabilities, mounts, control groups and `seccomp` filters.
+- **Screen:** a compositor that draws every program's layers in a macOS window at 60 frames a second ([#300](https://github.com/gonokie/budwood/issues/300), [#312](https://github.com/gonokie/budwood/issues/312)), and a Vulkan driver for Android on the Mac's GPU ([#286](https://github.com/gonokie/budwood/issues/286)).
+- **Input:** the Mac's mouse and keyboard ([#304](https://github.com/gonokie/budwood/issues/304)).
+- **Shared storage:** photos and files, with Android's media service deciding who may open what ([#336](https://github.com/gonokie/budwood/issues/336)).
+- **Networking:** sockets, a loopback of the guests' own, name lookups and Android's view of the network ([#376](https://github.com/gonokie/budwood/issues/376), [#377](https://github.com/gonokie/budwood/issues/377), [#378](https://github.com/gonokie/budwood/issues/378), [#379](https://github.com/gonokie/budwood/issues/379)); see [design record 3](docs/design/0003-networking.md).
+
+</details>
+
 ### Up next
 
-- **M2c: Framework without a screen** ([Milestone 3](https://github.com/gonokie/budwood/milestone/3))
-  - Start Zygote and `system_server` ([#68](https://github.com/gonokie/budwood/issues/68)), whose system services register with `servicemanager` and call each other: Binder's end-to-end workload.
-  - Binder scatter-gather and `/dev/hwbinder` ([#146](https://github.com/gonokie/budwood/issues/146)): system_server registers HIDL services with hwservicemanager as it starts.
-  - Run a first APK through `onCreate` ([#69](https://github.com/gonokie/budwood/issues/69)), adding IP networking ([#1](https://github.com/gonokie/budwood/issues/1)) and any remaining framework syscalls as needed.
-  - Start apps from a saved Zygote ([#158](https://github.com/gonokie/budwood/issues/158)): budwood owns the whole guest, so Zygote's preloaded state can be saved once and started from again, and an APK opens in well under a second rather than after seconds of preloading.
-- **M2d: Screen, input, and native macOS windows** ([Milestone 4](https://github.com/gonokie/budwood/milestone/4))
-  - Graphics (gfxstream / Metal-backed rendering) and input forwarding.
-  - Seamless per-app native macOS windows with on-demand rendering rather than a virtual phone shell ([#107](https://github.com/gonokie/budwood/issues/107)).
+- Turn the network on by default for Android ([#390](https://github.com/gonokie/budwood/issues/390)).
+- Find out why a large third-party app ends once it has its feed ([#391](https://github.com/gonokie/budwood/issues/391)).
+- **M2d:** each app in its own macOS window, drawn only when something changes, rather than a virtual phone's screen ([#107](https://github.com/gonokie/budwood/issues/107)).
+- **M2c's follow-ups:** a test that builds an APK and runs it ([#69](https://github.com/gonokie/budwood/issues/69)), and starting apps from a saved Zygote, so that one opens in well under a second ([#158](https://github.com/gonokie/budwood/issues/158)).
+- **Later:** Wi-Fi ([#285](https://github.com/gonokie/budwood/issues/285)) and apps that need Google's services ([#340](https://github.com/gonokie/budwood/issues/340)).
 
 ### Apple Silicon performance and ergonomics track
 
@@ -360,11 +415,11 @@ Done:
 
 - ✅ **Per-vCPU EL1 register save slot**: the fast system call and fault paths pass guest registers through a per-vCPU slot in guest memory instead of Hypervisor.framework register calls ([#105](https://github.com/gonokie/budwood/issues/105)).
 - ✅ **Guest RAM reclamation**: whole free 16 KiB host pages go back to macOS in 1 MiB batches, so the footprint drops when a guest process exits or unmaps memory instead of staying at its peak. VM-mapped guest RAM is counted once in the footprint, not twice ([#106](https://github.com/gonokie/budwood/issues/106)).
+- ✅ **Arm64 vDSO**: programs read `CLOCK_MONOTONIC` without leaving the VM ([#104](https://github.com/gonokie/budwood/issues/104)).
 
 Open:
 
 - **Native 16 KiB guest page tables** (`TCR_EL1.TG0 = 16 KiB`) to match Apple Silicon hardware and cut page-table walks ([#103](https://github.com/gonokie/budwood/issues/103)).
-- **Arm64 vDSO** for zero-exit `clock_gettime`, `gettimeofday`, and `clock_getres` ([#104](https://github.com/gonokie/budwood/issues/104)).
 - **Direct EROFS and ext4 image mounting** alongside `--root`, removing the need to unpack Android system images ([#108](https://github.com/gonokie/budwood/issues/108)).
 
 ## Contributing

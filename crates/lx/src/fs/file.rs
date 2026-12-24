@@ -763,7 +763,7 @@ impl OpenFile {
         &self.host_path
     }
 
-    fn is_path_only(&self) -> bool {
+    pub(crate) fn is_path_only(&self) -> bool {
         OpenFlags(self.status_flags()).has(OpenFlags::PATH)
     }
 

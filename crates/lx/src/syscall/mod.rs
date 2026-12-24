@@ -276,6 +276,7 @@ impl Process {
             nr::RENAMEAT2 => self.sys_renameat2(a0, a1, a2, a3, a4),
             nr::FCHMOD => self.sys_fchmod(a0, a1),
             nr::FCHOWN => self.sys_fchown(a0, a1, a2),
+            nr::UTIMENSAT => self.sys_utimensat(a0, a1, a2, a3),
             nr::FCHOWNAT => self.sys_fchownat(a0, a1, a2, a3, a4),
             nr::SETXATTR => self.sys_setxattr(a0, a1, a2, a3, a4, Follow::Yes),
             nr::LSETXATTR => self.sys_setxattr(a0, a1, a2, a3, a4, Follow::No),

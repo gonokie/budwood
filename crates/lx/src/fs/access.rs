@@ -302,6 +302,28 @@ pub(crate) fn check_chmod(
     })
 }
 
+/// Checks that `who` may set `target`'s times: its owner may, and to
+/// `touch` it, setting both to now, whoever may write to it
+/// (`may_setattr`, `setattr_prepare`).
+pub(crate) fn check_times(
+    ids: IdMap,
+    who: &Credentials,
+    target: XattrTarget<'_>,
+    touch: bool,
+) -> Result<(), Errno> {
+    if ids == IdMap::Identity {
+        return Ok(());
+    }
+    let (owner, mode) = attributes(ids, target)?;
+    if acts_as_owner(who, owner) || touch && permits(who, owner, mode, WRITE) {
+        Ok(())
+    } else if touch {
+        Err(Errno::EACCES)
+    } else {
+        Err(Errno::EPERM)
+    }
+}
+
 /// Checks that `who` may give `target` to `uid` and `gid` (either
 /// [`UNCHANGED`]): only root's capability gives a file away, but an owner
 /// may choose among its own groups (`chown_ok`, `chgrp_ok`). Returns the
@@ -987,6 +1009,27 @@ mod tests {
             false,
         );
         assert_eq!(same, Ok(()), "the host's to check");
+    }
+
+    #[test]
+    fn an_owner_sets_times_and_a_writer_touches() {
+        let g = Guest::new();
+        g.file("shared", 0o620, (APP, 3003));
+        let path = CString::new(g.dir.path().join("shared").as_os_str().as_bytes()).unwrap();
+        let target = XattrTarget::Path(&path);
+        let try_as = |who: &Credentials| {
+            [false, true].map(|touch| check_times(g.ids, who, target, touch).err())
+        };
+        let (perm, access) = (Some(Errno::EPERM), Some(Errno::EACCES));
+        assert_eq!(try_as(&user(APP, 1, &[])), [None, None]);
+        assert_eq!(try_as(&user(1, 1, &[cap::FOWNER])), [None, None]);
+        // Its group writes to it.
+        assert_eq!(try_as(&user(1, 1, &[])), [perm, None]);
+        g.chmod("shared", 0o604);
+        assert_eq!(try_as(&user(1, 1, &[])), [perm, access]);
+        // The host decides without an image root.
+        let other = check_times(IdMap::Identity, &user(1, 1, &[]), target, false);
+        assert_eq!(other, Ok(()));
     }
 
     #[test]

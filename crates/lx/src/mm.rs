@@ -477,22 +477,23 @@ impl AddressSpace {
             .open(file, first, last - first, writable)
     }
 
-    /// Retires the windows none of this address space's VMAs use any more:
-    /// it lets go of them once the guest has flushed its translations to
-    /// them. Other address spaces may still use them.
-    fn retire_unused_windows(&mut self) {
-        let vmas = &self.vmas;
-        let (used, unused): (Vec<_>, Vec<_>) = core::mem::take(&mut self.open_windows)
-            .into_iter()
-            .partition(|window| {
-                vmas.iter().any(|vma| {
-                    matches!(&vma.backing, Backing::Shared { window: w, .. } if Arc::ptr_eq(w, window))
-                })
-            });
-        self.open_windows = used;
-        if !unused.is_empty() {
+    /// Retires those of `windows` that none of this address space's VMAs use
+    /// any more: it lets go of them once the guest has flushed its
+    /// translations to them. Other address spaces may still use them.
+    fn retire_unused(&mut self, mut windows: Vec<Arc<Window>>) {
+        if windows.is_empty() {
+            return;
+        }
+        for vma in self.vmas.iter() {
+            if let Backing::Shared { window: used, .. } = &vma.backing {
+                windows.retain(|window| !Arc::ptr_eq(window, used));
+            }
+        }
+        if !windows.is_empty() {
+            self.open_windows
+                .retain(|open| !windows.iter().any(|window| Arc::ptr_eq(window, open)));
             self.request_tlb_flush();
-            self.retired_windows.extend(unused);
+            self.retired_windows.append(&mut windows);
         }
     }
 
@@ -670,16 +671,21 @@ impl AddressSpace {
 
     /// Unmaps every page in `start..end` and drops the VMAs.
     fn release(&mut self, start: u64, end: u64) {
-        let pieces: Vec<(u64, u64)> = self
-            .vmas
-            .overlapping(start, end)
-            .map(|v| (v.start.max(start), v.end.min(end)))
-            .collect();
+        let mut windows: Vec<Arc<Window>> = Vec::new();
+        let mut pieces = Vec::new();
+        for vma in self.vmas.overlapping(start, end) {
+            pieces.push((vma.start.max(start), vma.end.min(end)));
+            if let Backing::Shared { window, .. } = &vma.backing
+                && !windows.iter().any(|other| Arc::ptr_eq(other, window))
+            {
+                windows.push(Arc::clone(window));
+            }
+        }
         for (from, to) in pieces {
             self.drop_pages(from, to);
         }
         self.vmas.remove(start, end);
-        self.retire_unused_windows();
+        self.retire_unused(windows);
     }
 
     /// Unmaps and frees the pages present in `start..end`, keeping the VMAs:
@@ -3110,6 +3116,28 @@ mod tests {
             // Its addresses are free again.
             map(&mut mm, &file, PAGE_SIZE, 0);
             assert_eq!(mapped(&recorder)[0].0, WINDOW_IPA_BASE);
+        }
+
+        #[test]
+        fn unmapping_closes_only_the_windows_it_empties() {
+            let (mut mm, recorder, file) = setup(1);
+            let starts = |recorder| -> Vec<u64> { mapped(recorder).iter().map(|m| m.0).collect() };
+            let [a, b, c] = [(); 3].map(|()| map(&mut mm, &file, 2 * PAGE_SIZE, 0));
+            let all = starts(&recorder);
+            assert_eq!(all.len(), 3);
+            mm.unmap(b, 2 * PAGE_SIZE).unwrap();
+            assert!(flushed(&mut mm));
+            assert_eq!(starts(&recorder), [all[0], all[2]]);
+            assert_eq!(mm.open_windows.len(), 2);
+            // One call that ends two, and leaves nothing behind.
+            let (from, to) = (a.min(c), a.max(c) + 2 * PAGE_SIZE);
+            mm.unmap(from, to - from).unwrap();
+            assert!(flushed(&mut mm));
+            assert_eq!(starts(&recorder), []);
+            assert!(mm.open_windows.is_empty());
+            // With none to close there is nothing for the guest to flush.
+            mm.unmap(from, to - from).unwrap();
+            assert!(!flushed(&mut mm));
         }
 
         #[test]

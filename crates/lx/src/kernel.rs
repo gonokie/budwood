@@ -23,6 +23,7 @@ use crate::errno::Errno;
 use crate::fs::record_lock::RecordLocks;
 use crate::fs::{DatagramService, Name, Namespace, OpenFile, StreamService};
 use crate::fs::{FileId, Inotify};
+use crate::network::Network;
 use crate::process::{Process, Tid};
 use crate::procfs::Zombie;
 use crate::shared::SharedFile;
@@ -301,6 +302,8 @@ pub struct Kernel {
     provided: RwLock<BTreeMap<Vec<u8>, Arc<[u8]>>>,
     /// What answers the calls of the vendor's libraries, if there are any.
     vendor: OnceLock<Arc<dyn Vendor>>,
+    /// The Mac's network, if programs may use it.
+    network: OnceLock<Network>,
     /// Files the runtime provides and changes, by canonical guest path: the
     /// host file each open opens, and its identity for shared futexes.
     live: RwLock<BTreeMap<Vec<u8>, LiveFile>>,
@@ -886,6 +889,17 @@ impl Kernel {
             .filter(|(_, n)| n.exited.is_none())
             .map(|(&pid, _)| pid)
             .collect()
+    }
+
+    /// Lets programs use `network`, unless they have one already. Without
+    /// one there are no internet sockets.
+    pub fn set_network(&self, network: Network) {
+        let _ = self.network.set(network);
+    }
+
+    /// The network programs may use.
+    pub(crate) fn network(&self) -> Option<&Network> {
+        self.network.get()
     }
 
     /// Has `vendor` answer the calls of the vendor's libraries, unless

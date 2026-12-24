@@ -7,6 +7,7 @@ mod eventfd;
 mod file;
 mod ids;
 pub(crate) mod inotify;
+mod internet;
 mod key_socket;
 mod owner;
 mod path;
@@ -38,6 +39,7 @@ pub use file::{
 };
 pub(crate) use file::{seal, unlinked_temp_file};
 pub use ids::{IdMap, OVERFLOW_ID};
+pub use internet::InternetSocket;
 pub use key_socket::KeySocket;
 pub use owner::chown_path;
 pub use path::{Follow, PATH_MAX, Resolved, Root, Tmpfs};

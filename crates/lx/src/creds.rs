@@ -44,6 +44,8 @@ pub mod cap {
     pub const LINUX_IMMUTABLE: u64 = 9;
     /// Administer the system: mounts and namespaces.
     pub const SYS_ADMIN: u64 = 21;
+    /// Bind ports below 1024.
+    pub const NET_BIND_SERVICE: u64 = 10;
     /// Administer the network: interfaces, routes and IPsec.
     pub const NET_ADMIN: u64 = 12;
     /// Lock memory past the limit.

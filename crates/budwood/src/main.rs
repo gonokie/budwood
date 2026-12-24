@@ -58,6 +58,7 @@ fn main() -> ExitCode {
                 // SAFETY: budwood has no other threads yet.
                 unsafe { std::env::set_var("MVK_CONFIG_LOG_LEVEL", "1") };
             }
+            open_many_files();
             let run = move |window| {
                 run(
                     &config,
@@ -92,6 +93,26 @@ fn main() -> ExitCode {
             ExitCode::from(EXIT_USAGE)
         }
     }
+}
+
+/// Lets budwood have as many files open as macOS allows one program. All
+/// guest programs share them, and a Terminal's limit is 256. Failing leaves
+/// that.
+fn open_many_files() {
+    let Some(most) = lx::system_number(c"kern.maxfilesperproc") else {
+        return;
+    };
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid place for the limits.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+        return;
+    }
+    limit.rlim_cur = limit.rlim_cur.max(most.min(limit.rlim_max));
+    // SAFETY: `limit` holds valid limits.
+    unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
 }
 
 /// Runs the program, and gives budwood's exit status.

@@ -15,6 +15,7 @@
 use core::fmt;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write as _};
+use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::FileTypeExt as _;
@@ -36,6 +37,7 @@ use lx::layout::{HOST_PAGE_SIZE, KERNEL_BASE, KERNEL_SIZE, RAM_IPA_BASE};
 use lx::loader::LoadError;
 use lx::mem::{GuestRam, OutOfMemory};
 use lx::mm::{AddressSpace, FaultOutcome, Flush, SegvCode};
+use lx::network::Network;
 use lx::process::{ExecArgs, Identity, Process, Tid};
 use lx::shared::{IpaMapper, WindowSpace};
 use lx::sigframe::UserRegs;
@@ -55,7 +57,7 @@ use crate::scheduler::{Ready, Scheduler, ThreadContext};
 use crate::shim;
 
 /// How to run the program.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// Guest RAM in bytes.
     pub ram_size: u64,
@@ -66,6 +68,9 @@ pub struct Config {
     /// Give the program `/dev/null` as its standard streams, as Android's
     /// init gives a service, instead of budwood's own.
     pub null_stdio: bool,
+    /// Let programs use the Mac's network, but for the Mac itself, of which
+    /// they reach only these addresses. Without it there is no network.
+    pub network: Option<Vec<SocketAddr>>,
 }
 
 /// A socket made for the program as Android's init makes a service's.
@@ -310,6 +315,9 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     }
     for device in &launch.inputs {
         kernel.add_input(Arc::clone(device));
+    }
+    if let Some(reachable) = &config.network {
+        kernel.set_network(Network::new(reachable.clone()));
     }
     if let Some(vendor) = &launch.vendor {
         kernel.set_vendor(Arc::clone(vendor));

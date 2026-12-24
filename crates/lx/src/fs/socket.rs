@@ -387,6 +387,8 @@ pub struct Received {
     pub creds: Option<Ucred>,
     /// The sender's address, if it has one.
     pub from: Option<Address>,
+    /// Or, of a UDP datagram, its internet address.
+    pub internet: Option<std::net::SocketAddr>,
 }
 
 #[derive(Debug)]

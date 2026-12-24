@@ -2,6 +2,11 @@
 
 mod support;
 
+use std::net::{TcpListener, UdpSocket};
+use std::os::unix::process::CommandExt as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use support::{Link, guest, run, run_with};
 
 /// Exit status for runtime failures.
@@ -76,6 +81,91 @@ fn memory_management() {
     // allocated on first touch.
     let r = run(&["--memory", "512"], &guest("memory", Link::Static), &[]).success();
     assert_eq!(r.stdout, "memory ok\n");
+}
+
+/// A server on the Mac that sends back what it gets, over TCP and UDP on
+/// one port, until the test ends. Returns its port, and how many
+/// connections it has had.
+fn echo_server() -> (u16, Arc<AtomicUsize>) {
+    let (tcp, udp) = (0..100)
+        .find_map(|_| {
+            let tcp = TcpListener::bind("127.0.0.1:0").expect("a port");
+            let udp = UdpSocket::bind(tcp.local_addr().expect("its address")).ok()?;
+            Some((tcp, udp))
+        })
+        .expect("a port free for both");
+    let port = tcp.local_addr().expect("its address").port();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&connections);
+    std::thread::spawn(move || {
+        for stream in tcp.incoming() {
+            count.fetch_add(1, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let mut stream = stream.expect("a connection");
+                let mut reader = stream.try_clone().expect("another handle");
+                let _ = std::io::copy(&mut reader, &mut stream);
+            });
+        }
+    });
+    std::thread::spawn(move || {
+        let mut buffer = [0; 64];
+        while let Ok((n, from)) = udp.recv_from(&mut buffer) {
+            let _ = udp.send_to(&buffer[..n], from);
+        }
+    });
+    (port, connections)
+}
+
+#[test]
+fn programs_talk_to_a_server_through_the_macs_sockets() {
+    let exe = guest("network", Link::Static);
+    let (port, connections) = echo_server();
+    let allowed = format!("127.0.0.1:{port}");
+    let port = port.to_string();
+    let allow = ["--network-allow", &allowed];
+    let r = run(&allow, &exe, &["echo", &port]).success();
+    assert_eq!(r.stdout, "echo ok\n");
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    // The Mac itself is out of reach unless let through, and without
+    // `--network` there is nothing.
+    let r = run(&["--network"], &exe, &["refused", &port]).success();
+    assert_eq!(r.stdout, "refused ok\n");
+    let r = run(&["--permissive"], &exe, &["none", &port]).success();
+    assert_eq!(r.stdout, "none ok\n");
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+}
+
+/// Lets this process open as many files as one started in a Terminal.
+fn few_files() -> std::io::Result<()> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid place for the limits.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    limit.rlim_cur = 256;
+    // SAFETY: `limit` holds valid limits.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[test]
+fn one_thread_waits_for_many_sockets() {
+    let exe = guest("network", Link::Static);
+    let (port, connections) = echo_server();
+    let allowed = format!("127.0.0.1:{port}");
+    let options = ["--network-allow", &allowed];
+    let r = run_with(&options, &exe, &["many", &port.to_string()], |command| {
+        // SAFETY: it only makes system calls, which a new process may.
+        unsafe { command.pre_exec(few_files) };
+    })
+    .success();
+    assert_eq!(r.stdout, "many ok\n");
+    assert_eq!(connections.load(Ordering::SeqCst), 300);
 }
 
 #[test]

@@ -18,6 +18,124 @@ pub(crate) use imp::{
     discard_host_pages, fd_name, open_host, pwrite_at, rename_with_flags, reuse_host_pages,
     stat_fields, sync_fd,
 };
+pub(crate) use imp::{
+    SO_LINGER_SECONDS, SocketWatcher, TCP_KEEPIDLE, connect, internet_socket, reuse_address, send,
+    socket_name, socket_readiness, unread,
+};
+
+/// The descriptor a host call just opened, or its error if it is negative.
+///
+/// # Safety
+///
+/// Nothing else may own `fd`.
+unsafe fn opened(fd: std::os::fd::RawFd) -> Result<std::os::fd::OwnedFd, crate::errno::Errno> {
+    if fd < 0 {
+        Err(crate::errno::Errno::last_host())
+    } else {
+        // SAFETY: open, and owned by nothing else, as the caller promises.
+        Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) })
+    }
+}
+
+/// What a host call that returns 0 when it is done gave.
+fn done(returned: libc::c_int) -> Result<(), crate::errno::Errno> {
+    if returned == 0 {
+        Ok(())
+    } else {
+        Err(crate::errno::Errno::last_host())
+    }
+}
+
+/// An address for the host, and its size.
+pub(crate) type HostAddress = (libc::sockaddr_storage, libc::socklen_t);
+
+/// `connect`, as the host has it.
+fn host_connect(
+    fd: std::os::fd::RawFd,
+    (to, len): &HostAddress,
+) -> Result<(), crate::errno::Errno> {
+    // SAFETY: `to` is a valid address of `len` bytes.
+    done(unsafe { libc::connect(fd, std::ptr::from_ref(to).cast(), *len) })
+}
+
+/// `send`, or `sendto` with an address, as the host has it.
+fn host_send(
+    fd: std::os::fd::RawFd,
+    data: &[u8],
+    to: Option<&HostAddress>,
+    flags: i32,
+) -> Result<usize, crate::errno::Errno> {
+    let (to, to_len) = to.map_or((std::ptr::null(), 0), |(to, len)| {
+        (std::ptr::from_ref(to).cast(), *len)
+    });
+    // SAFETY: `data` is valid for reads of its length, and `to` is null or
+    // a valid address of `to_len` bytes.
+    let sent = unsafe { libc::sendto(fd, data.as_ptr().cast(), data.len(), flags, to, to_len) };
+    usize::try_from(sent).map_err(|_| crate::errno::Errno::last_host())
+}
+
+/// The address host socket `fd` has, or if `peer` is connected to, as the
+/// host gives it.
+fn host_name(
+    fd: std::os::fd::RawFd,
+    peer: bool,
+) -> Result<Option<std::net::SocketAddr>, crate::errno::Errno> {
+    let ask = if peer {
+        libc::getpeername
+    } else {
+        libc::getsockname
+    };
+    // SAFETY: an all-zero `sockaddr_storage` is a valid value.
+    let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = socklen(&address);
+    // SAFETY: `address` has room for any address, as `len` says.
+    done(unsafe { ask(fd, (&raw mut address).cast(), &raw mut len) })?;
+    // SAFETY: the host filled in an address, or left zeroes.
+    Ok(unsafe { crate::network::from_host((&raw const address).cast()) })
+}
+
+/// The host's family and type of a TCP (`stream`) or UDP socket over IPv6
+/// or IPv4.
+fn internet_kind(ipv6: bool, stream: bool) -> (libc::c_int, libc::c_int) {
+    (
+        if ipv6 { libc::AF_INET6 } else { libc::AF_INET },
+        if stream {
+            libc::SOCK_STREAM
+        } else {
+            libc::SOCK_DGRAM
+        },
+    )
+}
+
+/// The size of `value`, as socket calls take it.
+pub(crate) fn socklen<T>(value: &T) -> libc::socklen_t {
+    libc::socklen_t::try_from(size_of_val(value)).expect("small")
+}
+
+/// Number option `name` of `level` of host socket `fd`.
+pub(crate) fn socket_option(
+    fd: std::os::fd::RawFd,
+    level: i32,
+    name: i32,
+) -> Result<i32, crate::errno::Errno> {
+    let mut value = 0i32;
+    let mut len = socklen(&value);
+    // SAFETY: `value` is a valid int, and `len` its size.
+    done(unsafe { libc::getsockopt(fd, level, name, (&raw mut value).cast(), &raw mut len) })?;
+    Ok(value)
+}
+
+/// Sets option `name` of `level` of host socket `fd`.
+pub(crate) fn set_socket_option<T: Copy>(
+    fd: std::os::fd::RawFd,
+    level: i32,
+    name: i32,
+    value: T,
+) -> Result<(), crate::errno::Errno> {
+    let len = socklen(&value);
+    // SAFETY: `value` is a plain value of `len` bytes, only read.
+    done(unsafe { libc::setsockopt(fd, level, name, (&raw const value).cast(), len) })
+}
 
 /// What an extended attribute call works on: a host path, whose last
 /// component is never followed (the guest's links are resolved already),

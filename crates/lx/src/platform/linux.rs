@@ -1,10 +1,14 @@
 //! Linux host implementations for [`crate::platform`] (used in CI).
 
 use std::ffi::CStr;
-use std::os::fd::RawFd;
+use std::net::SocketAddr;
+use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::path::PathBuf;
 
 use crate::errno::Errno;
+use crate::platform::{
+    HostAddress, done, host_connect, host_name, host_send, internet_kind, opened, set_socket_option,
+};
 
 /// Host clock backing Linux `CLOCK_MONOTONIC`.
 pub(crate) const CLOCK_MONOTONIC: libc::clockid_t = libc::CLOCK_MONOTONIC;
@@ -211,4 +215,110 @@ pub(crate) fn stat_fields(st: &libc::stat) -> (u64, u32, u32, u64, i32) {
 /// Linux nothing runs them, so any will do.
 pub(crate) fn counter_ratio() -> Option<(u16, u16)> {
     Some((1, 1))
+}
+
+/// `SO_LINGER`, whose time is in seconds.
+pub(crate) const SO_LINGER_SECONDS: libc::c_int = libc::SO_LINGER;
+/// How long a connection is idle before its first keep-alive probe.
+pub(crate) const TCP_KEEPIDLE: libc::c_int = libc::TCP_KEEPIDLE;
+
+/// A new TCP (`stream`) or UDP socket over IPv6 or IPv4, which never
+/// blocks and is closed in programs budwood starts.
+pub(crate) fn internet_socket(ipv6: bool, stream: bool) -> Result<OwnedFd, Errno> {
+    let (family, kind) = internet_kind(ipv6, stream);
+    let kind = kind + libc::SOCK_NONBLOCK + libc::SOCK_CLOEXEC;
+    // SAFETY: `socket` has no memory-safety preconditions.
+    let fd = unsafe { libc::socket(family, kind, 0) };
+    // SAFETY: just opened, and owned by nothing else.
+    unsafe { opened(fd) }
+}
+
+/// Connects socket `fd`, or says how that goes.
+pub(crate) fn connect(fd: RawFd, to: &HostAddress, _connecting: bool) -> Result<(), Errno> {
+    host_connect(fd, to)
+}
+
+/// Sends `data`, to an address if given, without raising `SIGPIPE`.
+pub(crate) fn send(
+    fd: RawFd,
+    data: &[u8],
+    to: Option<&HostAddress>,
+    _stream: bool,
+) -> Result<usize, Errno> {
+    host_send(fd, data, to, libc::MSG_NOSIGNAL)
+}
+
+/// The address socket `fd` has, or if `peer` is connected to.
+pub(crate) fn socket_name(fd: RawFd, peer: bool) -> Result<Option<SocketAddr>, Errno> {
+    host_name(fd, peer)
+}
+
+/// `SO_REUSEADDR`.
+pub(crate) fn reuse_address(fd: RawFd, _stream: bool, on: bool) -> Result<(), Errno> {
+    set_socket_option(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, i32::from(on))
+}
+
+/// How many bytes socket `fd` has to read (`FIONREAD`).
+pub(crate) fn unread(fd: RawFd) -> Result<u32, Errno> {
+    let mut bytes: libc::c_int = 0;
+    // SAFETY: `FIONREAD` writes one int, to `bytes`.
+    if unsafe { libc::ioctl(fd, libc::FIONREAD, &raw mut bytes) } == 0 {
+        Ok(bytes.unsigned_abs())
+    } else {
+        Err(Errno::last_host())
+    }
+}
+
+/// What `poll` says of socket `fd`.
+pub(crate) fn socket_readiness(fd: RawFd) -> u32 {
+    let mut entry = libc::pollfd {
+        fd,
+        events: libc::POLLIN
+            + libc::POLLOUT
+            + libc::POLLRDNORM
+            + libc::POLLWRNORM
+            + libc::POLLRDHUP,
+        revents: 0,
+    };
+    // SAFETY: one valid `pollfd`; it does not wait.
+    unsafe { libc::poll(&raw mut entry, 1, 0) };
+    entry.revents.cast_unsigned().into()
+}
+
+/// Hears of changes to many sockets, for one thread: an epoll instance.
+#[derive(Debug)]
+pub(crate) struct SocketWatcher(OwnedFd);
+
+impl SocketWatcher {
+    /// One that watches nothing yet.
+    pub(crate) fn new() -> Result<Self, Errno> {
+        // SAFETY: `epoll_create1` has no memory-safety preconditions.
+        let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        // SAFETY: just opened, and owned by nothing else.
+        unsafe { opened(fd) }.map(Self)
+    }
+
+    /// Reports `fd`'s changes as `id`'s, until it is closed.
+    pub(crate) fn add(&self, fd: RawFd, id: u64) -> Result<(), Errno> {
+        let wanted = libc::EPOLLIN + libc::EPOLLOUT + libc::EPOLLRDHUP;
+        let mut event = libc::epoll_event {
+            events: wanted.cast_unsigned() + libc::EPOLLET.cast_unsigned(),
+            u64: id,
+        };
+        // SAFETY: `event` is a valid event.
+        done(unsafe {
+            libc::epoll_ctl(self.0.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &raw mut event)
+        })
+    }
+
+    /// Waits for changes, and gives each with its socket's `id`.
+    pub(crate) fn wait(&self) -> Vec<(u64, u32)> {
+        let mut changed = [libc::epoll_event { events: 0, u64: 0 }; 64];
+        // SAFETY: `changed` has room for the events asked for.
+        let count = unsafe { libc::epoll_wait(self.0.as_raw_fd(), changed.as_mut_ptr(), 64, -1) };
+        changed[..usize::try_from(count).unwrap_or(0)]
+            .iter()
+            .map(|event| (event.u64, event.events))
+            .collect()
+    }
 }

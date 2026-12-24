@@ -1,6 +1,7 @@
 //! Command-line parsing.
 
 use std::ffi::OsString;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use lx::layout::{HOST_PAGE_SIZE, RAM_MAX_SIZE};
@@ -49,6 +50,13 @@ Options:
                        Experimental
       --window         Show Android's display in a macOS window. Needs an
                        Android root. The mouse is a finger on it
+      --network        Let programs use the Mac's network: TCP and UDP. They
+                       cannot reach the Mac itself, and nothing can connect
+                       to them. Experimental
+      --network-allow <ADDRESS:PORT>
+                       As --network, and let programs reach this address of
+                       the Mac itself, such as 127.0.0.1:8080. May be given
+                       again for others
   -h, --help           Print help
   -V, --version        Print version
 
@@ -101,6 +109,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
         trace: false,
         permissive: false,
         null_stdio: false,
+        network: None,
     };
     let mut root = None;
     let mut sockets = Vec::new();
@@ -131,6 +140,14 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
             Some("--socket") => {
                 let value = args.next().ok_or("--socket needs a value")?;
                 sockets.push(parse_socket(&value)?);
+            }
+            Some("--network") => {
+                config.network.get_or_insert_default();
+            }
+            Some("--network-allow") => {
+                let value = args.next().ok_or("--network-allow needs a value")?;
+                let address = parse_address(&value)?;
+                config.network.get_or_insert_default().push(address);
             }
             Some("--vulkan") => {
                 vulkan = Some(PathBuf::from(args.next().ok_or("--vulkan needs a value")?));
@@ -164,6 +181,14 @@ fn run(
         program,
         args,
     }
+}
+
+/// A `--network-allow` value: `ADDRESS:PORT`.
+fn parse_address(value: &OsString) -> Result<SocketAddr, String> {
+    value
+        .to_str()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| format!("invalid --network-allow value {}", value.to_string_lossy()))
 }
 
 /// A `--socket` value: `NAME` or `NAME:TYPE`.
@@ -281,6 +306,26 @@ mod tests {
     fn the_display_is_shown_if_asked() {
         let shown = parse_strs(&["--window", "p"]);
         assert!(matches!(shown, Ok(Command::Run { window: true, .. })));
+    }
+
+    #[test]
+    fn the_network_is_off_until_asked_for() {
+        let network = |args: &[&str]| match parse_strs(&[args, &["p"]].concat()) {
+            Ok(Command::Run { config, .. }) => config.network,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(network(&[]), None);
+        assert_eq!(network(&["--network"]), Some(Vec::new()));
+        let (one, other) = ("127.0.0.1:8080", "[::1]:9");
+        let both = Some(vec![one.parse().unwrap(), other.parse().unwrap()]);
+        let allow = "--network-allow";
+        assert_eq!(network(&[allow, one, "--network", allow, other]), both);
+        for bad in ["", "localhost:80", "127.0.0.1", "127.0.0.1:x"] {
+            let error = Err(format!("invalid --network-allow value {bad}"));
+            assert_eq!(parse_strs(&[allow, bad, "p"]), error);
+        }
+        let error = Err("--network-allow needs a value".into());
+        assert_eq!(parse_strs(&[allow]), error);
     }
 
     #[test]

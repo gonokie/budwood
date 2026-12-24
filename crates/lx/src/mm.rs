@@ -1710,6 +1710,31 @@ impl AddressSpace {
         (done, None)
     }
 
+    /// The private memory from `addr` on, up to `len` bytes: less if a page
+    /// has not been written, or is shared.
+    pub(crate) fn peek(&self, addr: u64, len: u64) -> Vec<u8> {
+        let end = addr.saturating_add(len);
+        let mut bytes = Vec::new();
+        let mut cursor = addr;
+        while cursor < end {
+            let page = align_down(cursor, PAGE_SIZE);
+            let private = self
+                .vmas
+                .find(cursor)
+                .is_some_and(|vma| !matches!(vma.backing, Backing::Shared { .. }));
+            let Some(frame) = self.tables.translate(&self.ram, page).filter(|_| private) else {
+                break;
+            };
+            let next = (page + PAGE_SIZE).min(end);
+            let done = bytes.len();
+            bytes.resize(done + to_usize(next - cursor), 0);
+            self.ram
+                .read(frame.ipa + (cursor - page), &mut bytes[done..]);
+            cursor = next;
+        }
+        bytes
+    }
+
     /// Copies user memory at `addr` into `buf` with the process's rights.
     pub fn read_user(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), Errno> {
         match self.read_user_prefix(addr, buf) {

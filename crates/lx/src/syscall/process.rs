@@ -804,6 +804,41 @@ mod tests {
     }
 
     #[test]
+    fn memory_is_peeked_across_pages_up_to_what_was_never_written() {
+        let (mut p, scratch) = crate::syscall::testing::process();
+        p.mm.write_user(scratch + 4090, b"0123456789").unwrap();
+        assert_eq!(p.mm.peek(scratch + 4090, 10), b"0123456789");
+        let rest = p.mm.peek(scratch + 4090, 3 * 4096);
+        assert_eq!(rest.len(), 6 + 4096, "the third page was never written");
+        assert_eq!(rest[..10], *b"0123456789");
+    }
+
+    /// Names `p` as programs do, over the arguments, which are at `args`.
+    fn names_written_over_the_arguments(p: &mut Process, args: (u64, u64)) {
+        let (start, end) = args;
+        let size = usize::try_from(end - start).unwrap();
+        // As Android's Zygote does: zeroes, then the name.
+        let mut child = p.fork_process(None, 0).unwrap();
+        let mut name = b"com.app".to_vec();
+        name.resize(size, 0);
+        child.mm.write_user(start, &name).unwrap();
+        assert_eq!(child.cmdline(), name);
+        assert_eq!(p.cmdline(), b"/prog\0-v\0/script\0arg1\0", "its own");
+
+        // A name longer than the arguments, up to its end.
+        let mut long = vec![b'n'; size + 3];
+        long.push(0);
+        child.mm.write_user(start, &long).unwrap();
+        assert_eq!(child.cmdline(), long);
+
+        // Memory that is gone shows nothing.
+        let page = start & !4095;
+        let unmap = [page, 4096, 0, 0, 0, 0];
+        assert_eq!(child.syscall(nr::MUNMAP, unmap), ret(0));
+        assert_eq!(child.cmdline(), b"");
+    }
+
+    #[test]
     fn execve_and_execveat_replace_image_and_preserve_on_error() {
         let dir = TempDir::new();
         std::fs::write(dir.path().join("prog"), minimal_elf(0x40_0000)).unwrap();
@@ -936,6 +971,7 @@ mod tests {
         assert_eq!(p.exe(), b"/prog");
         assert_eq!(&p.leader().name[..7], b"script\0", "not its interpreter");
         assert_eq!(p.cmdline(), b"/prog\0-v\0/script\0arg1\0");
+        names_written_over_the_arguments(&mut p, loaded.args);
         assert_eq!(p.thread_count(), 1);
         assert_eq!(p.current_tid(), IDS.pid);
         kernel.set_next_id_for_test(worker);

@@ -56,6 +56,8 @@ pub struct Loaded {
     pub entry: u64,
     /// The initial stack pointer.
     pub stack_pointer: u64,
+    /// Where the arguments' strings start and end.
+    pub args: (u64, u64),
     /// The offset added to every link-time address of the program (0 for
     /// `ET_EXEC`).
     pub load_bias: u64,
@@ -386,6 +388,7 @@ pub fn load(
     Ok(Loaded {
         entry: interpreter.map_or(program.entry, |i| i.entry),
         stack_pointer: initial.sp,
+        args: (initial.args.start, initial.args.end),
         load_bias: program.bias,
         interpreter_base: interpreter.map(|i| i.bias),
         sigreturn_trampoline: sigpage + SIGRETURN_OFFSET,

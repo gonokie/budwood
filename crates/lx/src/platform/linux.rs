@@ -2,6 +2,7 @@
 
 use std::ffi::CStr;
 use std::os::fd::RawFd;
+use std::path::PathBuf;
 
 use crate::errno::Errno;
 
@@ -21,6 +22,11 @@ pub(crate) fn fd_name(fd: RawFd) -> Option<Vec<u8>> {
     use std::os::unix::ffi::OsStringExt;
     let link = std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()?;
     Some(link.into_os_string().into_vec())
+}
+
+/// Just `path`: only macOS has a path no link is followed on.
+pub fn no_links(path: PathBuf) -> PathBuf {
+    path
 }
 
 /// The host's errno for an attribute a file does not have.

@@ -2,6 +2,8 @@
 
 use std::ffi::CStr;
 use std::os::fd::RawFd;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::errno::Errno;
 
@@ -38,6 +40,27 @@ pub(crate) fn fd_name(fd: RawFd) -> Option<Vec<u8>> {
     let len = buf.iter().position(|&b| b == 0)?;
     buf.truncate(len);
     Some(buf)
+}
+
+/// Before a path, has macOS refuse with `ELOOP` to go through any link on
+/// it, whatever the call.
+const NO_LINKS: &str = "/.nofollow";
+
+/// `path`, by which the host never goes through a link, there or below: one
+/// that takes a directory's place after the guest's path was resolved leads
+/// nowhere. On a macOS that cannot do that, just `path`.
+pub fn no_links(path: PathBuf) -> PathBuf {
+    static KNOWN: OnceLock<bool> = OnceLock::new();
+    let known = || Path::new(NO_LINKS).join("").symlink_metadata().is_ok();
+    if path.starts_with(NO_LINKS) || !*KNOWN.get_or_init(known) {
+        return path;
+    }
+    // Links on the way there are the user's own, such as `/tmp`.
+    let Ok(real) = path.canonicalize() else {
+        return path;
+    };
+    let below = real.strip_prefix("/").expect("a real path is absolute");
+    Path::new(NO_LINKS).join(below)
 }
 
 /// The host's errno for an attribute a file does not have.

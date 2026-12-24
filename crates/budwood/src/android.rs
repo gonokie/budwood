@@ -291,6 +291,7 @@ pub struct SharedView {
 /// The media service keeps those apps have, but for the folders of apps' own.
 /// Its own view, of the files themselves, is `pass_through`.
 pub fn shared_storage(root: &Path) -> Vec<SharedView> {
+    let root = lx::fs::no_links(root.to_path_buf());
     let shared = root.join(crate::vold::SHARED_DATA.trim_start_matches('/'));
     let views = MNT_USER_VIEWS.iter().chain(&["user", "pass_through"]);
     views

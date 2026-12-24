@@ -540,6 +540,9 @@ then beta.
   ([#58](https://github.com/gonokie/budwood/issues/58)).
 - `write` and `writev` from unreadable guest pages fail with an error
   instead of stopping the runtime.
+- A program that swaps a directory for a link at the right moment, or leaves one
+  in `/data` for the next start, no longer leads budwood out of the root
+  ([#38](https://github.com/gonokie/budwood/issues/38)).
 - Signal frames: record bounds are checked before FPSIMD state is read.
 - `sendfile` raises `SIGPIPE` on `EPIPE`.
 - `accept` and `recvmsg` close the descriptors they installed when

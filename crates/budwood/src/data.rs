@@ -329,6 +329,8 @@ pub fn make(root: &Path, owners: IdMap, mkdirs: &[Mkdir]) -> io::Result<Vec<Stri
     if unsafe { libc::flock(turn.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    // A program may have left links there, out of the root.
+    let root = lx::fs::no_links(root.to_path_buf());
     let mut made = Vec::new();
     let mut wanted = BTreeMap::new();
     for mkdir in mkdirs {
@@ -409,6 +411,7 @@ pub fn prepare(root: &Path, owners: IdMap) -> io::Result<Mounts> {
     }
     make(mirror.host(), owners, &mkdirs)?;
 
+    let root = lx::fs::no_links(root.to_path_buf());
     let host = |guest: &str| root.join(guest.trim_start_matches('/'));
     let mut binds = vec![(USER_0.as_bytes().to_vec(), host(DATA_DATA))];
     for (source, at) in mirrored(&commands) {
@@ -585,6 +588,28 @@ on post-fs-data
         assert!(!mkdirs.iter().any(|m| m.path == "/data/misc/rollback"));
     }
 
+    /// A link a program left in `/data`, out of the root.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nothing_is_made_through_a_link() {
+        let (scratch, outside) = (Scratch::new("links"), Scratch::new("outside"));
+        let link = scratch.0.join("data/misc");
+        std::os::unix::fs::symlink(&outside.0, &link).unwrap();
+        let mode = || std::fs::metadata(&outside.0).unwrap().mode();
+        let before = mode();
+        let mkdirs = [
+            Mkdir::new("/data/misc", 0o700, "root", "root"),
+            Mkdir::new("/data/misc/new", 0o700, "root", "root"),
+            Mkdir::new("/data/misc/data", 0o500, "root", "root"),
+        ];
+        let made = make(&scratch.0, IdMap::current_user_as(0, 0), &mkdirs).unwrap();
+        assert_eq!(made, [""; 0]);
+        assert_eq!(mode(), before);
+        assert!(!outside.0.join("new").exists());
+        let inside = std::fs::metadata(outside.0.join("data")).unwrap();
+        assert_ne!(inside.mode() & 0o7777, 0o500);
+    }
+
     #[test]
     fn made_directories_have_their_modes_and_owners() {
         let scratch = Scratch::new("make");
@@ -681,6 +706,7 @@ on post-fs-data
             .iter()
             .map(|(at, host)| (std::str::from_utf8(at).unwrap(), host.as_path()))
             .collect();
+        let root = &lx::fs::no_links(root.to_path_buf());
         let (data_data, user) = (root.join("data/data"), root.join("data/user"));
         assert_eq!(
             binds,

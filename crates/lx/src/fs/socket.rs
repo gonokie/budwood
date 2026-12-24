@@ -149,8 +149,23 @@ pub trait StreamService: Send + Sync + fmt::Debug {
         SocketType::Stream
     }
 
-    /// A new connection from a socket whose owner is `client`.
-    fn connect(&self, client: Ucred) -> Box<dyn StreamConnection>;
+    /// A new connection from a socket whose owner is `client`. What takes
+    /// time to answer goes to `answers`, from any thread.
+    fn connect(&self, client: Ucred, answers: Answers) -> Box<dyn StreamConnection>;
+}
+
+/// Where a [`StreamService`] sends one client what it did not answer at
+/// once. By default, to nobody.
+#[derive(Debug, Clone, Default)]
+pub struct Answers(Weak<UnixSocket>);
+
+impl Answers {
+    /// Has the client read `data` next, unless it has gone.
+    pub fn send(&self, data: Vec<u8>) {
+        if let Some(client) = self.0.upgrade() {
+            client.lock().take_answer(data);
+        }
+    }
 }
 
 /// One client's connection to a [`StreamService`].
@@ -418,6 +433,8 @@ struct State {
     shut_write: bool,
     closed: bool,
     pass_credentials: bool,
+    /// `SO_REUSEADDR`, which changes nothing for Unix sockets.
+    reuse_address: bool,
     send_buffer: usize,
     receive_buffer: usize,
     receive_timeout: Option<Duration>,
@@ -441,12 +458,31 @@ impl Default for State {
             shut_write: false,
             closed: false,
             pass_credentials: false,
+            reuse_address: false,
             send_buffer: DEFAULT_BUFFER,
             receive_buffer: DEFAULT_BUFFER,
             receive_timeout: None,
             send_timeout: None,
             queue: WaitQueue::default(),
         }
+    }
+}
+
+impl State {
+    /// Queues what a stream service answered, to be read.
+    fn take_answer(&mut self, data: Vec<u8>) {
+        if data.is_empty() || self.closed {
+            return;
+        }
+        self.inbox_bytes += data.len();
+        self.inbox.push_back(Message {
+            data,
+            read: 0,
+            rights: Vec::new(),
+            creds: Ucred::default(),
+            from: None,
+        });
+        self.queue.notify(READABLE);
     }
 }
 
@@ -612,6 +648,16 @@ impl UnixSocket {
         self.lock().pass_credentials = on;
     }
 
+    /// `SO_REUSEADDR`, as it was set.
+    pub fn reuses_address(&self) -> bool {
+        self.lock().reuse_address
+    }
+
+    /// Sets `SO_REUSEADDR`, only to be read back.
+    pub fn set_reuse_address(&self, on: bool) {
+        self.lock().reuse_address = on;
+    }
+
     /// The buffer sizes, send and receive (`SO_SNDBUF`, `SO_RCVBUF`).
     pub fn buffers(&self) -> (usize, usize) {
         let state = self.lock();
@@ -717,7 +763,7 @@ impl UnixSocket {
         let listener = match target {
             Peer::Socket(listener) => listener,
             Peer::Stream(service) if self.kind == service.kind() => {
-                let connection = service.connect(self.creds);
+                let connection = service.connect(self.creds, Answers(Arc::downgrade(self)));
                 let mut state = self.lock();
                 state.service = Some(connection);
                 state.peer = Some(Peer::Stream(service));
@@ -835,17 +881,7 @@ impl UnixSocket {
                     return Err(Errno::EPROTOTYPE);
                 };
                 let reply = connection.receive(data);
-                if !reply.is_empty() {
-                    state.inbox_bytes += reply.len();
-                    state.inbox.push_back(Message {
-                        data: reply,
-                        read: 0,
-                        rights: Vec::new(),
-                        creds: Ucred::default(),
-                        from: None,
-                    });
-                    state.queue.notify(READABLE);
-                }
+                state.take_answer(reply);
                 Ok(data.len())
             }
             Peer::Socket(peer) => peer.deliver(self, data, rights, from),
@@ -1605,7 +1641,7 @@ mod tests {
         #[derive(Debug)]
         struct Shout(Ucred);
         impl StreamService for Upper {
-            fn connect(&self, client: Ucred) -> Box<dyn StreamConnection> {
+            fn connect(&self, client: Ucred, _answers: Answers) -> Box<dyn StreamConnection> {
                 Box::new(Shout(client))
             }
         }
@@ -1642,6 +1678,52 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_service_may_answer_later() {
+        #[derive(Debug, Default)]
+        struct Later(Mutex<Answers>);
+        impl StreamService for Later {
+            fn connect(&self, _: Ucred, answers: Answers) -> Box<dyn StreamConnection> {
+                *self.0.lock().unwrap() = answers;
+                Box::new(Taken)
+            }
+        }
+        #[derive(Debug)]
+        struct Taken;
+        impl StreamConnection for Taken {
+            fn receive(&mut self, _data: &[u8]) -> Vec<u8> {
+                Vec::new()
+            }
+        }
+        let service = Arc::new(Later::default());
+        let address = Address {
+            name: Name::Path(b"/dev/socket/dnsproxyd".to_vec()),
+            sun_path: b"/dev/socket/dnsproxyd\0".to_vec(),
+        };
+        let client = SocketHandle::new(UnixSocket::new(SocketType::Stream, CREDS));
+        let peer = Peer::Stream(Arc::clone(&service) as Arc<dyn StreamService>);
+        client.socket().connect(peer, address).unwrap();
+        assert_eq!(send(&client, b"what?"), Ok(5));
+        let waiter = Arc::new(Waiter::new());
+        client.wait(&waiter, events::IN);
+        assert_eq!(waiter.ended(), None);
+        let answers = service.0.lock().unwrap().clone();
+        answers.send(Vec::new());
+        assert_eq!(waiter.ended(), None, "nothing yet");
+        answers.send(b"that".to_vec());
+        assert_eq!(waiter.ended(), Some(WaitEnd::Woken));
+        assert_eq!(recv(&client, 2), Ok(b"th".to_vec()));
+        assert_eq!(recv(&client, 9), Ok(b"at".to_vec()));
+        assert_eq!(recv(&client, 9), Err(Errno::EAGAIN));
+        // Nor does it matter if the client has gone.
+        let socket = Arc::clone(client.socket());
+        drop(client);
+        answers.send(b"late".to_vec());
+        assert_eq!(socket.lock().inbox_bytes, 0);
+        drop(socket);
+        answers.send(b"later".to_vec());
+    }
+
+    #[test]
     fn packet_services_answer_message_by_message() {
         #[derive(Debug)]
         struct Echo;
@@ -1649,7 +1731,7 @@ mod tests {
             fn kind(&self) -> SocketType {
                 SocketType::SeqPacket
             }
-            fn connect(&self, _: Ucred) -> Box<dyn StreamConnection> {
+            fn connect(&self, _: Ucred, _: Answers) -> Box<dyn StreamConnection> {
                 Box::new(Echo)
             }
         }

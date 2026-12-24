@@ -51,6 +51,7 @@ use lx::wait::Waiter;
 
 use crate::init::{Request, Services};
 use crate::lmkd::{Apps, Pressure, Victim};
+use crate::names::{self, Names};
 use crate::priority;
 use crate::properties::PropertyService;
 use crate::scheduler::{Ready, Scheduler, ThreadContext};
@@ -318,6 +319,7 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     }
     if let Some(reachable) = &config.network {
         kernel.set_network(Network::new(reachable.clone()));
+        kernel.serve_streams(names::SOCKET_PATH, Arc::new(Names::default()));
     }
     if let Some(vendor) = &launch.vendor {
         kernel.set_vendor(Arc::clone(vendor));

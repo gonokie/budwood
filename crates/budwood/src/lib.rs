@@ -22,6 +22,7 @@ pub mod lmkd;
 pub mod logd;
 pub mod machine;
 pub mod mapper;
+pub mod names;
 pub mod netd;
 pub mod power;
 mod priority;

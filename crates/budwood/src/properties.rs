@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use lx::errno::Errno;
-use lx::fs::{StreamConnection, StreamService, Ucred};
+use lx::fs::{Answers, StreamConnection, StreamService, Ucred};
 use lx::kernel::Kernel;
 
 use crate::android::{
@@ -102,7 +102,7 @@ impl PropertyService {
 }
 
 impl StreamService for PropertyService {
-    fn connect(&self, _client: Ucred) -> Box<dyn StreamConnection> {
+    fn connect(&self, _client: Ucred, _answers: Answers) -> Box<dyn StreamConnection> {
         Box::new(Connection {
             service: Arc::clone(&self.0),
             pending: Vec::new(),
@@ -557,7 +557,7 @@ mod tests {
     #[test]
     fn connections_answer_each_whole_request() {
         let (service, dir) = service(&[]);
-        let mut connection = service.connect(Ucred::default());
+        let mut connection = service.connect(Ucred::default(), Answers::default());
         let whole = request("sys.c", "yes");
         assert_eq!(connection.receive(&whole[..5]), Vec::<u8>::new());
         let mut rest = whole[5..].to_vec();

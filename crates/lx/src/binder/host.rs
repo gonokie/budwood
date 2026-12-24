@@ -676,6 +676,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn files_are_dropped_once_the_device_is_unlocked() {
+        let context = Context::new(crate::binder::DEVICES[0]);
+        // Dropping one of these locks the device.
+        let device = crate::binder::Binder::open(&context, 1);
+        let file = Arc::new(Description::binder(device, 0));
+        let held = Arc::downgrade(&file);
+        let mut state = context.lock();
+        state.bury(Objects {
+            files: vec![(0, file)],
+            ..Objects::default()
+        });
+        assert_eq!(held.strong_count(), 1);
+        drop(state);
+        assert_eq!(held.strong_count(), 0);
+    }
+
+    #[test]
     fn stable_interfaces_end_with_their_version_and_hash() {
         // As every AIDL stub numbers them: the version last, the hash before.
         assert_eq!(GET_INTERFACE_VERSION, 16_777_215);

@@ -2,8 +2,9 @@
 
 use std::time::Instant;
 
-use super::socket::MSG_DONTWAIT;
+use super::socket::{AnySocket, MSG_DONTWAIT};
 use super::{SysError, SyscallResult};
+use crate::fs::SocketType;
 use crate::process::Process;
 
 /// The size of a `struct mmsghdr`: a `struct msghdr`, and at
@@ -25,6 +26,8 @@ struct Messages {
     flags: u64,
     /// How many are done.
     done: u64,
+    /// Whether it sends on a stream.
+    stream: bool,
     /// For `recvmmsg`.
     receive: Option<Receive>,
 }
@@ -52,6 +55,7 @@ impl Process {
             count,
             flags,
             done: 0,
+            stream: false,
             receive: None,
         })
     }
@@ -80,6 +84,7 @@ impl Process {
             count,
             flags: flags & !MSG_WAITFORONE,
             done: 0,
+            stream: false,
             receive: Some(Receive {
                 for_one: flags & MSG_WAITFORONE != 0,
                 limit,
@@ -89,7 +94,9 @@ impl Process {
 
     fn start_messages(&mut self, mut messages: Messages) -> Result<SyscallResult, SysError> {
         messages.count = (messages.count & 0xffff_ffff).min(MESSAGES_MAX);
-        self.socket_file(messages.fd)?;
+        let file = self.socket_file(messages.fd)?;
+        messages.stream =
+            messages.receive.is_none() && AnySocket::of(&file).kind() == SocketType::Stream;
         if messages.count == 0 {
             return Ok(SyscallResult::Return(0));
         }
@@ -146,8 +153,8 @@ impl Process {
                     break;
                 }
             }
-            // One sent in part is the last.
-            if messages.receive.is_none() && self.message_size(at)? > size {
+            // One sent in part is the last. Only a stream sends so.
+            if messages.stream && self.message_size(at)? > size {
                 break;
             }
             result = self.next_message(messages);

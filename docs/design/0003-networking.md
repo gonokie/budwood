@@ -1,6 +1,6 @@
 # 3. Networking: guests' sockets are the Mac's, and loopback is budwood's
 
-- **Status:** accepted. Steps 1 to 3 are written; speed and gaps are not.
+- **Status:** accepted. All four steps are written; the network is still off by default.
 - **Date:** 2026-12-24
 - **Issues:** #1 (network sockets), #376, #377, #378 and #379 (the steps), #285 (a
   Wi-Fi service)
@@ -125,6 +125,20 @@ server the test starts, never the internet.
    for, and measurements of throughput, delay and idle CPU use against a
    native Mac program. *Done when* a web page loads in Android's WebView and
    the third-party app above gets past its connection check.
+
+Measured with `cargo bench -p budwood --bench network` on an Apple M3 Max,
+against a server on the same Mac, next to a native program that does the same:
+
+| | Guest | Native |
+|---|---|---|
+| TCP down | 8 GB/s | 14 GB/s |
+| TCP up | 5.5 GB/s | 14 GB/s |
+| TCP round trip | 28 us | 18 us |
+| UDP round trip | 29 us | 18 us |
+| UDP datagram of 1200 bytes | 3.7 us | 2.1 us |
+| The same, 32 in a `sendmmsg` | 2.7 us | |
+
+An idle Android uses as much of a CPU with the network as without, 2%.
 
 After step 1, 2 can go on beside 3's experiment. A Wi-Fi service (#285) and
 Google's services (#340) are separate, and neither is needed for these steps.

@@ -132,7 +132,7 @@ fn cmsg_align(len: usize) -> usize {
 
 /// A socket of either kind, for what both do alike.
 #[derive(Debug, Clone, Copy)]
-enum AnySocket<'a> {
+pub(super) enum AnySocket<'a> {
     Unix(&'a Arc<UnixSocket>),
     Internet(&'a InternetSocket),
     Route(&'a RouteSocket),
@@ -140,7 +140,7 @@ enum AnySocket<'a> {
 
 impl<'a> AnySocket<'a> {
     /// The socket `file` is.
-    fn of(file: &'a Description) -> Self {
+    pub(super) fn of(file: &'a Description) -> Self {
         if let Some(socket) = file.as_internet() {
             Self::Internet(socket)
         } else if let Some(socket) = file.as_route() {
@@ -150,7 +150,7 @@ impl<'a> AnySocket<'a> {
         }
     }
 
-    fn kind(self) -> SocketType {
+    pub(super) fn kind(self) -> SocketType {
         match self {
             Self::Unix(socket) => socket.kind(),
             Self::Internet(socket) => socket.kind(),

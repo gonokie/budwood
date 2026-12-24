@@ -544,6 +544,8 @@ then beta.
   in `/data` for the next start, no longer leads budwood out of the root
   ([#38](https://github.com/gonokie/budwood/issues/38)).
 - Signal frames: record bounds are checked before FPSIMD state is read.
+- A program with two Vulkan instances that destroys one no longer crashes
+  budwood ([#368](https://github.com/gonokie/budwood/issues/368)).
 - A crashing program's damaged abort message no longer makes budwood allocate
   whatever size it claims
   ([#39](https://github.com/gonokie/budwood/issues/39)).

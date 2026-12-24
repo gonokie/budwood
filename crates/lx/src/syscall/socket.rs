@@ -8,7 +8,6 @@
 //! [`Resume`] that tries again, keeping what it has done; `SO_RCVTIMEO` and
 //! `SO_SNDTIMEO` bound the sleep.
 
-use std::net::SocketAddr;
 use std::os::unix::fs::FileTypeExt as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,7 +28,7 @@ use crate::fs::{
     access, create_socket_file, fd_arg, socket_at,
 };
 use crate::layout::to_usize;
-use crate::network::to_linux;
+use crate::network::{Route, to_linux};
 use crate::process::Process;
 use crate::signal::Signal;
 use crate::vma::Access;
@@ -179,8 +178,8 @@ impl<'a> AnySocket<'a> {
 enum Destination {
     /// A Unix socket or service.
     Peer(Peer),
-    /// An internet address, which was checked.
-    Internet(SocketAddr),
+    /// Where an internet address leads.
+    Internet(Route),
 }
 
 /// A send in progress.
@@ -588,7 +587,7 @@ impl Process {
         }
         if let Some(file) = self.internet_of(fd) {
             let until = deadline(internet(&file).timeouts().0);
-            return self.internet_accept(file, until);
+            return self.internet_accept(file, (addr, addrlen, flags), until);
         }
         let (file, socket) = self.socket_of(fd)?;
         let until = deadline(socket.timeouts().0);
@@ -633,7 +632,12 @@ impl Process {
 
     /// Writes an address for `getsockname` and the like: at most the
     /// caller's `*addrlen` bytes, and the real length to `*addrlen`.
-    fn write_sockaddr(&mut self, addr: u64, addrlen: u64, raw: &[u8]) -> Result<(), Errno> {
+    pub(super) fn write_sockaddr(
+        &mut self,
+        addr: u64,
+        addrlen: u64,
+        raw: &[u8],
+    ) -> Result<(), Errno> {
         let mut len = [0u8; 4];
         self.mm.read_user(addrlen, &mut len)?;
         let room = usize::try_from(i32::from_le_bytes(len)).map_err(|_| Errno::EINVAL)?;

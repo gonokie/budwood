@@ -1,6 +1,6 @@
 # 3. Networking: guests' sockets are the Mac's, and loopback is budwood's
 
-- **Status:** accepted. Step 1 is written; loopback between guests, names and
+- **Status:** accepted. Step 1 and loopback between guests are written; names and
   Android's network are not.
 - **Date:** 2026-12-24
 - **Issues:** #1 (network sockets), #376, #377, #378 and #379 (the steps), #285 (a
@@ -44,7 +44,9 @@ budwood's own. Android is told of one network, which is always the Mac's.**
   wakes budwood's existing `poll`, `epoll` and blocked calls. A guest thread
   that waits holds no host thread.
 - **Loopback.** `127.0.0.1` and `::1` reach only guest programs, through the
-  objects that carry Unix streams now. So an app cannot reach what listens on
+  objects that carry Unix streams now. Ports are budwood's own: a TCP listener
+  takes none on the Mac, and a UDP socket takes the same one there if it is
+  free, or another. So an app cannot reach what listens on
   the Mac's own `localhost`, such as a developer's database, and two budwoods
   do not clash over a port.
 - **Names.** budwood listens on `dnsproxyd` and asks macOS, so the Mac's DNS
@@ -92,9 +94,10 @@ should become the default for Android.
 
 ## Risks
 
-- **Registering a network from the host is untried.** Its arguments are large
-  Android structures that differ between versions. Step 3 starts with an
-  experiment, before anything depends on it.
+- **Registering a network from the host.** Its arguments are large Android
+  structures that differ between versions. An experiment on Android 16 worked:
+  ConnectivityService took the network and made it the default. Taking it away
+  again is untried.
 - **macOS sockets are not Linux's.** Some options have no equivalent, such as
   UDP segmentation, which QUIC uses when it can. An unknown option must fail
   as it does on an older Linux, so that programs fall back.

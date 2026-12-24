@@ -1,7 +1,6 @@
 //! Socket calls for TCP and UDP sockets, where they differ from those for
 //! Unix domain sockets (`socket.rs`, which also sends and receives).
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,7 +10,7 @@ use crate::creds::cap;
 use crate::errno::Errno;
 use crate::fs::{Description, InternetSocket, SocketType};
 use crate::layout::to_usize;
-use crate::network::{self, from_linux};
+use crate::network::{self, Route, from_linux, to_linux};
 use crate::process::Process;
 use crate::wait::events;
 
@@ -67,7 +66,8 @@ impl Process {
             (SOCK_RAW, _) => return Err(Errno::EPERM.into()),
             _ => return Err(Errno::ESOCKTNOSUPPORT.into()),
         };
-        let socket = InternetSocket::new(ipv6, stream)?;
+        let loopback = self.network()?.loopback();
+        let socket = InternetSocket::new(ipv6, stream, loopback)?;
         Ok(self.install(|status| Description::internet(socket, status), flags)?)
     }
 
@@ -111,7 +111,7 @@ impl Process {
         }
         let datagrams = socket.kind() == SocketType::Datagram;
         let to = from_linux(&raw, socket.is_ipv6(), datagrams)?;
-        self.network()?.check_connect(to)?;
+        let to = self.network()?.route(to)?;
         let until = deadline(socket.timeouts().1);
         self.try_internet_connect(file, to, until)
     }
@@ -119,7 +119,7 @@ impl Process {
     fn try_internet_connect(
         &mut self,
         file: Arc<Description>,
-        to: SocketAddr,
+        to: Route,
         until: Option<Instant>,
     ) -> Result<SyscallResult, SysError> {
         match internet(&file).connect(to) {
@@ -138,24 +138,34 @@ impl Process {
         }
     }
 
-    /// `accept4` on an internet socket, to which nothing connects.
+    /// `accept4` on an internet socket, with where the address goes, its
+    /// size, and the flags.
     pub(super) fn internet_accept(
         &mut self,
         file: Arc<Description>,
+        (addr, addrlen, flags): (u64, u64, u64),
         until: Option<Instant>,
     ) -> Result<SyscallResult, SysError> {
         match internet(&file).accept() {
-            Errno::EAGAIN if !file.is_nonblocking() => {
+            Ok(socket) => {
+                let peer = to_linux(socket.peer_address()?);
+                if addr != 0 {
+                    self.write_sockaddr(addr, addrlen, &peer)?;
+                }
+                let fd = self.install(|status| Description::internet(socket, status), flags)?;
+                Ok(SyscallResult::Return(fd))
+            }
+            Err(Errno::EAGAIN) if !file.is_nonblocking() => {
                 let listener = Arc::clone(&file);
                 Ok(self.sleep_then(
                     until,
                     0,
                     Errno::EAGAIN,
                     |waiter| listener.wait(waiter, events::IN),
-                    move |p| p.internet_accept(file, until),
+                    move |p| p.internet_accept(file, (addr, addrlen, flags), until),
                 ))
             }
-            errno => Err(errno.into()),
+            Err(errno) => Err(errno.into()),
         }
     }
 
@@ -166,7 +176,7 @@ impl Process {
         socket: &InternetSocket,
         addr: u64,
         len: u64,
-    ) -> Result<Option<SocketAddr>, Errno> {
+    ) -> Result<Option<Route>, Errno> {
         if socket.kind() == SocketType::Stream {
             return Ok(None);
         }
@@ -175,8 +185,7 @@ impl Process {
         if to.port() == 0 {
             return Err(Errno::EINVAL);
         }
-        self.network()?.check_send(to)?;
-        Ok(Some(to))
+        self.network()?.route_datagram(to).map(Some)
     }
 
     fn network(&self) -> Result<&network::Network, Errno> {
@@ -255,7 +264,7 @@ pub(super) fn internet_option(
 #[cfg(test)]
 mod tests {
     use std::io::{Read as _, Write as _};
-    use std::net::{TcpListener, TcpStream, UdpSocket};
+    use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
     use std::time::Duration;
 
     use super::*;
@@ -632,19 +641,26 @@ mod tests {
     fn this_machine_is_out_of_reach_unless_let_through() {
         let (server, at) = server("127.0.0.1:0");
         server.set_nonblocking(true).unwrap();
+        let udp = UdpSocket::bind(at).unwrap();
+        udp.set_nonblocking(true).unwrap();
         let mut g = Guest::new(&[]);
         let mapped = SocketAddr::new("::ffff:127.0.0.1".parse().unwrap(), at.port());
         let zero = SocketAddr::new("0.0.0.0".parse().unwrap(), at.port());
         for (domain, to) in [(INET, at), (INET, zero), (INET6, mapped)] {
             for kind in [SOCK_STREAM, SOCK_DGRAM] {
                 let fd = g.socket(domain, kind);
-                assert_eq!(g.connect(fd, to), err(Errno::ECONNREFUSED));
-                if kind == SOCK_DGRAM {
-                    assert_eq!(g.send(fd, b"x", Some(to)), err(Errno::ECONNREFUSED));
+                if kind == SOCK_STREAM {
+                    assert_eq!(g.connect(fd, to), err(Errno::ECONNREFUSED));
+                } else {
+                    // Lost, until the socket is connected there.
+                    assert_eq!(g.send(fd, b"x", Some(to)), ret(1));
+                    assert_eq!(g.connect(fd, to), ret(0));
+                    assert_eq!(g.send(fd, b"x", None), err(Errno::ECONNREFUSED));
                 }
             }
         }
         assert!(server.accept().is_err(), "nothing came");
+        assert!(udp.recv(&mut [0; 8]).is_err());
     }
 
     #[test]
@@ -712,7 +728,7 @@ mod tests {
     }
 
     #[test]
-    fn a_listener_hears_nothing() {
+    fn a_listener_hears_nothing_from_the_mac() {
         let mut g = Guest::new(&[]);
         let any = "0.0.0.0:0".parse().unwrap();
         let fd = g.socket(INET, SOCK_STREAM + NONBLOCK);
@@ -793,7 +809,9 @@ mod tests {
             let mut g = Guest::new(&[at]);
             let fd = g.socket(domain, SOCK_DGRAM);
             assert_eq!(g.file(fd).poll(), OUT);
+            assert_eq!(g.name(nr::GETSOCKNAME, fd).unwrap().port(), 0);
             assert_eq!(g.send(fd, b"x", None), err(Errno::EDESTADDRREQ));
+            assert_ne!(g.name(nr::GETSOCKNAME, fd).unwrap().port(), 0);
             let nowhere = SocketAddr::new(at.ip(), 0);
             assert_eq!(g.send(fd, b"x", Some(nowhere)), err(Errno::EINVAL));
             assert_eq!(g.send(fd, b"hello", Some(at)), ret(5));
@@ -846,7 +864,8 @@ mod tests {
         assert_eq!(g.send(fd, &data, Some(at)), ret(40_000));
         let mut buf = vec![0; 65_536];
         assert_eq!(peer.recv(&mut buf).unwrap(), 40_000);
-        let socket = InternetSocket::new(false, false).unwrap();
+        let socket = InternetSocket::new(false, false, &Arc::default()).unwrap();
+        let at = Route::Mac(at);
         assert_eq!(socket.send(&vec![7; 65_507], Some(at)), Ok(65_507));
         assert_eq!(
             socket.send(&vec![7; 65_508], Some(at)),
@@ -1075,6 +1094,474 @@ mod tests {
             assert_eq!(epoll.collect(8), [(events::IN, 5)]);
             assert_eq!(epoll.collect(8), []);
         }
+    }
+
+    fn at(address: &str) -> SocketAddr {
+        address.parse().unwrap()
+    }
+
+    impl Guest {
+        /// A listening socket bound to `address`, and where that is.
+        fn listener(&mut self, domain: u64, address: &str) -> (u64, SocketAddr) {
+            let fd = self.socket(domain, SOCK_STREAM + NONBLOCK);
+            assert_eq!(self.with(nr::BIND, fd, at(address)), ret(0));
+            assert_eq!(self.call(nr::LISTEN, [fd, 5, 0, 0, 0, 0]), ret(0));
+            (fd, self.name(nr::GETSOCKNAME, fd).unwrap())
+        }
+
+        /// Accepts a connection: its descriptor and who connected.
+        fn accept(&mut self, fd: u64, ipv6: bool) -> (u64, SocketAddr) {
+            self.write_u32(LEN, 128);
+            let args = [fd, self.at + ADDR, self.at + LEN, SOCK_CLOEXEC, 0, 0];
+            match self.call(nr::ACCEPT4, args) {
+                Ok(SyscallResult::Return(fd)) if fd < 1024 => (fd, self.address(ipv6).unwrap()),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn close(&mut self, fd: u64) {
+            assert_eq!(self.call(nr::CLOSE, [fd, 0, 0, 0, 0, 0]), ret(0));
+        }
+
+        fn bound(&mut self, domain: u64, kind: u64, address: &str) -> (u64, SocketAddr) {
+            let fd = self.socket(domain, kind);
+            assert_eq!(self.with(nr::BIND, fd, at(address)), ret(0));
+            (fd, self.name(nr::GETSOCKNAME, fd).unwrap())
+        }
+    }
+
+    #[test]
+    fn programs_connect_to_each_other() {
+        // Where one listens, and the ways to it with where they lead.
+        let cases = [
+            (INET, "127.0.0.1:0", INET, "127.0.0.1", "127.0.0.1"),
+            (INET, "0.0.0.0:0", INET, "0.0.0.0", "127.0.0.1"),
+            (INET, "0.0.0.0:0", INET, "10.0.2.15", "10.0.2.15"),
+            (INET, "0.0.0.0:0", INET, "127.0.0.9", "127.0.0.1"),
+            (INET6, "[::1]:0", INET6, "::1", "::1"),
+            (INET6, "[::]:0", INET6, "::", "::1"),
+            (INET6, "[::]:0", INET, "127.0.0.1", "127.0.0.1"),
+            (INET, "0.0.0.0:0", INET6, "::ffff:127.0.0.1", "127.0.0.1"),
+        ];
+        for (domain, address, from, to, source) in cases {
+            let mut g = Guest::new(&[]);
+            let (listener, port) = g.listener(domain, address);
+            assert_eq!(g.file(listener).poll(), 0);
+            let to = SocketAddr::new(to.parse().unwrap(), port.port());
+            let fd = g.socket(from, SOCK_STREAM);
+            assert_eq!(g.connect(fd, to), ret(0), "{to}");
+            assert_eq!(g.connect(fd, to), err(Errno::EISCONN));
+            assert_eq!(g.wait(listener, events::IN), IN);
+
+            // Each end names the other.
+            let (server, peer) = g.accept(listener, domain == INET6);
+            let own = g.name(nr::GETSOCKNAME, fd).unwrap();
+            let plain = |address: SocketAddr| {
+                SocketAddr::new(network::plain_ip(address.ip()), address.port())
+            };
+            assert_eq!(plain(peer), plain(own), "{to}");
+            assert_eq!(plain(own).ip().to_string(), source);
+            assert_ne!(own.port(), 0);
+            assert_eq!(g.name(nr::GETPEERNAME, server), Ok(peer));
+            let theirs = g.name(nr::GETPEERNAME, fd).unwrap();
+            let ours = g.name(nr::GETSOCKNAME, server).unwrap();
+            assert_eq!(plain(theirs), plain(ours));
+            assert_eq!(theirs.is_ipv6(), from == INET6);
+            assert_eq!(g.call(nr::FCNTL, [server, 1, 0, 0, 0, 0]), ret(1));
+
+            // And what one sends, the other reads.
+            assert_eq!(g.file(fd).poll(), OUT);
+            assert_eq!(g.send(fd, b"question", None), ret(8));
+            assert_eq!(g.wait(server, events::IN), IN | OUT);
+            assert_eq!(g.call(nr::IOCTL, [server, 0x541b, g.at, 0, 0, 0]), ret(0));
+            let mut left = [0; 4];
+            g.p.mm.read_user(g.at, &mut left).unwrap();
+            assert_eq!(u32::from_le_bytes(left), 8, "FIONREAD");
+            assert_eq!(g.recv(server, 4, MSG_PEEK), Ok((4, b"ques".to_vec())));
+            assert_eq!(g.recv(server, 64, 0), Ok((8, b"question".to_vec())));
+            assert_eq!(g.address(domain == INET6), None, "TCP gives no address");
+            assert_eq!(g.send(server, b"answer", None), ret(6));
+            assert_eq!(g.recv(fd, 64, 0), Ok((6, b"answer".to_vec())));
+        }
+    }
+
+    #[test]
+    fn how_a_connection_between_programs_ends() {
+        let mut g = Guest::new(&[]);
+        let (listener, to) = g.listener(INET, "127.0.0.1:0");
+        let joined = |g: &mut Guest| {
+            let fd = g.socket(INET, SOCK_STREAM);
+            assert_eq!(g.connect(fd, to), ret(0));
+            (fd, g.accept(listener, false).0)
+        };
+        let shutdown = |g: &mut Guest, fd, how| g.call(nr::SHUTDOWN, [fd, how, 0, 0, 0, 0]);
+
+        // One way, then the other.
+        let (fd, server) = joined(&mut g);
+        assert_eq!(shutdown(&mut g, fd, SHUT_WR), ret(0));
+        assert_eq!(g.recv(server, 8, 0), Ok((0, vec![])));
+        assert_eq!(g.send(server, b"still", None), ret(5));
+        assert_eq!(g.recv(fd, 8, 0), Ok((5, b"still".to_vec())));
+        assert_eq!(g.send(fd, b"x", None), err(Errno::EPIPE));
+        g.close(server);
+        assert_eq!(
+            g.wait(fd, events::IN),
+            IN | OUT | events::RDHUP | events::HUP
+        );
+        assert_eq!(g.recv(fd, 8, 0), Ok((0, vec![])));
+
+        // One that stops reading does not stop the other's sending.
+        let (fd, server) = joined(&mut g);
+        assert_eq!(shutdown(&mut g, fd, 0), ret(0));
+        assert_eq!(g.file(fd).poll(), IN | OUT | events::RDHUP);
+        assert_eq!(g.recv(fd, 8, 0), Ok((0, vec![])));
+        assert_eq!(g.file(server).poll(), OUT);
+        assert_eq!(g.send(server, b"more", None), ret(4));
+        assert_eq!(g.recv(fd, 8, 0), Ok((4, b"more".to_vec())));
+
+        // A listener that closes ends the connections nobody accepted.
+        let fd = g.socket(INET, SOCK_STREAM);
+        assert_eq!(g.connect(fd, to), ret(0));
+        assert_eq!(shutdown(&mut g, listener, SHUT_RDWR), ret(0));
+        assert_eq!(g.recv(fd, 8, 0), Ok((0, vec![])));
+        let fd = g.socket(INET, SOCK_STREAM);
+        assert_eq!(g.connect(fd, to), err(Errno::ECONNREFUSED));
+        // The refused socket can try again.
+        assert_eq!(g.call(nr::LISTEN, [listener, 5, 0, 0, 0, 0]), ret(0));
+        assert_eq!(g.connect(fd, to), ret(0));
+        g.close(listener);
+        assert_eq!(g.recv(fd, 8, 0), Ok((0, vec![])));
+        let fd = g.socket(INET, SOCK_STREAM);
+        assert_eq!(g.connect(fd, to), err(Errno::ECONNREFUSED));
+    }
+
+    #[test]
+    fn who_waits_hears_of_other_programs() {
+        let mut g = Guest::new(&[]);
+        let (listener, to) = g.listener(INET, "127.0.0.1:0");
+        // The host tells of a new socket's first state a little later, which
+        // wakes who waits by then; those who wait look again.
+        let quiet = |queue: &dyn Fn(&Arc<Waiter>)| {
+            for _ in 0..100 {
+                let waiter = Arc::new(Waiter::new());
+                queue(&waiter);
+                std::thread::sleep(Duration::from_millis(1));
+                if waiter.ended().is_none() {
+                    return waiter;
+                }
+            }
+            panic!("woken again and again");
+        };
+        let sleeper = |g: &Guest, fd, wanted| {
+            let file = g.file(fd);
+            quiet(&|waiter| file.wait(waiter, wanted))
+        };
+        let accepts = sleeper(&g, listener, events::IN);
+        let fd = g.socket(INET, SOCK_STREAM + NONBLOCK);
+        let file = g.file(fd);
+        let connects = quiet(&|waiter| file.watch(waiter, events::IN | events::OUT));
+        assert_eq!(g.connect(fd, to), ret(0));
+        assert!(accepts.ended().is_some());
+        assert!(connects.ended().is_some());
+        let (server, _) = g.accept(listener, false);
+        let reads = sleeper(&g, server, events::IN);
+        // As much as fits, and then the reader makes room.
+        let chunk = vec![7; 60_000];
+        while g.send(fd, &chunk, None) != err(Errno::EAGAIN) {}
+        assert!(reads.ended().is_some());
+        let writes = sleeper(&g, fd, events::OUT);
+        g.recv(server, 60_000, 0).unwrap();
+        assert!(writes.ended().is_some());
+
+        let (udp, to) = g.bound(INET, SOCK_DGRAM, "127.0.0.1:0");
+        let reads = sleeper(&g, udp, events::IN);
+        assert_eq!(g.send(udp, b"x", Some(to)), ret(1));
+        assert!(reads.ended().is_some());
+    }
+
+    #[test]
+    fn a_port_is_one_sockets_unless_shared() {
+        let reuse = [(SOL_SOCKET, 2), (SOL_SOCKET, 15)];
+        // Two addresses at one port, whether they are in each other's way,
+        // and what lets them share it.
+        for (first, second, apart) in [
+            ((INET, "127.0.0.1"), (INET, "127.0.0.1"), false),
+            ((INET, "0.0.0.0"), (INET, "127.0.0.1"), false),
+            ((INET, "127.0.0.1"), (INET, "0.0.0.0"), false),
+            ((INET, "127.0.0.1"), (INET, "127.0.0.2"), true),
+            ((INET, "127.0.0.1"), (INET6, "::1"), true),
+            ((INET6, "::"), (INET, "0.0.0.0"), false),
+            ((INET, "10.0.2.15"), (INET6, "::"), false),
+        ] {
+            for kind in [SOCK_STREAM, SOCK_DGRAM] {
+                for shared in [None, Some(reuse[0]), Some(reuse[1])] {
+                    let mut g = Guest::new(&[]);
+                    let mut bind = |(domain, address): (u64, &str), port| {
+                        let fd = g.socket(domain, kind);
+                        if let Some(option) = shared {
+                            assert_eq!(g.set(fd, option, &[1]), ret(0));
+                        }
+                        let address = SocketAddr::new(address.parse().unwrap(), port);
+                        let done = g.with(nr::BIND, fd, address);
+                        (done, g.name(nr::GETSOCKNAME, fd).unwrap().port())
+                    };
+                    let (done, port) = bind(first, 0);
+                    assert_eq!(done, ret(0));
+                    let expected = if apart || shared.is_some() {
+                        ret(0)
+                    } else {
+                        err(Errno::EADDRINUSE)
+                    };
+                    let (done, _) = bind(second, port);
+                    assert_eq!(done, expected, "{first:?} {second:?} {shared:?}");
+                }
+            }
+        }
+
+        // `SO_REUSEADDR` does not share a listener's port.
+        let mut g = Guest::new(&[]);
+        let mut sockets = Vec::new();
+        let mut port = 0;
+        for _ in 0..2 {
+            let fd = g.socket(INET, SOCK_STREAM);
+            assert_eq!(g.set(fd, reuse[0], &[1]), ret(0));
+            let address = SocketAddr::new([127, 0, 0, 1].into(), port);
+            assert_eq!(g.with(nr::BIND, fd, address), ret(0));
+            port = g.name(nr::GETSOCKNAME, fd).unwrap().port();
+            sockets.push(fd);
+        }
+        let listen = |g: &mut Guest, fd| g.call(nr::LISTEN, [fd, 5, 0, 0, 0, 0]);
+        assert_eq!(listen(&mut g, sockets[0]), ret(0));
+        assert_eq!(listen(&mut g, sockets[1]), err(Errno::EADDRINUSE));
+        let third = g.socket(INET, SOCK_STREAM);
+        assert_eq!(g.set(third, reuse[0], &[1]), ret(0));
+        let address = SocketAddr::new([127, 0, 0, 1].into(), port);
+        let taken = err(Errno::EADDRINUSE);
+        assert_eq!(g.with(nr::BIND, third, address), taken);
+        // Closed, it is free again.
+        g.close(sockets[0]);
+        assert_eq!(listen(&mut g, sockets[1]), ret(0));
+        g.close(sockets[1]);
+        assert_eq!(g.with(nr::BIND, third, address), ret(0));
+        let again = g.with(nr::BIND, third, address);
+        assert_eq!(again, err(Errno::EINVAL), "bound already");
+    }
+
+    #[test]
+    fn listeners_may_share_a_port_with_reuseport() {
+        let mut g = Guest::new(&[]);
+        let mut port = 0;
+        for _ in 0..2 {
+            let fd = g.socket(INET, SOCK_STREAM);
+            assert_eq!(g.set(fd, (SOL_SOCKET, 15), &[1]), ret(0));
+            let address = SocketAddr::new([127, 0, 0, 1].into(), port);
+            assert_eq!(g.with(nr::BIND, fd, address), ret(0));
+            port = g.name(nr::GETSOCKNAME, fd).unwrap().port();
+            assert_eq!(g.call(nr::LISTEN, [fd, 5, 0, 0, 0, 0]), ret(0));
+        }
+    }
+
+    #[test]
+    fn an_ipv6_socket_may_leave_ipv4_to_another() {
+        let mut g = Guest::new(&[]);
+        let v6 = g.socket(INET6, SOCK_STREAM + NONBLOCK);
+        assert_eq!(g.set(v6, (41, 26), &[1]), ret(0));
+        assert_eq!(g.with(nr::BIND, v6, at("[::]:0")), ret(0));
+        assert_eq!(g.call(nr::LISTEN, [v6, 5, 0, 0, 0, 0]), ret(0));
+        let port = g.name(nr::GETSOCKNAME, v6).unwrap().port();
+        let to = SocketAddr::new([127, 0, 0, 1].into(), port);
+        let fd = g.socket(INET, SOCK_STREAM);
+        assert_eq!(g.connect(fd, to), err(Errno::ECONNREFUSED));
+        g.listener(INET, &to.to_string());
+        assert_eq!(g.connect(fd, to), ret(0));
+        assert_eq!(g.file(v6).poll(), 0);
+    }
+
+    #[test]
+    fn a_connection_from_a_bound_socket() {
+        let mut g = Guest::new(&[]);
+        let (listener, to) = g.listener(INET, "0.0.0.0:0");
+        let to = SocketAddr::new([127, 0, 0, 1].into(), to.port());
+        let (fd, own) = g.bound(INET, SOCK_STREAM, "127.0.0.5:0");
+        assert_eq!(own.ip().to_string(), "127.0.0.5");
+        assert_eq!(g.connect(fd, to), ret(0));
+        assert_eq!(g.accept(listener, false).1, own);
+        // But a loopback address leads nowhere else.
+        let outside = at("192.0.2.1:9");
+        let (fd, _) = g.bound(INET, SOCK_STREAM, "127.0.0.1:0");
+        assert_eq!(g.connect(fd, outside), err(Errno::EINVAL));
+        let (fd, _) = g.bound(INET, SOCK_DGRAM, "127.0.0.1:0");
+        assert_eq!(g.connect(fd, outside), err(Errno::EINVAL));
+        assert_eq!(g.send(fd, b"x", Some(outside)), err(Errno::EINVAL));
+        for kind in [SOCK_STREAM, SOCK_DGRAM] {
+            let fd = g.socket(INET, kind);
+            let elsewhere = g.with(nr::BIND, fd, at("192.0.2.1:0"));
+            assert_eq!(elsewhere, err(Errno::EADDRNOTAVAIL));
+            let group = g.with(nr::BIND, fd, at("224.0.0.251:0"));
+            let expected = if kind == SOCK_DGRAM {
+                ret(0)
+            } else {
+                err(Errno::EADDRNOTAVAIL)
+            };
+            assert_eq!(group, expected);
+        }
+    }
+
+    #[test]
+    fn datagrams_between_programs() {
+        for (domain, address) in [(INET, "0.0.0.0:0"), (INET6, "[::]:0")] {
+            let mut g = Guest::new(&[]);
+            let (server, bound) = g.bound(domain, SOCK_DGRAM + NONBLOCK, address);
+            let localhost = if domain == INET { "127.0.0.1" } else { "::1" };
+            let localhost = |port| SocketAddr::new(localhost.parse().unwrap(), port);
+            let to = localhost(bound.port());
+            let fd = g.socket(domain, SOCK_DGRAM + NONBLOCK);
+            assert_eq!(g.recv(server, 8, 0), Err(Errno::EAGAIN));
+            assert_eq!(g.send(fd, b"first one", Some(to)), ret(9));
+            assert_eq!(g.send(fd, b"", Some(to)), ret(0));
+            let own = localhost(g.name(nr::GETSOCKNAME, fd).unwrap().port());
+            assert_eq!(g.file(server).poll(), IN | OUT);
+            assert_eq!(g.call(nr::IOCTL, [server, 0x541b, g.at, 0, 0, 0]), ret(0));
+            let mut next = [0; 4];
+            g.p.mm.read_user(g.at, &mut next).unwrap();
+            assert_eq!(u32::from_le_bytes(next), 9, "FIONREAD");
+            let got = g.recv(server, 5, MSG_PEEK + MSG_TRUNC);
+            assert_eq!(got, Ok((9, b"first".to_vec())));
+            assert_eq!(g.recv(server, 5, 0), Ok((5, b"first".to_vec())));
+            assert_eq!(g.address(domain == INET6), Some(own));
+            assert_eq!(g.recv(server, 5, 0), Ok((0, vec![])));
+            assert_eq!(g.file(server).poll(), OUT);
+
+            // Connected, it hears only its peer, and learns if there is none.
+            assert_eq!(g.connect(server, own), ret(0));
+            assert_eq!(g.name(nr::GETPEERNAME, server), Ok(own));
+            assert_eq!(g.name(nr::GETSOCKNAME, server), Ok(to));
+            let other = g.socket(domain, SOCK_DGRAM);
+            assert_eq!(g.send(other, b"other", Some(to)), ret(5));
+            assert_eq!(g.recv(server, 8, 0), Err(Errno::EAGAIN));
+            assert_eq!(g.send(fd, b"peer", Some(to)), ret(4));
+            assert_eq!(g.recv(server, 8, 0), Ok((4, b"peer".to_vec())));
+            assert_eq!(g.send(server, b"back", None), ret(4));
+            assert_eq!(g.recv(fd, 8, 0), Ok((4, b"back".to_vec())));
+            g.close(fd);
+            assert_eq!(g.send(server, b"x", None), err(Errno::ECONNREFUSED));
+
+            // Shut down, it reads an end; disconnected, it hears all again.
+            assert_eq!(g.file(server).poll(), OUT);
+            assert_eq!(g.call(nr::SHUTDOWN, [server, SHUT_WR, 0, 0, 0, 0]), ret(0));
+            assert_eq!(g.file(server).poll(), OUT);
+            g.write_u32(ADDR, 0);
+            let disconnect = [server, g.at, 16, 0, 0, 0];
+            assert_eq!(g.call(nr::CONNECT, disconnect), ret(0));
+            assert_eq!(g.name(nr::GETPEERNAME, server), Err(Errno::ENOTCONN));
+            assert_eq!(g.name(nr::GETSOCKNAME, server), Ok(bound));
+            assert_eq!(g.send(other, b"other", Some(to)), ret(5));
+            assert_eq!(g.recv(server, 8, 0), Ok((5, b"other".to_vec())));
+            assert_eq!(g.connect(server, to), ret(0));
+            assert_eq!(g.send(server, b"self", None), ret(4));
+            assert_eq!(g.call(nr::SHUTDOWN, [server, 0, 0, 0, 0, 0]), ret(0));
+            assert_eq!(g.file(server).poll(), IN | OUT | events::RDHUP);
+            assert_eq!(g.recv(server, 8, 0), Ok((4, b"self".to_vec())));
+            assert_eq!(g.file(server).poll(), IN | OUT | events::RDHUP);
+            assert_eq!(g.recv(server, 8, 0), Ok((0, vec![])));
+        }
+    }
+
+    #[test]
+    fn datagrams_nobody_reads_are_lost_past_a_limit() {
+        let mut g = Guest::new(&[]);
+        let (server, to) = g.bound(INET, SOCK_DGRAM + NONBLOCK, "127.0.0.1:0");
+        let fd = g.socket(INET, SOCK_DGRAM);
+        let sent = 20;
+        for _ in 0..2 {
+            for _ in 0..sent {
+                assert_eq!(g.send(fd, &[1; 20_000], Some(to)), ret(20_000));
+            }
+            let mut got = 0;
+            while g.recv(server, 20_000, 0).is_ok() {
+                got += 1;
+            }
+            assert_eq!(got, 212_992 / 20_256);
+        }
+        let socket = InternetSocket::new(false, false, &Arc::default()).unwrap();
+        let to = Route::Program(to);
+        assert_eq!(socket.send(&[0; 65_507], Some(to)), Ok(65_507));
+        let long = socket.send(&[0; 65_508], Some(to));
+        assert_eq!(long, Err(Errno::EMSGSIZE));
+    }
+
+    #[test]
+    fn a_socket_hears_both_programs_and_the_mac() {
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let outside = peer.local_addr().unwrap();
+        let mut g = Guest::new(&[outside]);
+        let (fd, own) = g.bound(INET, SOCK_DGRAM, "0.0.0.0:0");
+        let own = SocketAddr::new([127, 0, 0, 1].into(), own.port());
+        assert_eq!(g.send(fd, b"x", Some(outside)), ret(1));
+        let (_, from) = peer.recv_from(&mut [0; 8]).unwrap();
+        assert_eq!(g.send(fd, b"inside", Some(own)), ret(6));
+        peer.send_to(b"outside", from).unwrap();
+        // Loopback delivers before the send returns.
+        assert_eq!(g.file(fd).poll(), IN | OUT);
+        assert_eq!(g.recv(fd, 8, 0), Ok((6, b"inside".to_vec())));
+        assert_eq!(g.recv(fd, 8, 0), Ok((7, b"outside".to_vec())));
+        assert_eq!(g.address(false), Some(outside));
+        // Connected to the outside, it does not hear programs.
+        assert_eq!(g.connect(fd, outside), ret(0));
+        assert_eq!(g.name(nr::GETPEERNAME, fd), Ok(outside));
+        assert_eq!(g.send(fd, b"inside", Some(own)), ret(6));
+        peer.send_to(b"outside", from).unwrap();
+        assert_eq!(g.recv(fd, 8, 0), Ok((7, b"outside".to_vec())));
+        // And connected to a program, not the outside.
+        assert_eq!(g.connect(fd, own), ret(0));
+        assert_eq!(g.name(nr::GETPEERNAME, fd), Ok(own));
+        peer.send_to(b"outside", from).unwrap();
+        assert_eq!(g.send(fd, b"inside", None), ret(6));
+        assert_eq!(g.recv(fd, 8, 0), Ok((6, b"inside".to_vec())));
+        assert_eq!(g.file(fd).poll(), OUT);
+        assert_eq!(g.connect(fd, outside), ret(0), "and back");
+        assert_eq!(g.name(nr::GETPEERNAME, fd), Ok(outside));
+    }
+
+    #[test]
+    fn a_bound_port_is_also_the_one_outside() {
+        let (server, outside) = server("127.0.0.1:0");
+        let mut g = Guest::new(&[outside]);
+        // Unless something of the Mac's has that port, so a few are tried.
+        let same = (0..10).any(|_| {
+            let (fd, own) = g.bound(INET, SOCK_STREAM, "0.0.0.0:0");
+            assert_eq!(g.connect(fd, outside), ret(0));
+            let (_peer, from) = server.accept().unwrap();
+            // The program keeps to the port it was told of.
+            let name = SocketAddr::new(from.ip(), own.port());
+            assert_eq!(g.name(nr::GETSOCKNAME, fd), Ok(name));
+            from == name
+        });
+        assert!(same);
+        // One connected to a program stays with it.
+        let (_, to) = g.listener(INET, "127.0.0.1:0");
+        let fd = g.socket(INET, SOCK_STREAM);
+        assert_eq!(g.connect(fd, to), ret(0));
+        assert_eq!(g.connect(fd, outside), err(Errno::EISCONN));
+        assert_eq!(g.name(nr::GETPEERNAME, fd), Ok(to));
+    }
+
+    #[test]
+    fn a_port_the_mac_uses_is_free_for_programs() {
+        let taken = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let mut g = Guest::new(&[]);
+        let any = format!("0.0.0.0:{port}");
+        let (_, own) = g.bound(INET, SOCK_DGRAM, &any);
+        assert_eq!(own.port(), port);
+        let (server, at) = server("127.0.0.1:0");
+        let (_, own) = g.listener(INET, &at.to_string());
+        assert_eq!(own, at);
+        // It is the program that is reached there.
+        let fd = g.socket(INET, SOCK_STREAM);
+        assert_eq!(g.connect(fd, at), ret(0));
+        server.set_nonblocking(true).unwrap();
+        assert!(server.accept().is_err());
     }
 
     #[test]

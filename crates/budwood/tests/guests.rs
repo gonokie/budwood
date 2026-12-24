@@ -135,6 +135,15 @@ fn programs_talk_to_a_server_through_the_macs_sockets() {
     assert_eq!(connections.load(Ordering::SeqCst), 1);
 }
 
+#[test]
+fn programs_meet_on_a_loopback_of_their_own() {
+    let exe = guest("network", Link::Static);
+    let r = run(&["--network"], &exe, &["between", "0"]).success();
+    assert_eq!(r.stdout, "between ok\n");
+    let r = run(&["--network"], &exe, &["pour", "4"]).success();
+    assert_eq!(r.stdout, "pour ok\n");
+}
+
 /// Lets this process open as many files as one started in a Terminal.
 fn few_files() -> std::io::Result<()> {
     let mut limit = libc::rlimit {

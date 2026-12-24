@@ -10,7 +10,7 @@
 //! 32 bits, big-endian, and strings follow their length.
 //!
 //! `resnsend` is another matter: a whole DNS message, in base64 (see
-//! [`dns`](crate::dns)). Its answer has no code, but the DNS status, or a
+//! the `dns` module). Its answer has no code, but the DNS status, or a
 //! negative error number, and then the message that answers.
 
 use std::ffi::{CStr, CString};

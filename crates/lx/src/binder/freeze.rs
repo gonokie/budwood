@@ -84,7 +84,7 @@ pub fn frozen_info(devices: &[Arc<Context>], pid: u32) -> Result<Frozen, Errno> 
         let busy = u32::from(state.is_busy(pid)) * 2;
         for proc in state.of_pid(pid) {
             let info: &mut Frozen = found.get_or_insert_default();
-            info.sync |= u32::from(proc.freezing.refused) | busy;
+            info.sync |= u32::from(proc.freezing.refused) + busy;
             info.oneway |= u32::from(proc.freezing.oneway);
         }
     }
@@ -116,8 +116,8 @@ pub struct Freeze {
 }
 
 impl Freeze {
-    /// Refuses calls to process `pid` on all of `devices` from now on. The
-    /// rest is [`Freeze::finish`].
+    /// Refuses calls to process `pid` on all of `devices` from now on. Running
+    /// the rest waits for those under way to end.
     pub fn start(devices: Vec<Arc<Context>>, pid: u32, limit: Duration) -> Result<Self, Errno> {
         set_frozen(&devices, pid, true)?;
         Ok(Self {

@@ -1809,6 +1809,7 @@ mod tests {
         assert_eq!(info(10), told(0, 0));
         client.send(20, &call(9, 0), false, b"");
         assert_eq!(client.read(20), None);
+        assert_eq!(info(10), told(2, 0), "none was refused since");
         assert_eq!(received(manager.read(10), &[]).code, 9);
         client.send(21, &call(8, TF_ONE_WAY), false, b"");
         client.binder.seen(21);

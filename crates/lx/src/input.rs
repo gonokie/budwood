@@ -27,6 +27,10 @@ const DROPPED: u16 = 3;
 
 /// `ABS_MT_SLOT`: which of the touches the multitouch axes after it are of.
 pub const ABS_MT_SLOT: u16 = 0x2f;
+/// `ABS_MT_TRACKING_ID`: which touch a slot has, or -1 for none, which each
+/// starts with.
+const TRACKING_ID: u16 = 0x39;
+const NO_TOUCH: i32 = -1;
 /// `ABS_MT_TOUCH_MAJOR` to `ABS_MT_TOOL_Y`: the axes each slot has.
 const SLOT_AXES: std::ops::RangeInclusive<u16> = 0x30..=0x3d;
 
@@ -299,10 +303,11 @@ impl Handle {
                     return Err(Errno::EINVAL);
                 }
                 let last = has.axes.get(&ABS_MT_SLOT).ok_or(Errno::EINVAL)?.max;
+                let untouched = if axis == TRACKING_ID { NO_TOUCH } else { 0 };
                 let state = lock(&self.device.state);
                 let values = (0..=last)
                     .map(|slot| state.slots.get(&(slot, axis)).copied())
-                    .map(|value| value.unwrap_or(0).cast_unsigned());
+                    .map(|value| value.unwrap_or(untouched).cast_unsigned());
                 let mut out: Vec<u8> = words(&[axis.into()]);
                 out.extend(values.flat_map(u32::to_le_bytes));
                 out.truncate(arg.len());
@@ -400,6 +405,7 @@ mod tests {
                     (0, axis(9)),
                     (ABS_MT_SLOT, axis(1)),
                     (X, axis(1079)),
+                    (ID, axis(9)),
                     (0x3d, axis(5)),
                 ]),
             },
@@ -470,7 +476,7 @@ mod tests {
         };
         assert_eq!(bits(0), (4, vec![0, 1, 3]));
         assert_eq!(bits(1), (96, vec![30, 0x14a, 0x2ff]));
-        assert_eq!(bits(3), (8, vec![0, 0x2f, 0x35, 0x3d]));
+        assert_eq!(bits(3), (8, vec![0, 0x2f, 0x35, 0x39, 0x3d]));
         for none in [2, 4, 5, 0x11, 0x1f] {
             assert_eq!(bits(none), (8, vec![]), "{none}");
         }
@@ -517,6 +523,10 @@ mod tests {
         assert_eq!(slots(0x35, 8), Ok((0, vec![0x35, 5])));
         device.send(&[slot(0), (kind::ABS, 0x3d, 4)]);
         assert_eq!(slots(0x3d, 12), Ok((0, vec![0x3d, 4, 0])));
+        // One that never touched has no touch.
+        assert_eq!(slots(0x39, 12), Ok((0, vec![0x39, -1, -1])));
+        device.send(&[(kind::ABS, ID, 0)]);
+        assert_eq!(slots(0x39, 12), Ok((0, vec![0x39, 0, -1])));
         assert_eq!(slots(0, 12), Err(Errno::EINVAL), "no axis of a touch");
         assert_eq!(slots(0x36, 12), Err(Errno::EINVAL), "one it has not");
         assert_eq!(

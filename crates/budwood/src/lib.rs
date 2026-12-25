@@ -19,6 +19,7 @@ pub mod dnsresolver;
 mod elf;
 mod expected;
 pub mod gatekeeper;
+mod gestures;
 pub mod gralloc;
 pub mod health;
 pub mod init;

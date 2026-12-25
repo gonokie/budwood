@@ -16,11 +16,14 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::{LIT, Surface, app};
-use crate::apps::{Launcher, Manage, OnInstall, OnLauncher, OnStart, OnTask, OnUse, Task};
+use crate::apps::{
+    Launcher, Manage, OnDone, OnInstall, OnLauncher, OnPermissions, OnStart, OnTask, OnUse, Task,
+};
 use crate::bundle::Setup;
 use crate::compositor::Display;
 use crate::input::{Button, FIRST, Input};
 use crate::link::{Link, Message, PROTOCOL, talk};
+use crate::permissions::Permission;
 use crate::port::Named;
 use crate::scene::Screen;
 use crate::serving;
@@ -50,6 +53,8 @@ enum Waits {
     Started(OnStart),
     Used(OnUse),
     Installed(OnInstall),
+    May(OnPermissions),
+    Permitted(OnDone),
 }
 
 impl std::fmt::Debug for Waits {
@@ -59,6 +64,8 @@ impl std::fmt::Debug for Waits {
             Self::Started(_) => "Started",
             Self::Used(_) => "Used",
             Self::Installed(_) => "Installed",
+            Self::May(_) => "May",
+            Self::Permitted(_) => "Permitted",
         })
     }
 }
@@ -152,6 +159,22 @@ impl Manage for Arc<Far> {
         self.ask(Waits::Installed(on_install), |asked| Message::Install {
             asked,
             apks,
+        });
+    }
+
+    fn permissions(&self, package: String, on_permissions: OnPermissions) {
+        self.ask(Waits::May(on_permissions), |asked| Message::WhatMay {
+            asked,
+            package,
+        });
+    }
+
+    fn permit(&self, package: String, names: Vec<String>, gives: bool, on_done: OnDone) {
+        self.ask(Waits::Permitted(on_done), |asked| Message::Permit {
+            asked,
+            package,
+            names,
+            gives,
         });
     }
 }
@@ -301,6 +324,22 @@ impl Shows {
             Message::Installed { asked, why } => {
                 if let Some(Waits::Installed(on_install)) = far.answered(asked) {
                     on_install(why.map_or(Ok(()), Err));
+                }
+            }
+            Message::May { asked, known, why } => {
+                if let Some(Waits::May(on_permissions)) = far.answered(asked) {
+                    let part = |(name, (is_given, is_fixed))| Permission {
+                        name,
+                        is_given,
+                        is_fixed,
+                    };
+                    let known = known.into_iter().map(part).collect();
+                    on_permissions(why.map_or(Ok(known), Err));
+                }
+            }
+            Message::Permitted { asked, why } => {
+                if let Some(Waits::Permitted(on_done)) = far.answered(asked) {
+                    on_done(why.map_or(Ok(()), Err));
                 }
             }
             Message::Lent { number, first } => {

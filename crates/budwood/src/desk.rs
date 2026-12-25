@@ -8,9 +8,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub use crate::apps::{Launcher, OnInstall, OnLauncher};
+pub use crate::apps::{Launcher, OnDone, OnInstall, OnLauncher, OnPermissions};
 pub use crate::bundle::Setup;
 pub use crate::labels::Label;
+pub use crate::permissions::Permission;
 
 use crate::apps::Manage as _;
 use crate::window::far;
@@ -56,6 +57,19 @@ impl Desk {
     /// has joined.
     pub fn install(&self, apks: Vec<String>, on_install: OnInstall) {
         far::far().install(apks, on_install);
+    }
+
+    /// Asks what the app `package` asks to be let do. Android gives it the rest
+    /// by itself. Only once this has joined.
+    pub fn permissions(&self, package: &str, on_permissions: OnPermissions) {
+        far::far().permissions(package.to_owned(), on_permissions);
+    }
+
+    /// Lets the app `package` do what the permissions `names` say, or no
+    /// longer. Android ends an app that something is taken from. Only once this
+    /// has joined.
+    pub fn permit(&self, package: &str, names: Vec<String>, gives: bool, on_done: OnDone) {
+        far::far().permit(package.to_owned(), names, gives, on_done);
     }
 
     /// What the app `package` is called, and its icon, if that is known.

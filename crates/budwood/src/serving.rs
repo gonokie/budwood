@@ -24,6 +24,7 @@ use crate::bundle::Setup;
 use crate::compositor::{Display, HEADLESS};
 use crate::input::{self, Button, Input, Inputs};
 use crate::link::{Link, Message, PROTOCOL, talk};
+use crate::permissions::Permission;
 use crate::port::Right;
 use crate::scene::{Frame, Screen};
 use crate::turn::Turn;
@@ -437,6 +438,29 @@ impl Client {
                 };
                 apps.install(apks, Box::new(on_install));
             }
+            Message::WhatMay { asked, package } => {
+                let on_permissions = move |known: Result<Vec<Permission>, String>| {
+                    let part = |one: Permission| (one.name, (one.is_given, one.is_fixed));
+                    let (known, why) = match known {
+                        Ok(known) => (known.into_iter().map(part).collect(), None),
+                        Err(why) => (Vec::new(), Some(why)),
+                    };
+                    link.say(Message::May { asked, known, why });
+                };
+                apps.permissions(package, Box::new(on_permissions));
+            }
+            Message::Permit {
+                asked,
+                package,
+                names,
+                gives,
+            } => {
+                let on_done = move |done: Result<(), String>| {
+                    let why = done.err();
+                    link.say(Message::Permitted { asked, why });
+                };
+                apps.permit(package, names, gives, Box::new(on_done));
+            }
             message => {
                 if let Some((id, screen)) = self.shown.get() {
                     self.act(message, *id, screen, apps);
@@ -510,7 +534,7 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::apps::{OnInstall, OnLauncher, OnStart, OnTask, OnUse, Task};
+    use crate::apps::{OnDone, OnInstall, OnLauncher, OnPermissions, OnStart, OnTask, OnUse, Task};
     use crate::link::Heard;
     use crate::port::Named;
 
@@ -559,6 +583,24 @@ mod tests {
 
         fn focus(&self, id: i64) {
             self.note(format!("focus {id}"));
+        }
+
+        fn permissions(&self, package: String, on_permissions: OnPermissions) {
+            on_permissions(if package == "a.b" {
+                let name = "CAMERA".to_owned();
+                Ok(vec![Permission {
+                    name,
+                    is_given: true,
+                    is_fixed: false,
+                }])
+            } else {
+                Err("not there".into())
+            });
+        }
+
+        fn permit(&self, package: String, names: Vec<String>, gives: bool, on_done: OnDone) {
+            self.note(format!("permit {package} {names:?} {gives}"));
+            on_done(Ok(()));
         }
 
         fn install(&self, apks: Vec<String>, on_install: OnInstall) {
@@ -677,6 +719,47 @@ mod tests {
             "close 4",
         ];
         assert_eq!(*lock(&notes), all);
+    }
+
+    #[test]
+    fn permissions_are_told_and_changed_without_a_window() {
+        let (serving, noted) = serving();
+        let (link, mut heard, _port) = join(&serving, "may");
+        assert!(matches!(heard.next(), Some(Message::Welcome { .. })));
+        let package = || "a.b".to_owned();
+        link.say(Message::WhatMay {
+            asked: 1,
+            package: package(),
+        });
+        let known = vec![("CAMERA".to_owned(), (true, false))];
+        let may = Message::May {
+            asked: 1,
+            known,
+            why: None,
+        };
+        assert_eq!(heard.next(), Some(may));
+        link.say(Message::WhatMay {
+            asked: 2,
+            package: "c".into(),
+        });
+        let may = Message::May {
+            asked: 2,
+            known: Vec::new(),
+            why: Some("not there".into()),
+        };
+        assert_eq!(heard.next(), Some(may));
+        link.say(Message::Permit {
+            asked: 3,
+            package: package(),
+            names: vec!["CAMERA".into()],
+            gives: false,
+        });
+        let done = Message::Permitted {
+            asked: 3,
+            why: None,
+        };
+        assert_eq!(heard.next(), Some(done));
+        assert_eq!(*lock(&noted), [r#"permit a.b ["CAMERA"] false"#]);
     }
 
     #[test]

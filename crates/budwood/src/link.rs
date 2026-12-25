@@ -181,6 +181,10 @@ messages! {
     14 Returned(number: u32);
     /// Asks for an app to be installed, whose APKs are at these paths.
     15 Install(asked: u32, apks: Vec<String>);
+    /// Asks what an app asks to be let do.
+    16 WhatMay(asked: u32, package: String);
+    /// Lets an app do what these permissions say, or no longer.
+    17 Permit(asked: u32, package: String, names: Vec<String>, gives: bool);
 
     // Android's.
 
@@ -207,6 +211,11 @@ messages! {
     28 Shows(number: Option<u32>, turn: i32, filled: bool);
     /// The answer to `Install`: why it was not, if it was not.
     29 Installed(asked: u32, why: Option<String>);
+    /// The answer to `WhatMay`: each permission's name, whether the app has it,
+    /// and whether that is fixed. Or why it is not known.
+    30 May(asked: u32, known: Vec<(String, (bool, bool))>, why: Option<String>);
+    /// The answer to `Permit`: why not, if it was not done.
+    31 Permitted(asked: u32, why: Option<String>);
 }
 
 /// What is to be written.

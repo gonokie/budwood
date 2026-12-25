@@ -14,6 +14,7 @@ use lx::binder::parcel::{Parcel, Reader};
 use crate::compositor::Display;
 use crate::displays::{Displays, FIRST_STACK, Named};
 use crate::installs;
+use crate::permissions::{self, Permission};
 use crate::scene::Screen;
 use crate::transactions::Composer;
 use crate::windows::WINDOW_MANAGER_INTERFACE;
@@ -78,6 +79,12 @@ pub type OnStart = Box<dyn FnOnce(bool) + Send>;
 
 /// What is told that an app is installed, or why it is not.
 pub type OnInstall = Box<dyn FnOnce(Result<(), String>) + Send>;
+
+/// What is told of what an app asks to be let do, or why that is not known.
+pub type OnPermissions = Box<dyn FnOnce(Result<Vec<Permission>, String>) + Send>;
+
+/// What is told that something is done, or why it is not.
+pub type OnDone = Box<dyn FnOnce(Result<(), String>) + Send>;
 
 /// Writes the `Intent` that opens an app from the home screen: that of
 /// `package`, or what `launcher` says.
@@ -274,6 +281,13 @@ pub trait Manage: std::fmt::Debug + Send + Sync {
     /// Installs the app whose APKs are at the paths `apks`, and tells
     /// `on_install` why not if that does not work.
     fn install(&self, apks: Vec<String>, on_install: OnInstall);
+
+    /// Asks what the app `package` asks to be let do.
+    fn permissions(&self, package: String, on_permissions: OnPermissions);
+
+    /// Lets the app `package` do what the permissions `names` say, or no
+    /// longer.
+    fn permit(&self, package: String, names: Vec<String>, gives: bool, on_done: OnDone);
 }
 
 /// Puts apps on displays of their own.
@@ -382,6 +396,25 @@ impl Manage for Apps {
                 || Err("Android has ended".into()),
                 |composer| installs::install(composer, &apks),
             ));
+        });
+    }
+
+    fn permissions(&self, package: String, on_permissions: OnPermissions) {
+        let composer = self.composer.upgrade();
+        std::thread::spawn(move || {
+            let composer = composer.ok_or_else(|| "Android has ended".to_owned());
+            on_permissions(composer.and_then(|composer| permissions::of(composer, &package)));
+        });
+    }
+
+    fn permit(&self, package: String, names: Vec<String>, gives: bool, on_done: OnDone) {
+        let composer = self.composer.upgrade();
+        std::thread::spawn(move || {
+            let composer = composer.ok_or_else(|| "Android has ended".to_owned());
+            on_done(
+                composer
+                    .and_then(|composer| permissions::change(&composer, &package, &names, gives)),
+            );
         });
     }
 }

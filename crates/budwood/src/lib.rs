@@ -42,6 +42,7 @@ pub mod machine;
 pub mod mapper;
 pub mod names;
 pub mod netd;
+mod permissions;
 mod port;
 pub mod power;
 pub mod prepare;

@@ -713,14 +713,14 @@ fn listener(name: &CStr, methods: &[(&CStr, Method)]) -> Id {
     send!(made, c"new"; Id)
 }
 
-/// Has `method` of `listener` called when `window` says `what`.
-fn observe(listener: Id, window: Id, method: &CStr, what: &CStr) {
+/// Has the method `name` of `listener` called when `window` says `what`.
+fn observe(listener: Id, window: Id, name: &CStr, what: &CStr) {
     let center = send!(class(c"NSNotificationCenter"), c"defaultCenter"; Id);
     send!(
         center,
         c"addObserver:selector:name:object:",
         listener => Id,
-        selector(method) => Id,
+        selector(name) => Id,
         string(what) => Id,
         window => Id;
         ()

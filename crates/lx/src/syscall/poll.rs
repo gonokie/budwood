@@ -525,6 +525,7 @@ fn entry_fd(entry: &PollFd) -> usize {
 mod tests {
     use std::time::{Duration, Instant};
 
+    use super::{Kind, Poll, PollFd};
     use crate::errno::Errno;
     use crate::fs::{EPOLLET, EPOLLONESHOT};
     use crate::process::Process;
@@ -778,6 +779,121 @@ mod tests {
         let mut left = [0u8; 16];
         p.mm.read_user(scratch, &mut left).unwrap();
         assert_eq!(left, [0; 16]);
+    }
+
+    /// The ends of a new pipe, to read from and to write to.
+    fn pipe(p: &mut Process, buf: u64) -> [u64; 2] {
+        assert_eq!(p.syscall(nr::PIPE2, [buf, 0, 0, 0, 0, 0]), ret(0));
+        let mut raw = [0u8; 8];
+        p.mm.read_user(buf, &mut raw).unwrap();
+        [&raw[..4], &raw[4..]].map(|fd| u32::from_le_bytes(fd.try_into().unwrap()).into())
+    }
+
+    fn close(p: &mut Process, fd: u64) {
+        assert_eq!(p.syscall(nr::CLOSE, [fd, 0, 0, 0, 0, 0]), ret(0));
+    }
+
+    #[test]
+    fn pselect6_tells_of_ends_that_closed() {
+        let (mut p, scratch) = process();
+        let sets = [scratch + 256, scratch + 264, scratch + 272];
+        let ready = |p: &mut Process, fd| {
+            for set in sets {
+                write_set(p, set, &[fd]);
+            }
+            let args = [fd + 1, sets[0], sets[1], sets[2], 0, 0];
+            assert!(matches!(
+                p.syscall(nr::PSELECT6, args),
+                Ok(SyscallResult::Return(_))
+            ));
+            sets.map(|set| !read_set(p, set).is_empty())
+        };
+        // Nobody writes any more: reading does not wait, and finds the end.
+        let [read, write] = pipe(&mut p, scratch);
+        close(&mut p, write);
+        assert_eq!(ready(&mut p, read), [true, false, false]);
+        // Nobody reads any more: neither reading nor writing waits.
+        let [read, write] = pipe(&mut p, scratch);
+        close(&mut p, read);
+        assert_eq!(ready(&mut p, write), [true, true, false]);
+    }
+
+    #[test]
+    fn pselect6_ends_when_what_it_waits_for_is_closed() {
+        for index in 0..3 {
+            let (mut p, scratch) = process();
+            // Nothing to read, and no room to write.
+            let efd = eventfd(&mut p);
+            let full = u64::MAX - 1;
+            p.mm.write_user(scratch, &full.to_le_bytes()).unwrap();
+            if index == 1 {
+                assert_eq!(p.syscall(nr::WRITE, [efd, scratch, 8, 0, 0, 0]), ret(8));
+            }
+            let set = scratch + 256;
+            write_set(&mut p, set, &[efd]);
+            let mut args = [efd + 1, 0, 0, 0, 0, 0];
+            args[1 + index] = set;
+            let Ok(SyscallResult::Block(block)) = p.syscall(nr::PSELECT6, args) else {
+                panic!("nothing is ready");
+            };
+            close(&mut p, efd);
+            assert_eq!(
+                p.finish_block(&block, WaitEnd::Woken),
+                SyscallResult::Return(1),
+                "set {index}"
+            );
+            assert_eq!(read_set(&mut p, set), [efd]);
+        }
+    }
+
+    #[test]
+    fn pselect6_takes_sets_of_any_length() {
+        let (mut p, scratch) = process();
+        let efd = eventfd(&mut p);
+        assert_eq!(p.syscall(nr::DUP3, [efd, 100, 0, 0, 0, 0]), ret(100));
+        signal(&mut p, efd, scratch + 64);
+        let quiet = eventfd(&mut p);
+        let set = scratch + 256;
+        write_set(&mut p, set, &[quiet]);
+        write_set(&mut p, set + 8, &[100 - 64]);
+        // What is behind the set is not touched.
+        write_set(&mut p, set + 16, &[1]);
+        // With no end to the time, too, what is not ready is taken out.
+        assert_eq!(p.syscall(nr::PSELECT6, [101, set, 0, 0, 0, 0]), ret(1));
+        assert_eq!(read_set(&mut p, set), [0; 0]);
+        assert_eq!(read_set(&mut p, set + 8), [100 - 64]);
+        assert_eq!(read_set(&mut p, set + 16), [1]);
+    }
+
+    #[test]
+    fn waits_are_equal_if_all_they_wait_for_is() {
+        let select = |set: u64, size, fd, timeout| Poll {
+            kind: Kind::Select {
+                sets: [set, 0, 0],
+                size,
+                entries: vec![PollFd { fd, events: 1 }],
+                timeout,
+            },
+            until: None,
+        };
+        let one = select(8, 8, 3, 0);
+        assert_eq!(one, one.clone());
+        for other in [
+            select(16, 8, 3, 0),
+            select(8, 16, 3, 0),
+            select(8, 8, 4, 0),
+            select(8, 8, 3, 8),
+        ] {
+            assert_ne!(one, other);
+        }
+        let until = Some(Instant::now());
+        assert_ne!(
+            one,
+            Poll {
+                until,
+                ..one.clone()
+            }
+        );
     }
 
     #[test]

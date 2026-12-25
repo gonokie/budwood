@@ -289,6 +289,7 @@ impl Process {
             nr::CHDIR => self.sys_chdir(a0),
             nr::FCHDIR => self.sys_fchdir(a0),
             nr::UMASK => self.sys_umask(a0),
+            nr::MKNODAT => self.sys_mknodat(a0, a1, a2),
             nr::MKDIRAT => self.sys_mkdirat(a0, a1, a2),
             nr::UNLINKAT => self.sys_unlinkat(a0, a1, a2),
             nr::SYMLINKAT => self.sys_symlinkat(a0, a1, a2),

@@ -75,6 +75,8 @@ pub(crate) struct Thread {
     /// The SELinux contexts. A clone shares them, as an exec's surviving
     /// thread does; new threads and processes get a copy.
     pub(crate) security: crate::selinux::SharedAttrs,
+    /// Which of the process's [`Files`] it uses.
+    files: u32,
 }
 
 /// How a thread asked to be scheduled. It is only kept: macOS schedules the
@@ -109,6 +111,14 @@ impl Scheduling {
     }
 }
 
+/// What `CLONE_FILES` and `CLONE_FS` share between threads.
+#[derive(Debug, Clone)]
+struct Files {
+    fds: FdTable,
+    cwd: Vec<u8>,
+    umask: u32,
+}
+
 /// A guest process.
 #[derive(Debug)]
 pub struct Process {
@@ -120,8 +130,13 @@ pub struct Process {
     /// The user and group IDs; `ids` has the real ones.
     creds: Credentials,
     root: Root,
+    /// The current thread's, as `fds` and `umask` are.
     cwd: Vec<u8>,
     pub(crate) fds: FdTable,
+    /// Which [`Files`] those are, by the number threads have in `files`.
+    files: u32,
+    /// The others, of threads made with ones of their own.
+    other_files: BTreeMap<u32, Files>,
     /// Signal dispositions, shared by every thread.
     pub(crate) signals: SignalState,
     /// The live threads.
@@ -203,6 +218,8 @@ impl Process {
             root,
             cwd: cwd.guest,
             fds,
+            files: 0,
+            other_files: BTreeMap::new(),
             signals: SignalState::default(),
             threads: BTreeMap::from([(
                 ids.pid,
@@ -216,6 +233,7 @@ impl Process {
                     clear_child_tid: 0,
                     restart: None,
                     security: crate::selinux::SharedAttrs::default(),
+                    files: 0,
                 },
             )]),
             current: ids.pid,
@@ -336,6 +354,55 @@ impl Process {
     pub fn switch_to(&mut self, tid: Tid) {
         assert!(self.threads.contains_key(&tid), "no thread {tid}");
         self.current = tid;
+        self.use_files(self.thread().files);
+    }
+
+    /// Makes the [`Files`] of number `files` the ones in use.
+    fn use_files(&mut self, files: u32) {
+        if files == self.files {
+            return;
+        }
+        let new = self.other_files.remove(&files);
+        let new = new.expect("a thread's files are kept");
+        let old = Files {
+            fds: std::mem::replace(&mut self.fds, new.fds),
+            cwd: std::mem::replace(&mut self.cwd, new.cwd),
+            umask: std::mem::replace(&mut self.umask, new.umask),
+        };
+        self.other_files.insert(self.files, old);
+        self.files = files;
+    }
+
+    /// Gives thread `tid`, just made, a copy of the files it shares.
+    pub(crate) fn copy_files(&mut self, tid: Tid) {
+        let copy = Files {
+            fds: self.fds.clone(),
+            cwd: self.cwd.clone(),
+            umask: self.umask,
+        };
+        let last = self.other_files.last_key_value();
+        let number = 1 + last.map_or(self.files, |(&last, _)| last.max(self.files));
+        self.other_files.insert(number, copy);
+        self.thread_by_tid_mut(tid).files = number;
+    }
+
+    /// Closes the files no thread has any more. The record locks stay, as
+    /// they are the process's.
+    fn drop_unused_files(&mut self) {
+        if self.other_files.is_empty() {
+            return;
+        }
+        let mut used = self.threads.values().map(|thread| thread.files);
+        if !used.clone().any(|files| files == self.files)
+            && let Some(files) = used.next()
+        {
+            self.use_files(files);
+        }
+        let threads = &self.threads;
+        self.other_files
+            .retain(|&number, _| threads.values().any(|thread| thread.files == number));
+        // Some of them may have been sockets' last outside a queue.
+        self.kernel.names().collect();
     }
 
     /// The thread whose call is being handled.
@@ -451,6 +518,7 @@ impl Process {
             clear_child_tid,
             restart: None,
             security: parent.security.inherit(),
+            files: parent.files,
         };
         self.threads.insert(tid, thread);
         tid
@@ -462,6 +530,7 @@ impl Process {
         assert_ne!(tid, self.current, "a running thread cannot be abandoned");
         if self.threads.remove(&tid).is_some() {
             self.kernel.release_id(tid);
+            self.drop_unused_files();
         }
     }
 
@@ -473,6 +542,7 @@ impl Process {
         if self.current != self.ids.pid {
             self.kernel.release_id(self.current);
         }
+        self.drop_unused_files();
     }
 
     /// Records that the current thread sleeps on `waiter`.
@@ -508,6 +578,7 @@ impl Process {
     /// it can be reaped. A parent that waits in `vfork` goes on.
     pub fn close_files(&mut self) {
         self.fds.close_all();
+        self.other_files.clear();
         self.borrower = None;
         self.kernel().record_locks().release_all(self.ids.pid);
         // Some of them may have been sockets' last outside a queue.
@@ -640,6 +711,8 @@ impl Process {
             root: self.root.clone(),
             cwd: self.cwd.clone(),
             fds: self.fds.clone(),
+            files: self.files,
+            other_files: BTreeMap::new(),
             signals: self.signals.fork(),
             threads: BTreeMap::from([(child_pid, child_thread)]),
             current: child_pid,
@@ -729,6 +802,7 @@ impl Process {
         self.futexes.clear();
         self.kicks.clear();
         self.leader_status = None;
+        self.other_files.clear();
         for file in self.fds.close_cloexec() {
             self.drop_record_locks(&file);
         }

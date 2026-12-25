@@ -56,8 +56,12 @@ const UNSHARE_FLAGS: u64 =
 /// which threads ignore.
 const CSIGNAL: u64 = 0xff;
 
-/// What makes a thread rather than a process: everything shared.
-const THREAD_FLAGS: u64 = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+/// What makes a thread rather than a process.
+const LEAST_THREAD_FLAGS: u64 = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
+/// What it shares besides, or gets copies of: its descriptors, working
+/// directory and umask. Android's crash handler makes a thread with its own.
+const FILE_FLAGS: u64 = CLONE_FS | CLONE_FILES;
+const THREAD_FLAGS: u64 = LEAST_THREAD_FLAGS | FILE_FLAGS;
 /// Flags a new thread may also carry. `CLONE_SYSVSEM` needs nothing while
 /// System V semaphores do not exist, and `CLONE_DETACHED` is ignored, as on
 /// Linux.
@@ -308,10 +312,14 @@ impl Process {
         if flags & CLONE_VM == 0 || flags & (BORROWS + CLONE_THREAD) == BORROWS {
             return self.sys_fork(flags & !CLONE_VM, stack, parent_tid, tls, child_tid);
         }
-        if flags & THREAD_FLAGS != THREAD_FLAGS {
+        let own_files = flags & FILE_FLAGS == 0;
+        if flags & LEAST_THREAD_FLAGS != LEAST_THREAD_FLAGS
+            || !own_files && flags & FILE_FLAGS != FILE_FLAGS
+        {
             return Err(SysError::Unsupported(format!(
                 "clone with flags {flags:#x}: only fork (without CLONE_VM), vfork and threads \
-                 (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD) are supported"
+                 (CLONE_VM | CLONE_SIGHAND | CLONE_THREAD, with both or neither of CLONE_FS and \
+                 CLONE_FILES) are supported"
             )));
         }
         let unknown = flags & !(THREAD_FLAGS | THREAD_EXTRAS | CSIGNAL);
@@ -326,6 +334,9 @@ impl Process {
             0
         };
         let tid = self.add_thread(clear_child_tid);
+        if own_files {
+            self.copy_files(tid);
+        }
         // Linux ignores failures to store the ID, as here: the thread
         // exists either way.
         let id = tid.to_le_bytes();
@@ -779,6 +790,89 @@ mod tests {
         assert_eq!(second.tls, None);
         assert_eq!(read_u32(&mut p, ctid), second.tid, "CLONE_CHILD_SETTID");
         assert_eq!(second.tid, IDS.pid + 2);
+    }
+
+    #[test]
+    fn a_thread_may_have_files_of_its_own() {
+        let (mut p, scratch) = process();
+        let pipe = |p: &mut Process| {
+            assert_eq!(p.syscall(nr::PIPE2, [scratch, 0, 0, 0, 0, 0]), ret(0));
+            [0, 4].map(|at| u64::from(read_u32(p, scratch + at)))
+        };
+        let close = |p: &mut Process, fd| p.syscall(nr::CLOSE, [fd, 0, 0, 0, 0, 0]);
+        let umask = |p: &mut Process, mask| p.syscall(nr::UMASK, [mask, 0, 0, 0, 0, 0]);
+        let main = p.current_tid();
+        let [read, write] = pipe(&mut p);
+        assert_eq!(umask(&mut p, 0o27), ret(0o22));
+        let reader = Arc::clone(p.fds.get(to_usize(read)).unwrap());
+
+        let own = spawn(&mut p, LEAST_THREAD_FLAGS, [0; 4]).tid;
+        p.switch_to(own);
+        // It starts with what its maker has.
+        assert_eq!(umask(&mut p, 0o77), ret(0o27));
+        assert_eq!(close(&mut p, read), ret(0));
+        p.set_cwd(b"/own".to_vec());
+        // One it makes to share shares its own, and one not, a copy.
+        let friend = spawn(&mut p, THREAD_FLAGS, [0; 4]).tid;
+        let third = spawn(&mut p, LEAST_THREAD_FLAGS, [0; 4]).tid;
+        assert_eq!(close(&mut p, write), ret(0));
+        p.switch_to(friend);
+        assert_eq!(close(&mut p, write), err(Errno::EBADF));
+        assert_eq!(umask(&mut p, 0o77), ret(0o77));
+        p.switch_to(third);
+        assert_eq!(p.cwd(), b"/own");
+        assert_eq!(close(&mut p, read), err(Errno::EBADF));
+        assert_eq!(umask(&mut p, 0), ret(0o77));
+
+        // The main thread's are as they were.
+        p.switch_to(main);
+        assert_eq!(p.cwd(), b"/");
+        assert_eq!(umask(&mut p, 0o27), ret(0o27));
+        assert_eq!(close(&mut p, write), ret(0));
+        // The last writer closes with the thread that has it.
+        assert_eq!(reader.poll() & crate::wait::events::HUP, 0);
+        p.switch_to(third);
+        assert_eq!(p.syscall(nr::EXIT, [0; 6]), Ok(SyscallResult::ThreadExit));
+        assert_ne!(reader.poll() & crate::wait::events::HUP, 0);
+        p.switch_to(own);
+        assert_eq!(p.syscall(nr::EXIT, [0; 6]), Ok(SyscallResult::ThreadExit));
+        p.switch_to(friend);
+        assert_eq!(umask(&mut p, 0o1), ret(0o77), "still in use");
+        p.switch_to(main);
+        assert_eq!(close(&mut p, read), ret(0));
+
+        // A process a thread makes gets that thread's.
+        p.switch_to(friend);
+        let mut child = p.fork_process(None, 0).unwrap();
+        assert_eq!((child.cwd(), child.umask), (&b"/own"[..], 1));
+        let again = child.current_tid();
+        child.switch_to(again);
+        assert_eq!(child.umask, 1);
+    }
+
+    #[test]
+    fn a_thread_that_never_ran_leaves_no_files_open() {
+        let (mut p, scratch) = process();
+        assert_eq!(p.syscall(nr::PIPE2, [scratch, 0, 0, 0, 0, 0]), ret(0));
+        let [read, write] = [0, 4].map(|at| u64::from(read_u32(&mut p, scratch + at)));
+        let reader = Arc::clone(p.fds.get(to_usize(read)).unwrap());
+        let hung_up = || reader.poll() & crate::wait::events::HUP != 0;
+        let own = spawn(&mut p, LEAST_THREAD_FLAGS, [0; 4]).tid;
+        assert_eq!(p.syscall(nr::CLOSE, [write, 0, 0, 0, 0, 0]), ret(0));
+        assert!(!hung_up());
+        p.abandon_thread(own);
+        assert!(hung_up());
+    }
+
+    #[test]
+    fn a_process_that_ends_closes_its_threads_own_files() {
+        let (mut p, scratch) = process();
+        assert_eq!(p.syscall(nr::PIPE2, [scratch, 0, 0, 0, 0, 0]), ret(0));
+        let read = to_usize(u64::from(read_u32(&mut p, scratch)));
+        let reader = Arc::clone(p.fds.get(read).unwrap());
+        spawn(&mut p, LEAST_THREAD_FLAGS, [0; 4]);
+        p.close_files();
+        assert_ne!(reader.poll() & crate::wait::events::HUP, 0);
     }
 
     #[test]

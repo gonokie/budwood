@@ -41,14 +41,20 @@ stop it.
 
 To open one app by itself, with no phone around it, give its package in place of
 `--window`, such as `--app com.android.settings`. Its window waits while Android
-starts. Closing the last window ends budwood.
+starts. Closing it quits the app.
+
+Apps opened so share one Android for each root. The first starts it, unseen, and
+the others open on it in about a second. It ends 30 seconds after the last has
+closed. What it says goes to a file in `~/Library/Logs/budwood`, which is new
+each time it starts.
 
 Make Mac App, in the File menu, makes a Mac app of the app whose window is in
 front. It goes in the Applications folder of your home folder, with the app's
 name and icon, and opens from Finder, Spotlight or the Dock like any other. It
 uses the same Android root, so keep that where it is, and has a copy of budwood
-in it: make it again to have a newer one. Only one budwood with a window can use
-an Android root at a time, so quit one such app before you open another.
+in it: make it again to have a newer one. Up to eight can be open at a time. The
+phone's window has Android to itself: quit the apps before you open it, and it
+before them.
 
 budwood finds Homebrew's MoltenVK; `--vulkan` names another library. A program
 and its arguments may be given too, and then nothing is assumed: not the

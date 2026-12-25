@@ -1,8 +1,8 @@
 //! Apps on displays of their own, each in a window.
 //!
-//! Android is asked which app is in front ([`Apps::front`]), or what starts one
-//! ([`Apps::launcher`]). A new display is made for it ([`Apps::open`]), and once Android has given that a layer stack
-//! the app's task is moved there, or started there ([`Apps::start`]). A display that goes takes its app with it:
+//! Android is asked which app is in front ([`Manage::front`]), or what starts one
+//! ([`Manage::launcher`]). A new display is made for it ([`Manage::open`]), and once Android has given that a layer stack
+//! the app's task is moved there, or started there ([`Manage::start`]). A display that goes takes its app with it:
 //! WindowManager would move it to the first display otherwise.
 //!
 //! The calls and their layouts are Android 16's.
@@ -234,6 +234,40 @@ pub(crate) fn settle(
     .chain(shift)
 }
 
+/// What has apps on displays of their own.
+///
+/// What it is told to tell runs with the Binder device locked, or as
+/// messages are heard, so it must not wait.
+pub trait Manage: std::fmt::Debug + Send + Sync {
+    /// Gives `on_task` the task that has the keyboard.
+    fn front(&self, on_task: OnTask);
+
+    /// Makes `display`, shown on `screen`, for `task` if there is one yet, and
+    /// gives its ID.
+    fn open(&self, display: Display, screen: Arc<dyn Screen>, task: Option<&Task>) -> i64;
+
+    /// Tells `on_launcher` what opens the app `package`.
+    fn launcher(&self, package: &str, on_launcher: OnLauncher);
+
+    /// Starts `launcher` on display `id`, and tells `on_start` whether that
+    /// worked: it does not before Android uses the display and has its home
+    /// screen.
+    fn start(&self, id: i64, launcher: &Launcher, on_start: OnStart);
+
+    /// Display `id` is of `size` now.
+    fn resize(&self, id: i64, size: (i32, i32));
+
+    /// Takes away display `id`, and ends the app on it.
+    fn close(&self, id: i64);
+
+    /// Tells `on_use` whether display `id` has any task: one may show nothing,
+    /// as while Android sleeps.
+    fn is_used(&self, id: i64, on_use: OnUse);
+
+    /// Gives the keyboard to what is on display `id`.
+    fn focus(&self, id: i64);
+}
+
 /// Puts apps on displays of their own.
 #[derive(Debug)]
 pub struct Apps {
@@ -249,9 +283,18 @@ impl Apps {
         }
     }
 
-    /// Gives `on_task` the task that has the keyboard. It runs with the
-    /// Binder device locked, so it must not wait.
-    pub fn front(&self, on_task: OnTask) {
+    /// Android's own number for display `id`.
+    fn number(&self, id: i64) -> Option<i32> {
+        match self.displays.with_id(id) {
+            Named::First => Some(FIRST_STACK),
+            Named::Other(other) => other.number(),
+            Named::Gone => None,
+        }
+    }
+}
+
+impl Manage for Apps {
+    fn front(&self, on_task: OnTask) {
         let Some(composer) = self.composer.upgrade() else {
             return;
         };
@@ -263,16 +306,12 @@ impl Apps {
         composer.ask_tasks(GET_FOCUSED_ROOT_TASK_INFO, ask, on_reply);
     }
 
-    /// Makes `display`, shown on `screen`, for `task` if there is one yet, and
-    /// gives its ID.
-    pub fn open(&self, display: Display, screen: Arc<dyn Screen>, task: Option<&Task>) -> i64 {
+    fn open(&self, display: Display, screen: Arc<dyn Screen>, task: Option<&Task>) -> i64 {
         self.displays
             .add_for(display, screen, task.map(|task| task.id))
     }
 
-    /// Tells `on_launcher` what opens the app `package`. It runs as what
-    /// [`Apps::front`] is given does.
-    pub fn launcher(&self, package: &str, on_launcher: OnLauncher) {
+    fn launcher(&self, package: &str, on_launcher: OnLauncher) {
         let Some(composer) = self.composer.upgrade() else {
             return;
         };
@@ -287,10 +326,7 @@ impl Apps {
         composer.ask_packages(QUERY_INTENT_ACTIVITIES, ask, on_reply);
     }
 
-    /// Starts `launcher` on display `id`, and tells `on_start` whether that
-    /// worked: it does not before Android uses the display and has its home
-    /// screen. It runs as what [`Apps::front`] is given does.
-    pub fn start(&self, id: i64, launcher: &Launcher, on_start: OnStart) {
+    fn start(&self, id: i64, launcher: &Launcher, on_start: OnStart) {
         let Some((composer, number)) = self.composer.upgrade().zip(self.number(id)) else {
             on_start(false);
             return;
@@ -302,28 +338,15 @@ impl Apps {
         composer.ask_tasks(START_ACTIVITY, start(launcher, number), on_reply);
     }
 
-    /// Display `id` is of `size` now.
-    pub fn resize(&self, id: i64, size: (i32, i32)) {
+    fn resize(&self, id: i64, size: (i32, i32)) {
         self.displays.resize(id, size);
     }
 
-    /// Takes away display `id`, and ends the app on it.
-    pub fn close(&self, id: i64) {
+    fn close(&self, id: i64) {
         self.displays.remove(id);
     }
 
-    /// Android's own number for display `id`.
-    fn number(&self, id: i64) -> Option<i32> {
-        match self.displays.with_id(id) {
-            Named::First => Some(FIRST_STACK),
-            Named::Other(other) => other.number(),
-            Named::Gone => None,
-        }
-    }
-
-    /// Tells `on_use` whether display `id` has any task: one may show nothing,
-    /// as while Android sleeps. It runs as what [`Apps::front`] is given does.
-    pub fn is_used(&self, id: i64, on_use: OnUse) {
+    fn is_used(&self, id: i64, on_use: OnUse) {
         let Some((composer, number)) = self.composer.upgrade().zip(self.number(id)) else {
             // Android has not come to use it.
             on_use(Some(false));
@@ -337,8 +360,7 @@ impl Apps {
         composer.ask_tasks(GET_ALL_ROOT_TASK_INFOS_ON_DISPLAY, ask, on_reply);
     }
 
-    /// Gives the keyboard to what is on display `id`.
-    pub fn focus(&self, id: i64) {
+    fn focus(&self, id: i64) {
         if let Some((composer, number)) = self.composer.upgrade().zip(self.number(id)) {
             composer.tell_tasks(FOCUS_TOP_TASK, call(TASKS_INTERFACE, &[number]));
         }

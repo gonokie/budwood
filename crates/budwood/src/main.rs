@@ -3,8 +3,6 @@
 #![allow(clippy::print_stdout, reason = "--help and --version print to stdout")]
 
 use std::ffi::OsString;
-use std::fs::File;
-use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -33,6 +31,7 @@ use budwood::netd;
 use budwood::power;
 use budwood::properties::PropertyService;
 use budwood::scene::Screen;
+use budwood::serving;
 use budwood::settle;
 use budwood::suspend;
 use budwood::vold;
@@ -54,7 +53,7 @@ fn main() -> ExitCode {
     {
         arguments = own;
     }
-    match cli::parse(arguments.into_iter()) {
+    match cli::parse(arguments.clone().into_iter()) {
         Ok(Command::Run {
             mut config,
             root,
@@ -62,6 +61,7 @@ fn main() -> ExitCode {
             mut vulkan,
             window,
             app,
+            serves,
             offline,
             boots,
             program: _,
@@ -97,6 +97,15 @@ fn main() -> ExitCode {
                 vulkan: vulkan.clone(),
                 network,
             });
+            // The budwood that runs Android for this app does the rest.
+            if let (Some(package), None) = (&app, serves) {
+                let Some(setup) = setup else {
+                    complain("--app needs --root with an Android system");
+                    return ExitCode::from(EXIT_RUNTIME_ERROR);
+                };
+                complain(&budwood::window::run_app(setup, package.clone(), arguments));
+                return ExitCode::from(EXIT_RUNTIME_ERROR);
+            }
             let run = move |window| {
                 run(
                     &config,
@@ -109,19 +118,32 @@ fn main() -> ExitCode {
                 )
             };
             if window {
+                let setup = setup.unwrap_or_default();
+                // Two would both write to its files.
+                let claimed = match serving::claim_soon(&setup.root, serves.is_none()) {
+                    Ok(claimed) => claimed,
+                    Err(message) => {
+                        complain(&message);
+                        return ExitCode::from(EXIT_RUNTIME_ERROR);
+                    }
+                };
+                if let Some(hertz) = serves {
+                    let status = match serving::start(&setup, hertz, claimed) {
+                        Ok(shown) => run(Some(shown)),
+                        Err(why) => {
+                            complain(&why);
+                            EXIT_RUNTIME_ERROR
+                        }
+                    };
+                    serving::end();
+                    return ExitCode::from(status);
+                }
                 let side = |n: i32| u16::try_from(n).expect("a small display");
                 let size = (side(HEADLESS.width), side(HEADLESS.height));
-                // Two would both write to its files.
-                let in_use = setup.as_ref().map(|setup| only_one(&setup.root));
-                if let Some(Err(message)) = &in_use {
-                    complain(message);
-                    return ExitCode::from(EXIT_RUNTIME_ERROR);
-                }
                 let why =
-                    budwood::window::run(size, setup.unwrap_or_default(), app, |screen, inputs| {
-                        run(Some((screen, inputs)))
-                    });
+                    budwood::window::run(size, setup, |screen, inputs| run(Some((screen, inputs))));
                 complain(&why);
+                drop(claimed);
                 ExitCode::from(EXIT_RUNTIME_ERROR)
             } else {
                 ExitCode::from(run(None))
@@ -142,32 +164,22 @@ fn main() -> ExitCode {
     }
 }
 
+/// Whether this budwood runs Android for others, and has no window.
+fn serves_others() -> bool {
+    std::env::args_os()
+        .nth(1)
+        .is_some_and(|first| first == "--serve")
+}
+
 /// Says why budwood ends, in an alert too if it is a Mac app.
 fn complain(why: &str) {
     eprintln!("budwood: {why}");
-    if bundle::is_own() {
+    if serves_others() {
+        // They say so.
+        serving::fail(why);
+    } else if bundle::is_own() {
         budwood::window::alert(why);
     }
-}
-
-/// Has no other budwood show the Android at `root` until what this gives is
-/// closed.
-fn only_one(root: &Path) -> Result<Option<File>, String> {
-    // The root itself is locked by all who use it. One that is no Android
-    // root is refused later.
-    let Ok(file) = File::open(root.join("init.environ.rc")) else {
-        return Ok(None);
-    };
-    // SAFETY: flock has no memory-safety preconditions.
-    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-    // A file system may have no locks.
-    if !locked && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock {
-        return Err(format!(
-            "another app is open that uses the Android at {}. Quit it first",
-            root.display()
-        ));
-    }
-    Ok(Some(file))
 }
 
 /// Lets budwood have as many files open as macOS allows one program. All
@@ -318,7 +330,11 @@ fn run(
                 services.boot();
             }
             if window.is_some() {
-                services.when_up(budwood::window::app::android_is_up);
+                services.when_up(if serving::is_on() {
+                    serving::android_is_up
+                } else {
+                    budwood::window::app::android_is_up
+                });
             }
             let hears = starts && services.named(audio::SERVER).is_some();
             init_services = Some(Arc::new(services));
@@ -438,8 +454,8 @@ fn run(
             if let Some(inputs) = inputs {
                 input_devices = inputs.devices().to_vec();
                 // Those of the windows apps may have.
-                let ids = budwood::window::app::ids;
-                input_devices.extend(budwood::window::app::touchscreens());
+                let ids = input::ids;
+                input_devices.extend(input::touchscreens());
                 provided.push((
                     input::PORTS_PATH.as_bytes().to_vec(),
                     Arc::from(input::ports(ids()).into_bytes()),
@@ -459,7 +475,11 @@ fn run(
                 Arc::new(compositor.transactions(screen)),
             ));
             if let Some(apps) = compositor.apps() {
-                budwood::window::app::serve(apps);
+                if serving::is_on() {
+                    serving::serve(apps);
+                } else {
+                    budwood::window::app::serve(apps);
+                }
             }
             binder_services.push((compositor::NAME.to_owned(), Arc::new(compositor)));
         }

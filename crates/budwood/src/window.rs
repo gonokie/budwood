@@ -11,17 +11,19 @@
 //! AppKit is Objective-C, called here through its runtime: budwood needs
 //! little of it, and no other crate.
 
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::{CStr, CString, OsString, c_char, c_void};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use lx::clock;
 
 use crate::bundle::Setup;
+use crate::compositor::HEADLESS;
 use crate::gestures::{Act, Gestures, Phase};
-use crate::input::{Button, Inputs};
+use crate::input::{self, Button, Input, Inputs};
+use crate::port::Right;
 use crate::priority;
 use crate::scene::{Frame, Rows, Screen};
 use crate::turn::Turn;
@@ -93,6 +95,13 @@ unsafe extern "C" {
     fn IOSurfaceGetBaseAddress(surface: Id) -> *mut c_void;
     fn IOSurfaceGetBytesPerRow(surface: Id) -> usize;
     fn IOSurfaceIsInUse(surface: Id) -> bool;
+    fn IOSurfaceCreateMachPort(surface: Id) -> u32;
+    fn IOSurfaceLookupFromMachPort(port: u32) -> Id;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(object: Id);
 }
 
 /// `kCVPixelFormatType_32RGBA`: a byte each for red, green, blue and alpha.
@@ -148,10 +157,13 @@ macro_rules! send {
 
 pub mod app;
 mod controls;
+mod far;
 mod frame;
+mod lender;
 mod spin;
 
 use frame::Stage;
+pub(crate) use lender::Lender;
 
 /// Runs `body` with a pool for the objects it makes for a moment.
 fn pooled<T>(body: impl FnOnce() -> T) -> T {
@@ -172,6 +184,9 @@ struct Surface(Id);
 struct Buffer {
     surface: Surface,
     stale: Rows,
+    /// The number another process knows it by, and whether that has it now, if
+    /// such a one shows it.
+    lent: Option<(u32, bool)>,
 }
 
 impl Buffer {
@@ -180,7 +195,25 @@ impl Buffer {
         Some(Self {
             surface: Surface::new(width, height)?,
             stale: Rows::all(height),
+            lent: None,
         })
+    }
+
+    /// One for another process to show.
+    fn to_lend(size: (usize, usize)) -> Option<Self> {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let mut buffer = Self::new(size)?;
+        buffer.lent = Some((NEXT.fetch_add(1, Ordering::Relaxed), false));
+        Some(buffer)
+    }
+
+    /// Whether what it shows may still be read.
+    fn is_in_use(&self) -> bool {
+        match self.lent {
+            // macOS says it is, for as long as the other can.
+            Some((_, away)) => away,
+            None => self.surface.is_in_use(),
+        }
     }
 }
 
@@ -212,10 +245,32 @@ impl Surface {
         (!surface.is_null()).then_some(Self(surface))
     }
 
+    /// The one that `right` stands for.
+    fn from_right(right: &Right) -> Option<Self> {
+        // SAFETY: it takes any port, and gives null if it is not a surface's.
+        let surface = unsafe { IOSurfaceLookupFromMachPort(right.port()) };
+        (!surface.is_null()).then_some(Self(surface))
+    }
+
+    /// What gives another process this one.
+    fn right(&self) -> Option<Right> {
+        // SAFETY: a surface.
+        Right::from_port(unsafe { IOSurfaceCreateMachPort(self.0) })
+    }
+
     /// Whether the window server still reads it.
     fn is_in_use(&self) -> bool {
         // SAFETY: a surface.
         unsafe { IOSurfaceIsInUse(self.0) }
+    }
+
+    /// Shows it on `layer`.
+    fn show(&self, layer: Id) {
+        pooled(|| {
+            at_once(|| send!(layer, c"setContents:", self.0 => Id; ()));
+            // No event loop runs on this thread to do it.
+            send!(class(c"CATransaction"), c"flush"; ());
+        });
     }
 
     /// Draws the rows `which` of `frame` in it, `width` by `height`. Whether
@@ -239,6 +294,17 @@ impl Surface {
     }
 }
 
+impl Drop for Surface {
+    fn drop(&mut self) {
+        // A layer that shows it has it still.
+        // SAFETY: made or looked up for this, and not used again.
+        unsafe { CFRelease(self.0) };
+    }
+}
+
+// SAFETY: an `IOSurface` may be used from any thread.
+unsafe impl Send for Surface {}
+
 /// What the phone shows.
 #[derive(Debug)]
 struct Shown {
@@ -257,25 +323,68 @@ struct Frames {
     next: usize,
     /// The frame shown last.
     last: Frame,
+    /// Whether another process shows them.
+    lends: bool,
 }
 
 impl Frames {
+    /// None yet, for another process to show.
+    fn lent() -> Self {
+        Self {
+            lends: true,
+            ..Self::default()
+        }
+    }
+
+    /// Lends the picture at `i`: its number, and what gives the other process
+    /// its memory.
+    fn lend(&mut self, i: usize) -> (u32, Option<Right>) {
+        let buffer = &mut self.buffers[i];
+        let (number, away) = buffer.lent.as_mut().expect("one to lend");
+        *away = true;
+        (*number, buffer.surface.right())
+    }
+
+    fn has(&self, number: u32) -> bool {
+        let numbers = self.buffers.iter().filter_map(|buffer| buffer.lent);
+        numbers.into_iter().any(|(other, _)| other == number)
+    }
+
+    /// The other process shows picture `number` no longer.
+    fn take_back(&mut self, number: u32) {
+        let lent = self.buffers.iter_mut().filter_map(|b| b.lent.as_mut());
+        for (_, away) in lent.filter(|lent| lent.0 == number) {
+            *away = false;
+        }
+    }
+
+    fn buffer(size: (usize, usize), lends: bool) -> Option<Buffer> {
+        pooled(|| {
+            if lends {
+                Buffer::to_lend(size)
+            } else {
+                Buffer::new(size)
+            }
+        })
+    }
+
     /// Those of a display of `size`.
-    fn new(size: (usize, usize)) -> Option<Self> {
-        let buffers = (0..FRAMES).map(|_| pooled(|| Buffer::new(size)));
+    fn new(size: (usize, usize), lends: bool) -> Option<Self> {
+        let buffers = (0..FRAMES).map(|_| Self::buffer(size, lends));
         Some(Self {
             size,
             buffers: buffers.collect::<Option<_>>()?,
+            lends,
             ..Self::default()
         })
     }
 
-    /// Draws `frame` for a display of `size`, and gives the picture to show.
-    /// None if it looks as the last one does, unless it is wanted `anyway`, or
+    /// Draws `frame` for a display of `size`, and gives which picture to
+    /// show. None if it looks as the last one does, unless it is wanted `anyway`, or
     /// if it cannot.
-    fn draw(&mut self, frame: Frame, size: (usize, usize), anyway: bool) -> Option<Id> {
+    fn draw(&mut self, frame: Frame, size: (usize, usize), anyway: bool) -> Option<usize> {
         if size != self.size {
-            *self = Self::new(size)?;
+            *self = Self::new(size, self.lends)?;
         }
         let changes = frame.changes(&self.last, size);
         if changes.is_empty() && !anyway {
@@ -288,11 +397,11 @@ impl Frames {
         let count = self.buffers.len();
         let free = (0..count)
             .map(|i| (self.next + i) % count)
-            .find(|&i| !self.buffers[i].surface.is_in_use());
+            .find(|&i| !self.buffers[i].is_in_use());
         // One on the display is left alone while another can be had.
         if free.is_none()
             && count < MOST_FRAMES
-            && let Some(new) = pooled(|| Buffer::new(size))
+            && let Some(new) = Self::buffer(size, self.lends)
         {
             self.buffers.insert(self.next, new);
         }
@@ -302,21 +411,15 @@ impl Frames {
             return None;
         }
         buffer.stale = Rows::none(size.1);
-        let picture = buffer.surface.0;
         self.next = (i + 1) % self.buffers.len();
-        Some(picture)
+        Some(i)
     }
 
     /// Shows `frame` of a display of `size` on `layer`.
     fn show(&mut self, frame: Frame, size: (usize, usize), layer: Id) {
-        let Some(picture) = self.draw(frame, size, false) else {
-            return;
-        };
-        pooled(|| {
-            at_once(|| send!(layer, c"setContents:", picture => Id; ()));
-            // No event loop runs on this thread to do it.
-            send!(class(c"CATransaction"), c"flush"; ());
-        });
+        if let Some(i) = self.draw(frame, size, false) {
+            self.buffers[i].surface.show(layer);
+        }
     }
 
     /// The surface shown last.
@@ -473,9 +576,10 @@ impl Screen for Window {
         let turns = turn != turned();
         shown.turn = turn;
         let picture = shown.frames.draw(frame, turn.size(self.size), turns);
-        let Some(picture) = picture else {
+        let Some(i) = picture else {
             return;
         };
+        let picture = shown.frames.buffers[i].surface.0;
         let angle = shown.frames.last.angle();
         pooled(|| {
             if turns {
@@ -611,10 +715,37 @@ pub fn alert(why: &str) {
 /// status `guest` gives, or with 0 once the window is closed. It returns only
 /// if there can be no window, with why.
 pub fn run(
+    size: (u16, u16),
+    setup: Setup,
+    guest: impl FnOnce(Arc<dyn Screen>, Arc<Inputs>) -> u8 + Send + 'static,
+) -> String {
+    let inputs = Arc::new(Inputs::new(size.0, size.1));
+    input::prepare(&inputs);
+    let heard: Arc<dyn Input> = Arc::<Inputs>::clone(&inputs);
+    show(size, setup, None, &heard, |window| guest(window, inputs))
+}
+
+/// Opens a window for the app `package`, on the Android of `setup` that all
+/// such apps share. Another budwood runs that, started with `arguments` if there
+/// is none. It ends and returns as [`run`] does.
+pub fn run_app(setup: Setup, package: String, arguments: Vec<OsString>) -> String {
+    let side = |side: i32| u16::try_from(side).expect("a small display");
+    let size = (side(HEADLESS.width), side(HEADLESS.height));
+    let joins = setup.clone();
+    let inputs: Arc<dyn Input> = Arc::<far::Far>::clone(far::far());
+    show(size, setup, Some(package), &inputs, move |_| {
+        app::fail(&far::join(&joins, &arguments))
+    })
+}
+
+/// Opens a window for a display, or an app `alone`, that `inputs` hears, and
+/// runs `guest` on another thread.
+fn show(
     (width, height): (u16, u16),
     setup: Setup,
     alone: Option<String>,
-    guest: impl FnOnce(Arc<dyn Screen>, Arc<Inputs>) -> u8 + Send + 'static,
+    inputs: &Arc<dyn Input>,
+    guest: impl FnOnce(Arc<Window>) -> u8 + Send + 'static,
 ) -> String {
     let app = send!(class(c"NSApplication"), c"sharedApplication"; Id);
     app::show_only(alone, setup);
@@ -624,23 +755,21 @@ pub fn run(
     };
     let stage = window.stage;
     let window = Arc::new(window);
-    let inputs = Arc::new(Inputs::new(width, height));
-    controls::act_on(Arc::clone(&window), Arc::clone(&inputs));
+    controls::act_on(Arc::clone(&window), Arc::clone(inputs));
     let shown = pooled(|| {
-        app::prepare(stage.window, &inputs);
+        app::prepare(stage.window);
         app::open_alone()
     });
     if !shown {
         return "cannot make the app's window".into();
     }
-    let heard = Arc::clone(&inputs);
     let spawned = std::thread::Builder::new()
         .name("budwood-guest".into())
         // As much as a process's first thread has.
         .stack_size(8 << 20)
         .spawn(move || {
             priority::user_waits();
-            let status = guest(window, inputs);
+            let status = guest(window);
             std::process::exit(status.into());
         });
     if let Err(e) = spawned {
@@ -677,13 +806,13 @@ pub fn run(
                 turn: turned(),
                 still: !spin::goes_on(),
             };
-            act(gestures.rest(now()), &gestures, face, &heard);
+            act(gestures.rest(now()), &gestures, face, &**inputs);
             if event.is_null() {
                 return;
             }
             let taken = app::heard(event).unwrap_or_else(|| {
-                stage.hear(event, &heard, &mut held);
-                hear(face, event, &heard, &mut gestures)
+                stage.hear(event, &**inputs, &mut held);
+                hear(face, event, &**inputs, &mut gestures)
             });
             if !taken {
                 send!(app, c"sendEvent:", event => Id; ());
@@ -723,7 +852,7 @@ const FLAG_KEYS: [(u16, u64); 7] = [
 
 /// Tells `inputs` of `event`, if it happened to `face`. Whether AppKit is not to
 /// have it too.
-fn hear(face: Face, event: Id, inputs: &Inputs, gestures: &mut Gestures) -> bool {
+fn hear(face: Face, event: Id, inputs: &dyn Input, gestures: &mut Gestures) -> bool {
     let view = face.view;
     let kind = send!(event, c"type"; u64);
     let flags = send!(event, c"modifierFlags"; u64);
@@ -792,7 +921,7 @@ fn hear(face: Face, event: Id, inputs: &Inputs, gestures: &mut Gestures) -> bool
 static LIT: AtomicBool = AtomicBool::new(true);
 
 /// Has Android turn its display on if it is off. Whether it was.
-fn wake(inputs: &Inputs) -> bool {
+fn wake(inputs: &dyn Input) -> bool {
     let off = !LIT.load(Ordering::Relaxed);
     if off {
         inputs.button(Button::Wake, true);
@@ -810,7 +939,7 @@ fn now() -> Duration {
 
 /// Takes `event`, a gesture on the trackpad or a turn of a mouse's wheel, for
 /// `face`.
-fn gesture(face: Face, event: Id, inputs: &Inputs, gestures: &mut Gestures) {
+fn gesture(face: Face, event: Id, inputs: &dyn Input, gestures: &mut Gestures) {
     let view = face.view;
     let at = frame::place(view, event);
     let bounds = send!(view, c"bounds"; Rect);
@@ -853,7 +982,7 @@ fn gesture(face: Face, event: Id, inputs: &Inputs, gestures: &mut Gestures) {
 }
 
 /// Has the touchscreen of `face` do what `gestures` did.
-fn act(done: Option<Act>, gestures: &Gestures, face: Face, inputs: &Inputs) {
+fn act(done: Option<Act>, gestures: &Gestures, face: Face, inputs: &dyn Input) {
     #[expect(clippy::cast_possible_truncation, reason = "near the display")]
     let on_panel = |at: (f64, f64)| {
         let at = (at.0.round() as i32, at.1.round() as i32);
@@ -913,7 +1042,12 @@ fn on_display(at: Point, bounds: Rect, size: (u16, u16)) -> (i32, i32) {
 fn open(app: Id, width: u16, height: u16) -> Option<Window> {
     send!(app, c"setActivationPolicy:", REGULAR => i64; bool);
     let size = (usize::from(width), usize::from(height));
-    let frames = Frames::new(size);
+    // An app's window has its own.
+    let frames = if app::is_alone() {
+        Some(Frames::default())
+    } else {
+        Frames::new(size, false)
+    };
     let screen = send!(class(c"NSScreen"), c"mainScreen"; Id);
     let scale = send!(screen, c"backingScaleFactor"; f64);
     let visible = send!(screen, c"visibleFrame"; Rect);
@@ -1023,6 +1157,41 @@ mod tests {
         assert_eq!(place(area(700.0, 100.0, 400.0, 800.0)), (500.0, 300.0));
         assert_eq!(place(area(0.0, 100.0, 400.0, 800.0)), (0.0, 300.0));
         assert_eq!(place(area(1400.0, -500.0, 400.0, 800.0)), (1000.0, 50.0));
+    }
+
+    #[test]
+    fn a_picture_lent_is_left_alone_until_it_is_back() {
+        let mut frames = Frames::lent();
+        let size = (4, 2);
+        let lend = |frames: &mut Frames, size| {
+            let i = frames.draw(Frame::default(), size, true).unwrap();
+            frames.lend(i).0
+        };
+        let all: Vec<u32> = (0..MOST_FRAMES).map(|_| lend(&mut frames, size)).collect();
+        let unlike: std::collections::BTreeSet<_> = all.iter().collect();
+        assert_eq!(unlike.len(), MOST_FRAMES, "each is another");
+        frames.take_back(all[4]);
+        frames.take_back(0);
+        assert_eq!(lend(&mut frames, size), all[4]);
+        // None is back, and there are no more to be had.
+        assert!(all.contains(&lend(&mut frames, size)));
+        let other = lend(&mut frames, (2, 2));
+        assert!(frames.has(other) && !all.iter().any(|&old| frames.has(old)));
+    }
+
+    #[test]
+    fn a_surface_is_the_same_memory_for_who_is_given_it() {
+        let surface = pooled(|| Surface::new(4, 2)).unwrap();
+        let other = Surface::from_right(&surface.right().unwrap()).unwrap();
+        let first = |surface: &Surface| {
+            // SAFETY: a surface, whose memory is there while it is.
+            unsafe { IOSurfaceGetBaseAddress(surface.0) }.cast::<u32>()
+        };
+        // SAFETY: its first pixel.
+        unsafe { first(&surface).write_volatile(7) };
+        drop(surface);
+        // SAFETY: as above.
+        assert_eq!(unsafe { first(&other).read_volatile() }, 7);
     }
 
     #[test]

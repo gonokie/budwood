@@ -1,0 +1,742 @@
+//! Android for several Mac apps at once.
+//!
+//! An app shown alone (`--app`) runs no Android of its own. It joins the
+//! budwood that runs the one of its root, or starts that first. That one has
+//! no window: each app says what is done to its own (`link.rs`), and is
+//! lent the pictures to show there. It ends once no app has used it for a
+//! while.
+//!
+//! It listens on a socket in the user's own temporary directory, whose name is
+//! the root's.
+
+use std::ffi::CStr;
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use crate::apps::{Launcher, Manage};
+use crate::bundle::Setup;
+use crate::compositor::{Display, HEADLESS};
+use crate::input::{self, Button, Input, Inputs};
+use crate::link::{Link, Message, PROTOCOL, talk};
+use crate::port::Right;
+use crate::scene::{Frame, Screen};
+use crate::turn::Turn;
+use crate::window::Lender;
+
+/// How long Android runs on with no app: another opens at once meanwhile.
+const IDLE: Duration = Duration::from_secs(30);
+/// How long one that ends has, and one that starts waits for it.
+const ENDS: Duration = Duration::from_secs(2);
+/// How long those who join are told why Android ended.
+const TELLS: Duration = Duration::from_secs(1);
+/// The longest side a display may have, and its fastest rate.
+const LONGEST: i32 = 1 << 14;
+const FASTEST: u16 = 240;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Every update leaves the state consistent.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Has no other budwood show the Android at `root` until what this gives is
+/// closed.
+pub fn claim(root: &Path) -> Result<Option<File>, String> {
+    // The root itself is locked by all who use it. One that is no Android
+    // root is refused later.
+    let Ok(file) = File::open(root.join("init.environ.rc")) else {
+        return Ok(None);
+    };
+    // SAFETY: flock has no memory-safety preconditions.
+    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    // A file system may have no locks.
+    if !locked && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock {
+        return Err(format!(
+            "another app is open that uses the Android at {}. Quit it first",
+            root.display()
+        ));
+    }
+    Ok(Some(file))
+}
+
+/// Does [`claim`], waiting a while for one that ends. If it `asks`, an Android
+/// there that no app uses does.
+pub fn claim_soon(root: &Path, asks: bool) -> Result<Option<File>, String> {
+    let claimed = claim(root);
+    if claimed.is_ok() {
+        return claimed;
+    }
+    if asks
+        && let Some(stream) = socket(root).and_then(|path| UnixStream::connect(path).ok())
+        && let Ok((link, mut heard)) = talk(stream)
+    {
+        link.say(Message::Leave {});
+        // Until it has gone, or says that it stays.
+        heard.next();
+    }
+    let start = Instant::now();
+    loop {
+        let claimed = claim(root);
+        if claimed.is_ok() || start.elapsed() > ENDS {
+            return claimed;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Where the budwood that runs the Android at `root` listens.
+pub(crate) fn socket(root: &Path) -> Option<PathBuf> {
+    let mut path = [0_u8; 1024];
+    // SAFETY: `path` has room for as many bytes as are said.
+    let len = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            path.as_mut_ptr().cast(),
+            path.len(),
+        )
+    };
+    if len == 0 || len > path.len() {
+        return None;
+    }
+    let directory = CStr::from_bytes_until_nul(&path).ok()?;
+    let directory = Path::new(std::ffi::OsStr::from_bytes(directory.to_bytes()));
+    Some(directory.join(format!("budwood-{}.sock", name(root)?)))
+}
+
+/// A name for `root`, the same whichever path leads there.
+pub(crate) fn name(root: &Path) -> Option<String> {
+    let root = root.metadata().ok()?;
+    Some(format!("{:x}-{:x}", root.dev(), root.ino()))
+}
+
+/// The network options, as those who join compare them.
+pub(crate) fn network(setup: &Setup) -> String {
+    let options = setup.network.iter().map(|option| option.to_string_lossy());
+    options.collect::<Vec<_>>().join(" ")
+}
+
+/// An app that joined.
+#[derive(Debug)]
+struct Client {
+    link: Link,
+    /// Its display's ID, and what shows that, once it has a window.
+    shown: OnceLock<(i64, Arc<Lender>)>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    clients: Vec<Arc<Client>>,
+    /// Whether Android has started, and its display is on.
+    up: bool,
+    lit: bool,
+    /// Whether it ends, and why if it could not go on.
+    leaves: bool,
+    failed: Option<String>,
+}
+
+/// Android, as the apps that joined know it.
+#[derive(Debug)]
+struct Serving {
+    network: String,
+    state: Mutex<State>,
+    changed: Condvar,
+    /// What has apps on displays, once Android runs.
+    apps: OnceLock<Box<dyn Manage>>,
+    /// Held while an app is given a display.
+    opening: Mutex<()>,
+}
+
+/// The one of this process, if it runs Android for others.
+static SERVING: OnceLock<Arc<Serving>> = OnceLock::new();
+
+/// Runs Android for apps to join, from here on: with `setup`, on a Mac whose
+/// screen shows `hertz` frames a second. Gives what the first display, which
+/// nobody sees, is shown on and touched with. `claimed` is held until the end.
+pub fn start(
+    setup: &Setup,
+    hertz: u16,
+    claimed: Option<File>,
+) -> Result<(Arc<dyn Screen>, Arc<Inputs>), String> {
+    // The Terminal it was started from may close. A session of its own would
+    // do too, but Zygote may not lead one.
+    // SAFETY: the signal is only ignored.
+    unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+    let path = socket(&setup.root).ok_or("macOS has no temporary directory for its user")?;
+    // One that ended by force left its own. No other is there: this has the
+    // claim.
+    let _ = std::fs::remove_file(&path);
+    let failed = |e| format!("cannot listen at {}: {e}", path.display());
+    let listener = UnixListener::bind(&path).map_err(failed)?;
+    let serving = Arc::new(Serving::new(network(setup)));
+    let _ = SERVING.set(Arc::clone(&serving));
+    let side = |side: i32| u16::try_from(side).expect("a small display");
+    let inputs = Arc::new(Inputs::new(side(HEADLESS.width), side(HEADLESS.height)));
+    input::prepare(&inputs);
+    let hears = Arc::clone(&serving);
+    let rests = move || {
+        serving.rest();
+        // None who joins from here on finds it; the claim goes with this.
+        let _ = std::fs::remove_file(&path);
+        drop(claimed);
+        std::process::exit(0);
+    };
+    let spawn = |name: &str, work: Box<dyn FnOnce() + Send>| {
+        let thread = std::thread::Builder::new().name(name.to_owned());
+        thread
+            .spawn(work)
+            .map_err(|e| format!("cannot start a thread: {e}"))
+    };
+    spawn("budwood-rests", Box::new(rests))?;
+    spawn("budwood-joins", Box::new(move || hears.listen(&listener)))?;
+    crate::priority::user_waits();
+    let screen = Unseen {
+        hertz: hertz.clamp(1, FASTEST),
+    };
+    Ok((Arc::new(screen), inputs))
+}
+
+/// Whether this process runs Android for others.
+pub fn is_on() -> bool {
+    SERVING.get().is_some()
+}
+
+/// Has the apps be on `apps`'s displays.
+pub fn serve(apps: impl Manage + 'static) {
+    if let Some(serving) = SERVING.get() {
+        // There is one compositor, which says so once.
+        let _ = serving.apps.set(Box::new(apps));
+    }
+}
+
+/// Android has started.
+pub fn android_is_up() {
+    if let Some(serving) = SERVING.get() {
+        serving.tell(|state| state.up = true, &Message::Up {});
+    }
+}
+
+/// Tells the apps `why` Android cannot go on. The first reason counts.
+pub fn fail(why: &str) {
+    if let Some(serving) = SERVING.get() {
+        serving.fail(why);
+    }
+}
+
+/// Android has ended: those who joined hear of it before this process ends.
+pub fn end() {
+    fail("Android has ended");
+    std::thread::sleep(TELLS);
+}
+
+/// The first display's screen: nobody sees it.
+#[derive(Debug)]
+struct Unseen {
+    hertz: u16,
+}
+
+impl Screen for Unseen {
+    fn show(&self, _: Frame, _: (usize, usize), _: Turn) {}
+
+    fn when_turned(&self, _: Box<dyn Fn(Turn) + Send + Sync>) {}
+
+    fn light(&self, on: bool) {
+        if let Some(serving) = SERVING.get() {
+            serving.tell(|state| state.lit = on, &Message::Lit { on });
+        }
+    }
+
+    fn hertz(&self) -> u16 {
+        self.hertz
+    }
+}
+
+impl Serving {
+    fn new(network: String) -> Self {
+        Self {
+            network,
+            state: Mutex::new(State {
+                lit: true,
+                ..State::default()
+            }),
+            changed: Condvar::new(),
+            apps: OnceLock::new(),
+            opening: Mutex::default(),
+        }
+    }
+
+    /// Changes the state, and says `message` to all who joined.
+    fn tell(&self, change: impl FnOnce(&mut State), message: &Message) {
+        let mut state = lock(&self.state);
+        change(&mut state);
+        for client in &state.clients {
+            client.link.say(message.clone());
+        }
+    }
+
+    fn fail(&self, why: &str) {
+        let first = |state: &mut State| {
+            state.failed.get_or_insert_with(|| why.to_owned());
+        };
+        self.tell(first, &Message::Refused { why: why.into() });
+    }
+
+    /// Waits until no app has used it for a while, or it is to leave.
+    fn rest(&self) {
+        let mut state = lock(&self.state);
+        while !state.leaves {
+            let used = |state: &mut State| !state.clients.is_empty();
+            state = self
+                .changed
+                .wait_while(state, used)
+                .unwrap_or_else(PoisonError::into_inner);
+            let idle = |state: &mut State| state.clients.is_empty() && !state.leaves;
+            let (rested, waited) = self
+                .changed
+                .wait_timeout_while(state, IDLE, idle)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = rested;
+            state.leaves |= waited.timed_out();
+        }
+    }
+
+    fn listen(self: &Arc<Self>, listener: &UnixListener) {
+        for stream in listener.incoming() {
+            let serving = Arc::clone(self);
+            // One that cannot be heard finds the socket closed.
+            if let Ok(stream) = stream {
+                let _ = std::thread::Builder::new()
+                    .name("budwood-app".into())
+                    .spawn(move || serving.hear(stream));
+            }
+        }
+    }
+
+    /// Takes the first message of another: the port its pictures go to, if it
+    /// joins, or why it cannot.
+    fn greet(&self, first: Option<Message>) -> Result<Option<Right>, &'static str> {
+        match first {
+            Some(Message::Hello { protocol, .. }) if protocol != PROTOCOL => Err(
+                "apps made by another version of budwood are open. Quit them, or make this one \
+                 again",
+            ),
+            Some(Message::Hello { network, .. }) if network != self.network => Err(
+                "apps are open that use the same Android with other network options. Quit them \
+                 first",
+            ),
+            Some(Message::Hello { port, .. }) => Right::named(&port)
+                .map(Some)
+                .ok_or("macOS does not let budwood share pictures"),
+            Some(Message::Leave {}) => {
+                let mut state = lock(&self.state);
+                if !state.clients.is_empty() {
+                    return Err("it is used");
+                }
+                state.leaves = true;
+                self.changed.notify_all();
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Does what an app at the other end of `stream` says, until it goes.
+    fn hear(&self, stream: UnixStream) {
+        crate::priority::user_waits();
+        let Ok((link, mut heard)) = talk(stream) else {
+            return;
+        };
+        let port = match self.greet(heard.next()) {
+            Ok(Some(port)) => port,
+            // This process ends, or the other says what it should not.
+            Ok(None) => {
+                heard.next();
+                return;
+            }
+            Err(why) => {
+                link.say(Message::Refused { why: why.into() });
+                // Until it has heard, and goes.
+                heard.next();
+                return;
+            }
+        };
+        link.lend_to(port);
+        let client = Arc::new(Client {
+            link: link.clone(),
+            shown: OnceLock::new(),
+        });
+        {
+            let mut state = lock(&self.state);
+            if state.leaves {
+                // It starts another.
+                return;
+            }
+            link.say(match &state.failed {
+                Some(why) => Message::Refused { why: why.clone() },
+                None => Message::Welcome {
+                    up: state.up,
+                    lit: state.lit,
+                },
+            });
+            state.clients.push(Arc::clone(&client));
+            self.changed.notify_all();
+        }
+        while let Some(message) = heard.next() {
+            if let Some(apps) = self.apps.get() {
+                client.take(message, apps.as_ref(), &self.opening);
+            }
+        }
+        // It has gone, and so does what is on its display.
+        if let Some((apps, (id, _))) = self.apps.get().zip(client.shown.get()) {
+            if let Some(inputs) = input::beside(*id) {
+                inputs.release();
+            }
+            apps.close(*id);
+        }
+        let mut state = lock(&self.state);
+        state.clients.retain(|other| !Arc::ptr_eq(other, &client));
+        self.changed.notify_all();
+    }
+}
+
+impl Client {
+    /// Does what `message` says.
+    fn take(&self, message: Message, apps: &dyn Manage, opening: &Mutex<()>) {
+        let link = self.link.clone();
+        match message {
+            Message::WhatOpens { asked, package } => {
+                let on_launcher = move |known: Option<Option<Launcher>>| {
+                    let names = |launcher: Launcher| (launcher.package, launcher.class);
+                    let known = known.map(|launcher| launcher.map(names));
+                    link.say(Message::Opens { asked, known });
+                };
+                apps.launcher(&package, Box::new(on_launcher));
+            }
+            Message::Open {
+                width,
+                height,
+                dpi,
+                hertz,
+            } => {
+                let display = Display {
+                    width: width.clamp(1, LONGEST),
+                    height: height.clamp(1, LONGEST),
+                    dpi: dpi.max(1),
+                    hertz: hertz.clamp(1, FASTEST),
+                };
+                self.open(display, apps, opening);
+            }
+            message => {
+                if let Some((id, screen)) = self.shown.get() {
+                    self.act(message, *id, screen, apps);
+                }
+            }
+        }
+    }
+
+    /// Gives it a display, unless it has one.
+    fn open(&self, display: Display, apps: &dyn Manage, opening: &Mutex<()>) {
+        let _one = lock(opening);
+        if self.shown.get().is_some() {
+            return;
+        }
+        let screen = Arc::new(Lender::new(self.link.clone(), display.hertz));
+        let id = apps.open(display, Arc::<Lender>::clone(&screen), None);
+        let Some(inputs) = input::beside(id) else {
+            // Android has no touchscreen for more.
+            apps.close(id);
+            self.link.say(Message::Refused {
+                why: format!("{} apps are open, which is the most", input::MOST),
+            });
+            return;
+        };
+        inputs.resize((display.width, display.height));
+        let _ = self.shown.set((id, screen));
+    }
+
+    /// Does what `message` says to display `id`, its own.
+    fn act(&self, message: Message, id: i64, screen: &Lender, apps: &dyn Manage) {
+        let Some(inputs) = input::beside(id) else {
+            return;
+        };
+        let link = self.link.clone();
+        match message {
+            Message::Start {
+                asked,
+                package,
+                class,
+            } => {
+                let launcher = Launcher { package, class };
+                let on_start = move |has| link.say(Message::Started { asked, has });
+                apps.start(id, &launcher, Box::new(on_start));
+            }
+            Message::Resize { width, height } => {
+                let size = (width.clamp(1, LONGEST), height.clamp(1, LONGEST));
+                inputs.resize(size);
+                apps.resize(id, size);
+            }
+            Message::IsUsed { asked } => {
+                let on_use = move |known| link.say(Message::Used { asked, known });
+                apps.is_used(id, Box::new(on_use));
+            }
+            Message::Focus { here } => apps.focus(if here { id } else { input::FIRST - 1 }),
+            Message::Fingers { first, second } => inputs.fingers([first, second]),
+            Message::TakeBack {} => inputs.take_back(),
+            Message::Key { code, down } => inputs.key(code, down),
+            Message::Button { which, down } => {
+                if let Some(&button) = Button::ALL.get(usize::from(which)) {
+                    inputs.button(button, down);
+                }
+            }
+            Message::Release {} => inputs.release(),
+            Message::Returned { number } => screen.take_back(number),
+            // What only Android says.
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apps::{OnLauncher, OnStart, OnTask, OnUse, Task};
+    use crate::link::Heard;
+    use crate::port::Named;
+
+    /// Writes down what it is asked.
+    #[derive(Debug, Default)]
+    struct Asked(Arc<Mutex<Vec<String>>>);
+
+    impl Asked {
+        fn note(&self, what: String) {
+            lock(&self.0).push(what);
+        }
+    }
+
+    impl Manage for Asked {
+        fn front(&self, _: OnTask) {}
+
+        fn open(&self, display: Display, _: Arc<dyn Screen>, _: Option<&Task>) -> i64 {
+            self.note(format!("open {}x{}", display.width, display.height));
+            // One for which there is no touchscreen.
+            if display.dpi == 1 { 99 } else { 4 }
+        }
+
+        fn launcher(&self, package: &str, on_launcher: OnLauncher) {
+            on_launcher(Some(Some(Launcher {
+                package: package.into(),
+                class: "Main".into(),
+            })));
+        }
+
+        fn start(&self, id: i64, launcher: &Launcher, on_start: OnStart) {
+            self.note(format!("start {id} {}", launcher.class));
+            on_start(true);
+        }
+
+        fn resize(&self, id: i64, size: (i32, i32)) {
+            self.note(format!("resize {id} {size:?}"));
+        }
+
+        fn close(&self, id: i64) {
+            self.note(format!("close {id}"));
+        }
+
+        fn is_used(&self, _: i64, on_use: OnUse) {
+            on_use(None);
+        }
+
+        fn focus(&self, id: i64) {
+            self.note(format!("focus {id}"));
+        }
+    }
+
+    type Notes = Arc<Mutex<Vec<String>>>;
+
+    fn serving() -> (Arc<Serving>, Notes) {
+        input::prepare(&Inputs::new(10, 10));
+        let serving = Arc::new(Serving::new("net".into()));
+        let asked = Asked::default();
+        let notes = Arc::clone(&asked.0);
+        serving.apps.set(Box::new(asked)).unwrap();
+        (serving, notes)
+    }
+
+    /// An app that joins `serving`.
+    fn reach(serving: &Arc<Serving>) -> (Link, Heard) {
+        let (here, there) = UnixStream::pair().unwrap();
+        let serving = Arc::clone(serving);
+        std::thread::spawn(move || serving.hear(there));
+        talk(here).unwrap()
+    }
+
+    /// One that does, with a port of its own.
+    fn join(serving: &Arc<Serving>, name: &str) -> (Link, Heard, Named) {
+        let port = format!(
+            "io.github.gonokie.budwood.serving.{}.{name}",
+            std::process::id()
+        );
+        let named = Named::new(&port).unwrap();
+        let (link, heard) = reach(serving);
+        link.say(Message::Hello {
+            protocol: PROTOCOL,
+            network: "net".into(),
+            port,
+        });
+        (link, heard, named)
+    }
+
+    #[test]
+    fn an_app_has_a_display_until_it_goes() {
+        let (serving, notes) = serving();
+        let (link, mut heard, _port) = join(&serving, "app");
+        let welcome = |up, lit| Some(Message::Welcome { up, lit });
+        assert_eq!(heard.next(), welcome(false, true));
+        serving.tell(|state| state.up = true, &Message::Up {});
+        assert_eq!(heard.next(), Some(Message::Up {}));
+        // Another that joins now knows.
+        let (_other, mut others, _its) = join(&serving, "other");
+        assert_eq!(others.next(), welcome(true, true));
+
+        link.say(Message::Focus { here: true });
+        link.say(Message::WhatOpens {
+            asked: 5,
+            package: "a.b".into(),
+        });
+        let known = Some(Some(("a.b".to_owned(), "Main".to_owned())));
+        assert_eq!(heard.next(), Some(Message::Opens { asked: 5, known }));
+        assert_eq!(*lock(&notes), [""; 0], "it has no display yet");
+        let open = |width, dpi| Message::Open {
+            width,
+            height: 20,
+            dpi,
+            hertz: 60,
+        };
+        link.say(open(10, 320));
+        // One is all it gets.
+        link.say(open(11, 320));
+        link.say(Message::Start {
+            asked: 6,
+            package: "a.b".into(),
+            class: "Main".into(),
+        });
+        assert_eq!(
+            heard.next(),
+            Some(Message::Started {
+                asked: 6,
+                has: true
+            })
+        );
+        link.say(Message::Resize {
+            width: -1,
+            height: 30,
+        });
+        link.say(Message::Focus { here: false });
+        link.say(Message::IsUsed { asked: 7 });
+        assert_eq!(
+            heard.next(),
+            Some(Message::Used {
+                asked: 7,
+                known: None
+            })
+        );
+        link.say(Message::Key {
+            code: 0,
+            down: true,
+        });
+        link.say(Message::IsUsed { asked: 8 });
+        heard.next();
+        let inputs = input::beside(4).unwrap();
+        assert!(inputs.is_down(0));
+        drop(heard);
+        drop(link);
+        while lock(&serving.state).clients.len() > 1 {
+            std::thread::yield_now();
+        }
+        assert!(!inputs.is_down(0), "what it held is let go");
+        let all = [
+            "open 10x20",
+            "start 4 Main",
+            "resize 4 (1, 30)",
+            "focus 1",
+            "close 4",
+        ];
+        assert_eq!(*lock(&notes), all);
+    }
+
+    #[test]
+    fn who_cannot_be_served_is_told_why() {
+        let (serving, notes) = serving();
+        let refused = |message: Option<Message>| match message {
+            Some(Message::Refused { why }) => why,
+            other => panic!("{other:?}"),
+        };
+        let says = |protocol, network: &str| {
+            let (link, mut heard) = reach(&serving);
+            link.say(Message::Hello {
+                protocol,
+                network: network.into(),
+                port: "none".into(),
+            });
+            refused(heard.next())
+        };
+        assert!(says(PROTOCOL + 1, "net").contains("version"));
+        assert!(says(PROTOCOL, "").contains("network"));
+        assert!(says(PROTOCOL, "net").contains("pictures"));
+        let (link, mut heard, _port) = join(&serving, "many");
+        heard.next();
+        link.say(Message::Open {
+            width: 1,
+            height: 1,
+            dpi: 1,
+            hertz: 60,
+        });
+        assert!(refused(heard.next()).contains("the most"));
+        assert_eq!(*lock(&notes), ["open 1x1", "close 99"]);
+        // While it is there, Android stays.
+        let (other, mut others) = reach(&serving);
+        other.say(Message::Leave {});
+        assert_eq!(refused(others.next()), "it is used");
+        serving.fail("first");
+        serving.fail("second");
+        assert_eq!(refused(heard.next()), "first");
+        let (_late, mut later, _port) = join(&serving, "late");
+        assert_eq!(refused(later.next()), "first");
+    }
+
+    #[test]
+    fn it_leaves_when_asked_and_not_used() {
+        let (serving, _) = serving();
+        let rests = Arc::clone(&serving);
+        let rests = std::thread::spawn(move || rests.rest());
+        let (link, _heard) = reach(&serving);
+        link.say(Message::Leave {});
+        rests.join().unwrap();
+        // Who comes too late has to start another.
+        let (_link, mut heard, _port) = join(&serving, "too-late");
+        assert_eq!(heard.next(), None);
+    }
+
+    #[test]
+    fn a_root_is_claimed_once_and_listened_for_by_what_it_is() {
+        let root = std::env::temp_dir().join(format!("budwood-serving-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(claim(&root).unwrap().is_none(), "no Android");
+        std::fs::write(root.join("init.environ.rc"), "").unwrap();
+        let claimed = claim(&root).unwrap().expect("a claim");
+        assert!(claim(&root).unwrap_err().contains("Quit it first"));
+        let waits = root.clone();
+        let waits = std::thread::spawn(move || claim_soon(&waits, false));
+        drop(claimed);
+        assert!(waits.join().unwrap().unwrap().is_some());
+        let path = socket(&root).unwrap();
+        assert_eq!(Some(&path), socket(&root.join(".")).as_ref());
+        assert!(path.as_os_str().len() < 104, "macOS takes no longer one");
+        assert!(socket(&root.join("none")).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

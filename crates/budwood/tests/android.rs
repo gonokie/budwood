@@ -510,6 +510,25 @@ fn programs_read_their_own_status() {
 }
 
 #[test]
+fn an_app_sees_only_its_own_processes() {
+    let Some(root) = android_root() else { return };
+    // Android's init mounts `/proc` so.
+    let looks = "for f in stat status cmdline cgroup; do \
+                 cat /proc/$0/$f >/dev/null 2>&1 && echo $f; done; \
+                 test -d /proc/$0 && echo directory; test -r /proc/$$/stat && echo own";
+    let script = format!(
+        "for user in 10001 1000,1000,3009 0; do echo \"as $user\"; \
+         su $user sh -c '{looks}' $$; done"
+    );
+    let r = android(&root, &[], "/system/bin/sh", &["-c", &script]).success();
+    let everything = "stat\nstatus\ncmdline\ncgroup\ndirectory\nown\n";
+    assert_eq!(
+        r.stdout,
+        format!("as 10001\nown\nas 1000,1000,3009\n{everything}as 0\n{everything}")
+    );
+}
+
+#[test]
 fn programs_start_with_the_limits_init_sets() {
     let Some(root) = android_root() else { return };
     // init.rc's `setrlimit nice 40 40`: any priority, for anyone.

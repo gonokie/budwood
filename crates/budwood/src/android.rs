@@ -316,6 +316,10 @@ pub fn shared_storage(root: &Path) -> Vec<SharedView> {
         .collect()
 }
 
+/// The group of those who see every process in `/proc` (`AID_READPROC`).
+/// Android's init mounts it with `hidepid=2` and this group.
+pub const READPROC: u32 = 3009;
+
 /// Whether `root` holds an Android system image.
 pub fn is_android_root(root: &Path) -> bool {
     root.join("system/build.prop").is_file()

@@ -151,6 +151,9 @@ pub struct Launch<'a> {
     pub shared_system: Arc<lx::fuse::FileSystem>,
     /// Whether to mount the control groups, as Android's init does.
     pub cgroups: bool,
+    /// The group that sees every process in `/proc`, if others see only
+    /// those they may trace.
+    pub sees_processes: Option<u32>,
     /// Binder services budwood answers, by the name servicemanager gives
     /// them.
     pub binder_services: Vec<(String, Arc<dyn HostService>)>,
@@ -326,6 +329,9 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
             None => network,
         });
         kernel.serve_streams(names::SOCKET_PATH, Arc::new(Names::default()));
+    }
+    if let Some(group) = launch.sees_processes {
+        kernel.hide_processes(group);
     }
     if let Some(vendor) = &launch.vendor {
         kernel.set_vendor(Arc::clone(vendor));

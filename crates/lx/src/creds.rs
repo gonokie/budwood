@@ -34,6 +34,8 @@ pub mod cap {
     pub const FOWNER: u64 = 3;
     /// Keep set-ID bits on change.
     pub const FSETID: u64 = 4;
+    /// Signal other users' processes.
+    pub const KILL: u64 = 5;
     /// Change group IDs freely.
     pub const SETGID: u64 = 6;
     /// Change user IDs freely.

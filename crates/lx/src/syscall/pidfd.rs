@@ -83,10 +83,16 @@ impl Process {
         if own {
             return self.send_self(signal, Some(Target::Process), sender);
         }
-        if signal == 0 {
-            return Ok(SyscallResult::Return(0));
+        let named = Signal::from_number(signal);
+        if signal != 0 && named.is_none() {
+            return Err(Errno::EINVAL.into());
         }
-        let signal = Signal::from_number(signal).ok_or(Errno::EINVAL)?;
+        if !self.may_signal(pid, named) {
+            return Err(Errno::EPERM.into());
+        }
+        let Some(signal) = named else {
+            return Ok(SyscallResult::Return(0));
+        };
         Ok(SyscallResult::Signal(ExternalSignal {
             targets: vec![pid],
             self_outcome: SignalOutcome::Delivered,
@@ -101,6 +107,7 @@ mod tests {
     use std::sync::{Mutex, PoisonError};
 
     use super::*;
+    use crate::creds::{Credentials, cap};
     use crate::kernel::{ExitStatus, Kernel};
     use crate::process::Identity;
     use crate::syscall::SyscallError;
@@ -234,6 +241,126 @@ mod tests {
         assert_eq!(send(&mut p, other, 9, 0, 0), err(Errno::ESRCH));
         info(&mut p, 9, -1);
         assert_eq!(send(&mut p, other, 9, scratch, 0), err(Errno::ESRCH));
+    }
+
+    #[test]
+    fn signals_go_to_processes_of_the_same_user() {
+        const SIGCONT: u64 = 18;
+        let (parent, scratch, child) = family();
+        let lock = |p: &Arc<Mutex<Process>>, creds| {
+            let mut p = p.lock().unwrap_or_else(PoisonError::into_inner);
+            p.set_credentials(creds);
+        };
+        let fd = open(&mut parent.lock().unwrap(), OTHER, 0);
+        let check = |own: Credentials, other: Credentials, signal: u64, may: bool| {
+            let what = format!("{signal} from {:?} to {:?}", own.uid, other.uid);
+            lock(&parent, own);
+            lock(&child, other);
+            let mut p = parent.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut bytes = [0; SIGINFO_SIZE];
+            bytes[0] = signal.to_le_bytes()[0];
+            bytes[8..12].copy_from_slice(&(-1_i32).to_le_bytes());
+            p.mm.write_user(scratch, &bytes).unwrap();
+            let mut results = [
+                (nr::KILL, [OTHER.into(), signal, 0]),
+                (nr::PIDFD_SEND_SIGNAL, [fd, signal, 0]),
+                (nr::PIDFD_SEND_SIGNAL, [fd, signal, scratch]),
+            ]
+            .map(|(number, [a, b, c])| p.syscall(number, [a, b, c, 0, 0, 0]))
+            .into_iter();
+            if !may {
+                assert!(results.all(|r| r == err(Errno::EPERM)), "{what}");
+            } else if signal == 0 {
+                assert!(results.all(|r| r == ret(0)), "{what}");
+            } else {
+                assert!(
+                    results
+                        .all(|r| matches!(r, Ok(SyscallResult::Signal(s)) if s.targets == [OTHER])),
+                    "{what}"
+                );
+            }
+            // Whether or not it may, it is told of what does not exist.
+            let kill = |p: &mut Process, pid: u32, signal| {
+                p.syscall(nr::KILL, [pid.into(), signal, 0, 0, 0, 0])
+            };
+            assert_eq!(kill(&mut p, 999, signal), err(Errno::ESRCH));
+            assert_eq!(kill(&mut p, OTHER, 65), err(Errno::EINVAL));
+        };
+        let user = |id| Credentials::new(id, id);
+        // An app and another; and itself, whatever the group.
+        for signal in [0, 9, SIGCONT - 1] {
+            check(user(10001), user(10002), signal, false);
+            check(user(10001), user(0), signal, false);
+            check(user(10001), Credentials::new(10001, 7), signal, true);
+            check(user(0), user(10002), signal, true);
+        }
+        // By its real or effective ID, to the real or saved one.
+        let ids = |real, effective, saved| {
+            let mut creds = user(5);
+            (creds.uid.real, creds.uid.effective, creds.uid.saved) = (real, effective, saved);
+            creds
+        };
+        for (own, other, may) in [
+            (ids(1, 5, 5), ids(1, 6, 7), true),
+            (ids(1, 5, 5), ids(6, 7, 1), true),
+            (ids(5, 1, 5), ids(1, 6, 7), true),
+            (ids(5, 1, 5), ids(6, 7, 1), true),
+            (ids(5, 5, 1), ids(1, 1, 1), false),
+            (ids(1, 1, 1), ids(5, 1, 5), false),
+        ] {
+            check(own, other, 9, may);
+        }
+        // With the capability, whoever it is.
+        let service = Credentials::service(1000, 1000, &[], Some(1 << cap::KILL));
+        check(service, user(10002), 9, true);
+        let service = Credentials::service(1000, 1000, &[], Some(!(1 << cap::KILL)));
+        check(service, user(10002), 9, false);
+        // To go on, only to its session's.
+        check(user(10001), user(10002), SIGCONT, false);
+    }
+
+    #[test]
+    fn a_group_gets_a_signal_as_far_as_it_may() {
+        const SIGCONT: u64 = 18;
+        let kernel = Kernel::new();
+        let (parent, _) = process_of(&kernel, IDS, Path::new("/"));
+        let parent = kernel.add(parent).unwrap();
+        let mut p = parent.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut fork = || {
+            p.syscall(nr::CLONE, [17, 0, 0, 0, 0, 0]).unwrap();
+            let child = p.take_forked_child().unwrap();
+            (child.ids().pid, kernel.add(child).unwrap())
+        };
+        let ((same, first), (other, second)) = (fork(), fork());
+        // They have a group of their own.
+        kernel.setpgid(IDS.pid, same, same).unwrap();
+        kernel.setpgid(IDS.pid, other, same).unwrap();
+        let app = |id| Credentials::new(id, id);
+        for (process, id) in [(&first, 10001), (&second, 10002)] {
+            process.lock().unwrap().set_credentials(app(id));
+        }
+        p.set_credentials(app(10001));
+        let kill = |p: &mut Process, to: i64, signal| match p
+            .syscall(nr::KILL, [to.cast_unsigned(), signal, 0, 0, 0, 0])
+        {
+            Ok(SyscallResult::Signal(signal)) => signal.targets,
+            failed if failed == err(Errno::EPERM) => vec![],
+            other => panic!("{other:?}"),
+        };
+        let group = -i64::from(same);
+        assert_eq!(kill(&mut p, group, 15), [same]);
+        // Any of its session's may be told to go on.
+        assert_eq!(kill(&mut p, group, SIGCONT), [same, other]);
+        assert_eq!(kill(&mut p, other.into(), SIGCONT), [other]);
+        p.set_credentials(app(10003));
+        assert_eq!(kill(&mut p, group, 15), [0; 0], "EPERM");
+        // Its own group has itself, whom it may always signal.
+        kernel.setpgid(IDS.pid, other, IDS.pid).unwrap();
+        let own = p.syscall(nr::KILL, [0, 15, 0, 0, 0, 0]);
+        assert_eq!(
+            own,
+            Ok(SyscallResult::Killed(Signal::from_number(15).unwrap()))
+        );
     }
 
     #[test]

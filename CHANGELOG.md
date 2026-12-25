@@ -629,6 +629,10 @@ then beta.
 - A parent always has `SIGCHLD` once it can collect a child, and the other way
   round, as on Linux
   ([#315](https://github.com/gonokie/budwood/issues/315)).
+- Any program could signal any other: an app could end another app, or Android
+  itself. `kill` and `pidfd_send_signal` now fail with `EPERM` for another
+  user's process, as on Linux
+  ([#408](https://github.com/gonokie/budwood/issues/408)).
 
 ## [0.1.0-alpha.1] - 2026-12-13
 

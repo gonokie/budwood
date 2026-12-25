@@ -10,8 +10,8 @@ use std::ptr::null;
 use std::sync::{Arc, OnceLock};
 
 use super::{
-    ASK, Id, Rect, TITLE, Window, class, objc_msgSend, pooled, sel_registerName, selector, string,
-    turned,
+    ASK, Id, Rect, TITLE, Window, class, frame, objc_msgSend, pooled, sel_registerName, selector,
+    string, turned,
 };
 use crate::input::{Button, Inputs};
 
@@ -73,6 +73,7 @@ enum Command {
     TurnLeft,
     TurnRight,
     SaveScreen,
+    ShowFrame,
 }
 
 /// The keys that go with Command: `NSEventModifierFlagShift` and
@@ -100,7 +101,7 @@ const fn control(does: Command, name: &'static CStr, key: &'static CStr, with: u
 
 /// The menus' controls. The arrow keys are `NSUpArrowFunctionKey` and those
 /// after it. Those the Simulator has too have its keys.
-const CONTROLS: [Control; 11] = [
+const CONTROLS: [Control; 12] = [
     control(Command::Quit, c"Quit", c"q", 0),
     control(Command::SaveScreen, c"Save Screen", c"s", 0),
     control(Command::TurnLeft, c"Rotate Left", c"\u{f702}", 0),
@@ -127,10 +128,16 @@ const CONTROLS: [Control; 11] = [
         0,
     ),
     control(Command::Press(Button::Mute), c"Mute", c"", 0),
+    control(Command::ShowFrame, c"Show Frame", c"b", 0),
 ];
 /// The menus: their titles, and where in [`CONTROLS`] each ends. macOS gives
 /// the first the app's name.
-const MENUS: [(&CStr, usize); 3] = [(TITLE, 1), (c"File", 2), (c"Device", CONTROLS.len())];
+const MENUS: [(&CStr, usize); 4] = [
+    (TITLE, 1),
+    (c"File", 2),
+    (c"Device", CONTROLS.len() - 1),
+    (c"View", CONTROLS.len()),
+];
 
 /// The buttons in the title bar: what each does, its picture's name, and what
 /// it says of itself.
@@ -153,11 +160,11 @@ pub(super) fn act_on(window: Arc<Window>, inputs: Arc<Inputs>) {
 unsafe extern "C" fn acts(_: Id, _: Id, sender: Id) {
     let tag = usize::try_from(send!(sender, c"tag"; i64)).ok();
     if let Some(control) = tag.and_then(|tag| CONTROLS.get(tag)) {
-        act(control.does);
+        act(control.does, sender);
     }
 }
 
-fn act(command: Command) {
+fn act(command: Command, sender: Id) {
     let Some((window, inputs)) = ACTS_ON.get() else {
         return;
     };
@@ -176,6 +183,7 @@ fn act(command: Command) {
             inputs.button(button, true);
             inputs.button(button, false);
         }
+        Command::ShowFrame => tick(sender, window.stage.toggle()),
         Command::TurnLeft => turn(true),
         Command::TurnRight => turn(false),
         Command::SaveScreen => {
@@ -184,6 +192,11 @@ fn act(command: Command) {
             std::thread::spawn(move || save_screen(&window));
         }
     }
+}
+
+/// Marks a menu's `item` as on or off.
+fn tick(item: Id, on: bool) {
+    send!(item, c"setState:", on.into() => i64; ());
 }
 
 fn tag_of(command: Command) -> i64 {
@@ -228,6 +241,10 @@ fn add_menus(app: Id, target: Id, action: Id) {
             send!(item, c"setKeyEquivalentModifierMask:", keys => u64; ());
             send!(item, c"setTarget:", target => Id; ());
             send!(item, c"setTag:", tag_of(control.does) => i64; ());
+            tick(
+                item,
+                control.does == Command::ShowFrame && frame::is_shown(),
+            );
         }
         from = to;
         let item = send!(class(c"NSMenuItem"), c"new"; Id);

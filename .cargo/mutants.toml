@@ -16,6 +16,8 @@ exclude_re = [
     'replace \| with \^ in Description::key_socket$',
     # An inotify event and `IN_ISDIR`, which have no bits in common.
     'replace \| with \^ in Process::notify_name$',
+    # On Linux, where these run, there are none already.
+    'replace slow_cpus -> usize with 0$',
     # Work saved without a visible result: with nothing watched, a change
     # told to every instance is heard by none.
     "replace Kernel::inotify_watching -> bool with true",

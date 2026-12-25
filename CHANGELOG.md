@@ -622,6 +622,9 @@ then beta.
 - A program's other threads go on while one makes a graphics pipeline, so that
   games hitch less when something new appears
   ([#472](https://github.com/gonokie/budwood/issues/472)).
+- Games no longer take the Mac for one with a single processor: there are
+  `/proc/cpuinfo` and how fast each processor gets
+  ([#470](https://github.com/gonokie/budwood/issues/470)).
 - An app's window that fills the screen without being full screen no longer
   changes between wide and tall over and over
   ([#467](https://github.com/gonokie/budwood/issues/467)).

@@ -219,6 +219,14 @@ pub fn system_number(name: &CStr) -> Option<u64> {
     (result == 0).then_some(value)
 }
 
+/// How many of the Mac's CPUs are slower ones, which save power. macOS counts
+/// them first.
+pub(crate) fn slow_cpus() -> usize {
+    system_number(c"hw.perflevel1.logicalcpu")
+        .and_then(|cpus| usize::try_from(cpus).ok())
+        .unwrap_or(0)
+}
+
 /// How much memory the Mac can spare without compressing or swapping any:
 /// what is free, and what only caches files or may be thrown away.
 pub(crate) fn available_memory() -> Option<u64> {

@@ -181,6 +181,11 @@ pub(crate) fn pwrite_at(fd: RawFd, data: &[u8], offset: i64) -> libc::ssize_t {
     written
 }
 
+/// How many of the host's CPUs are slower ones: none that is known of.
+pub(crate) fn slow_cpus() -> usize {
+    0
+}
+
 /// How much memory the host can spare: only asked of macOS, which programs
 /// run on.
 pub(crate) fn available_memory() -> Option<u64> {

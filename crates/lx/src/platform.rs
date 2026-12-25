@@ -20,7 +20,7 @@ pub(crate) use imp::{
 };
 pub(crate) use imp::{
     SO_LINGER_SECONDS, SocketWatcher, TCP_KEEPIDLE, connect, file_readiness, internet_socket,
-    reuse_address, send, send_whole, socket_name, socket_readiness, tcp_info, unread,
+    reuse_address, send, send_whole, slow_cpus, socket_name, socket_readiness, tcp_info, unread,
 };
 
 /// The descriptor a host call just opened, or its error if it is negative.

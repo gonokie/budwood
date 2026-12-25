@@ -27,6 +27,47 @@ pub fn cpu_count() -> usize {
         .min(64)
 }
 
+/// How fast the slower CPUs and the others get, in kHz: what the first Apple
+/// Silicon's do, which later ones exceed. macOS does not say.
+const CPU_SPEEDS: [u32; 2] = [2_064_000, 3_204_000];
+
+/// `/proc/cpuinfo`: each CPU, with the features that `hwcap` (`AT_HWCAP`) has.
+fn cpuinfo(hwcap: u64) -> String {
+    /// The features' names, by their bits.
+    const NAMES: [&str; 2] = ["fp", "asimd"];
+    let features: String = (NAMES.iter().enumerate())
+        .filter(|(bit, _)| hwcap & (1 << bit) != 0)
+        .map(|(_, name)| format!(" {name}"))
+        .collect();
+    // The architectural timer's rate, doubled, which Linux gives as BogoMIPS.
+    // The maker is Apple; which part it is, is not known.
+    (0..cpu_count())
+        .map(|cpu| {
+            format!(
+                "processor\t: {cpu}\nBogoMIPS\t: 48.00\nFeatures\t:{features}\n\
+                 CPU implementer\t: 0x61\nCPU architecture: 8\nCPU variant\t: 0x0\n\
+                 CPU part\t: 0x000\nCPU revision\t: 0\n\n"
+            )
+        })
+        .collect()
+}
+
+/// The file at `path` in `/sys/devices/system/cpu`: which CPUs there are, or
+/// how fast one gets.
+fn cpu_file(path: &[u8]) -> Option<String> {
+    let cpus = cpu_count();
+    let path = std::str::from_utf8(path).ok()?;
+    if matches!(path, "possible" | "present" | "online") {
+        return Some(format!("0-{}\n", cpus - 1));
+    }
+    let (cpu, file) = path.strip_prefix("cpu")?.split_once("/cpufreq/")?;
+    let is_number = !cpu.is_empty() && cpu.bytes().all(|b| b.is_ascii_digit());
+    let cpu: usize = cpu.parse().ok().filter(|&cpu| is_number && cpu < cpus)?;
+    let is_fast = cpu >= crate::platform::slow_cpus();
+    matches!(file, "cpuinfo_max_freq" | "scaling_max_freq")
+        .then(|| format!("{}\n", CPU_SPEEDS[usize::from(is_fast)]))
+}
+
 /// One `/proc/self/maps` line, without the newline. `None` for ranges that
 /// Linux would not list.
 fn maps_line(vma: &Vma) -> Option<String> {
@@ -562,7 +603,11 @@ impl Process {
             };
             return self.kernel().cgroups().membership(pid);
         }
+        if let Some(file) = path.strip_prefix(b"/sys/devices/system/cpu/") {
+            return cpu_file(file).map(String::into_bytes);
+        }
         match path {
+            b"/proc/cpuinfo" => Some(cpuinfo(self.hwcap()).into_bytes()),
             b"/proc/mounts" => Some(self.root().list_mounts()),
             b"/proc/config.gz" => Some(crate::kconfig::config_gz()),
             // One line for each controller.
@@ -570,11 +615,6 @@ impl Process {
             b"/proc/meminfo" => {
                 let available = crate::platform::available_memory();
                 Some(meminfo(self.mm.ram(), available).into_bytes())
-            }
-            b"/sys/devices/system/cpu/possible"
-            | b"/sys/devices/system/cpu/present"
-            | b"/sys/devices/system/cpu/online" => {
-                Some(format!("0-{}\n", cpu_count() - 1).into_bytes())
             }
             _ => None,
         }
@@ -1154,6 +1194,39 @@ mod tests {
                 (label.to_owned(), value)
             })
             .collect()
+    }
+
+    #[test]
+    fn programs_are_told_of_every_cpu() {
+        let (p, _) = crate::syscall::testing::process();
+        let read = |path: &str| {
+            let file = p.generated_file(path.as_bytes())?;
+            Some(String::from_utf8(file).unwrap())
+        };
+        let text = read("/proc/cpuinfo").unwrap();
+        let cpus: Vec<_> = (text.lines())
+            .filter_map(|line| line.strip_prefix("processor\t: "))
+            .map(|cpu| cpu.parse::<usize>().unwrap())
+            .collect();
+        assert_eq!(cpus, (0..cpu_count()).collect::<Vec<_>>());
+        assert!(cpuinfo(0b11).contains("\nFeatures\t: fp asimd\n"));
+        assert!(cpuinfo(0b10).contains("\nFeatures\t: asimd\n"));
+        let speed = |cpu: usize| {
+            let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
+            read(&path).map(|speed| speed.trim_end().parse::<u32>().unwrap())
+        };
+        let slow = crate::platform::slow_cpus();
+        for cpu in 0..cpu_count() {
+            assert_eq!(speed(cpu), Some(CPU_SPEEDS[usize::from(cpu >= slow)]));
+        }
+        assert_eq!(speed(cpu_count()), None);
+        for none in [
+            "cpu/cpufreq/cpuinfo_max_freq",
+            "cpu+0/cpufreq/cpuinfo_max_freq",
+            "cpu0/x",
+        ] {
+            assert_eq!(read(&format!("/sys/devices/system/cpu/{none}")), None);
+        }
     }
 
     #[test]

@@ -275,6 +275,11 @@ impl Process {
         &self.kernel
     }
 
+    /// `AT_HWCAP`: what the CPU has.
+    pub(crate) fn hwcap(&self) -> u64 {
+        self.hwcap
+    }
+
     /// The process's identity.
     pub fn ids(&self) -> Identity {
         self.ids

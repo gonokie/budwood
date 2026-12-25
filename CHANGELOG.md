@@ -615,6 +615,9 @@ then beta.
 
 ### Fixed
 
+- Games no longer take the Mac for one with a single processor: there are
+  `/proc/cpuinfo` and how fast each processor gets
+  ([#470](https://github.com/gonokie/budwood/issues/470)).
 - Apps that draw in 16-bit colours are no longer black, such as 1010! Klooni
   and many older games
   ([#464](https://github.com/gonokie/budwood/issues/464)).

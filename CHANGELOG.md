@@ -421,6 +421,16 @@ then beta.
   ([#173](https://github.com/gonokie/budwood/issues/173)).
 - The `statx` system call, which Android's drawing code uses on fonts
   ([#291](https://github.com/gonokie/budwood/issues/291)).
+- Reports of programs that crash, as Android makes them: the signal, the
+  registers and a backtrace, in the log and in `/data/tombstones`. For them,
+  `ptrace` stops another process's threads and reads their registers and
+  memory, without breakpoints or steps
+  ([#402](https://github.com/gonokie/budwood/issues/402)).
+- `/proc/<pid>` and `/proc/<pid>/task` for every process, with `comm`, and
+  `maps` for those who may trace it. Android could not tell which threads an
+  app has, nor raise the priority of the one in front: `setpriority`,
+  `sched_setscheduler` and the like now take other processes' threads.
+- `linkat`, and `O_TMPFILE` for files that get their name once written.
 
 ### Changed
 

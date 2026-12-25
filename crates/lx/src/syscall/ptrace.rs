@@ -24,6 +24,7 @@ const PTRACE_PEEKTEXT: u64 = 1;
 const PTRACE_PEEKDATA: u64 = 2;
 const PTRACE_CONT: u64 = 7;
 const PTRACE_DETACH: u64 = 17;
+const PTRACE_PEEKMTETAGS: u64 = 33;
 const PTRACE_SETOPTIONS: u64 = 0x4200;
 const PTRACE_GETEVENTMSG: u64 = 0x4201;
 const PTRACE_GETREGSET: u64 = 0x4204;
@@ -252,6 +253,8 @@ impl Process {
             PTRACE_SEIZE => Op::Seize(options(data, Errno::EIO)?),
             PTRACE_SETOPTIONS => Op::SetOptions(options(data, Errno::EINVAL)?),
             PTRACE_INTERRUPT => Op::Interrupt,
+            // As on a CPU without memory tags.
+            PTRACE_PEEKMTETAGS => return Err(Errno::EIO.into()),
             // The stops there are take no signal to go on with.
             PTRACE_CONT => Op::Continue,
             PTRACE_DETACH => Op::Detach,
@@ -534,6 +537,7 @@ mod tests {
         assert_eq!(p.call(PTRACE_SEIZE, OTHER, 0, 0), EPERM);
         lock(&p.own).set_credentials(Credentials::new(0, 0));
         assert_eq!(p.call(PTRACE_SEIZE, OTHER, 0, 0), 0, "root may");
+        assert_eq!(p.call(PTRACE_PEEKMTETAGS, OTHER, 0, 0), EIO);
         let attach = lock(&p.own).syscall(nr::PTRACE, [16, OTHER.into(), 0, 0, 0, 0]);
         let unsupported = crate::syscall::SyscallError::Unsupported("ptrace request 0x10".into());
         assert_eq!(attach, Err(unsupported));

@@ -283,6 +283,13 @@ fn host_entries(host: &Path) -> Result<Vec<DirEntry>, Errno> {
     ];
     for entry in std::fs::read_dir(host).map_err(io)? {
         let entry = entry.map_err(io)?;
+        if entry
+            .file_name()
+            .as_bytes()
+            .starts_with(TEMPORARY.as_bytes())
+        {
+            continue;
+        }
         let kind = entry.file_type().map_or(libc::DT_UNKNOWN, dirent_type);
         entries.push(DirEntry {
             ino: entry.ino(),
@@ -482,6 +489,28 @@ pub struct OpenFile {
     object: Option<MemoryObject>,
     /// That it is open, for the program that keeps it, if one does.
     opened: Option<Arc<Opened>>,
+    /// The name it has on the host, if it has none for the guest.
+    temporary: Option<Temporary>,
+}
+
+/// How the host names of `O_TMPFILE`'s files start, which guests are not
+/// shown.
+const TEMPORARY: &str = ".budwood-unnamed-";
+
+/// The host name of an `O_TMPFILE` file, which goes when it is closed. The
+/// host can give a file another name only by one it has.
+#[derive(Debug)]
+struct Temporary {
+    name: std::path::PathBuf,
+    /// Whether `linkat` may name it: not with `O_EXCL`.
+    linkable: bool,
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        // Its directory may be gone, and the name with it.
+        let _ = std::fs::remove_file(&self.name);
+    }
 }
 
 /// A shared memory object, as its [`OpenFile`] tells of it: the host can
@@ -527,7 +556,33 @@ impl OpenFile {
             memfd: None,
             object: None,
             opened: None,
+            temporary: None,
         })
+    }
+
+    /// A new file in `directory` without a name there (`O_TMPFILE`).
+    pub fn temporary(directory: &Resolved, flags: OpenFlags, mode: u32) -> Result<Self, Errno> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{TEMPORARY}{}-{number}", std::process::id());
+        let at = Resolved {
+            guest: [&directory.guest, format!("/#{number} (deleted)").as_bytes()].concat(),
+            host: directory.host.join(name),
+            kept: None,
+        };
+        let not_there = OpenFlags::TMPFILE | OpenFlags::DIRECTORY;
+        let making = OpenFlags(flags.0 & !not_there | OpenFlags::CREAT | OpenFlags::EXCL);
+        let mut file = Self::open(&at, making, mode)?;
+        file.temporary = Some(Temporary {
+            name: at.host,
+            linkable: !flags.has(OpenFlags::EXCL),
+        });
+        Ok(file)
+    }
+
+    /// Whether `linkat` may give it a name.
+    pub fn is_linkable(&self) -> bool {
+        self.temporary.as_ref().is_none_or(|t| t.linkable)
     }
 
     /// A read-only file holding `contents`, for files the kernel generates
@@ -719,6 +774,7 @@ impl OpenFile {
             }),
             object: None,
             opened: None,
+            temporary: None,
         }
     }
 
@@ -761,6 +817,7 @@ impl OpenFile {
             memfd: None,
             object: None,
             opened: None,
+            temporary: None,
         })
     }
 

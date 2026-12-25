@@ -290,6 +290,7 @@ impl Process {
             nr::MKDIRAT => self.sys_mkdirat(a0, a1, a2),
             nr::UNLINKAT => self.sys_unlinkat(a0, a1, a2),
             nr::SYMLINKAT => self.sys_symlinkat(a0, a1, a2),
+            nr::LINKAT => self.sys_linkat([a0, a1], [a2, a3], a4),
             nr::RENAMEAT => self.sys_renameat2(a0, a1, a2, a3, 0),
             nr::RENAMEAT2 => self.sys_renameat2(a0, a1, a2, a3, a4),
             nr::FCHMOD => self.sys_fchmod(a0, a1),

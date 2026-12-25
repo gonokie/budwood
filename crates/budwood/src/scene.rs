@@ -60,6 +60,7 @@ const ROT_90: i32 = 4;
 /// The `PixelFormat`s shown: 8 bits a channel, with alpha last or none.
 pub(crate) const RGBA_8888: i32 = 1;
 const RGBX_8888: i32 = 2;
+const RGB_565: i32 = 4;
 
 /// A layer deeper than this is not shown, nor one in a loop.
 const MAX_DEPTH: u32 = 50;
@@ -385,7 +386,18 @@ pub(crate) struct Picture {
     stride: usize,
     /// Whether its fourth channel is its alpha.
     alpha: bool,
+    /// Whether its pixels are of 16 bits, `RGB_565`.
+    is_small: bool,
     pixels: HostMapping,
+}
+
+/// The `RGBX_8888` pixel of the colour of `pixel`, which is `RGB_565`. The
+/// brightest is as bright, and black is black.
+fn widened(pixel: u16) -> u32 {
+    let pixel = u32::from(pixel);
+    let (red, green, blue) = (pixel >> 11, pixel >> 5 & 0x3f, pixel & 0x1f);
+    let five = |c: u32| c << 3 | c >> 2;
+    five(red) | (green << 2 | green >> 4) << 8 | five(blue) << 16 | 0xff << 24
 }
 
 impl Picture {
@@ -393,9 +405,10 @@ impl Picture {
     /// buffer and it has a format that can be shown.
     pub(crate) fn of(file: &Description) -> Option<Self> {
         let (buffer, pixels) = lx::syscall::gralloc::pixels(file)?;
-        let alpha = match buffer.descriptor.format {
-            RGBA_8888 => true,
-            RGBX_8888 => false,
+        let (alpha, is_small) = match buffer.descriptor.format {
+            RGBA_8888 => (true, false),
+            RGBX_8888 => (false, false),
+            RGB_565 => (false, true),
             _ => return None,
         };
         let side = |n: i32| usize::try_from(n).ok();
@@ -404,10 +417,13 @@ impl Picture {
             height: side(buffer.descriptor.height)?,
             stride: usize::try_from(buffer.stride()).ok()?,
             alpha,
+            is_small,
             pixels,
         };
         // Every row is in the mapping: `row` relies on it.
-        let size = picture.stride.checked_mul(picture.height)?.checked_mul(4)?;
+        let each = if is_small { 2 } else { 4 };
+        let size = picture.stride.checked_mul(picture.height)?;
+        let size = size.checked_mul(each)?;
         (picture.width <= picture.stride && size <= picture.pixels.len()).then_some(picture)
     }
 
@@ -415,6 +431,20 @@ impl Picture {
     /// meanwhile, which none should, may tear it.
     fn row(&self, x: usize, y: usize, row: &mut [u32]) {
         assert!(y < self.height && x <= self.width && row.len() <= self.width - x);
+        if self.is_small {
+            let base: NonNull<u16> = self.pixels.base().cast();
+            // SAFETY: the row is in the mapping, as `of` checked, and that is
+            // aligned to a page.
+            let from = unsafe { base.add(y * self.stride + x) };
+            for (at, pixel) in row.iter_mut().enumerate() {
+                // SAFETY: as above, for each pixel of the row.
+                let from = unsafe { from.add(at) };
+                // SAFETY: as above, and any bits are a `u16`. A program may
+                // write there meanwhile, so it is read once, as it is.
+                *pixel = widened(unsafe { from.read_volatile() });
+            }
+            return;
+        }
         let base: NonNull<u32> = self.pixels.base().cast();
         // SAFETY: the row is in the mapping, as `of` checked, and that is
         // aligned to a page.
@@ -429,6 +459,11 @@ impl Picture {
     /// The pixel at `x`, `y`: for those that are not wanted by the row.
     fn pixel(&self, x: usize, y: usize) -> u32 {
         assert!(y < self.height && x < self.width);
+        if self.is_small {
+            let mut one = [0];
+            self.row(x, y, &mut one);
+            return one[0];
+        }
         let base: NonNull<u32> = self.pixels.base().cast();
         // SAFETY: the pixel is in the mapping, as `of` checked, and that is
         // aligned to a page.
@@ -1275,6 +1310,27 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn pictures_in_16_bits_have_their_colours() {
+        for (small, wide) in [
+            (0x0000, 0xff00_0000),
+            (0xffff, 0xffff_ffff),
+            (0xf800, 0xff00_00ff),
+            (0x07e0, 0xff00_ff00),
+            (0x001f, 0xffff_0000),
+            (0x8410, 0xff84_8284),
+        ] {
+            assert_eq!(widened(small), wide, "{small:x}");
+        }
+        // Two pixels are in each word.
+        let picture = Picture::of(&file(2, 1, RGB_565, &[0x07e0_f800])).unwrap();
+        let mut row = [0; 2];
+        picture.row(0, 0, &mut row);
+        assert_eq!(row, [0xff00_00ff, 0xff00_ff00]);
+        assert_eq!(picture.pixel(1, 0), 0xff00_ff00);
+        assert!(!picture.alpha);
+    }
+
     /// A graphics buffer's file, with `pixels` in it.
     fn file(width: usize, height: usize, format: i32, pixels: &[u32]) -> Description {
         let descriptor = Descriptor {
@@ -1970,7 +2026,7 @@ mod tests {
         scene.show(3, None);
         assert_eq!(draw(&scene, 2, 1), [BLUE; 2]);
         // Other formats, and files that are no buffers, are no pictures.
-        assert!(Picture::of(&file(2, 1, 4, &[])).is_none());
+        assert!(Picture::of(&file(2, 1, 3, &[])).is_none());
         let (end, _) = lx::fs::UnixSocket::pair(lx::fs::SocketType::Stream, Default::default());
         assert!(Picture::of(&Description::socket(end, 0)).is_none());
     }

@@ -184,11 +184,13 @@ pub const FEATURES_PATH: &[u8] = b"/vendor/etc/permissions";
 
 /// What the device budwood presents has, of what Android lists for phones
 /// (`handheld_core_hardware.xml`). Android starts the services of these alone:
-/// the launcher crashes with no widgets.
-const FEATURES: [&str; 8] = [
+/// the launcher crashes with no widgets, and games made with SDL with no USB
+/// service, though there are no devices.
+const FEATURES: [&str; 9] = [
     "android.hardware.screen.landscape",
     "android.hardware.screen.portrait",
     "android.hardware.touchscreen",
+    "android.hardware.usb.accessory",
     "android.software.activities_on_secondary_displays",
     "android.software.app_widgets",
     "android.software.home_screen",
@@ -332,16 +334,25 @@ pub fn shared_storage(root: &Path) -> Vec<SharedView> {
 /// Android's init mounts it with `hidepid=2` and this group.
 pub const READPROC: u32 = 3009;
 
-/// The environment init gives what it starts: what `root`'s `init.environ.rc`
-/// exports, and what derive_classpath found.
+/// Where init has programs looked for (`_PATH_DEFPATH` in bionic).
+const PATH: &str = "/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:\
+                    /apex/com.android.virt/bin:/system_ext/bin:/system/bin:/system/xbin:\
+                    /odm/bin:/vendor/bin:/vendor/xbin";
+
+/// The environment init gives what it starts: its own `PATH`, what `root`'s
+/// `init.environ.rc` exports, and what derive_classpath found.
 pub fn environment(root: &Path) -> Vec<(String, String)> {
     let files = ["init.environ.rc", "data/system/environ/classpath"];
     let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap_or_default();
-    files
+    let mut all: Vec<_> = files
         .map(read)
         .iter()
         .flat_map(|text| exports(text))
-        .collect()
+        .collect();
+    if !all.iter().any(|(name, _)| name == "PATH") {
+        all.push(("PATH".to_owned(), PATH.to_owned()));
+    }
+    all
 }
 
 /// The `export NAME VALUE` lines of `text`.
@@ -1035,13 +1046,27 @@ mod tests {
     }
 
     #[test]
+    fn programs_have_a_path_unless_the_root_exports_one() {
+        let root = Tmpfs::new(0o755).unwrap();
+        let path = |root: &Path| {
+            let all = environment(root).into_iter();
+            all.filter(|(name, _)| name == "PATH").collect::<Vec<_>>()
+        };
+        assert_eq!(path(root.host()), [("PATH".to_owned(), PATH.to_owned())]);
+        assert!(PATH.split(':').all(|directory| directory.ends_with("bin")));
+        let rc = root.host().join("init.environ.rc");
+        std::fs::write(rc, "    export PATH /own\n").unwrap();
+        assert_eq!(path(root.host()), [("PATH".to_owned(), "/own".to_owned())]);
+    }
+
+    #[test]
     fn the_device_has_features_unless_the_root_declares_its_own() {
         let root = Tmpfs::new(0o755).unwrap();
         let features = features(root.host()).unwrap().expect("budwood's");
         let xml = std::fs::read_to_string(features.host().join("budwood.xml")).unwrap();
         let lines: Vec<&str> = xml.lines().collect();
         assert_eq!(lines.len(), 2 + FEATURES.len());
-        assert_eq!((lines[0], lines[9]), ("<permissions>", "</permissions>"));
+        assert_eq!((lines[0], lines[10]), ("<permissions>", "</permissions>"));
         let widgets = "    <feature name=\"android.software.app_widgets\" />";
         assert!(lines.contains(&widgets));
         std::fs::create_dir_all(root.host().join("vendor/etc/permissions")).unwrap();

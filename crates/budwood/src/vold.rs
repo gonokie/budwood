@@ -22,7 +22,8 @@
 //! - Each app's own folders in it, such as `Android/data/<package>`: made as
 //!   vold makes them, but for what budwood does not have, the access lists
 //!   and quotas that go with them.
-//! - Other disks and volumes, OBBs, FUSE and storage statistics are not
+//! - How large the disk is: as large as the Mac's that has `/data`.
+//! - Other disks and volumes, OBBs, FUSE and other statistics are not
 //!   supported.
 //!
 //! storaged, which reports how the disk performs and wears, has no
@@ -32,7 +33,9 @@
 //! image's `framework.jar` numbers them.
 
 use std::collections::BTreeMap;
+use std::ffi::CString;
 use std::io;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -100,6 +103,7 @@ const SUPPORTS_BLOCK_CHECKPOINT: u32 = 63;
 const SUPPORTS_FILE_CHECKPOINT: u32 = 64;
 const EARLY_BOOT_ENDED: u32 = 66;
 const INC_FS_ENABLED: u32 = 70;
+const GET_STORAGE_SIZE: u32 = 76;
 /// Its last call: `getWriteBoosterLifeTimeEstimate`.
 const LAST_CALL: u32 = 82;
 
@@ -487,6 +491,19 @@ impl Vold {
     }
 }
 
+/// The bytes of the disk that has `path`, used and free.
+fn disk_size(path: &Path) -> io::Result<i64> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: a `statfs` is numbers alone, for which zeros will do.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: the path is NUL-terminated, and `stat` is one to write to.
+    if unsafe { libc::statfs(path.as_ptr(), &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let size = stat.f_blocks.saturating_mul(stat.f_bsize.into());
+    Ok(i64::try_from(size).unwrap_or(i64::MAX))
+}
+
 impl HostService for Vold {
     fn descriptor(&self) -> &str {
         "android.os.IVold"
@@ -559,6 +576,12 @@ impl HostService for Vold {
             | INC_FS_ENABLED => Parcel::ok(|r| {
                 r.bool(false);
             }),
+            GET_STORAGE_SIZE => match disk_size(&self.shared) {
+                Ok(size) => Parcel::ok(|r| {
+                    r.i64(size);
+                }),
+                Err(_) => Parcel::unsupported(REFUSAL),
+            },
             // Disks, volumes, OBBs, FUSE, checkpoints and statistics.
             1..=LAST_CALL => Parcel::unsupported(REFUSAL),
             _ => Err(UNKNOWN_TRANSACTION),
@@ -923,6 +946,19 @@ mod tests {
         assert_eq!(call(0), Err(UNKNOWN_TRANSACTION));
         assert_eq!(call(83), Err(UNKNOWN_TRANSACTION));
         assert_eq!(vold().descriptor(), "android.os.IVold");
+    }
+
+    #[test]
+    fn the_disk_is_as_large_as_the_macs() {
+        let root = std::env::temp_dir().join(format!("budwood-disk-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("data/media")).unwrap();
+        let vold = Vold::new(&root, IdMap::Identity, Arc::default());
+        let told = reply(&vold, 76).unwrap();
+        let mut told = Reader::new(&told);
+        assert_eq!(told.i32(), Some(0), "no exception");
+        let size = told.i64().unwrap();
+        assert!(size > 1 << 30, "{size}");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

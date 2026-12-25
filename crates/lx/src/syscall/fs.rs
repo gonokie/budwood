@@ -702,6 +702,51 @@ impl Process {
         Ok(0)
     }
 
+    /// Makes a regular file or a named pipe. Sockets are only made by binding
+    /// them, and devices by nobody, as without `CAP_MKNOD`.
+    pub(super) fn sys_mknodat(&mut self, dirfd: u64, path: u64, mode: u64) -> SysResult {
+        // The kernel takes a `umode_t`, of 16 bits.
+        let kind = mode & 0o170_000;
+        let is_pipe = match kind {
+            0 | 0o100_000 => false,
+            0o010_000 => true,
+            0o020_000 | 0o040_000 | 0o060_000 | 0o140_000 => return Err(Errno::EPERM.into()),
+            _ => return Err(Errno::EINVAL.into()),
+        };
+        let path = self.read_path(path)?;
+        let resolved = self.resolve_at(dirfd, &path, Follow::No)?;
+        if resolved.host.symlink_metadata().is_ok() {
+            return Err(Errno::EEXIST.into());
+        }
+        if path.ends_with(b"/") {
+            return Err(Errno::ENOENT.into());
+        }
+        if resolved.kept.is_some() {
+            return Err(Errno::EPERM.into());
+        }
+        self.kernel().cgroups().check_names_change(&resolved.host)?;
+        let (ids, creds) = (self.root().ids(), self.credentials());
+        access::check_create(ids, creds, &resolved.host)?;
+        let mode = u32::try_from(mode & 0o7777).expect("masked") & !self.umask;
+        if is_pipe {
+            let host = c_path(&resolved.host)?;
+            let mode = libc::mode_t::try_from(mode).expect("masked");
+            // SAFETY: the path is NUL-terminated.
+            host_ok(unsafe { libc::mkfifo(host.as_ptr(), mode) })?;
+        } else {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&resolved.host)
+                .map_err(|e| Errno::from_io(&e))?;
+        }
+        access::own_new(ids, creds, &resolved.host)?;
+        self.notify_created(&resolved.host);
+        Ok(0)
+    }
+
     pub(super) fn sys_mkdirat(&mut self, dirfd: u64, path: u64, mode: u64) -> SysResult {
         let path = self.read_path(path)?;
         let resolved = self.resolve_at(dirfd, &path, Follow::No)?;
@@ -1615,6 +1660,48 @@ mod tests {
                 err(Errno::EFAULT)
             );
         }
+    }
+
+    #[test]
+    fn files_and_pipes_are_made() {
+        let mut g = Guest::new();
+        let make = |g: &mut Guest, path: &str, mode: u64| {
+            let path = g.string(0, path);
+            g.call(nr::MKNODAT, [CWD, path, mode, 0, 0, 0])
+        };
+        for (path, mode, there) in [
+            ("/etc/pipe", 0o010_666, 0o010_644),
+            ("/etc/file", 0o100_600, 0o100_600),
+            ("/etc/plain", 0o666, 0o100_644),
+        ] {
+            assert_eq!(make(&mut g, path, mode), ret(0), "{path}");
+            let made = g._dir.path().join(&path[1..]).metadata().unwrap();
+            assert_eq!(
+                std::os::unix::fs::MetadataExt::mode(&made),
+                there,
+                "{path}: the umask applies"
+            );
+            assert_eq!(make(&mut g, path, mode), err(Errno::EEXIST), "{path}");
+        }
+        // A link is there, wherever it leads.
+        assert_eq!(make(&mut g, "/lib", 0o010_666), err(Errno::EEXIST));
+        for (path, mode, error) in [
+            ("/etc/new/", 0o010_666, Errno::ENOENT),
+            ("/none/new", 0o010_666, Errno::ENOENT),
+            ("/etc/new", 0o020_666, Errno::EPERM),
+            ("/etc/new", 0o040_777, Errno::EPERM),
+            ("/etc/new", 0o060_666, Errno::EPERM),
+            ("/etc/new", 0o140_666, Errno::EPERM),
+            ("/etc/new", 0o030_666, Errno::EINVAL),
+        ] {
+            assert_eq!(make(&mut g, path, mode), err(error), "{path} {mode:o}");
+        }
+        assert!(!g._dir.path().join("etc/new").exists());
+        // Open for both, a pipe waits for nobody.
+        let pipe = g.open("/etc/pipe", 2);
+        let text = g.string(1, "hello");
+        assert_eq!(g.value(nr::WRITE, [pipe, text, 5, 0, 0, 0]), 5);
+        assert_eq!(g.value(nr::READ, [pipe, text, 9, 0, 0, 0]), 5);
     }
 
     #[test]

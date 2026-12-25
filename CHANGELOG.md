@@ -10,6 +10,8 @@ then beta.
 
 ### Added
 
+- Programs can make named pipes and plain files with `mknodat`
+  ([#460](https://github.com/gonokie/budwood/issues/460)).
 - An app's window can be rotated, by the Device menu, Command-Right or a button
   in its title bar
   ([#456](https://github.com/gonokie/budwood/issues/456)).
@@ -613,6 +615,14 @@ then beta.
 
 ### Fixed
 
+- Apps that draw in 16-bit colours are no longer black, such as 1010! Klooni
+  and many older games
+  ([#464](https://github.com/gonokie/budwood/issues/464)).
+- Games that ask Android for its USB service start, as many made with SDL do
+  ([#462](https://github.com/gonokie/budwood/issues/462)).
+- Apps have the `PATH` that Android's init gives, and can ask how large the disk
+  is. Fossify File Manager crashed without them
+  ([#461](https://github.com/gonokie/budwood/issues/461)).
 - Resizing an app's window no longer keeps the memory of its old pictures, about
   15 MB each time ([#438](https://github.com/gonokie/budwood/issues/438)).
 - Android froze now and then when another of budwood's windows was used

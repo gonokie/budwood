@@ -37,9 +37,7 @@ pub trait VendorProcess: Send + fmt::Debug {
 
     /// Finishes a call whose [`Later::finishes`], and gives what it returns.
     /// `value` is what [`Later::run`] gave.
-    fn finish(&mut self, _caller: Caller<'_>, value: u64) -> u64 {
-        value
-    }
+    fn finish(&mut self, caller: Caller<'_>, value: u64) -> u64;
 }
 
 /// What a call gives.

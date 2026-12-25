@@ -1198,7 +1198,8 @@ mod tests {
 
     #[test]
     fn programs_are_told_of_every_cpu() {
-        let (p, _) = crate::syscall::testing::process();
+        let (mut p, _) = crate::syscall::testing::process();
+        p.set_hwcap(0b10);
         let read = |path: &str| {
             let file = p.generated_file(path.as_bytes())?;
             Some(String::from_utf8(file).unwrap())
@@ -1209,8 +1210,8 @@ mod tests {
             .map(|cpu| cpu.parse::<usize>().unwrap())
             .collect();
         assert_eq!(cpus, (0..cpu_count()).collect::<Vec<_>>());
+        assert!(text.contains("\nFeatures\t: asimd\n"));
         assert!(cpuinfo(0b11).contains("\nFeatures\t: fp asimd\n"));
-        assert!(cpuinfo(0b10).contains("\nFeatures\t: asimd\n"));
         let speed = |cpu: usize| {
             let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
             read(&path).map(|speed| speed.trim_end().parse::<u32>().unwrap())

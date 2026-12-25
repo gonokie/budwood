@@ -280,6 +280,11 @@ impl Process {
         self.hwcap
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_hwcap(&mut self, hwcap: u64) {
+        self.hwcap = hwcap;
+    }
+
     /// The process's identity.
     pub fn ids(&self) -> Identity {
         self.ids

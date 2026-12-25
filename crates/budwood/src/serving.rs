@@ -514,6 +514,7 @@ impl Client {
                 let on_use = move |known| link.say(Message::Used { asked, known });
                 apps.is_used(id, Box::new(on_use));
             }
+            Message::Turns { does } => apps.turns(id, does),
             Message::Focus { here } => apps.focus(if here { id } else { input::FIRST - 1 }),
             Message::Fingers { first, second } => inputs.fingers([first, second]),
             Message::TakeBack {} => inputs.take_back(),
@@ -567,6 +568,10 @@ mod tests {
         fn start(&self, id: i64, launcher: &Launcher, on_start: OnStart) {
             self.note(format!("start {id} {}", launcher.class));
             on_start(true);
+        }
+
+        fn turns(&self, id: i64, does: bool) {
+            self.note(format!("turns {id} {does}"));
         }
 
         fn resize(&self, id: i64, size: (i32, i32)) {
@@ -688,6 +693,7 @@ mod tests {
             width: -1,
             height: 30,
         });
+        link.say(Message::Turns { does: false });
         link.say(Message::Focus { here: false });
         link.say(Message::IsUsed { asked: 7 });
         assert_eq!(
@@ -715,6 +721,7 @@ mod tests {
             "open 10x20",
             "start 4 Main",
             "resize 4 (1, 30)",
+            "turns 4 false",
             "focus 1",
             "close 4",
         ];

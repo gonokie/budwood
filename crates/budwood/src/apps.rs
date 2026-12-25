@@ -52,6 +52,12 @@ const SET_REMOVE_CONTENT_MODE: u32 = 101;
 const DESTROY: i32 = 2;
 const SET_DISPLAY_IME_POLICY: u32 = 108;
 const LOCAL: i32 = 0;
+/// Whether a display stays as it is when an app wants it wide or tall, as those
+/// that are plugged in do unless they are told not to
+/// (`FIXED_TO_USER_ROTATION_DISABLED`, `FIXED_TO_USER_ROTATION_ENABLED`).
+const SET_FIXED_TO_USER_ROTATION: u32 = 60;
+const TURNS: i32 = 1;
+const STAYS: i32 = 2;
 
 /// An app's task.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,7 +227,7 @@ fn call(interface: &str, arguments: &[i32]) -> Parcel {
 }
 
 /// The calls, by service, that have what is on the display with `stack` end
-/// with that, and move `task` there if there is one: those to the window
+/// with that, have it turn as its app wants, and move `task` there if there is one: those to the window
 /// manager `manager`, and that to `tasks`.
 pub(crate) fn settle(
     manager: u32,
@@ -240,6 +246,7 @@ pub(crate) fn settle(
     [
         manage(SET_REMOVE_CONTENT_MODE, DESTROY),
         manage(SET_DISPLAY_IME_POLICY, LOCAL),
+        manage(SET_FIXED_TO_USER_ROTATION, TURNS),
     ]
     .into_iter()
     .chain(shift)
@@ -267,6 +274,10 @@ pub trait Manage: std::fmt::Debug + Send + Sync {
 
     /// Display `id` is of `size` now.
     fn resize(&self, id: i64, size: (i32, i32));
+
+    /// Whether Android turns display `id` as the app there wants it, which it
+    /// does from the start. It puts bars beside the app otherwise.
+    fn turns(&self, id: i64, does: bool);
 
     /// Takes away display `id`, and ends the app on it.
     fn close(&self, id: i64);
@@ -362,6 +373,14 @@ impl Manage for Apps {
 
     fn resize(&self, id: i64, size: (i32, i32)) {
         self.displays.resize(id, size);
+    }
+
+    fn turns(&self, id: i64, does: bool) {
+        if let Some((composer, number)) = self.composer.upgrade().zip(self.number(id)) {
+            let how = if does { TURNS } else { STAYS };
+            let call = call(WINDOW_MANAGER_INTERFACE, &[number, how]);
+            composer.tell_manager(SET_FIXED_TO_USER_ROTATION, call);
+        }
     }
 
     fn close(&self, id: i64) {
@@ -532,7 +551,7 @@ mod tests {
 
     #[test]
     fn a_task_is_moved_once_it_will_end_with_its_display() {
-        assert_eq!(settle(10, 20, 5, None).count(), 2, "none to move");
+        assert_eq!(settle(10, 20, 5, None).count(), 3, "none to move");
         let calls = settle(10, 20, 5, Some(8)).map(|(to, code, parcel)| {
             let data = parcel.into_data();
             let mut r = Reader::new(&data);
@@ -545,6 +564,7 @@ mod tests {
             [
                 (10, 101, window.to_owned(), 5, 2),
                 (10, 108, window.to_owned(), 5, 0),
+                (10, 60, window.to_owned(), 5, 1),
                 (20, 49, tasks.to_owned(), 8, 5),
             ]
         );

@@ -44,6 +44,8 @@ unsafe extern "C" {
 const PHONE: i64 = FIRST - 1;
 /// `NSWindowStyleMaskResizable`.
 const RESIZABLE: u64 = 8;
+/// `NSWindowStyleMaskFullScreen`.
+const FILLS: u64 = 1 << 14;
 /// A new window's size, and the smallest one may have, in points: about a
 /// phone's, which every app has a layout for.
 const SIZE: (f64, f64) = (420.0, 760.0);
@@ -53,6 +55,8 @@ const POINTS: f64 = 160.0;
 /// How long until Android hears of another size: it lays the app out anew for
 /// each.
 const PACE: f64 = 0.1;
+/// How long until Android has surely turned a display for that.
+const TURNS: f64 = 1.0;
 /// How long an app may take to show something, and to go from one of its
 /// screens to the next.
 const STARTS: f64 = 5.0;
@@ -85,6 +89,12 @@ struct App {
     frames: Mutex<Frames>,
     /// How far Android turned the display.
     turn: AtomicI32,
+    /// How far it was turned for the shape that the window has. Used on the
+    /// main thread only.
+    shaped: AtomicI32,
+    /// Whether the display is on its side when the app is as usual: as it was at
+    /// first, or since the user gave the window another shape.
+    usual: Mutex<Option<bool>>,
     /// Whether Android is to hear of a new size soon.
     resizing: AtomicBool,
     /// Whether it shows anything, and how often that changed.
@@ -315,6 +325,10 @@ pub(super) fn prepare(phone: Id) {
         c"BudwoodApps",
         &[
             (c"resized:", resized),
+            (c"rests:", rests),
+            (c"formed:", formed),
+            (c"fills:", fills),
+            (c"unfills:", unfills),
             (c"used:", used),
             (c"closes:", closes),
         ],
@@ -346,6 +360,55 @@ unsafe extern "C" fn resized(_: Id, _: Id, notification: Id) {
     }
 }
 
+/// A window has moved.
+unsafe extern "C" fn rests(_: Id, _: Id, notification: Id) {
+    if let Some(app) = said_by(notification) {
+        app.remember();
+    }
+}
+
+/// The user let go of a window's edge.
+unsafe extern "C" fn formed(_: Id, _: Id, notification: Id) {
+    if let Some(app) = said_by(notification) {
+        app.reshape();
+        // Android may yet turn the display for this shape.
+        *lock(&app.usual) = None;
+        if let Some(&id) = app.id.get() {
+            after(TURNS, usual, without_provenance_mut(number(id)));
+        }
+    }
+}
+
+unsafe extern "C" fn usual(id: *mut c_void) {
+    if let Some(app) = on(id) {
+        pooled(|| app.remember());
+    }
+}
+
+/// A window is about to fill the screen, whose shape it has to take.
+unsafe extern "C" fn fills(_: Id, _: Id, notification: Id) {
+    turns(notification, false);
+}
+
+unsafe extern "C" fn unfills(_: Id, _: Id, notification: Id) {
+    turns(notification, true);
+}
+
+/// Whether the display of the window that `notification` is of turns.
+fn turns(notification: Id, does: bool) {
+    let id = said_by(notification).and_then(|app| app.id.get().copied());
+    if let Some((apps, id)) = APPS.get().zip(id) {
+        apps.turns(id, does);
+    }
+}
+
+/// Android turned a display.
+unsafe extern "C" fn reshape(id: *mut c_void) {
+    if let Some(app) = on(id) {
+        pooled(|| app.reshape());
+    }
+}
+
 unsafe extern "C" fn used(_: Id, _: Id, notification: Id) {
     let app = said_by(notification);
     let id = app.map_or(Some(PHONE), |app| app.id.get().copied());
@@ -358,6 +421,17 @@ unsafe extern "C" fn closes(_: Id, _: Id, notification: Id) {
     if let Some(app) = said_by(notification) {
         app.end();
     }
+}
+
+/// What macOS keeps the place of `package`'s window as.
+fn place_name(package: &str) -> CString {
+    CString::new(format!("app {package}")).unwrap_or_default()
+}
+
+/// The sides that a window of these has once it is turned, in `room`.
+fn across((width, height): (f64, f64), room: (f64, f64)) -> (f64, f64) {
+    let scale = (room.0 / height).min(room.1 / width).min(1.0);
+    ((height * scale).round(), (width * scale).round())
 }
 
 fn number(id: i64) -> usize {
@@ -383,6 +457,7 @@ unsafe extern "C" fn appear(id: *mut c_void) {
     if let Some(app) = on(id) {
         pooled(|| {
             send!(app.spinner, c"removeFromSuperview"; ());
+            app.remember();
             // It is there already if it is alone, and may be behind others.
             if !is_alone() {
                 send!(app.window, c"makeKeyAndOrderFront:", null_mut() => Id; ());
@@ -573,7 +648,11 @@ impl App {
         };
         // An `NSSize` is as an `NSPoint`.
         send!(window, c"setContentMinSize:", smallest => Point; ());
-        send!(window, c"center"; ());
+        // As it was left.
+        let name = place_name(package);
+        if !send!(window, c"setFrameUsingName:", string(&name) => Id; bool) {
+            send!(window, c"center"; ());
+        }
         let view = send!(window, c"contentView"; Id);
         send!(view, c"setWantsLayer:", true => bool; ());
         let scale = send!(screen, c"backingScaleFactor"; f64);
@@ -615,6 +694,8 @@ impl App {
             id: OnceLock::new(),
             frames: Mutex::default(),
             turn: AtomicI32::new(0),
+            shaped: AtomicI32::new(0),
+            usual: Mutex::default(),
             resizing: AtomicBool::new(false),
             filled: AtomicBool::new(false),
             changes: AtomicU32::new(0),
@@ -622,6 +703,10 @@ impl App {
         });
         for (method, what) in [
             (c"resized:", c"NSWindowDidResizeNotification"),
+            (c"rests:", c"NSWindowDidMoveNotification"),
+            (c"formed:", c"NSWindowDidEndLiveResizeNotification"),
+            (c"fills:", c"NSWindowWillEnterFullScreenNotification"),
+            (c"unfills:", c"NSWindowDidExitFullScreenNotification"),
             (c"used:", c"NSWindowDidBecomeKeyNotification"),
             (c"closes:", c"NSWindowWillCloseNotification"),
         ] {
@@ -773,9 +858,66 @@ impl App {
         }
     }
 
+    /// Has the window be wide or tall, as the display was turned to be.
+    fn reshape(&self) {
+        let turn = self.turn.load(Ordering::Relaxed);
+        let is_sideways = |turn| Turn::from_rotation(turn).unwrap_or_default().is_sideways();
+        let is_shaped = is_sideways(self.shaped.load(Ordering::Relaxed)) == is_sideways(turn);
+        // What has hold of its edge does not let go of that.
+        if is_shaped || send!(self.window, c"inLiveResize"; bool) {
+            return;
+        }
+        self.shaped.store(turn, Ordering::Relaxed);
+        if send!(self.window, c"styleMask"; u64) & FILLS != 0 {
+            // It cannot be: the display takes its shape again.
+            self.fit();
+            return;
+        }
+        let screen = send!(self.window, c"screen"; Id);
+        let screen = if screen.is_null() {
+            send!(class(c"NSScreen"), c"mainScreen"; Id)
+        } else {
+            screen
+        };
+        let visible = send!(screen, c"visibleFrame"; Rect);
+        let old = send!(self.window, c"frame"; Rect);
+        let bounds = send!(self.view, c"bounds"; Rect);
+        let bar = old.height - bounds.height;
+        let (width, height) = across(
+            (bounds.width, bounds.height),
+            (visible.width, visible.height - bar),
+        );
+        let new = Rect {
+            width,
+            height: height + bar,
+            ..old
+        };
+        let new = super::around(new, old, visible);
+        // Android hears of the size that this makes.
+        send!(self.window, c"setFrame:display:", new => Rect, true => bool; ());
+        self.remember();
+    }
+
+    /// Keeps the window's size and place for the next time, unless it is only
+    /// turned for a while, as for a film.
+    fn remember(&self) {
+        let turn = Turn::from_rotation(self.shaped.load(Ordering::Relaxed)).unwrap_or_default();
+        let is_full = send!(self.window, c"styleMask"; u64) & FILLS != 0;
+        if !self.filled.load(Ordering::Relaxed) || is_full {
+            return;
+        }
+        let is_sideways = turn.is_sideways();
+        if *lock(&self.usual).get_or_insert(is_sideways) == is_sideways {
+            let name = place_name(&self.package);
+            send!(self.window, c"saveFrameUsingName:", string(&name) => Id; ());
+        }
+    }
+
     /// Has the display be as large as the window is.
     fn fit(&self) {
-        let size = self.size();
+        let turn = Turn::from_rotation(self.shaped.load(Ordering::Relaxed)).unwrap_or_default();
+        // As it is before it is turned.
+        let size = turn.size(self.size());
         let Some((apps, &id)) = APPS.get().zip(self.id.get()) else {
             return;
         };
@@ -884,7 +1026,12 @@ impl Screen for App {
 impl App {
     /// It shows something else, turned by `turn`: anything, if it `fills`.
     fn showed(&self, turn: Turn, fills: bool) {
-        self.turn.store(turn.rotation(), Ordering::Relaxed);
+        let before = self.turn.swap(turn.rotation(), Ordering::Relaxed);
+        if before != turn.rotation()
+            && let Some(&id) = self.id.get()
+        {
+            soon(reshape, without_provenance_mut(number(id)));
+        }
         if self.filled.swap(fills, Ordering::Relaxed) == fills {
             return;
         }
@@ -896,5 +1043,17 @@ impl App {
         {
             soon(appear, without_provenance_mut(number(id)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turned_window_stays_on_the_screen() {
+        assert_eq!(across((420.0, 760.0), (1500.0, 900.0)), (760.0, 420.0));
+        assert_eq!(across((1400.0, 700.0), (1500.0, 700.0)), (350.0, 700.0));
+        assert_eq!(across((400.0, 1000.0), (800.0, 900.0)), (800.0, 320.0));
     }
 }

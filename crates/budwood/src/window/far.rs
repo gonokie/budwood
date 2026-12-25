@@ -143,6 +143,10 @@ impl Manage for Arc<Far> {
         self.say(Message::Resize { width, height });
     }
 
+    fn turns(&self, _: i64, does: bool) {
+        self.say(Message::Turns { does });
+    }
+
     fn close(&self, _: i64) {
         // This process ends with its window, and the other hears of that.
     }

@@ -12,7 +12,7 @@ use std::sync::mpsc::{Sender, channel};
 use crate::port::Right;
 
 /// Changes when the messages do: apps made by another budwood may differ.
-pub(crate) const PROTOCOL: u32 = 3;
+pub(crate) const PROTOCOL: u32 = 4;
 /// The longest message.
 const LONGEST: usize = 1 << 16;
 
@@ -185,6 +185,8 @@ messages! {
     16 WhatMay(asked: u32, package: String);
     /// Lets an app do what these permissions say, or no longer.
     17 Permit(asked: u32, package: String, names: Vec<String>, gives: bool);
+    /// Whether the display turns as the app wants it.
+    18 Turns(does: bool);
 
     // Android's.
 

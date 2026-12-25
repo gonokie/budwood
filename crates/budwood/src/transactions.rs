@@ -1120,16 +1120,13 @@ impl Composer {
 
     /// Asks WindowManager for the display turned by `turn`, if it is there.
     fn ask_turn(&self, turn: Turn) {
-        let Some(manager) = lock(&self.state).manager else {
-            return;
-        };
-        let call = (
-            manager,
-            windows::FREEZE_DISPLAY_ROTATION,
-            windows::freeze(turn),
-        );
-        let callbacks = lock(&self.callbacks).clone();
-        callbacks.send(vec![call], &[]);
+        self.tell_manager(windows::FREEZE_DISPLAY_ROTATION, windows::freeze(turn));
+    }
+
+    /// As [`Composer::tell_tasks`], to the window manager.
+    pub(crate) fn tell_manager(&self, code: u32, call: Parcel) {
+        let manager = lock(&self.state).manager;
+        self.tell(manager, code, call);
     }
 
     /// Makes call `code` to Android's service for tasks, and gives `on_reply`
@@ -1159,9 +1156,13 @@ impl Composer {
         // Not with the state locked, as `if let` would keep it: a call holds the
         // device's lock when it takes that one.
         let tasks = lock(&self.state).tasks;
-        if let Some(tasks) = tasks {
+        self.tell(tasks, code, call);
+    }
+
+    fn tell(&self, service: Option<u32>, code: u32, call: Parcel) {
+        if let Some(service) = service {
             let callbacks = lock(&self.callbacks).clone();
-            callbacks.send(vec![(tasks, code, call)], &[]);
+            callbacks.send(vec![(service, code, call)], &[]);
         }
     }
 

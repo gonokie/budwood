@@ -830,7 +830,7 @@ mod tests {
             ("25", "5"),
             "the main thread's"
         );
-        assert_eq!((&*fields[40 - 3], &*fields[41 - 3]), ("0", "0"));
+        assert_eq!((fields[40 - 3], fields[41 - 3]), ("0", "0"));
         p.thread_by_tid_mut(4242).scheduling = Scheduling {
             policy: 2,
             priority: 30,

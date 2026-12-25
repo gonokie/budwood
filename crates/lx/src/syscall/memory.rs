@@ -78,8 +78,8 @@ const MEMBARRIER_SUPPORTED: u64 = MEMBARRIER_CMD_GLOBAL
     | MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE
     | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE;
 
-/// How many pages `mincore` answers for at a time.
-const PART: u64 = 4096;
+/// How much memory `mincore` answers for at a time: 4096 pages.
+const PART: u64 = 16 << 20;
 
 const PROT_GROWSDOWN: u64 = 0x0100_0000;
 const PROT_GROWSUP: u64 = 0x0200_0000;
@@ -239,14 +239,15 @@ impl Process {
             return Err(Errno::EINVAL.into());
         }
         let (mut page, mut out) = (addr, vec);
-        let end = align_up(len, PAGE_SIZE).and_then(|len| addr.checked_add(len));
-        let end = end.ok_or(Errno::ENOMEM)?;
+        let mut left = align_up(len, PAGE_SIZE).ok_or(Errno::ENOMEM)?;
         // As Linux, in parts, which stay written if a later page is missing.
-        while page < end {
-            let part = self.mm.in_memory(page, end.min(page + PART * PAGE_SIZE))?;
+        while left > 0 {
+            let part = self.mm.in_memory(page, left.min(PART))?;
             self.mm.write_user(out, &part)?;
-            page += part.len() as u64 * PAGE_SIZE;
-            out += part.len() as u64;
+            let told = part.len() as u64;
+            page += told * PAGE_SIZE;
+            left -= told * PAGE_SIZE;
+            out += told;
         }
         Ok(0)
     }
@@ -371,7 +372,8 @@ mod tests {
     fn mincore_tells_which_pages_are_in_memory() {
         let (mut p, _) = process();
         let page = PAGE_SIZE;
-        let pages = PART + 2;
+        let part = PART / page;
+        let pages = part + 2;
         let addr = mapped(p.syscall(
             nr::MMAP,
             [0, (pages + 1) * page, RW, ANON_PRIVATE, u64::MAX, 0],
@@ -381,7 +383,7 @@ mod tests {
             p.syscall(nr::MUNMAP, [addr + pages * page, page, 0, 0, 0, 0]),
             ret(0)
         );
-        for used in [1, PART - 1, PART + 1] {
+        for used in [1, part - 1, part + 1] {
             p.mm.write_user(addr + used * page, &[7]).unwrap();
         }
         let mincore =
@@ -399,7 +401,7 @@ mod tests {
         assert_eq!(told(&mut p, 0, 4), [1, 1, 9, 9]);
         // More than one part, and what is told before a hole.
         assert_eq!(mincore(&mut p, addr, pages * page, vec), ret(0));
-        assert_eq!(told(&mut p, PART - 1, 3), [1, 0, 1]);
+        assert_eq!(told(&mut p, part - 1, 3), [1, 0, 1]);
         p.mm.write_user(vec, &[9; 4]).unwrap();
         assert_eq!(
             mincore(&mut p, addr, (pages + 1) * page, vec),

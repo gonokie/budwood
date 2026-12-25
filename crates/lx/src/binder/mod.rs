@@ -49,6 +49,7 @@
 
 mod buffer;
 pub mod death;
+pub mod freeze;
 pub mod host;
 pub mod objects;
 pub mod parcel;
@@ -296,6 +297,9 @@ struct State {
 /// A Binder process's state.
 #[derive(Debug, Default)]
 struct Proc {
+    /// The process that opened the device; the runtime's own has none.
+    pid: Option<u32>,
+    freezing: freeze::Freezing,
     buffer: Option<Buffer>,
     /// Calls for any of its looper threads, and news of its nodes.
     todo: VecDeque<Work>,
@@ -666,6 +670,9 @@ impl State {
         if target == me {
             return Err((BR_FAILED_REPLY, Errno::EINVAL));
         }
+        if !self.proc(target).freezing.admit(oneway) {
+            return Err((freeze::BR_FROZEN_REPLY, Errno::EINVAL));
+        }
         let to_thread = if oneway {
             None
         } else {
@@ -704,11 +711,15 @@ impl State {
                 files: copied.files,
             },
         );
+        let held_up = self.proc(target).freezing.holds_up();
         let thread = self.thread(me, sender.tid);
         if oneway {
-            thread
-                .todo
-                .push_back(Item::now(Work::Return(BR_TRANSACTION_COMPLETE)));
+            let done = if held_up {
+                freeze::BR_TRANSACTION_PENDING_FROZEN
+            } else {
+                BR_TRANSACTION_COMPLETE
+            };
+            thread.todo.push_back(Item::now(Work::Return(done)));
             let node = self.nodes.get_mut(&node_id).expect("a live node");
             if node.has_async {
                 node.async_todo.push_back(id);
@@ -1158,7 +1169,11 @@ impl Binder {
     pub fn open(context: &Arc<Context>, pid: u32) -> Self {
         let mut state = context.lock();
         let id = state.new_id();
-        state.procs.insert(id, Proc::default());
+        let proc = Proc {
+            pid: Some(pid),
+            ..Proc::default()
+        };
+        state.procs.insert(id, proc);
         Self {
             context: Arc::clone(context),
             id,
@@ -1426,6 +1441,9 @@ impl Drop for Binder {
 #[cfg(test)]
 mod tests {
     use super::death::{BR_CLEAR_DEATH_NOTIFICATION_DONE, BR_DEAD_BINDER};
+    use super::freeze::{
+        BR_FROZEN_REPLY, BR_TRANSACTION_PENDING_FROZEN, Freeze, Frozen, frozen_info,
+    };
     use super::objects::{
         BINDER_TYPE_BINDER, BINDER_TYPE_FD, BINDER_TYPE_HANDLE, BINDER_TYPE_WEAK_BINDER,
         BINDER_TYPE_WEAK_HANDLE, BR_ACQUIRE, BR_DECREFS, BR_INCREFS, BR_RELEASE,
@@ -1748,6 +1766,90 @@ mod tests {
             assert_eq!(read.bytes, BR_NOOP.to_le_bytes());
             assert!(binder.read(tid, 256, true, None).is_none(), "then waits");
         }
+    }
+
+    /// What freezing `pid` gives, waiting up to `limit` milliseconds.
+    fn freeze(context: &Arc<Context>, pid: u32, limit: u64) -> Result<u64, Errno> {
+        let limit = std::time::Duration::from_millis(limit);
+        let freeze = Freeze::start(vec![Arc::clone(context)], pid, limit)?;
+        let result = crate::vendor::Later::run(&freeze);
+        Errno::from_syscall_return(result).map_or(Ok(result), Err)
+    }
+
+    #[test]
+    fn a_frozen_process_refuses_calls_and_keeps_one_way_ones() {
+        let (context, manager, client) = manager_and_client();
+        let devices = [Arc::clone(&context)];
+        let info = |pid| frozen_info(&devices, pid);
+        let told = |sync, oneway| Ok(Frozen { sync, oneway });
+        assert_eq!(info(10), told(0, 0));
+        assert_eq!(info(99), Err(Errno::EINVAL));
+        assert_eq!(freeze(&context, 99, 0), Err(Errno::EINVAL));
+        assert_eq!(Freeze::undo(&devices, 99), Err(Errno::EINVAL));
+
+        assert_eq!(freeze(&context, 10, 0), Ok(0));
+        assert_eq!(info(10), told(0, 0));
+        client.send(20, &call(7, 0), false, b"hello");
+        assert_eq!(client.read(20), Some(vec![Ret::Plain(BR_FROZEN_REPLY)]));
+        assert_eq!(
+            client.binder.take_extended_error(20).command,
+            BR_FROZEN_REPLY
+        );
+        assert_eq!(info(10), told(1, 0));
+        client.send(20, &call(8, TF_ONE_WAY), false, b"later");
+        let pending = Ret::Plain(BR_TRANSACTION_PENDING_FROZEN);
+        assert_eq!(client.read(20), Some(vec![pending]));
+        assert_eq!(info(10), told(3, 1), "a call waits to be read");
+        assert_eq!(info(20), told(0, 0), "the other is not frozen");
+
+        // Once thawed, it gets what was kept, and new calls.
+        assert_eq!(Freeze::undo(&devices, 10), Ok(()));
+        assert_eq!(info(10), told(2, 0));
+        assert_eq!(received(manager.read(10), &[]).code, 8);
+        assert_eq!(info(10), told(0, 0));
+        client.send(20, &call(9, 0), false, b"");
+        assert_eq!(client.read(20), None);
+        assert_eq!(received(manager.read(10), &[]).code, 9);
+        client.send(21, &call(8, TF_ONE_WAY), false, b"");
+        client.binder.seen(21);
+        let done = Ret::Plain(BR_TRANSACTION_COMPLETE);
+        assert_eq!(client.read(21), Some(vec![done]));
+    }
+
+    #[test]
+    fn freezing_waits_for_the_calls_under_way() {
+        let (context, manager, client) = manager_and_client();
+        client.send(20, &call(7, 0), false, b"hello");
+        received(manager.read(10), &[]);
+        // Neither the one that serves it nor the one that waits can be.
+        for pid in [10, 20] {
+            let start = std::time::Instant::now();
+            assert_eq!(freeze(&context, pid, 20), Err(Errno::EAGAIN));
+            assert!(start.elapsed().as_millis() >= 20);
+            assert_eq!(freeze(&context, pid, 0), Err(Errno::EAGAIN));
+        }
+        // It was not left frozen.
+        client.send(21, &call(8, TF_ONE_WAY), false, b"");
+        client.binder.seen(21);
+        let done = Ret::Plain(BR_TRANSACTION_COMPLETE);
+        assert_eq!(client.read(21), Some(vec![done]));
+        manager.send(10, &call(0, 0), true, b"");
+        received(client.read(20), &[BR_TRANSACTION_COMPLETE]);
+        let done = Ret::Plain(BR_TRANSACTION_COMPLETE);
+        assert_eq!(manager.read(10), Some(vec![done]));
+        assert_eq!(freeze(&context, 20, 0), Ok(0));
+
+        // One that ends in time lets it be frozen.
+        let waiting = Arc::clone(&context);
+        let freezing = std::thread::spawn(move || freeze(&waiting, 10, 1000));
+        while !context.lock().of_pid(10).any(|p| p.freezing.holds_up()) {
+            std::thread::yield_now();
+        }
+        assert_eq!(received(manager.read(10), &[]).code, 8);
+        assert_eq!(freezing.join().unwrap(), Ok(0));
+        let devices = [Arc::clone(&context)];
+        assert!(context.lock().of_pid(10).any(|p| p.freezing.holds_up()));
+        assert_eq!(Freeze::undo(&devices, 10), Ok(()));
     }
 
     #[test]

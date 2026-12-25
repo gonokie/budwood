@@ -3,11 +3,13 @@
 //! [`crate::binder`].
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::fs::{AT_FDCWD, dirfd_arg};
 use super::socket::lexical_path;
 use super::thread::{Block, Resume};
 use super::{SysError, SysResult, SyscallResult};
+use crate::binder::freeze::{Freeze, frozen_info};
 use crate::binder::objects::RefChange;
 use crate::binder::{
     BR_NOOP, BR_SPAWN_LOOPER, BUFFER_MAX, Binder, Looper, PROTOCOL_VERSION, Payload, Sender,
@@ -18,6 +20,7 @@ use crate::fs::{Description, OpenFlags};
 use crate::layout::to_usize;
 use crate::mm::Placement;
 use crate::process::Process;
+use crate::vendor::Rest;
 use crate::vma::{ForkChange, Prot};
 use crate::wait::{WaitEnd, Waiter};
 
@@ -37,6 +40,10 @@ const BINDER_SET_CONTEXT_MGR_EXT: u64 = 0x4018_620d;
 const BINDER_ENABLE_ONEWAY_SPAM_DETECTION: u64 = 0x4004_6210;
 /// `_IOWR('b', 12, struct binder_node_info_for_ref)`.
 const BINDER_GET_NODE_INFO_FOR_REF: u64 = 0xc018_620c;
+/// `_IOW('b', 14, struct binder_freeze_info)`.
+const BINDER_FREEZE: u64 = 0x400c_620e;
+/// `_IOWR('b', 15, struct binder_frozen_status_info)`.
+const BINDER_GET_FROZEN_INFO: u64 = 0xc00c_620f;
 /// `_IOWR('b', 17, struct binder_extended_error)`.
 const BINDER_GET_EXTENDED_ERROR: u64 = 0xc00c_6211;
 
@@ -248,6 +255,24 @@ impl Process {
                 bytes[8..12].copy_from_slice(&error.param.to_le_bytes());
                 self.mm.write_user(arg, &bytes)?;
             }
+            BINDER_FREEZE => {
+                // The process, whether to freeze it, and for how many
+                // milliseconds to wait for its calls to end.
+                let [pid, enable, limit] = self.read_three(arg)?;
+                let devices = self.kernel().binder_devices();
+                if enable != 0 {
+                    let limit = Duration::from_millis(limit.into());
+                    let freeze = Freeze::start(devices, pid, limit)?;
+                    return Ok(SyscallResult::Wait(Rest(Arc::new(freeze))));
+                }
+                Freeze::undo(&devices, pid)?;
+            }
+            BINDER_GET_FROZEN_INFO => {
+                let [pid, ..] = self.read_three(arg)?;
+                let info = frozen_info(&self.kernel().binder_devices(), pid)?;
+                let told = [pid, info.sync, info.oneway].map(u32::to_le_bytes);
+                self.mm.write_user(arg, &told.concat())?;
+            }
             other => {
                 return Err(SysError::Unsupported(format!(
                     "Binder ioctl request {other:#x}"
@@ -256,6 +281,14 @@ impl Process {
         }
         binder.seen(tid);
         Ok(SyscallResult::Return(0))
+    }
+
+    /// The three 32-bit fields at `addr`.
+    fn read_three(&mut self, addr: u64) -> Result<[u32; 3], Errno> {
+        let mut bytes = [0; 12];
+        self.mm.read_user(addr, &mut bytes)?;
+        let words = bytes.as_chunks::<4>().0;
+        Ok([0, 1, 2].map(|i| u32::from_le_bytes(words[i])))
     }
 
     /// `BINDER_WRITE_READ`: carries out the commands in the write buffer,
@@ -717,12 +750,34 @@ mod tests {
             [0, BR_OK, 0]
         );
         assert_eq!(
-            p.syscall(nr::IOCTL, [fd, 0x400c_620e, scratch, 0, 0, 0]),
+            p.syscall(nr::IOCTL, [fd, 0x400c_620a, scratch, 0, 0, 0]),
             Err(SyscallError::Unsupported(
-                "Binder ioctl request 0x400c620e".into()
+                "Binder ioctl request 0x400c620a".into()
             )),
-            "BINDER_FREEZE, not there yet"
+            "none there is"
         );
+        // Freezing it: the process, whether to, and for how long to wait.
+        let pid = p.ids().pid;
+        let asked = |p: &mut Process, pid: u32, enable: u32, request| {
+            let info = [pid, enable, 5].map(u32::to_le_bytes).concat();
+            p.mm.write_user(scratch, &info).unwrap();
+            p.syscall(nr::IOCTL, [fd, request, scratch, 0, 0, 0])
+        };
+        match asked(&mut p, pid, 1, BINDER_FREEZE) {
+            Ok(SyscallResult::Wait(rest)) => assert_eq!(rest.run(), 0),
+            other => panic!("freezing: {other:?}"),
+        }
+        assert_eq!(asked(&mut p, pid, 7, BINDER_GET_FROZEN_INFO), ret(0));
+        let told = [0, 4, 8].map(|at| u32_at(&mut p, scratch + at));
+        assert_eq!(told, [pid, 0, 0]);
+        assert_eq!(asked(&mut p, pid, 0, BINDER_FREEZE), ret(0));
+        for (enable, request) in [
+            (0, BINDER_FREEZE),
+            (1, BINDER_FREEZE),
+            (0, BINDER_GET_FROZEN_INFO),
+        ] {
+            assert_eq!(asked(&mut p, 9999, enable, request), err(Errno::EINVAL));
+        }
         // Node info: its counts must be zero, and it is the manager's.
         let mut info = [0; 24];
         info[4] = 1;

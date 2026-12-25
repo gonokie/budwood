@@ -1120,6 +1120,11 @@ impl Kernel {
             .or_insert_with(|| binder::Context::new(path));
         Some(Arc::clone(context))
     }
+
+    /// The Binder devices opened so far.
+    pub(crate) fn binder_devices(&self) -> Vec<Arc<binder::Context>> {
+        lock(&self.binder).values().cloned().collect()
+    }
 }
 
 /// The kernel's locks guard plain data that a panic cannot leave half

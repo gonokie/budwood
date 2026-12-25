@@ -723,23 +723,19 @@ impl AddressSpace {
         Ok(end)
     }
 
-    /// For each page of `start..end`, 1 if it is in memory: `ENOMEM` if one
-    /// is not mapped. A file's page not used yet counts as being there, as
-    /// Linux tells whoever may not write the file: macOS keeps its cache.
-    pub fn in_memory(&self, start: u64, end: u64) -> Result<Vec<u8>, Errno> {
-        let end = self.advice_range(start, end - start);
-        let end = end.map_err(|_| Errno::ENOMEM)?;
-        let mut pages = Vec::new();
-        for vma in self.vmas.overlapping(start, end) {
-            let file = !matches!(vma.backing, Backing::Anonymous);
-            let (first, last) = (vma.start.max(start), vma.end.min(end));
-            pages.extend(
-                (first..last)
-                    .step_by(to_usize(PAGE_SIZE))
-                    .map(|page| u8::from(file || self.tables.translate(&self.ram, page).is_some())),
-            );
-        }
-        Ok(pages)
+    /// For each page of `addr..addr + len` up to the end of the mapping at
+    /// `addr`, 1 if it is in memory: `ENOMEM` if nothing is mapped there. A
+    /// file's page not used yet counts as being there, as Linux tells whoever
+    /// may not write the file: macOS keeps its cache.
+    pub fn in_memory(&self, addr: u64, len: u64) -> Result<Vec<u8>, Errno> {
+        let end = user_range(addr, len).ok_or(Errno::ENOMEM)?;
+        let vma = self.vma_at(addr).filter(|v| v.kind != VmaKind::Reserved);
+        let vma = vma.ok_or(Errno::ENOMEM)?;
+        let file = !matches!(vma.backing, Backing::Anonymous);
+        let pages = (addr..end.min(vma.end)).step_by(to_usize(PAGE_SIZE));
+        Ok(pages
+            .map(|page| u8::from(file || self.tables.translate(&self.ram, page).is_some()))
+            .collect())
     }
 
     /// Drops the pages of `addr..addr + len`, as `MADV_DONTNEED` does for

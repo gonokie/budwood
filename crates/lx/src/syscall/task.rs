@@ -22,6 +22,8 @@ const PR_SET_TAGGED_ADDR_CTRL: u64 = 55;
 const PR_GET_TAGGED_ADDR_CTRL: u64 = 56;
 /// `PR_SET_VMA` ("SVMA"), for naming anonymous mappings.
 const PR_SET_VMA: u64 = 0x5356_4d41;
+/// `PR_SET_PTRACER` ("Yama"), for letting another process trace this one.
+const PR_SET_PTRACER: u64 = 0x5961_6d61;
 const PR_SET_VMA_ANON_NAME: u64 = 0;
 /// The longest anonymous VMA name, with its NUL.
 const ANON_VMA_NAME_MAX_LEN: usize = 80;
@@ -97,7 +99,9 @@ impl Process {
             // Other PR_SET_VMA attributes do not exist. For the tagged
             // address calls, EINVAL is what a kernel without the tagged
             // address ABI answers; Bionic then leaves heap pointers untagged.
-            PR_SET_VMA | PR_SET_TAGGED_ADDR_CTRL | PR_GET_TAGGED_ADDR_CTRL => {
+            // As one without Yama, whose restriction it lifts: Android's
+            // crash handler then goes on without.
+            PR_SET_VMA | PR_SET_PTRACER | PR_SET_TAGGED_ADDR_CTRL | PR_GET_TAGGED_ADDR_CTRL => {
                 Err(Errno::EINVAL.into())
             }
             _ => Err(SysError::Unsupported(format!("prctl option {option}"))),
@@ -146,20 +150,20 @@ impl Process {
             reset_on_fork,
             ..
         } = self.scheduled(pid)?.scheduling;
-        Ok(policy
-            | if reset_on_fork {
-                SCHED_RESET_ON_FORK
-            } else {
-                0
-            })
+        let flag = if reset_on_fork {
+            SCHED_RESET_ON_FORK
+        } else {
+            0
+        };
+        Ok(policy + flag)
     }
 
     /// The thread `pid` names for the scheduling calls, 0 for the caller.
     fn scheduled(&mut self, pid: u64) -> Result<&mut Thread, Errno> {
         self.check_self(pid)?;
-        let tid = match pid as u32 {
+        let tid = match pid & 0xffff_ffff {
             0 => self.current_tid(),
-            tid => tid,
+            tid => u32::try_from(tid).expect("32 bits"),
         };
         Ok(self.thread_by_tid_mut(tid))
     }
@@ -172,8 +176,9 @@ impl Process {
         policy: Option<u64>,
         param: u64,
     ) -> SysResult {
+        let negative = |int: u64| int >> 31 & 1 != 0;
         let given = policy.map(|policy| policy & 0xffff_ffff);
-        if param == 0 || given.is_some_and(|policy| policy >> 31 != 0) || (pid as u32) >> 31 != 0 {
+        if param == 0 || given.is_some_and(negative) || negative(pid) {
             return Err(Errno::EINVAL.into());
         }
         let mut priority = [0; 4];
@@ -444,6 +449,10 @@ mod tests {
             err(Errno::EINVAL)
         );
         assert_eq!(
+            p.syscall(nr::PRCTL, [PR_SET_PTRACER, u64::MAX, 0, 0, 0, 0]),
+            err(Errno::EINVAL)
+        );
+        assert_eq!(
             p.syscall(nr::PRCTL, [1, 0, 0, 0, 0, 0]),
             Err(SyscallError::Unsupported("prctl option 1".into()))
         );
@@ -667,6 +676,10 @@ mod tests {
         let at = |p: &mut Process, param| p.syscall(nr::SCHED_SETSCHEDULER, [0, 0, param, 0, 0, 0]);
         assert_eq!(at(&mut p, 0), err(Errno::EINVAL));
         assert_eq!(at(&mut p, 0x10), err(Errno::EFAULT));
+        // A negative ID is refused before what is asked is read.
+        let args = [u64::MAX, 0, 0x10, 0, 0, 0];
+        let done = p.syscall(nr::SCHED_SETSCHEDULER, args);
+        assert_eq!(done, err(Errno::EINVAL));
 
         // `sched_setparam` changes only the priority.
         let param = |p: &mut Process, pid: u64, priority: u32| {

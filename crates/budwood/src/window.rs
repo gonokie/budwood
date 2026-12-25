@@ -99,6 +99,9 @@ const FRAMES: usize = 3;
 const MOST_FRAMES: usize = 6;
 /// `NSWindowStyleMask`: titled, closable and miniaturizable.
 const STYLE: u64 = 1 | 2 | 4;
+/// `NSWindowStyleMaskFullSizeContentView`: the content is behind the title
+/// bar too, where it may have to draw the bar's ground.
+const FULL_SIZE: u64 = 1 << 15;
 /// `NSBackingStoreBuffered`.
 const BUFFERED: u64 = 2;
 /// `NSApplicationActivationPolicyRegular`: with a menu bar and in the Dock.
@@ -139,6 +142,9 @@ macro_rules! send {
 }
 
 mod controls;
+mod frame;
+
+use frame::Stage;
 
 /// Runs `body` with a pool for the objects it makes for a moment.
 fn pooled<T>(body: impl FnOnce() -> T) -> T {
@@ -229,8 +235,6 @@ impl Surface {
 /// The window's layer, and the frames it shows in turn.
 #[derive(Debug)]
 struct Shown {
-    window: Id,
-    layer: Id,
     /// How far the display is turned in them.
     turn: Turn,
     frames: Vec<Buffer>,
@@ -264,6 +268,7 @@ struct Window {
     size: (usize, usize),
     /// The refresh rate of the Mac's screen it opened on.
     hertz: u16,
+    stage: Stage,
     shown: Mutex<Shown>,
 }
 
@@ -309,13 +314,12 @@ impl Window {
 
     /// Fades in what it shows, as when a picture is taken of it.
     fn blink(&self) {
-        let shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
         pooled(|| {
             let path = string(c"opacity");
             let fade = send!(class(c"CABasicAnimation"), c"animationWithKeyPath:", path => Id; Id);
             let from = send!(class(c"NSNumber"), c"numberWithDouble:", 0.2 => f64; Id);
             send!(fade, c"setFromValue:", from => Id; ());
-            send!(shown.layer, c"addAnimation:forKey:", fade => Id, path => Id; ());
+            send!(self.stage.layer, c"addAnimation:forKey:", fade => Id, path => Id; ());
             // No event loop runs on this thread to do it.
             send!(class(c"CATransaction"), c"flush"; ());
         });
@@ -332,7 +336,7 @@ impl Screen for Window {
         shown.lit = on;
         pooled(|| {
             // What is behind it is black.
-            send!(shown.layer, c"setHidden:", !on => bool; ());
+            send!(self.stage.layer, c"setHidden:", !on => bool; ());
             // No event loop runs on this thread to do it.
             send!(class(c"CATransaction"), c"flush"; ());
         });
@@ -390,15 +394,13 @@ impl Screen for Window {
             let picture = buffer.surface.0;
             if turns {
                 Reshape {
-                    window: shown.window,
-                    layer: shown.layer,
+                    stage: self.stage,
                     picture,
-                    size: self.size,
                     turn,
                 }
                 .wait();
             } else {
-                at_once(|| send!(shown.layer, c"setContents:", picture => Id; ()));
+                at_once(|| send!(self.stage.layer, c"setContents:", picture => Id; ()));
                 // No event loop runs on this thread to do it.
                 send!(class(c"CATransaction"), c"flush"; ());
             }
@@ -418,10 +420,8 @@ fn at_once(change: impl FnOnce()) {
 
 /// The window's shape for a display that was turned, and what is on it.
 struct Reshape {
-    window: Id,
-    layer: Id,
+    stage: Stage,
     picture: Id,
-    size: (usize, usize),
     turn: Turn,
 }
 
@@ -440,39 +440,20 @@ impl Reshape {
 unsafe extern "C" fn reshape(this: *mut c_void) {
     // SAFETY: from `Reshape::wait`, which waits for this.
     let this = unsafe { &*this.cast::<Reshape>() };
-    pooled(|| this.apply());
-}
-
-impl Reshape {
-    fn apply(&self) {
-        let screen = send!(self.window, c"screen"; Id);
-        let main = || send!(class(c"NSScreen"), c"mainScreen"; Id);
-        let screen = if screen.is_null() { main() } else { screen };
-        let visible = send!(screen, c"visibleFrame"; Rect);
-        let scale = send!(screen, c"backingScaleFactor"; f64);
-        let content = fit(self.turn.size(self.size), scale, visible);
-        let frame = send!(self.window, c"frameRectForContentRect:", content => Rect; Rect);
-        let old = send!(self.window, c"frame"; Rect);
-        let frame = around(frame, old, visible);
-        at_once(|| {
-            send!(self.window, c"setFrame:display:", frame => Rect, true => bool; ());
-            send!(self.layer, c"setFrame:", content => Rect; ());
-            send!(self.layer, c"setContents:", self.picture => Id; ());
-        });
-        TURNED.store(self.turn.rotation(), Ordering::Relaxed);
-    }
+    pooled(|| this.stage.shape(this.turn, Some(this.picture)));
 }
 
 /// The size of a window's content for a display of `size` pixels on a screen
 /// with `scale` pixels to a point, of which it may take `visible`: as large
-/// as its pixels, or as fits the screen whichever way the display is turned.
+/// as its pixels, or as fits the screen whichever way the display is turned,
+/// with `margin` on each side.
 #[expect(clippy::cast_precision_loss, reason = "sides are small")]
-fn fit((width, height): (usize, usize), scale: f64, visible: Rect) -> Rect {
+fn fit((width, height): (usize, usize), scale: f64, visible: Rect, margin: f64) -> Rect {
     let (width, height) = (width as f64, height as f64);
     let mut points = 1.0 / scale.max(1.0);
     if visible.height > 0.0 {
-        points = points.min(visible.height * TALLEST / width.max(height));
-        points = points.min(visible.width / width);
+        points = points.min((visible.height * TALLEST - 2.0 * margin) / width.max(height));
+        points = points.min((visible.width - 2.0 * margin) / width);
     }
     Rect {
         x: 0.0,
@@ -515,9 +496,10 @@ pub fn run(
 ) -> String {
     let app = send!(class(c"NSApplication"), c"sharedApplication"; Id);
     let opened = pooled(|| open(app, width, height));
-    let Some((window, view)) = opened else {
+    let Some(window) = opened else {
         return "cannot make a window".into();
     };
+    let stage = window.stage;
     let window = Arc::new(window);
     let inputs = Arc::new(Inputs::new(width, height));
     controls::act_on(Arc::clone(&window), Arc::clone(&inputs));
@@ -538,7 +520,7 @@ pub fn run(
     // Ends the process itself, when the window is closed or the app quit.
     // SAFETY: a constant of the framework's, set when it is loaded.
     let mode = unsafe { NSDefaultRunLoopMode };
-    let mut gestures = Gestures::default();
+    let (mut gestures, mut held) = (Gestures::default(), None);
     loop {
         pooled(|| {
             let date = class(c"NSDate");
@@ -562,7 +544,8 @@ pub fn run(
             if event.is_null() {
                 return;
             }
-            if !hear(view, (width, height), event, &heard, &mut gestures) {
+            stage.hear(event, &heard, &mut held);
+            if !hear(stage.screen, (width, height), event, &heard, &mut gestures) {
                 send!(app, c"sendEvent:", event => Id; ());
             }
         });
@@ -598,14 +581,14 @@ const FLAG_KEYS: [(u16, u64); 7] = [
     (61, 1 << 19),
 ];
 
-/// Tells `inputs` of `event`, which happened to `view`, the content of the
-/// window for a display of `size`. Whether AppKit is not to have it too.
+/// Tells `inputs` of `event`, if it happened to `view`, which shows a display
+/// of `size`. Whether AppKit is not to have it too.
 fn hear(view: Id, size: (u16, u16), event: Id, inputs: &Inputs, gestures: &mut Gestures) -> bool {
     let kind = send!(event, c"type"; u64);
     let flags = send!(event, c"modifierFlags"; u64);
     match kind {
         event::MOUSE_DOWN | event::MOUSE_DRAGGED => {
-            let at = send!(event, c"locationInWindow"; Point);
+            let at = frame::place(view, event);
             let bounds = send!(view, c"bounds"; Rect);
             let inside = is_inside(view, event, at, bounds);
             if kind == event::MOUSE_DOWN {
@@ -664,7 +647,7 @@ fn now() -> Duration {
 /// Takes `event`, a gesture on the trackpad or a turn of a mouse's wheel, for
 /// `view`, which shows a display of `size`.
 fn gesture(view: Id, size: (u16, u16), event: Id, inputs: &Inputs, gestures: &mut Gestures) {
-    let at = send!(event, c"locationInWindow"; Point);
+    let at = frame::place(view, event);
     let bounds = send!(view, c"bounds"; Rect);
     let inside = is_inside(view, event, at, bounds);
     let goes_on = gestures.start().is_some() || gestures.touches();
@@ -731,7 +714,7 @@ fn act(done: Option<Act>, gestures: &Gestures, size: (u16, u16), inputs: &Inputs
     }
 }
 
-/// Whether `event`, at `at` in its window, is in `view`, which has `bounds`.
+/// Whether `event`, at `at` as `view` counts, is in it, which has `bounds`.
 fn is_inside(view: Id, event: Id, at: Point, bounds: Rect) -> bool {
     at.x >= 0.0
         && at.y >= 0.0
@@ -760,21 +743,22 @@ fn on_display(at: Point, bounds: Rect, size: (u16, u16)) -> (i32, i32) {
     )
 }
 
-/// Makes the app and its window, and gives the window's content too.
-fn open(app: Id, width: u16, height: u16) -> Option<(Window, Id)> {
+/// Makes the app and its window.
+fn open(app: Id, width: u16, height: u16) -> Option<Window> {
     send!(app, c"setActivationPolicy:", REGULAR => i64; bool);
     let size = (usize::from(width), usize::from(height));
     let frames: Option<Vec<_>> = (0..FRAMES).map(|_| Buffer::new(size)).collect();
     let screen = send!(class(c"NSScreen"), c"mainScreen"; Id);
     let scale = send!(screen, c"backingScaleFactor"; f64);
     let visible = send!(screen, c"visibleFrame"; Rect);
-    let content = fit(size, scale, visible);
+    frame::recall();
+    let content = frame::content(size, scale, visible);
     let window = send!(class(c"NSWindow"), c"alloc"; Id);
     let window = send!(
         window,
         c"initWithContentRect:styleMask:backing:defer:",
         content => Rect,
-        STYLE => u64,
+        STYLE | FULL_SIZE => u64,
         BUFFERED => u64,
         false => bool;
         Id
@@ -783,21 +767,14 @@ fn open(app: Id, width: u16, height: u16) -> Option<(Window, Id)> {
         return None;
     }
     send!(window, c"setTitle:", string(TITLE) => Id; ());
-    let view = send!(window, c"contentView"; Id);
-    send!(view, c"setWantsLayer:", true => bool; ());
     // A layer of our own: AppKit draws in the view's.
     let layer = send!(class(c"CALayer"), c"alloc"; Id);
     let layer = send!(layer, c"init"; Id);
-    send!(layer, c"setFrame:", content => Rect; ());
     // SAFETY: a constant of the framework's, set when it is loaded.
     let gravity = unsafe { kCAGravityResizeAspect };
     send!(layer, c"setContentsGravity:", gravity => Id; ());
     send!(layer, c"setOpaque:", true => bool; ());
-    let backing = send!(view, c"layer"; Id);
-    let black = send!(class(c"NSColor"), c"blackColor"; Id);
-    let black = send!(black, c"CGColor"; Id);
-    send!(backing, c"setBackgroundColor:", black => Id; ());
-    send!(backing, c"addSublayer:", layer => Id; ());
+    let stage = Stage::new(window, layer, size);
     // Closing the window ends the app, as `terminate:` does.
     let close = send!(window, c"standardWindowButton:", 0 => u64; Id);
     send!(close, c"setTarget:", app => Id; ());
@@ -807,20 +784,18 @@ fn open(app: Id, width: u16, height: u16) -> Option<(Window, Id)> {
     send!(window, c"makeKeyAndOrderFront:", null_mut() => Id; ());
     // Where the user is, even if another app fills the screen.
     send!(app, c"activateIgnoringOtherApps:", true => bool; ());
-    let window = Window {
+    Some(Window {
         size,
         hertz: rate(send!(screen, c"maximumFramesPerSecond"; i64)),
+        stage,
         shown: Mutex::new(Shown {
-            window,
-            layer,
             turn: Turn::default(),
             frames: frames?,
             next: 0,
             last: Frame::default(),
             lit: true,
         }),
-    };
-    Some((window, view))
+    })
 }
 
 #[cfg(test)]
@@ -858,14 +833,21 @@ mod tests {
         let screen = area(0.0, 50.0, 1800.0, 1000.0);
         let (upright, turned) = ((1080, 2400), (2400, 1080));
         // 850 points of the screen's height, for 2400 pixels.
-        assert_eq!(sides(fit(upright, 2.0, screen)), (383.0, 850.0));
-        assert_eq!(sides(fit(turned, 2.0, screen)), (850.0, 383.0));
+        assert_eq!(sides(fit(upright, 2.0, screen, 0.0)), (383.0, 850.0));
+        assert_eq!(sides(fit(turned, 2.0, screen, 0.0)), (850.0, 383.0));
         // A large screen shows every pixel, a narrow one what fits.
         let large = area(0.0, 0.0, 5000.0, 4000.0);
-        assert_eq!(sides(fit(turned, 2.0, large)), (1200.0, 540.0));
+        assert_eq!(sides(fit(turned, 2.0, large, 0.0)), (1200.0, 540.0));
         let narrow = area(0.0, 0.0, 600.0, 1000.0);
-        assert_eq!(sides(fit(turned, 2.0, narrow)), (600.0, 270.0));
-        assert_eq!(sides(fit(upright, 0.0, Rect::default())), (1080.0, 2400.0));
+        assert_eq!(sides(fit(turned, 2.0, narrow, 0.0)), (600.0, 270.0));
+        assert_eq!(
+            sides(fit(upright, 0.0, Rect::default(), 0.0)),
+            (1080.0, 2400.0)
+        );
+
+        // With 25 points around it, less of it.
+        assert_eq!(sides(fit(upright, 2.0, screen, 25.0)), (360.0, 800.0));
+        assert_eq!(sides(fit(turned, 2.0, narrow, 25.0)), (550.0, 248.0));
 
         let place = |old: Rect| {
             let new = around(area(0.0, 0.0, 800.0, 400.0), old, screen);

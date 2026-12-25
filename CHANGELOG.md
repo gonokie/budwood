@@ -19,6 +19,11 @@ then beta.
   (`VK_ANDROID_external_memory_android_hardware_buffer`). Android keeps many of
   its bitmaps there, which were not drawn before
   ([#421](https://github.com/gonokie/budwood/issues/421)).
+- The window shows a phone around Android's screen, with its power and volume
+  buttons at the edge, which press for as long as the mouse holds them. It turns
+  with the screen, and dragging it moves the window. Show Frame, in the View
+  menu, hides it, also for the next time
+  ([#415](https://github.com/gonokie/budwood/issues/415)).
 - Controls around Android's screen, as Xcode's Simulator has. The window's title
   bar has buttons for Home, a screenshot and turning the screen. The menus have
   those too, and Back, Recent Apps, Power, the volume and Mute, each but Mute

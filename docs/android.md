@@ -43,8 +43,10 @@ the left or right arrow key turn the screen. Apps can go online; add
 `--no-network` to keep Android offline. Close the window or press Ctrl-C to
 stop it.
 
-The window's title bar has buttons for Home, a screenshot and turning the
-screen. The menus have all a phone's buttons:
+Around the screen is a phone, with the power and volume buttons at its edge:
+hold one with the mouse to hold it down. Drag the phone to move the window. The
+title bar has buttons for Home, a screenshot and turning the screen. The menus
+have all of these:
 
 | | |
 |---|---|
@@ -55,6 +57,7 @@ screen. The menus have all a phone's buttons:
 | Volume Up, Volume Down | Command-Up, Command-Down |
 | Rotate Left, Rotate Right | Command-Left, Command-Right |
 | Save Screen, on the desktop | Command-S |
+| Show Frame: the phone, or the screen alone | Command-B |
 
 Power turns the display off, and the window dark. Press it again to turn it on.
 

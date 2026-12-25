@@ -7,6 +7,7 @@
 use std::ffi::{CStr, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::null;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::{
@@ -127,7 +128,10 @@ impl Command {
         use Button::{Back, Mute, VolumeDown, VolumeUp};
         matches!(
             self,
-            Self::Quit | Self::MakeMacApp | Self::Press(Back | VolumeUp | VolumeDown | Mute)
+            Self::Quit
+                | Self::MakeMacApp
+                | Self::TurnRight
+                | Self::Press(Back | VolumeUp | VolumeDown | Mute)
         )
     }
 }
@@ -148,6 +152,13 @@ const BUTTONS: [(Command, &CStr, &CStr); 3] = [
     (Command::SaveScreen, c"camera", c"Save Screen"),
     (Command::TurnRight, c"rotate.right", c"Rotate Right"),
 ];
+
+/// Those of an app's window, which is not held any way: it is wide or tall.
+const APP_BUTTONS: [(Command, &CStr, &CStr); 1] = [(Command::TurnRight, c"rotate.right", ROTATE)];
+const ROTATE: &CStr = c"Rotate";
+
+/// What hears of the controls, an Objective-C object by its address.
+static TARGET: AtomicUsize = AtomicUsize::new(0);
 
 /// What the controls act on. There is one window.
 static ACTS_ON: OnceLock<(Arc<Window>, Arc<dyn Input>)> = OnceLock::new();
@@ -171,6 +182,9 @@ fn act(command: Command, sender: Id) {
         return;
     };
     let turn = |left| {
+        if app::rotate() {
+            return;
+        }
         // Android may not have come so far.
         if let Some(ask) = ASK.get() {
             ask(turned().next(left));
@@ -212,8 +226,14 @@ fn tag_of(command: Command) -> i64 {
 pub(super) fn add(app: Id, window: Id) {
     let target = listener(c"BudwoodControls", &[(c"acts:", acts)]);
     let acts_on = selector(c"acts:");
+    TARGET.store(target.expose_provenance(), Ordering::Relaxed);
     add_menus(app, target, acts_on);
-    add_buttons(window, target, acts_on);
+    add_buttons(window, &BUTTONS);
+}
+
+/// Gives the `window` of an app its buttons.
+pub(super) fn add_to_app(window: Id) {
+    add_buttons(window, &APP_BUTTONS);
 }
 
 fn add_menus(app: Id, target: Id, action: Id) {
@@ -231,10 +251,14 @@ fn add_menus(app: Id, target: Id, action: Id) {
                 continue;
             }
             empty = false;
+            let name = match control.does {
+                Command::TurnRight if app::is_alone() => ROTATE,
+                _ => control.name,
+            };
             let item = send!(
                 menu,
                 c"addItemWithTitle:action:keyEquivalent:",
-                string(control.name) => Id,
+                string(name) => Id,
                 action => Id,
                 string(control.key) => Id;
                 Id
@@ -259,11 +283,13 @@ fn add_menus(app: Id, target: Id, action: Id) {
     send!(app, c"setMainMenu:", bar => Id; ());
 }
 
-fn add_buttons(window: Id, target: Id, action: Id) {
+fn add_buttons(window: Id, all: &[(Command, &CStr, &CStr)]) {
     /// `NSLayoutAttributeRight`: beside the title, on that side.
     const RIGHT: i64 = 2;
     /// A button's side, in points.
     const SIDE: f64 = 28.0;
+    let target: Id = std::ptr::with_exposed_provenance_mut(TARGET.load(Ordering::Relaxed));
+    let action = selector(c"acts:");
     let area = |x: f64, width: f64| Rect {
         x,
         y: 0.0,
@@ -273,7 +299,7 @@ fn add_buttons(window: Id, target: Id, action: Id) {
     let row = send!(class(c"NSView"), c"alloc"; Id);
     let mut right = 0.0;
     let mut buttons = Vec::new();
-    for (command, picture, says) in BUTTONS {
+    for &(command, picture, says) in all {
         let image = send!(
             class(c"NSImage"),
             c"imageWithSystemSymbolName:accessibilityDescription:",
@@ -410,7 +436,7 @@ mod tests {
             assert_eq!(usize::try_from(tag_of(control.does)), Ok(at));
         }
         assert!(MENUS.is_sorted_by_key(|menu| menu.1));
-        for (command, ..) in BUTTONS {
+        for (command, ..) in BUTTONS.into_iter().chain(APP_BUTTONS) {
             tag_of(command);
         }
     }

@@ -100,6 +100,7 @@ have all of these:
 | Power | Command-L |
 | Volume Up, Volume Down | Command-Up, Command-Down |
 | Rotate Left, Rotate Right | Command-Left, Command-Right |
+| Rotate, in an app's window | Command-Right |
 | Open App in New Window: the app in front, by itself | Command-N |
 | Make Mac App, of the app whose window is in front | |
 | Save Screen, on the desktop | Command-S |

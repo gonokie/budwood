@@ -10,6 +10,9 @@ then beta.
 
 ### Added
 
+- An app's window can be rotated, by the Device menu, Command-Right or a button
+  in its title bar
+  ([#456](https://github.com/gonokie/budwood/issues/456)).
 - `budwood::desk` tells what an app asks to be let do, and lets it or not, one
   permission at a time
   ([#452](https://github.com/gonokie/budwood/issues/452)).

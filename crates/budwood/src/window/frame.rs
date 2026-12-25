@@ -1,8 +1,8 @@
 //! The phone around Android's screen: its body, and at its edge the buttons
 //! a phone has there, which press for as long as the mouse holds them.
 //!
-//! It is all outside Android's screen. Without it, the window's content is
-//! that screen alone.
+//! It is outside Android's screen, but for the screen's corners, which are
+//! round in it. Without it, the window's content is that screen alone.
 
 use std::ffi::CStr;
 use std::ptr::null_mut;
@@ -21,8 +21,10 @@ const BODY: f64 = 12.0;
 const OUT: f64 = 4.0;
 /// How far a pressed button still stands out.
 const PRESSED: f64 = 2.0;
-/// The radius of the body's corners. The screen's own are within.
-const ROUND: f64 = 24.0;
+/// The radius of the screen's corners, as a phone's are round. It is as much
+/// as leaves what Android has in its status bar whole; the body's go around
+/// them.
+const ROUND: f64 = 20.0;
 
 /// `NSVisualEffectMaterialTitlebar`.
 const TITLE_BAR: i64 = 3;
@@ -208,7 +210,7 @@ impl Stage {
         send!(metal, c"setBackgroundColor:", grey(0.09) => Id; ());
         send!(metal, c"setBorderColor:", grey(0.32) => Id; ());
         send!(metal, c"setBorderWidth:", 1.5 => f64; ());
-        send!(metal, c"setCornerRadius:", ROUND => f64; ());
+        send!(metal, c"setCornerRadius:", ROUND + BODY => f64; ());
         let buttons = BUTTONS.map(|(_, says, ..)| {
             let (view, area) = view(content);
             send!(view, c"setToolTip:", string(says) => Id; ());
@@ -229,6 +231,7 @@ impl Stage {
         let (screen, backing) = view(content);
         // What is behind the picture while the display is off.
         send!(backing, c"setBackgroundColor:", grey(0.0) => Id; ());
+        send!(backing, c"setMasksToBounds:", true => bool; ());
         send!(backing, c"addSublayer:", layer => Id; ());
         let stage = Self {
             window,
@@ -262,6 +265,9 @@ impl Stage {
         send!(self.screen, c"setFrame:", screen => Rect; ());
         let bounds = send!(self.screen, c"bounds"; Rect);
         send!(self.layer, c"setFrame:", bounds => Rect; ());
+        let round = if framed { ROUND } else { 0.0 };
+        let backing = send!(self.screen, c"layer"; Id);
+        send!(backing, c"setCornerRadius:", round => f64; ());
         send!(self.body, c"setFrame:", inset(whole, OUT) => Rect; ());
         for view in [self.body, self.bar] {
             send!(view, c"setHidden:", !framed => bool; ());

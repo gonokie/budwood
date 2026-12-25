@@ -13,6 +13,7 @@ use lx::binder::parcel::{Parcel, Reader};
 
 use crate::compositor::Display;
 use crate::displays::{Displays, FIRST_STACK, Named};
+use crate::installs;
 use crate::scene::Screen;
 use crate::transactions::Composer;
 use crate::windows::WINDOW_MANAGER_INTERFACE;
@@ -74,6 +75,9 @@ pub struct Launcher {
 pub type OnLauncher = Box<dyn FnOnce(Option<Option<Launcher>>) + Send>;
 /// What is told whether an app has started.
 pub type OnStart = Box<dyn FnOnce(bool) + Send>;
+
+/// What is told that an app is installed, or why it is not.
+pub type OnInstall = Box<dyn FnOnce(Result<(), String>) + Send>;
 
 /// Writes the `Intent` that opens an app from the home screen: that of
 /// `package`, or what `launcher` says.
@@ -266,6 +270,10 @@ pub trait Manage: std::fmt::Debug + Send + Sync {
 
     /// Gives the keyboard to what is on display `id`.
     fn focus(&self, id: i64);
+
+    /// Installs the app whose APKs are at the paths `apks`, and tells
+    /// `on_install` why not if that does not work.
+    fn install(&self, apks: Vec<String>, on_install: OnInstall);
 }
 
 /// Puts apps on displays of their own.
@@ -364,6 +372,17 @@ impl Manage for Apps {
         if let Some((composer, number)) = self.composer.upgrade().zip(self.number(id)) {
             composer.tell_tasks(FOCUS_TOP_TASK, call(TASKS_INTERFACE, &[number]));
         }
+    }
+
+    fn install(&self, apks: Vec<String>, on_install: OnInstall) {
+        let composer = self.composer.upgrade();
+        // It waits for Android, more than once.
+        std::thread::spawn(move || {
+            on_install(composer.map_or_else(
+                || Err("Android has ended".into()),
+                |composer| installs::install(composer, &apks),
+            ));
+        });
     }
 }
 

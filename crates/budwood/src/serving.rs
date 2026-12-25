@@ -430,6 +430,13 @@ impl Client {
                 };
                 self.open(display, apps, opening);
             }
+            Message::Install { asked, apks } => {
+                let on_install = move |done: Result<(), String>| {
+                    let why = done.err();
+                    link.say(Message::Installed { asked, why });
+                };
+                apps.install(apks, Box::new(on_install));
+            }
             message => {
                 if let Some((id, screen)) = self.shown.get() {
                     self.act(message, *id, screen, apps);
@@ -503,7 +510,7 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::apps::{OnLauncher, OnStart, OnTask, OnUse, Task};
+    use crate::apps::{OnInstall, OnLauncher, OnStart, OnTask, OnUse, Task};
     use crate::link::Heard;
     use crate::port::Named;
 
@@ -552,6 +559,10 @@ mod tests {
 
         fn focus(&self, id: i64) {
             self.note(format!("focus {id}"));
+        }
+
+        fn install(&self, apks: Vec<String>, on_install: OnInstall) {
+            on_install(Err(apks.join(" ")));
         }
     }
 

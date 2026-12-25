@@ -12,7 +12,7 @@ use std::sync::mpsc::{Sender, channel};
 use crate::port::Right;
 
 /// Changes when the messages do: apps made by another budwood may differ.
-pub(crate) const PROTOCOL: u32 = 1;
+pub(crate) const PROTOCOL: u32 = 2;
 /// The longest message.
 const LONGEST: usize = 1 << 16;
 
@@ -79,6 +79,24 @@ impl<T: Part> Part for Option<T> {
         } else {
             Some(None)
         }
+    }
+}
+
+impl<T: Part> Part for Vec<T> {
+    fn put(&self, to: &mut Vec<u8>) {
+        u32::try_from(self.len()).unwrap_or(u32::MAX).put(to);
+        for part in self {
+            part.put(to);
+        }
+    }
+
+    fn take(from: &mut &[u8]) -> Option<Self> {
+        // Not made that large before they are there.
+        let mut parts = Self::new();
+        for _ in 0..u32::take(from)? {
+            parts.push(T::take(from)?);
+        }
+        Some(parts)
     }
 }
 
@@ -161,6 +179,8 @@ messages! {
     13 Release();
     /// It shows a picture no longer.
     14 Returned(number: u32);
+    /// Asks for an app to be installed, whose APKs are at these paths.
+    15 Install(asked: u32, apks: Vec<String>);
 
     // Android's.
 
@@ -185,6 +205,8 @@ messages! {
     /// That picture is to be shown, or the same as before: how the display is
     /// turned, and whether anything is on it.
     28 Shows(number: Option<u32>, turn: i32, filled: bool);
+    /// The answer to `Install`: why it was not, if it was not.
+    29 Installed(asked: u32, why: Option<String>);
 }
 
 /// What is to be written.

@@ -4,29 +4,17 @@
 //! What a phone has a button for reaches Android as that button
 //! ([`Button`]), and Android decides what it does.
 
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::null;
 use std::sync::{Arc, OnceLock};
 
 use super::{
-    ASK, Id, Rect, TITLE, Window, app, class, frame, objc_msgSend, pooled, sel_registerName,
-    selector, string, turned,
+    ASK, Id, Rect, TITLE, Window, app, class, frame, listener, objc_msgSend, pooled,
+    sel_registerName, selector, string, turned,
 };
 use crate::bundle;
 use crate::input::{Button, Input};
-
-#[link(name = "objc")]
-unsafe extern "C" {
-    fn objc_allocateClassPair(parent: Id, name: *const c_char, extra: usize) -> Id;
-    fn objc_registerClassPair(class: Id);
-    fn class_addMethod(
-        class: Id,
-        selector: Id,
-        method: unsafe extern "C" fn(Id, Id, Id),
-        types: *const c_char,
-    ) -> bool;
-}
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -222,16 +210,8 @@ fn tag_of(command: Command) -> i64 {
 
 /// Gives the app its menus, and `window` its buttons.
 pub(super) fn add(app: Id, window: Id) {
-    // SAFETY: a new class of a name of budwood's own, made once.
-    let commands =
-        unsafe { objc_allocateClassPair(class(c"NSObject"), c"BudwoodControls".as_ptr(), 0) };
+    let target = listener(c"BudwoodControls", &[(c"acts:", acts)]);
     let acts_on = selector(c"acts:");
-    // SAFETY: the class is not registered yet, and the method takes one
-    // object and returns nothing, as its type says.
-    unsafe { class_addMethod(commands, acts_on, acts, c"v@:@".as_ptr()) };
-    // SAFETY: made above.
-    unsafe { objc_registerClassPair(commands) };
-    let target = send!(commands, c"new"; Id);
     add_menus(app, target, acts_on);
     add_buttons(window, target, acts_on);
 }

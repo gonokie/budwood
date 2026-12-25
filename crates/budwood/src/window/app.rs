@@ -35,7 +35,7 @@ unsafe extern "C" {
     pub(super) fn class_addMethod(
         class: Id,
         selector: Id,
-        method: unsafe extern "C" fn(Id, Id, Id),
+        method: *const c_void,
         types: *const c_char,
     ) -> bool;
 }

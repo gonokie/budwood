@@ -588,6 +588,8 @@ mod event {
     pub(super) const APP_KIT: u64 = 13;
     pub(super) const SCROLL_WHEEL: u64 = 22;
     pub(super) const MAGNIFY: u64 = 30;
+    /// Two fingers tap twice.
+    pub(super) const SMART_MAGNIFY: u64 = 32;
 }
 /// `NSEventSubtypeApplicationDeactivated`.
 const DEACTIVATED: i16 = 2;
@@ -647,7 +649,7 @@ fn hear(view: Id, size: (u16, u16), event: Id, inputs: &Inputs, gestures: &mut G
             }
             false
         }
-        event::SCROLL_WHEEL | event::MAGNIFY => {
+        event::SCROLL_WHEEL | event::MAGNIFY | event::SMART_MAGNIFY => {
             gesture(view, size, event, inputs, gestures);
             false
         }
@@ -681,8 +683,14 @@ fn gesture(view: Id, size: (u16, u16), event: Id, inputs: &Inputs, gestures: &mu
     let shown = turned().size(size);
     let (x, y) = on_display(at, bounds, shown);
     let at = (f64::from(x), f64::from(y));
+    let kind = send!(event, c"type"; u64);
+    if kind == event::SMART_MAGNIFY {
+        // It has no phase, which AppKit would throw an exception for.
+        act(gestures.double_tap(at, now()), gestures, size, inputs);
+        return;
+    }
     let phase = Phase::of(send!(event, c"phase"; u64));
-    let done = if send!(event, c"type"; u64) == event::MAGNIFY {
+    let done = if kind == event::MAGNIFY {
         let by = send!(event, c"magnification"; f64);
         let shown = (f64::from(shown.0), f64::from(shown.1));
         gestures.pinch(phase, at, by, shown)

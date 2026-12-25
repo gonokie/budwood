@@ -4,9 +4,10 @@
 //! they are. A scroll is one finger that touches where the pointer is and
 //! drags, which works in every app, and moves pages and shades too. Lifting
 //! it lets Android glide on by itself, so macOS's own momentum is left out. A
-//! pinch is two fingers around the pointer.
+//! pinch is two fingers around the pointer. Two fingers that tap twice are one
+//! that does, where the pointer is.
 //!
-//! No gesture presses what is under it: a finger touches only once it has
+//! No other gesture presses what is under it: a finger touches only once it has
 //! farther to go than a press may, and one that is not to count is taken
 //! back, as Android does when a palm touches.
 
@@ -66,6 +67,13 @@ const FARTHER_THAN_A_PRESS: f64 = 24.0;
 const WHEEL_RESTS: Duration = Duration::from_millis(120);
 /// How long Android may glide after a finger lifts.
 const GLIDES: Duration = Duration::from_secs(4);
+/// How long after a double tap's first touch the finger lifts, touches again
+/// and lifts. Android takes a second touch within 40 to 300 ms of the lift.
+const TAPS: [Duration; 3] = [
+    Duration::from_millis(40),
+    Duration::from_millis(140),
+    Duration::from_millis(180),
+];
 /// How far from the pointer a pinch's fingers start when they spread, and at
 /// most when they close. Android takes fingers less than 446 pixels apart for
 /// no pinch.
@@ -92,6 +100,12 @@ enum Made {
         /// How far from it the fingers are, once they touch.
         apart: Option<f64>,
     },
+    Taps {
+        at: Point,
+        began: Duration,
+        /// How many of [`TAPS`] are done.
+        done: usize,
+    },
 }
 
 /// The gestures on the trackpad.
@@ -109,6 +123,7 @@ impl Gestures {
             Made::None => false,
             Made::Scroll { touches, .. } => touches,
             Made::Pinch { apart, .. } => apart.is_some(),
+            Made::Taps { done, .. } => done % 2 == 0,
         }
     }
 
@@ -121,6 +136,9 @@ impl Gestures {
         by: Point,
         now: Duration,
     ) -> Option<Act> {
+        if let Made::Taps { .. } = self.made {
+            return None;
+        }
         match phase {
             Phase::Rests => {
                 let glides = self.lifted.take().is_some_and(|then| now - then < GLIDES);
@@ -172,6 +190,9 @@ impl Gestures {
     /// Two fingers pinch, so that things are to be larger by `by` of their
     /// size, with the pointer at `at` on a display of `size`.
     pub(crate) fn pinch(&mut self, phase: Phase, at: Point, by: f64, size: Point) -> Option<Act> {
+        if let Made::Taps { .. } = self.made {
+            return None;
+        }
         match phase {
             Phase::Ends => return self.end(Duration::ZERO),
             Phase::Cancelled => return self.take_back(),
@@ -227,17 +248,41 @@ impl Gestures {
         Some(Act::Touch([finger(-apart), finger(apart)]))
     }
 
-    /// When the wheel's finger is to lift, for which [`Self::rest`] is called.
+    /// Two fingers tap twice, with the pointer at `at` and at the time `now`.
+    /// [`Self::rest`] does what follows the first touch.
+    pub(crate) fn double_tap(&mut self, at: Point, now: Duration) -> Option<Act> {
+        if self.touches() {
+            return None;
+        }
+        self.made = Made::Taps {
+            at,
+            began: now,
+            done: 0,
+        };
+        Some(Act::Touch([Some(at), None]))
+    }
+
+    /// When a finger is to lift or touch by itself, for which [`Self::rest`]
+    /// is called.
     pub(crate) fn until(&self) -> Option<Duration> {
         match self.made {
             Made::Scroll { until, .. } => until,
+            Made::Taps { began, done, .. } => TAPS.get(done).map(|&after| began + after),
             _ => None,
         }
     }
 
-    /// The wheel's finger lifts, if it is time.
+    /// The wheel's finger lifts, or a double tap's goes on, if it is time.
     pub(crate) fn rest(&mut self, now: Duration) -> Option<Act> {
         self.until().filter(|&until| now >= until)?;
+        if let Made::Taps { at, began, done } = &mut self.made
+            && *done + 1 < TAPS.len()
+        {
+            // Late or not, the next is as long after this one.
+            *began = now - TAPS[*done];
+            *done += 1;
+            return Some(Act::Touch([(*done % 2 == 0).then_some(*at), None]));
+        }
         self.end(now)
     }
 
@@ -314,6 +359,29 @@ mod tests {
         scroll(Phase::Moves, 700);
         scroll(Phase::Ends, 1000);
         assert_eq!(scroll(Phase::Rests, 5000), None, "it stopped by itself");
+    }
+
+    #[test]
+    fn two_taps_are_one_fingers() {
+        let mut pad = Gestures::default();
+        let tap = one(500.0, 1000.0);
+        assert_eq!(pad.double_tap(AT, ms(1000)), tap);
+        assert_eq!(pad.double_tap(AT, ms(1000)), None, "it taps already");
+        assert_eq!((pad.until(), pad.rest(ms(1039))), (Some(ms(1040)), None));
+        // What else the trackpad says of these fingers changes nothing.
+        assert_eq!(pad.scroll(Phase::Cancelled, AT, AT, ms(1039)), None);
+        assert_eq!(pad.pinch(Phase::Cancelled, AT, 0.0, TALL), None);
+        // Late by 60 ms, as is all that follows.
+        assert_eq!(pad.rest(ms(1100)), LIFT);
+        assert_eq!((pad.touches(), pad.rest(ms(1199))), (false, None));
+        assert_eq!(pad.rest(ms(1200)), tap);
+        assert_eq!((pad.touches(), pad.rest(ms(1239))), (true, None));
+        assert_eq!(pad.rest(ms(1240)), LIFT);
+        assert_eq!((pad.until(), pad.rest(ms(2000))), (None, None));
+        // The mouse may end it.
+        pad.double_tap(AT, ms(3000));
+        assert_eq!(pad.end(ms(3010)), LIFT);
+        assert_eq!(pad.until(), None);
     }
 
     #[test]

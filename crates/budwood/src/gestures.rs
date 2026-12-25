@@ -71,6 +71,9 @@ const GLIDES: Duration = Duration::from_secs(4);
 /// no pinch.
 const NEAR: f64 = 250.0;
 const FAR: f64 = 800.0;
+/// How far from the display's edges they start: a finger on the status bar
+/// would pull the shade, and one on the navigation bar press its buttons.
+const CLEAR: f64 = 160.0;
 
 /// The gesture that is made, if any.
 #[derive(Debug, Default)]
@@ -188,7 +191,7 @@ impl Gestures {
         }
         // Along the display's longer side, where there is room.
         let across = size.0 > size.1;
-        let long = size.0.max(size.1);
+        let (long, short) = (size.0.max(size.1), size.0.min(size.1));
         let (middle, apart) = match self.made {
             Made::Pinch {
                 middle,
@@ -198,14 +201,14 @@ impl Gestures {
                 let apart = if by > 0.0 {
                     NEAR
                 } else {
-                    FAR.min(long / 2.0 - 1.0)
+                    FAR.min(long / 2.0 - CLEAR)
                 };
-                // Both must touch the display to begin with.
-                let inside = |middle: f64| middle.clamp(apart, long - 1.0 - apart);
+                let along = |at: f64| at.clamp(CLEAR + apart, long - CLEAR - apart);
+                let beside = |at: f64| at.clamp(CLEAR, short - CLEAR);
                 let middle = if across {
-                    (inside(at.0), at.1)
+                    (along(at.0), beside(at.1))
                 } else {
-                    (at.0, inside(at.1))
+                    (beside(at.0), along(at.1))
                 };
                 (middle, apart)
             }
@@ -353,10 +356,17 @@ mod tests {
             pad.pinch(Phase::Cancelled, AT, 0.0, TALL),
             Some(Act::TakeBack)
         );
-        // Along the longer side, and off the edges.
+        for (by, apart) in [(0.1, 250.0), (-0.1, 800.0)] {
+            // At the very top, below the status bar.
+            let top = pad.pinch(moves, (500.0, 5.0), by, TALL);
+            let low = CLEAR + 2.0 * apart;
+            assert_eq!(top, two((500.0, CLEAR), (500.0, low)));
+            pad.end(ms(0));
+        }
+        // Along the longer side, and clear of the edges.
         let wide = (2400.0, 1080.0);
         let spread = pad.pinch(moves, (3.0, 9.0), 0.1, wide);
-        assert_eq!(spread, two((0.0, 9.0), (500.0, 9.0)));
+        assert_eq!(spread, two((160.0, 160.0), (660.0, 160.0)));
         pad.end(ms(0));
         // A scroll that turns out to be a pinch did not happen.
         pad.scroll(moves, AT, (99.0, 0.0), ms(0));

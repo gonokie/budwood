@@ -74,22 +74,36 @@ static int echo(struct address to) {
     return 0;
 }
 
-/* One thread connects many sockets and waits for them all at once. */
+/* Starts to connect the socket that is number i, and has epoll tell of it. */
+static i64 start_connecting(i64 epoll, int i, struct address *to) {
+    i64 fd = syscall3(NR_socket, AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    CHECK(fd >= 0);
+    i64 r = syscall3(NR_connect, fd, to, sizeof *to);
+    CHECK(r == 0 || r == -EINPROGRESS);
+    struct event e = {EPOLLOUT, 0, (u64)i};
+    CHECK(syscall4(NR_epoll_ctl, epoll, EPOLL_CTL_ADD, fd, &e) == 0);
+    return fd;
+}
+
+/*
+ * One thread connects many sockets and waits for them all at once. It starts
+ * AT_ONCE at a time, and more once the server has answered those: macOS lets
+ * 128 connections wait for a server to accept them and resets the others, so
+ * more would fail whenever the server is slow. All stay open until the end.
+ */
+#define AT_ONCE 100
 static int many(struct address to) {
     static struct event ready[MANY];
     static u8 asked[MANY + 8], answered[MANY + 8];
     static i64 fds[MANY];
     i64 epoll = syscall1(NR_epoll_create1, 0);
     CHECK(epoll >= 0);
-    for (int i = 0; i < MANY; i++) {
-        fds[i] = syscall3(NR_socket, AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
-        CHECK(fds[i] >= 0);
-        i64 r = syscall3(NR_connect, fds[i], &to, sizeof to);
-        CHECK(r == 0 || r == -EINPROGRESS);
-        struct event e = {EPOLLOUT, 0, (u64)i};
-        CHECK(syscall4(NR_epoll_ctl, epoll, EPOLL_CTL_ADD, fds[i], &e) == 0);
-    }
-    for (int left = MANY; left > 0;) {
+    int started = 0, done = 0;
+    while (done < MANY) {
+        if (done == started) {
+            for (int end = started + AT_ONCE; started < end && started < MANY; started++)
+                fds[started] = start_connecting(epoll, started, &to);
+        }
         i64 n = syscall6(NR_epoll_pwait, epoll, (i64)ready, MANY, 20000, 0, 0);
         CHECK(n > 0);
         for (i64 k = 0; k < n; k++) {
@@ -98,23 +112,30 @@ static int many(struct address to) {
             if (!asked[i]) {
                 int error = -1;
                 u32 size = sizeof error;
-                CHECK(ready[k].events == EPOLLOUT);
                 CHECK(syscall5(NR_getsockopt, fds[i], 1, 4, &error, &size) == 0);
+                if (error != 0) {
+                    put_fd(2, "not connected: error ");
+                    put_dec_fd(2, error);
+                    put_fd(2, "\n");
+                }
                 CHECK(error == 0);
+                CHECK(ready[k].events == EPOLLOUT);
                 CHECK(syscall3(NR_write, fds[i], message, 1) == 1);
                 struct event e = {EPOLLIN, 0, (u64)i};
                 CHECK(syscall4(NR_epoll_ctl, epoll, EPOLL_CTL_MOD, fds[i], &e) == 0);
                 asked[i] = 1;
-            } else if (!answered[i]) {
+            } else {
+                CHECK(!answered[i]);
+                CHECK(ready[k].events == EPOLLIN);
                 message[0] = (u8)~i;
                 CHECK(syscall3(NR_read, fds[i], message, 1) == 1);
                 CHECK(message[0] == (u8)i);
-                CHECK(syscall1(NR_close, fds[i]) == 0);
                 answered[i] = 1;
-                left--;
+                done++;
             }
         }
     }
+    for (int i = 0; i < MANY; i++) CHECK(syscall1(NR_close, fds[i]) == 0);
     put("many ok\n");
     return 0;
 }

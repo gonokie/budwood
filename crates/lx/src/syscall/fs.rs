@@ -728,9 +728,9 @@ impl Process {
         let (ids, creds) = (self.root().ids(), self.credentials());
         access::check_create(ids, creds, &resolved.host)?;
         let mode = u32::try_from(mode & 0o7777).expect("masked") & !self.umask;
-        let mode = libc::mode_t::try_from(mode).expect("masked");
-        let host = c_path(&resolved.host)?;
         if is_pipe {
+            let host = c_path(&resolved.host)?;
+            let mode = libc::mode_t::try_from(mode).expect("masked");
             // SAFETY: the path is NUL-terminated.
             host_ok(unsafe { libc::mkfifo(host.as_ptr(), mode) })?;
         } else {
@@ -738,7 +738,7 @@ impl Process {
             std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .mode(mode.into())
+                .mode(mode)
                 .open(&resolved.host)
                 .map_err(|e| Errno::from_io(&e))?;
         }

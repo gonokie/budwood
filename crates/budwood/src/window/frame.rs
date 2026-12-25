@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
     DEACTIVATED, Id, Point, Rect, STYLE, TURNED, around, at_once, class, event, fit, objc_msgSend,
-    sel_registerName, string, turned,
+    sel_registerName, spin, string, turned,
 };
 use crate::input::{Button, Inputs};
 use crate::turn::Turn;
@@ -134,13 +134,19 @@ fn inset(rect: Rect, by: f64) -> Rect {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Stage {
     pub(super) window: Id,
-    /// The view of Android's screen, and the layer there that shows it.
+    /// The view of Android's screen, which is clear: what is seen is in
+    /// layers.
     pub(super) screen: Id,
-    pub(super) layer: Id,
+    /// The phone, and in it its body, its glass, and what the display shows.
+    pub(super) phone: Id,
     body: Id,
+    glass: Id,
+    pub(super) layer: Id,
+    /// The window that the phone turns in.
+    pub(super) over: Id,
     /// What is behind the title bar, as the rest of the window is clear.
     bar: Id,
-    /// The view of each button, and the layer that is seen of it.
+    /// The view of each button, and the layer of the phone's that is seen.
     buttons: [(Id, Id); 3],
     /// The display's size, as it is upright.
     size: (usize, usize),
@@ -158,12 +164,20 @@ fn grey(white: f64) -> Id {
     send!(color, c"CGColor"; Id)
 }
 
-/// A new view in `content`, with a layer.
-fn view(content: Id) -> (Id, Id) {
+/// A new view in `content`.
+fn view(content: Id) -> Id {
     let view = send!(class(c"NSView"), c"new"; Id);
-    send!(view, c"setWantsLayer:", true => bool; ());
     send!(content, c"addSubview:", view => Id; ());
-    (view, send!(view, c"layer"; Id))
+    view
+}
+
+/// A new layer in `parent`, of a grey and with round corners.
+fn layer_in(parent: Id, white: f64, round: f64) -> Id {
+    let layer = send!(class(c"CALayer"), c"new"; Id);
+    send!(layer, c"setBackgroundColor:", grey(white) => Id; ());
+    send!(layer, c"setCornerRadius:", round => f64; ());
+    send!(parent, c"addSublayer:", layer => Id; ());
+    layer
 }
 
 /// The size of the content of a window for a display of `size`, on a screen
@@ -182,7 +196,7 @@ pub(super) fn content(size: (usize, usize), scale: f64, visible: Rect) -> Rect {
     }
 }
 
-fn bar_height() -> f64 {
+pub(super) fn bar_height() -> f64 {
     let window = class(c"NSWindow");
     let content = Rect::default();
     send!(window, c"frameRectForContentRect:styleMask:", content => Rect, STYLE => u64; Rect).height
@@ -206,20 +220,19 @@ impl Stage {
     pub(super) fn new(window: Id, layer: Id, size: (usize, usize)) -> Self {
         let content = send!(window, c"contentView"; Id);
         send!(content, c"setWantsLayer:", true => bool; ());
-        let (body, metal) = view(content);
-        send!(metal, c"setBackgroundColor:", grey(0.09) => Id; ());
-        send!(metal, c"setBorderColor:", grey(0.32) => Id; ());
-        send!(metal, c"setBorderWidth:", 1.5 => f64; ());
-        send!(metal, c"setCornerRadius:", ROUND + BODY => f64; ());
+        let phone = send!(class(c"CALayer"), c"new"; Id);
+        let body = layer_in(phone, 0.09, ROUND + BODY);
+        send!(body, c"setBorderColor:", grey(0.32) => Id; ());
+        send!(body, c"setBorderWidth:", 1.5 => f64; ());
         let buttons = BUTTONS.map(|(_, says, ..)| {
-            let (view, area) = view(content);
+            let view = view(content);
             send!(view, c"setToolTip:", string(says) => Id; ());
-            let seen = send!(class(c"CALayer"), c"new"; Id);
-            send!(seen, c"setCornerRadius:", 1.5 => f64; ());
-            send!(seen, c"setBackgroundColor:", grey(0.38) => Id; ());
-            send!(area, c"addSublayer:", seen => Id; ());
-            (view, seen)
+            (view, layer_in(phone, 0.38, 1.5))
         });
+        // What is behind the picture while the display is off.
+        let glass = layer_in(phone, 0.0, ROUND);
+        send!(glass, c"setMasksToBounds:", true => bool; ());
+        send!(glass, c"addSublayer:", layer => Id; ());
         // As other windows have it, light or dark.
         let bar = send!(class(c"NSVisualEffectView"), c"new"; Id);
         send!(bar, c"setMaterial:", TITLE_BAR => i64; ());
@@ -228,26 +241,24 @@ impl Stage {
         send!(ground, c"setCornerRadius:", 12.0 => f64; ());
         send!(ground, c"setMasksToBounds:", true => bool; ());
         send!(content, c"addSubview:", bar => Id; ());
-        let (screen, backing) = view(content);
-        // What is behind the picture while the display is off.
-        send!(backing, c"setBackgroundColor:", grey(0.0) => Id; ());
-        send!(backing, c"setMasksToBounds:", true => bool; ());
-        send!(backing, c"addSublayer:", layer => Id; ());
         let stage = Self {
             window,
-            screen,
-            layer,
+            screen: view(content),
+            phone,
             body,
+            glass,
+            layer,
+            over: spin::window(),
             bar,
             buttons,
             size,
         };
-        at_once(|| stage.arrange(Turn::default()));
+        at_once(|| stage.stop());
         stage
     }
 
     /// Puts everything where it is in the window as large as it is now.
-    fn arrange(&self, turn: Turn) {
+    pub(super) fn arrange(&self, turn: Turn) {
         let content = send!(self.window, c"contentView"; Id);
         let all = send!(content, c"bounds"; Rect);
         let bar = Rect {
@@ -255,45 +266,78 @@ impl Stage {
             height: bar_height(),
             ..all
         };
+        let framed = is_shown();
         send!(self.bar, c"setFrame:", bar => Rect; ());
+        send!(self.bar, c"setHidden:", !framed => bool; ());
         let whole = Rect {
             height: bar.y,
             ..all
         };
-        let framed = is_shown();
         let screen = inset(whole, margin(framed));
         send!(self.screen, c"setFrame:", screen => Rect; ());
-        let bounds = send!(self.screen, c"bounds"; Rect);
-        send!(self.layer, c"setFrame:", bounds => Rect; ());
-        let round = if framed { ROUND } else { 0.0 };
-        let backing = send!(self.screen, c"layer"; Id);
-        send!(backing, c"setCornerRadius:", round => f64; ());
-        send!(self.body, c"setFrame:", inset(whole, OUT) => Rect; ());
-        for view in [self.body, self.bar] {
-            send!(view, c"setHidden:", !framed => bool; ());
-        }
-        for (i, (view, _)) in self.buttons.into_iter().enumerate() {
-            let (.., start, end) = BUTTONS[i];
-            let area = area((start, end), (whole.width, whole.height), turn);
+        let size = (whole.width, whole.height);
+        for ((view, _), (.., start, end)) in self.buttons.into_iter().zip(BUTTONS) {
+            let area = area((start, end), size, turn);
             send!(view, c"setFrame:", area => Rect; ());
             send!(view, c"setHidden:", !framed => bool; ());
-            self.push(i, false, turn);
         }
-        // Around the phone, what is behind the window is seen.
-        let color = class(c"NSColor");
-        let ground = if framed {
-            send!(color, c"clearColor"; Id)
+        // Unless it is still in the one it turns in.
+        if send!(self.phone, c"superlayer"; Id) == send!(content, c"layer"; Id) {
+            self.lay(size, turn);
+            let middle = Point {
+                x: whole.width / 2.0,
+                y: whole.height / 2.0,
+            };
+            send!(self.phone, c"setPosition:", middle => Point; ());
+        }
+        if framed {
+            self.clear();
         } else {
-            send!(color, c"windowBackgroundColor"; Id)
-        };
-        send!(self.window, c"setBackgroundColor:", ground => Id; ());
-        send!(self.window, c"setOpaque:", !framed => bool; ());
+            let ground = send!(class(c"NSColor"), c"windowBackgroundColor"; Id);
+            send!(self.window, c"setBackgroundColor:", ground => Id; ());
+            send!(self.window, c"setOpaque:", true => bool; ());
+        }
         send!(self.window, c"invalidateShadow"; ());
     }
 
-    /// Gives the window the shape for the display turned by `turn`, with its
-    /// middle where it is, and shows `picture` in it, if there is a new one.
-    pub(super) fn shape(&self, turn: Turn, picture: Option<Id>) {
+    /// Has what is behind the window seen where nothing is in it.
+    pub(super) fn clear(&self) {
+        let ground = send!(class(c"NSColor"), c"clearColor"; Id);
+        send!(self.window, c"setBackgroundColor:", ground => Id; ());
+        send!(self.window, c"setOpaque:", false => bool; ());
+    }
+
+    /// Lays out the phone, of `size`, for a display turned by `turn`.
+    pub(super) fn lay(&self, size: (f64, f64), turn: Turn) {
+        let whole = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: size.0,
+            height: size.1,
+        };
+        let framed = is_shown();
+        let screen = inset(whole, margin(framed));
+        send!(self.phone, c"setBounds:", whole => Rect; ());
+        send!(self.glass, c"setFrame:", screen => Rect; ());
+        let round = if framed { ROUND } else { 0.0 };
+        send!(self.glass, c"setCornerRadius:", round => f64; ());
+        let within = Rect {
+            x: 0.0,
+            y: 0.0,
+            ..screen
+        };
+        send!(self.layer, c"setFrame:", within => Rect; ());
+        send!(self.body, c"setFrame:", inset(whole, OUT) => Rect; ());
+        send!(self.body, c"setHidden:", !framed => bool; ());
+        for (i, (_, seen)) in self.buttons.into_iter().enumerate() {
+            send!(seen, c"setHidden:", !framed => bool; ());
+            self.push(i, false, turn);
+        }
+    }
+
+    /// Where the window is for the display turned by `turn`: its middle stays,
+    /// if that fits its screen.
+    pub(super) fn place(&self, turn: Turn) -> Rect {
         let screen = send!(self.window, c"screen"; Id);
         let main = || send!(class(c"NSScreen"), c"mainScreen"; Id);
         let screen = if screen.is_null() { main() } else { screen };
@@ -302,20 +346,29 @@ impl Stage {
         let content = content(turn.size(self.size), scale, visible);
         let frame = send!(self.window, c"frameRectForContentRect:", content => Rect; Rect);
         let old = send!(self.window, c"frame"; Rect);
-        let frame = around(frame, old, visible);
+        around(frame, old, visible)
+    }
+
+    /// Gives the window the shape for the display turned by `turn` at once,
+    /// and shows `picture` in it, if there is a new one.
+    pub(super) fn shape(&self, turn: Turn, picture: Option<Id>) {
+        TURNED.store(turn.rotation(), Ordering::Relaxed);
         at_once(|| {
+            let frame = self.place(turn);
             send!(self.window, c"setFrame:display:", frame => Rect, true => bool; ());
-            self.arrange(turn);
+            self.stop();
             if let Some(picture) = picture {
                 send!(self.layer, c"setContents:", picture => Id; ());
             }
         });
-        TURNED.store(turn.rotation(), Ordering::Relaxed);
     }
 
     /// Shows the phone, or no longer, now and the next time. Whether it is
     /// shown now.
     pub(super) fn toggle(&self) -> bool {
+        if spin::goes_on() {
+            return is_shown();
+        }
         let shown = !is_shown();
         FRAMED.store(shown, Ordering::Relaxed);
         let defaults = send!(class(c"NSUserDefaults"), c"standardUserDefaults"; Id);
@@ -330,11 +383,17 @@ impl Stage {
 
     /// Shows button `i` as pressed or not.
     fn push(&self, i: usize, down: bool, turn: Turn) {
-        let (view, layer) = self.buttons[i];
-        let area = send!(view, c"bounds"; Rect);
+        let (.., start, end) = BUTTONS[i];
+        let phone = send!(self.phone, c"bounds"; Rect);
+        let area = area((start, end), (phone.width, phone.height), turn);
         let out = if down { PRESSED } else { OUT };
         let seen = seen(area.width, area.height, out, turn);
-        send!(layer, c"setFrame:", seen => Rect; ());
+        let seen = Rect {
+            x: area.x + seen.x,
+            y: area.y + seen.y,
+            ..seen
+        };
+        send!(self.buttons[i].1, c"setFrame:", seen => Rect; ());
     }
 
     /// Takes `event` if it is the mouse on the phone around the screen:
@@ -348,16 +407,20 @@ impl Stage {
             }
         };
         match send!(event, c"type"; u64) {
-            event::MOUSE_DOWN if is_shown() && send!(event, c"window"; Id) == self.window => {
+            // Nothing is where it is seen while the phone turns.
+            event::MOUSE_DOWN
+                if is_shown() && !spin::goes_on() && send!(event, c"window"; Id) == self.window =>
+            {
                 release(held);
                 let at = send!(event, c"locationInWindow"; Point);
                 let frame = |view: Id| send!(view, c"frame"; Rect);
                 let on = |view: Id| contains(frame(view), at);
+                let content = send!(self.window, c"contentLayoutRect"; Rect);
                 *held = self.buttons.iter().position(|&(view, _)| on(view));
                 if let Some(i) = *held {
                     inputs.button(BUTTONS[i].0, true);
                     at_once(|| self.push(i, true, turned()));
-                } else if on(self.body) && !on(self.screen) {
+                } else if contains(inset(content, OUT), at) && !on(self.screen) {
                     send!(self.window, c"performWindowDragWithEvent:", event => Id; ());
                 }
             }

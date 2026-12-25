@@ -10,6 +10,10 @@ then beta.
 
 ### Added
 
+- The phone around Android's screen turns when Android turns its screen, just as
+  far as each frame of Android's own animation says, so that what it shows
+  stays level
+  ([#424](https://github.com/gonokie/budwood/issues/424)).
 - Android can take pictures of its own screen. Recent Apps shows what each app
   looked like, its screenshots work, and so does `screencap`. Apps get none
   without Android's permission, and windows marked secure are black in them
@@ -476,6 +480,9 @@ then beta.
 
 ### Changed
 
+- Pictures that are turned are drawn over ten times faster, so Android's
+  animation of a turn is smooth from its start
+  ([#424](https://github.com/gonokie/budwood/issues/424)).
 - The network is on by default with an Android root, whose apps expect one.
   `--no-network` turns it off; other programs still need `--network`
   ([#390](https://github.com/gonokie/budwood/issues/390)).

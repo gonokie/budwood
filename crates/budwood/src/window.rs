@@ -143,6 +143,7 @@ macro_rules! send {
 
 mod controls;
 mod frame;
+mod spin;
 
 use frame::Stage;
 
@@ -397,10 +398,14 @@ impl Screen for Window {
                     stage: self.stage,
                     picture,
                     turn,
+                    angle: shown.last.angle(),
                 }
                 .wait();
             } else {
-                at_once(|| send!(self.stage.layer, c"setContents:", picture => Id; ()));
+                at_once(|| {
+                    send!(self.stage.layer, c"setContents:", picture => Id; ());
+                    self.stage.follow(shown.last.angle());
+                });
                 // No event loop runs on this thread to do it.
                 send!(class(c"CATransaction"), c"flush"; ());
             }
@@ -423,6 +428,8 @@ struct Reshape {
     stage: Stage,
     picture: Id,
     turn: Turn,
+    /// How far Android's own picture is turned in that.
+    angle: Option<f64>,
 }
 
 impl Reshape {
@@ -440,7 +447,7 @@ impl Reshape {
 unsafe extern "C" fn reshape(this: *mut c_void) {
     // SAFETY: from `Reshape::wait`, which waits for this.
     let this = unsafe { &*this.cast::<Reshape>() };
-    pooled(|| this.stage.shape(this.turn, Some(this.picture)));
+    pooled(|| this.stage.turn(this.turn, this.picture, this.angle));
 }
 
 /// The size of a window's content for a display of `size` pixels on a screen
@@ -596,6 +603,8 @@ fn hear(view: Id, size: (u16, u16), event: Id, inputs: &Inputs, gestures: &mut G
                 act(gestures.end(now()), gestures, size, inputs);
             }
             // One that starts inside is followed outside, along the edge.
+            // Nothing is where it is seen while the phone turns.
+            let inside = inside && !spin::goes_on();
             if kind == event::MOUSE_DOWN && inside || kind == event::MOUSE_DRAGGED {
                 let (x, y) = on_panel(at, bounds, size, turned());
                 if kind == event::MOUSE_DOWN || inputs.is_touched() {

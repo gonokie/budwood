@@ -39,24 +39,6 @@ the left or right arrow key turn the screen. Apps can go online; add
 `--no-network` to keep Android offline. Close the window or press Ctrl-C to
 stop it.
 
-### The budwood app
-
-```sh
-target/release/budwood --root ~/android-root --library
-```
-
-This makes budwood.app in the Applications folder of your home folder, and opens
-it. From then on open it like any other Mac app. It shows the Android apps there
-are. Type in the search field (Command-F) to find one. Double-click one to open
-it, or press Return: it becomes a Mac app beside budwood.app, such as Clock
-(Android), with its own place in the Dock. A newer budwood makes them again as
-you open them, once you gave the command above again.
-
-To install an app, drop its APK on the window, or choose Install. Bundles of
-APKs (`.apkm`, `.xapk` and `.apks`) work too, but not those with more files for
-the app (`.obb`). Android asks nothing before it installs one, and budwood is
-[not a sandbox](../SECURITY.md): do not install an APK you do not trust.
-
 ### One app, or the phone
 
 To open one app by itself, with no phone around it, give its package in place of

@@ -10,6 +10,7 @@ use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 
 use crate::labels::Label;
 use crate::window::mac_icon;
@@ -25,8 +26,6 @@ const ARGUMENTS: &str = "Contents/Resources/arguments";
 const NAME: &str = "Contents/Resources/name";
 /// Which budwood made it.
 const MAKER: &str = "Contents/Resources/maker";
-/// What the budwood app is in place of a package: no package has no dot.
-const LIBRARY: &str = "library";
 const VULKAN: &str = "Contents/Frameworks/libMoltenVK.dylib";
 /// Where Homebrew has that library.
 const HOMEBREW: [&str; 2] = [
@@ -84,17 +83,12 @@ fn split(arguments: &[u8]) -> Vec<OsString> {
     parts.into_iter().map(owned).collect()
 }
 
-/// The arguments that open `package`, or the budwood app, as `setup` says.
+/// The arguments that open `package` as `setup` says.
 fn join(setup: &Setup, package: &str) -> Vec<u8> {
     let root = [OsStr::new("--root"), setup.root.as_os_str()];
     let app = [OsStr::new("--app"), OsStr::new(package)];
-    let app = if package == LIBRARY {
-        &[OsStr::new("--library")][..]
-    } else {
-        &app
-    };
     let network = setup.network.iter().map(OsString::as_os_str);
-    let all = root.into_iter().chain(app.iter().copied()).chain(network);
+    let all = root.into_iter().chain(app).chain(network);
     all.flat_map(|part| [part.as_bytes(), b"\0"].concat())
         .collect()
 }
@@ -171,12 +165,8 @@ fn file_name(name: &str, package: &str) -> String {
 
 /// What the Mac app of one with `name` is called: the Mac has a Clock and a
 /// Settings of its own.
-fn shown(name: &str, package: &str) -> String {
-    if package == LIBRARY {
-        name.to_owned()
-    } else {
-        format!("{name} (Android)")
-    }
+fn shown(name: &str) -> String {
+    format!("{name} (Android)")
 }
 
 /// Whether the app at `path` was made here, of `package`.
@@ -191,7 +181,7 @@ fn is_of(path: &Path, package: &str) -> bool {
 fn place(directory: &Path, name: &str, package: &str) -> Option<PathBuf> {
     // Two apps may have the same name.
     let names = [
-        format!("{}.app", shown(name, package)),
+        format!("{}.app", shown(name)),
         format!("{name} ({package}).app"),
     ];
     let mut paths = names.into_iter().map(|name| directory.join(name));
@@ -232,10 +222,18 @@ fn applications() -> Result<PathBuf, String> {
 }
 
 /// The Mac app of `package`'s app, shown as `label` says: the one there is, or
-/// a new one if this budwood, started as `setup` says, did not make that.
-pub(crate) fn made(setup: &Setup, package: &str, label: &Label) -> Result<PathBuf, String> {
-    let program = std::env::current_exe().map_err(|e| e.to_string())?;
-    made_in(&applications()?, &program, setup, package, label)
+/// a new one if the budwood at `program`, started as `setup` says, did not make
+/// that.
+pub(crate) fn made(
+    program: &Path,
+    setup: &Setup,
+    package: &str,
+    label: &Label,
+) -> Result<PathBuf, String> {
+    /// Two at a time do not both make it.
+    static MAKES: Mutex<()> = Mutex::new(());
+    let _one = MAKES.lock().unwrap_or_else(PoisonError::into_inner);
+    made_in(&applications()?, program, setup, package, label)
 }
 
 fn made_in(
@@ -256,15 +254,6 @@ fn made_in(
         }
         _ => make(directory, program, setup, package, label),
     }
-}
-
-/// The budwood app, for the Android of `setup`.
-pub fn library(setup: &Setup) -> Result<PathBuf, String> {
-    let label = Label {
-        name: "budwood".into(),
-        icon: include_bytes!("../../../docs/assets/budwood.png").to_vec(),
-    };
-    made(setup, LIBRARY, &label)
 }
 
 /// Runs one of macOS's own programs.
@@ -308,9 +297,7 @@ pub(crate) fn make(
         let _ = fs::remove_dir_all(&new);
     }
     made.map(|()| {
-        if package != LIBRARY {
-            remove_old(directory, &name, package);
-        }
+        remove_old(directory, &name, package);
         place
     })
 }
@@ -344,10 +331,7 @@ fn fill(
     let resources = bundle.join("Contents/Resources");
     let has_icon = !label.icon.is_empty() && {
         let picture = resources.join("icon.png");
-        // budwood's own has the shape already.
-        let shaped = (package != LIBRARY)
-            .then(|| mac_icon(&label.icon))
-            .flatten();
+        let shaped = mac_icon(&label.icon);
         fs::write(&picture, shaped.as_ref().unwrap_or(&label.icon)).map_err(failed)?;
         let icon = resources.join("app.icns");
         let convert = ["-s", "format", "icns", "-z", "512", "512"].map(OsStr::new);
@@ -357,7 +341,7 @@ fn fill(
         fs::remove_file(&picture).map_err(failed)?;
         converted.is_ok() && icon.is_file()
     };
-    let info = info(&shown(&label.name, package), package, has_icon);
+    let info = info(&shown(&label.name), package, has_icon);
     fs::write(bundle.join("Contents/Info.plist"), info).map_err(failed)?;
     // Not in the bundle, whose contents are signed.
     let entitlements = std::env::temp_dir().join(format!("budwood-{}.plist", std::process::id()));
@@ -439,10 +423,6 @@ mod tests {
             ..Setup::default()
         };
         assert_eq!((has(&moved).as_ref(), mark.exists()), (Ok(&made), false));
-        let library = super::make(&directory, &program, &setup, LIBRARY, &label);
-        assert_eq!(library, Ok(directory.join("R&D.app")));
-        let arguments = fs::read(directory.join("R&D.app").join(ARGUMENTS)).unwrap();
-        assert_eq!(split(&arguments), ["--root", "/root", "--library"]);
         fs::remove_dir_all(&directory).unwrap();
     }
 }

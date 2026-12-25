@@ -1,19 +1,13 @@
-//! Installs apps: an APK, or a bundle of the parts of one.
+//! Installs apps: an APK, or the parts of one.
 //!
-//! The budwood app makes copies of the APKs ([`Staged`]), as only it may read
-//! a file that was dropped on it. Android's package service then reads them
-//! from there ([`install`]). It is called as `cmd package` would call it, whose
-//! commands and answers these are.
+//! Android's package service reads them from where they are ([`install`]). It is
+//! called as `cmd package` would call it, whose commands and answers these are.
 //!
 //! The call and its layout are Android 16's.
 
-use std::ffi::OsStr;
 use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::channel;
 
 use lx::binder::parcel::Parcel;
@@ -26,10 +20,6 @@ use crate::transactions::Composer;
 const SHELL_COMMAND: u32 = u32::from_be_bytes(*b"_CMD");
 /// The most that is read of an answer.
 const LONGEST: usize = 1 << 16;
-/// The bundles there are: ZIP files with an app's APKs.
-const BUNDLES: [&str; 3] = ["apkm", "apks", "xapk"];
-/// What is in the names of APKs with code for other processors.
-const FOREIGN: [&str; 4] = ["armeabi", "x86", "mips", "riscv64"];
 /// What Android says of an app it does not install, and what that means.
 const REASONS: [(&str, &str); 7] = [
     (
@@ -49,92 +39,6 @@ const REASONS: [(&str, &str); 7] = [
     ("PARSE_FAILED", "it is damaged, or no app at all"),
     ("INSUFFICIENT_STORAGE", "there is not enough space"),
 ];
-
-fn extension(path: &Path) -> String {
-    let extension = path.extension().and_then(OsStr::to_str);
-    extension.unwrap_or_default().to_ascii_lowercase()
-}
-
-/// Copies of an app's APKs, which are deleted with this.
-#[derive(Debug)]
-pub(crate) struct Staged {
-    directory: PathBuf,
-    apks: Vec<PathBuf>,
-}
-
-impl Drop for Staged {
-    fn drop(&mut self) {
-        // Made below. macOS deletes what is left of it some day.
-        let _ = fs::remove_dir_all(&self.directory);
-    }
-}
-
-impl Staged {
-    /// Those of the app at `path`, or why there are none.
-    pub(crate) fn new(path: &Path) -> Result<Self, String> {
-        static MADE: AtomicU32 = AtomicU32::new(0);
-        let is_bundle = BUNDLES.contains(&extension(path).as_str());
-        if !is_bundle && extension(path) != "apk" {
-            return Err("it is not an APK, or a bundle of them".into());
-        }
-        let made = MADE.fetch_add(1, Ordering::Relaxed);
-        let name = format!("budwood-install-{}-{made}", std::process::id());
-        let mut staged = Self {
-            directory: std::env::temp_dir().join(name),
-            apks: Vec::new(),
-        };
-        let failed = |e: io::Error| format!("it cannot be copied: {e}");
-        fs::create_dir(&staged.directory).map_err(failed)?;
-        if is_bundle {
-            staged.unpack(path)?;
-        } else {
-            // On the same disk it takes no space, and no time.
-            let apk = staged.directory.join("base.apk");
-            fs::copy(path, &apk).map_err(failed)?;
-            staged.apks.push(apk);
-        }
-        Ok(staged)
-    }
-
-    fn unpack(&mut self, bundle: &Path) -> Result<(), String> {
-        // Without the directories they are in, so all are in this one.
-        let unpacked = Command::new("/usr/bin/unzip")
-            .args(["-q", "-o", "-j", "-C"])
-            .arg(bundle)
-            .args(["*.apk", "*.obb", "-x", "standalones/*", "-d"])
-            .arg(&self.directory)
-            .output()
-            .map_err(|e| format!("it cannot be unpacked: {e}"))?;
-        // 11: there is nothing of one of the kinds.
-        if !matches!(unpacked.status.code(), Some(0 | 1 | 11)) {
-            return Err("it cannot be unpacked".into());
-        }
-        let files = fs::read_dir(&self.directory).map_err(|e| e.to_string())?;
-        for file in files.flatten() {
-            // One that is a link is not followed.
-            let is_file = file.file_type().is_ok_and(|kind| kind.is_file());
-            let path = file.path();
-            if is_file && extension(&path) == "obb" {
-                return Err("it has more files than APKs, which budwood cannot install yet".into());
-            }
-            let name = file.file_name().to_string_lossy().to_ascii_lowercase();
-            if is_file && !FOREIGN.iter().any(|foreign| name.contains(foreign)) {
-                self.apks.push(path);
-            }
-        }
-        self.apks.sort();
-        if self.apks.is_empty() {
-            return Err("there is no APK in it".into());
-        }
-        Ok(())
-    }
-
-    /// Where they are.
-    pub(crate) fn paths(&self) -> Vec<String> {
-        let path = |path: &PathBuf| path.to_string_lossy().into_owned();
-        self.apks.iter().map(path).collect()
-    }
-}
 
 /// Android's package service, as its command has it.
 struct Packages(Arc<Composer>);
@@ -273,48 +177,5 @@ mod tests {
             "Android says: Failure [NEW]"
         );
         assert_eq!(explain(""), "Android says: nothing");
-    }
-
-    #[test]
-    fn a_bundle_is_staged_without_other_processors_code() {
-        let directory = std::env::temp_dir().join(format!("budwood-bundle-{}", std::process::id()));
-        fs::create_dir_all(directory.join("in")).unwrap();
-        let zip = |bundle: &str, names: &[&str]| {
-            for name in names {
-                fs::write(directory.join(name), name).unwrap();
-            }
-            let zipped = Command::new("/usr/bin/zip")
-                .args(["-q", bundle])
-                .args(names)
-                .current_dir(&directory)
-                .status();
-            assert!(zipped.unwrap().success());
-            Staged::new(&directory.join(bundle))
-        };
-        let names = [
-            "base.apk",
-            "in/config.arm64_v8a.apk",
-            "in/config.x86_64.apk",
-            "a.json",
-        ];
-        let staged = zip("app.XAPK", &names).unwrap();
-        let has: Vec<_> = staged
-            .apks
-            .iter()
-            .map(|apk| apk.file_name().unwrap())
-            .collect();
-        assert_eq!(has, ["base.apk", "config.arm64_v8a.apk"]);
-        assert_eq!(staged.paths().len(), 2);
-        let copies = staged.directory.clone();
-        drop(staged);
-        assert!(!copies.exists());
-        assert!(zip("more.xapk", &["base.apk", "main.obb"]).is_err());
-        assert!(zip("none.apks", &["a.json"]).is_err());
-
-        let alone = Staged::new(&directory.join("base.apk")).unwrap();
-        assert_eq!(fs::read(&alone.apks[0]).unwrap(), b"base.apk");
-        assert!(Staged::new(&directory.join("a.json")).is_err());
-        assert!(Staged::new(&directory.join("gone.apk")).is_err());
-        fs::remove_dir_all(&directory).unwrap();
     }
 }

@@ -10,11 +10,8 @@ then beta.
 
 ### Added
 
-- The budwood app shows the Android apps there are, and opens them with a
-  double-click, each as a Mac app of its own. `budwood --root DIR --library`
-  makes it in the user's Applications folder and opens it. An APK, or a bundle
-  of them, that is dropped on its window is installed. It has a search field,
-  and looks light or dark as the Mac does
+- A program with windows of its own can show, open and install the apps of an
+  Android that budwood runs (`budwood::desk`)
   ([#439](https://github.com/gonokie/budwood/issues/439)).
 - Mac apps made of Android apps have icons in the shape of the Mac's own, with
   no grey tile around them. Make those you have again

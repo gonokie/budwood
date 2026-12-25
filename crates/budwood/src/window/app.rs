@@ -641,7 +641,9 @@ impl App {
         let package = self.package.clone();
         // It copies files and runs programs.
         std::thread::spawn(move || {
-            let made = bundle::made(setup, &package, &label);
+            let made = std::env::current_exe()
+                .map_err(|e| e.to_string())
+                .and_then(|program| bundle::made(&program, setup, &package, &label));
             match made {
                 Ok(path) => {
                     let show = std::process::Command::new("/usr/bin/open")

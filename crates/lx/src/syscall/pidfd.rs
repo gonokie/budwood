@@ -252,8 +252,8 @@ mod tests {
             p.set_credentials(creds);
         };
         let fd = open(&mut parent.lock().unwrap(), OTHER, 0);
-        let check = |own: Credentials, other: Credentials, signal: u64, may: bool| {
-            let what = format!("{signal} from {:?} to {:?}", own.uid, other.uid);
+        let check = |case: &str, own: Credentials, other: Credentials, signal: u64, may: bool| {
+            let what = format!("{case}, signal {signal}");
             lock(&parent, own);
             lock(&child, other);
             let mut p = parent.lock().unwrap_or_else(PoisonError::into_inner);
@@ -289,10 +289,16 @@ mod tests {
         let user = |id| Credentials::new(id, id);
         // An app and another; and itself, whatever the group.
         for signal in [0, 9, SIGCONT - 1] {
-            check(user(10001), user(10002), signal, false);
-            check(user(10001), user(0), signal, false);
-            check(user(10001), Credentials::new(10001, 7), signal, true);
-            check(user(0), user(10002), signal, true);
+            check("another app", user(10001), user(10002), signal, false);
+            check("root's", user(10001), user(0), signal, false);
+            check(
+                "its own",
+                user(10001),
+                Credentials::new(10001, 7),
+                signal,
+                true,
+            );
+            check("from root", user(0), user(10002), signal, true);
         }
         // By its real or effective ID, to the real or saved one.
         let ids = |real, effective, saved| {
@@ -300,23 +306,23 @@ mod tests {
             (creds.uid.real, creds.uid.effective, creds.uid.saved) = (real, effective, saved);
             creds
         };
-        for (own, other, may) in [
-            (ids(1, 5, 5), ids(1, 6, 7), true),
-            (ids(1, 5, 5), ids(6, 7, 1), true),
-            (ids(5, 1, 5), ids(1, 6, 7), true),
-            (ids(5, 1, 5), ids(6, 7, 1), true),
-            (ids(5, 5, 1), ids(1, 1, 1), false),
-            (ids(1, 1, 1), ids(5, 1, 5), false),
+        for (case, own, other, may) in [
+            ("real to real", ids(1, 5, 5), ids(1, 6, 7), true),
+            ("real to saved", ids(1, 5, 5), ids(6, 7, 1), true),
+            ("effective to real", ids(5, 1, 5), ids(1, 6, 7), true),
+            ("effective to saved", ids(5, 1, 5), ids(6, 7, 1), true),
+            ("from the saved one", ids(5, 5, 1), ids(1, 1, 1), false),
+            ("to the effective one", ids(1, 1, 1), ids(5, 1, 5), false),
         ] {
-            check(own, other, 9, may);
+            check(case, own, other, 9, may);
         }
         // With the capability, whoever it is.
         let service = Credentials::service(1000, 1000, &[], Some(1 << cap::KILL));
-        check(service, user(10002), 9, true);
+        check("with the capability", service, user(10002), 9, true);
         let service = Credentials::service(1000, 1000, &[], Some(!(1 << cap::KILL)));
-        check(service, user(10002), 9, false);
+        check("with all others", service, user(10002), 9, false);
         // To go on, only to its session's.
-        check(user(10001), user(10002), SIGCONT, false);
+        check("another session", user(10001), user(10002), SIGCONT, false);
     }
 
     #[test]

@@ -336,6 +336,20 @@ mod tests {
     }
 
     #[test]
+    fn a_signal_sent_to_a_thread_and_its_process_is_pending() {
+        let (mut p, scratch) = process();
+        let pid = u64::from(IDS.pid);
+        install(&mut p, scratch, SIGUSR1, SA_SIGINFO, 0);
+        for (number, args) in [
+            (nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]),
+            (nr::TGKILL, [pid, pid, SIGUSR1, 0, 0, 0]),
+        ] {
+            assert_eq!(p.syscall(number, args), ret(0));
+            assert!(p.has_deliverable_signal());
+        }
+    }
+
+    #[test]
     fn a_handler_runs_on_a_frame_and_returns() {
         let (mut p, scratch) = process();
         let pid = u64::from(IDS.pid);

@@ -1362,6 +1362,10 @@ mod tests {
             assert_eq!(read(&mut p, scratch, &path).unwrap(), b"worker\n");
         }
         assert_eq!(read(&mut p, scratch, "/proc/77/comm").unwrap(), b"acore\n");
+        for file in ["comm", "attr/current"] {
+            let missing = format!("/proc/77/task/4242/{file}");
+            assert_eq!(read(&mut p, scratch, &missing), NOT_FOUND, "another's");
+        }
 
         // Its label is anyone's to read, and its map whoever may trace it.
         for path in [
@@ -1394,6 +1398,7 @@ mod tests {
         };
         let dir = at(CWD, nr::OPENAT, "/proc/77", [DIRECTORY, 0]).cast_unsigned();
         assert!(at(dir, nr::OPENAT, "status", [0, 0]) > 0);
+        assert!(at(dir, nr::OPENAT, "/proc/77/status", [0, 0]) > 0);
         assert!(at(dir, nr::OPENAT, &format!("task/{tid}"), [DIRECTORY, 0]) > 0);
         assert_eq!(at(dir, nr::OPENAT, "task/4242", [DIRECTORY, 0]), -2);
         assert_eq!(at(dir, nr::FACCESSAT, "task", [0, 0]), 0);
@@ -1493,6 +1498,8 @@ mod tests {
              TracerPid:\t0\nUid:\t7\t7\t7\t7\nThreads:\t1\n"
         );
         assert_eq!(read(&mut p, scratch, "/proc/77/cmdline"), Ok(vec![]));
+        let comm = read(&mut p, scratch, "/proc/77/comm");
+        assert_eq!(comm.unwrap(), b"provider\n");
         assert_eq!(read(&mut p, scratch, "/proc/77/task/77/stat"), NOT_FOUND);
         let collected = kernel.reap_child(4242, WaitTarget::Any, WaitEvents::EXITED, true);
         assert_eq!(collected.unwrap().unwrap().pid, 77);

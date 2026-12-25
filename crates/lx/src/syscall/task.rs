@@ -200,7 +200,7 @@ impl Process {
     fn ask_thread(&mut self, tid: u64, ask: Ask) -> Result<SyscallResult, SysError> {
         let tid = match (tid & 0xffff_ffff) as u32 {
             0 => self.current_tid(),
-            tid if tid.cast_signed() < 0 => return Err(Errno::EINVAL.into()),
+            tid if i32::try_from(tid).is_err() => return Err(Errno::EINVAL.into()),
             tid => tid,
         };
         let caller = self.credentials().clone();
@@ -702,6 +702,13 @@ mod tests {
         let batch = [who, SCHED_BATCH, scratch];
         assert_eq!(done(&mut p, nr::SCHED_SETSCHEDULER, batch), 0);
         assert_eq!(done(&mut p, nr::SCHED_GETSCHEDULER, [who, 0, 0]), 3);
+
+        let negative = [PRIO_PROCESS, 0xffff_ffff, 0];
+        assert_eq!(done(&mut p, nr::GETPRIORITY, negative), ESRCH);
+        assert_eq!(
+            done(&mut p, nr::SCHED_GETSCHEDULER, [0xffff_ffff, 0, 0]),
+            -22
+        );
 
         // Another user's can be looked at, but not changed.
         let theirs = Credentials::new(IDS.uid + 1, IDS.gid);

@@ -87,7 +87,7 @@ impl WaitStatus {
             Self::Signaled(signal) => i32::from(signal.number()),
             Self::Stopped(signal) => (i32::from(signal.number()) << 8) + 0x7f,
             Self::Continued => 0xffff,
-            Self::Traced(event) => i32::from(event) << 16 | SIGTRAP << 8 | 0x7f,
+            Self::Traced(event) => (i32::from(event) << 16) + (SIGTRAP << 8) + 0x7f,
         }
     }
 
@@ -98,7 +98,7 @@ impl WaitStatus {
             Self::Signaled(signal) => (CLD_KILLED, i32::from(signal.number())),
             Self::Stopped(signal) => (CLD_STOPPED, i32::from(signal.number())),
             Self::Continued => (CLD_CONTINUED, i32::from(Signal::SIGCONT.number())),
-            Self::Traced(event) => (CLD_TRAPPED, i32::from(event) << 8 | SIGTRAP),
+            Self::Traced(event) => (CLD_TRAPPED, (i32::from(event) << 8) + SIGTRAP),
         }
     }
 }
@@ -1564,6 +1564,8 @@ mod tests {
             (CLD_STOPPED, 20)
         );
         assert_eq!(WaitStatus::Continued.wait_status(), 0xffff);
+        assert_eq!(WaitStatus::Traced(3).wait_status(), 0x3057f);
+        assert_eq!(WaitStatus::Traced(3).siginfo_code_and_status(), (4, 0x305));
         assert_eq!(
             WaitStatus::Continued.siginfo_code_and_status(),
             (CLD_CONTINUED, 18)

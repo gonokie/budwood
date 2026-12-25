@@ -570,8 +570,8 @@ impl OpenFile {
             host: directory.host.join(name),
             kept: None,
         };
-        let not_there = OpenFlags::TMPFILE | OpenFlags::DIRECTORY;
-        let making = OpenFlags(flags.0 & !not_there | OpenFlags::CREAT | OpenFlags::EXCL);
+        let making =
+            OpenFlags(flags.0 & !OpenFlags::DIRECTORY).with(OpenFlags::CREAT + OpenFlags::EXCL);
         let mut file = Self::open(&at, making, mode)?;
         file.temporary = Some(Temporary {
             name: at.host,

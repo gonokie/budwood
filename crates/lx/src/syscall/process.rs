@@ -244,11 +244,12 @@ impl Process {
             }
             _ => return Err(Errno::EINVAL.into()),
         };
+        let stopped = options & WSTOPPED != 0;
         let events = WaitEvents {
             exited: options & WEXITED != 0,
-            stopped: options & WSTOPPED != 0,
+            stopped,
             continued: options & WCONTINUED != 0,
-            traced: options & WSTOPPED != 0,
+            traced: stopped,
         };
         let nohang = options & WNOHANG != 0;
         if never_waits && !nohang {

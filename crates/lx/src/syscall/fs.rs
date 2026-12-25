@@ -410,10 +410,8 @@ impl Process {
             return Err(Errno::EINVAL.into());
         }
         let directory = self.resolve_at(dirfd, path, Follow::Yes)?;
-        if !host_stat(&directory.host, true)
-            .is_ok_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR)
-        {
-            host_stat(&directory.host, true)?;
+        let meta = std::fs::metadata(&directory.host).map_err(|e| Errno::from_io(&e))?;
+        if !meta.is_dir() {
             return Err(Errno::ENOTDIR.into());
         }
         if directory.kept.is_some() {
@@ -764,7 +762,7 @@ impl Process {
         [new_dirfd, new]: [u64; 2],
         flags: u64,
     ) -> SysResult {
-        if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
+        if flags & !(AT_SYMLINK_FOLLOW + AT_EMPTY_PATH) != 0 {
             return Err(Errno::EINVAL.into());
         }
         let mut old = self.read_path(old)?;
@@ -784,10 +782,8 @@ impl Process {
         }
         let old = self.resolve_at(old_dirfd, &old, follow)?;
         let new = self.resolve_at(new_dirfd, &new, Follow::No)?;
-        if host_stat(&old.host, false)?.st_mode & libc::S_IFMT == libc::S_IFDIR
-            || old.kept.is_some()
-            || new.kept.is_some()
-        {
+        // A FUSE file system's have one name. The host refuses directories.
+        if old.kept.as_ref().or(new.kept.as_ref()).is_some() {
             return Err(Errno::EPERM.into());
         }
         let (ids, who) = (self.root().ids(), self.credentials());
@@ -1717,6 +1713,15 @@ mod tests {
             ret(0)
         );
 
+        // Its mode is what the umask leaves of the one asked for.
+        let umask = g.value(nr::UMASK, [0o022, 0, 0, 0, 0, 0]);
+        let at = g.string(5, "/etc");
+        let fd = g.value(nr::OPENAT, [CWD, at, TMPFILE, 0o10_0662, 0, 0]);
+        let file = g.p.fds.get(to_usize(fd)).unwrap().host().unwrap();
+        let mode = u32::from(host_stat(file.host_path(), true).unwrap().st_mode);
+        assert_eq!(mode & 0o7777, 0o640);
+        g.value(nr::UMASK, [umask, 0, 0, 0, 0, 0]);
+
         let mut made = |path: &str, flags| {
             let path = g.string(5, path);
             g.call(nr::OPENAT, [CWD, path, flags, 0o600, 0, 0])
@@ -1748,6 +1753,24 @@ mod tests {
         );
         let dir = g.string(3, "/etc");
         assert_eq!(g.call(nr::LINKAT, link(dir, another, 0)), err(Errno::EPERM));
+        let empty = g.string(5, "");
+        assert_eq!(
+            g.call(nr::LINKAT, link(empty, another, 0)),
+            err(Errno::ENOENT)
+        );
+        // A link itself, unless it is to be followed; and a path is a path.
+        symlink("hosts", etc.join("alias")).unwrap();
+        let alias = g.string(6, "/etc/alias");
+        for (name, flags, is_link) in [
+            ("itself", 0, true),
+            ("by-path", AT_EMPTY_PATH, true),
+            ("target", AT_SYMLINK_FOLLOW, false),
+        ] {
+            let to = g.string(7, &format!("/etc/{name}"));
+            assert_eq!(g.call(nr::LINKAT, link(alias, to, flags)), ret(0));
+            let meta = etc.join(name).symlink_metadata().unwrap();
+            assert_eq!(meta.is_symlink(), is_link, "{name}");
+        }
         let missing = g.string(4, "/etc/missing");
         assert_eq!(
             g.call(nr::LINKAT, link(missing, another, 0)),

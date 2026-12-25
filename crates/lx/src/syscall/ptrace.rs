@@ -584,6 +584,20 @@ mod tests {
             p.call(PTRACE_CONT, tid, 0, 0);
         }
 
+        // Which it is, clone's flags say.
+        let vfork_only = 1 << PTRACE_EVENT_VFORK;
+        p.call(PTRACE_INTERRUPT, tid, 0, 0);
+        p.stops().unwrap();
+        assert_eq!(p.call(PTRACE_SETOPTIONS, tid, 0, vfork_only), 0);
+        p.call(PTRACE_CONT, tid, 0, 0);
+        for (flags, followed) in [(17, false), (0x4100 | 17, true)] {
+            let mut other = lock(&p.other);
+            let made = other.syscall(nr::CLONE, [flags, 0, 0, 0, 0, 0]);
+            assert!(matches!(made, Ok(SyscallResult::Fork(_))), "{made:?}");
+            let child = other.take_forked_child().unwrap();
+            assert_eq!(child.thread().tracee.is_some(), followed, "{flags:#x}");
+        }
+
         // Nothing is left to wait for once it ends.
         lock(&p.other).remove_current_thread();
         assert_eq!(p.waits(tid), Err(ECHILD));

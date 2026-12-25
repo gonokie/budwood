@@ -10,6 +10,12 @@ then beta.
 
 ### Added
 
+- An app can have a macOS window to itself: Open App in New Window, in the File
+  menu, takes the app in front off the phone, and up to eight can be out at
+  once. The app is laid out again while the window is resized, the keyboard
+  goes to the window that is used, and closing the window ends the app's
+  screens
+  ([#427](https://github.com/gonokie/budwood/issues/427)).
 - The compositor can have more displays than the first, for apps to be on alone.
   They come, go and change size while Android runs, show their own layers and
   windows, and have a touchscreen each. Nothing in the `budwood` command makes

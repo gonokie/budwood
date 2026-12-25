@@ -51,6 +51,8 @@ const DEVICE_PROPERTIES: &[(&str, &str)] = &[
     ("dalvik.vm.dex2oat64.enabled", "true"),
     // The media service says who may open a shared file, and the runtime
     // opens it, as Android's own kernels do.
+    // A display plugged in, as an app's own is, is used without asking.
+    ("persist.sys.display.enable_on_connect.external", "true"),
     ("persist.sys.fuse.passthrough.enable", "true"),
     // It has no buttons of its own: Android draws a navigation bar, and
     // tells the launcher, whose taskbar is that bar, what is behind it.

@@ -121,6 +121,11 @@ impl Frame {
         rows
     }
 
+    /// Whether nothing is in it.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// How far what is in it is turned, in degrees to the left, by the layer
     /// that is turned the furthest; or `None`, if all is upright.
     pub(crate) fn angle(&self) -> Option<f64> {

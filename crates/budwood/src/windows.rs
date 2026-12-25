@@ -369,7 +369,7 @@ pub(crate) struct Focus {
 /// Android's window manager, its name, and the call that turns a display and
 /// keeps it so: Android 16's.
 pub(crate) const WINDOW_MANAGER: &str = "window";
-const WINDOW_MANAGER_INTERFACE: &str = "android.view.IWindowManager";
+pub(crate) const WINDOW_MANAGER_INTERFACE: &str = "android.view.IWindowManager";
 pub(crate) const FREEZE_DISPLAY_ROTATION: u32 = 57;
 
 /// The call that asks the window manager for display 0 turned by `turn`. An

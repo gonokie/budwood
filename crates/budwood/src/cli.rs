@@ -25,10 +25,9 @@ Run an AArch64 Linux program on macOS.
 Usage: budwood [OPTIONS] <PROGRAM> [ARGS...]
        budwood --root <DIR> --app <PACKAGE> [OPTIONS]
        budwood --root <DIR> --window [OPTIONS]
-       budwood --root <DIR> --library [OPTIONS]
 
 PROGRAM is a path in the guest's file system: under --root if given. Without
-one, --app, --window and --library start Android, as its init would start Zygote.
+one, --app and --window start Android, as its init would start Zygote.
 
 Options:
       --root <DIR>     Use DIR as the guest's root directory [default: /]
@@ -59,10 +58,6 @@ Options:
                        show no phone. Apps of one root opened so share one
                        Android, which starts with the first and ends a while
                        after the last. Needs what --window does
-      --library        Open the budwood app, which has the Android apps there are
-                       to open with a double-click. It is made in the
-                       Applications folder of your home folder first, or again
-                       if this is another budwood
       --network        Let programs use the Mac's network: TCP and UDP. They
                        reach each other on 127.0.0.1, but not the Mac itself,
                        and nothing outside can connect to them. The default
@@ -95,8 +90,6 @@ pub enum Command {
         window: bool,
         /// The app to show alone in windows, if one is.
         app: Option<String>,
-        /// Whether to show the apps there are, in the budwood app.
-        library: bool,
         /// The rate of the Mac's screen, if this is to run Android for the apps
         /// that join it.
         serves: Option<u16>,
@@ -142,7 +135,6 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
     let mut vulkan = None;
     let mut window = false;
     let mut app = None;
-    let mut library = false;
     let mut offline = false;
     let mut serves = None;
     while let Some(arg) = args.next() {
@@ -151,7 +143,6 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
             Some("-V" | "--version") => return Ok(Command::Version),
             Some("--trace") => config.trace = true,
             Some("--window") => window = true,
-            Some("--library") => (library, window) = (true, true),
             Some("--app") => {
                 app = Some(parse_app(&args.next().ok_or("--app needs a value")?)?);
                 window = true;
@@ -201,14 +192,14 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
             }
             Some("--") => {
                 let program = args.next().ok_or("missing program")?;
-                let options = (root, sockets, vulkan, window, app, library, offline, serves);
+                let options = (root, sockets, vulkan, window, app, offline, serves);
                 return Ok(run(config, options, program, args));
             }
             Some(option) if option.starts_with('-') => {
                 return Err(format!("unknown option {option}"));
             }
             _ => {
-                let options = (root, sockets, vulkan, window, app, library, offline, serves);
+                let options = (root, sockets, vulkan, window, app, offline, serves);
                 return Ok(run(config, options, arg, args));
             }
         }
@@ -225,7 +216,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
             sockets.push(socket);
         }
     }
-    let options = (root, sockets, vulkan, window, app, library, offline, serves);
+    let options = (root, sockets, vulkan, window, app, offline, serves);
     let zygote = ZYGOTE.iter().map(OsString::from);
     let mut command = run(config, options, "/system/bin/app_process64".into(), zygote);
     if let Command::Run { boots, .. } = &mut command {
@@ -251,13 +242,12 @@ type Options = (
     bool,
     Option<String>,
     bool,
-    bool,
     Option<u16>,
 );
 
 fn run(
     config: Config,
-    (root, sockets, vulkan, window, app, library, offline, serves): Options,
+    (root, sockets, vulkan, window, app, offline, serves): Options,
     program: OsString,
     rest: impl Iterator<Item = OsString>,
 ) -> Command {
@@ -269,7 +259,6 @@ fn run(
         vulkan,
         window,
         app,
-        library,
         offline,
         serves,
         boots: false,
@@ -373,11 +362,6 @@ mod tests {
         let app = ["--serve", "120", "--root", "/r", "--app", "a.b"];
         assert_eq!(serves(&app), Ok(Some(120)));
         assert_eq!(serves(&app[2..]), Ok(None));
-        let library = parse_strs(&["--root", "/r", "--library"]);
-        let boots = true;
-        assert!(
-            matches!(library, Ok(Command::Run { library: true, window: true, boots: b, .. }) if b == boots)
-        );
         assert!(serves(&["--serve", "x", "p"]).is_err());
         assert!(serves(&["--serve"]).is_err());
     }
@@ -453,7 +437,6 @@ mod tests {
             vulkan,
             window,
             app,
-            library: false,
             offline,
             serves: None,
             boots,

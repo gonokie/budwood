@@ -65,7 +65,7 @@ impl std::fmt::Debug for Waits {
 
 /// That Android.
 #[derive(Debug, Default)]
-pub(super) struct Far {
+pub(crate) struct Far {
     link: OnceLock<Link>,
     asked: AtomicU32,
     waits: Mutex<HashMap<u32, Waits>>,
@@ -75,7 +75,7 @@ pub(super) struct Far {
 }
 
 /// The one there is.
-pub(super) fn far() -> &'static Arc<Far> {
+pub(crate) fn far() -> &'static Arc<Far> {
     static FAR: OnceLock<Arc<Far>> = OnceLock::new();
     FAR.get_or_init(Arc::default)
 }
@@ -210,16 +210,22 @@ impl Input for Far {
     }
 }
 
-/// Joins the Android of `setup`, or starts one with `arguments`, and does what
-/// it says for as long as it runs. `on_up` is called once Android has started,
+/// Joins the Android of `setup`, or has the budwood at `program` start one with
+/// `arguments`, for a screen of `hertz`, and does what it says for as long as it runs. `on_up` is called once Android has started,
 /// and must not wait. Gives why it cannot go on.
-pub(super) fn join(setup: &Setup, arguments: &[OsString], on_up: fn()) -> String {
+pub(crate) fn join(
+    setup: &Setup,
+    program: &Path,
+    hertz: u16,
+    arguments: &[OsString],
+    on_up: fn(),
+) -> String {
     for _ in 0..TRIES {
         let port = format!("io.github.gonokie.budwood.app.{}", std::process::id());
         let Some(pictures) = Named::new(&port) else {
             return "macOS does not let budwood share pictures".into();
         };
-        let (link, mut heard) = match connect(setup, arguments).map(talk) {
+        let (link, mut heard) = match connect(setup, program, hertz, arguments).map(talk) {
             Ok(Ok(both)) => both,
             Ok(Err(e)) => return format!("cannot reach Android: {e}"),
             Err(why) => return why,
@@ -332,9 +338,14 @@ impl Shows {
     }
 }
 
-/// Reaches the budwood that runs the Android of `setup`, or one started with
-/// `arguments`.
-fn connect(setup: &Setup, arguments: &[OsString]) -> Result<UnixStream, String> {
+/// Reaches the budwood that runs the Android of `setup`, or one at `program`
+/// that is started with `arguments`, for a screen of `hertz`.
+fn connect(
+    setup: &Setup,
+    program: &Path,
+    hertz: u16,
+    arguments: &[OsString],
+) -> Result<UnixStream, String> {
     let path = serving::socket(&setup.root)
         .ok_or_else(|| format!("root {} is not a directory", setup.root.display()))?;
     let start = Instant::now();
@@ -345,7 +356,7 @@ fn connect(setup: &Setup, arguments: &[OsString]) -> Result<UnixStream, String> 
         }
         let (child, log) = match &mut started {
             Some(started) => started,
-            None => started.insert(launch(&setup.root, arguments)?),
+            None => started.insert(launch(&setup.root, program, hertz, arguments)?),
         };
         // Another app may have started one at the same time, which this one's
         // has made way for.
@@ -362,20 +373,30 @@ fn connect(setup: &Setup, arguments: &[OsString]) -> Result<UnixStream, String> 
     }
 }
 
-/// Starts a budwood that runs Android, and gives where it writes what happens.
-fn launch(root: &Path, arguments: &[OsString]) -> Result<(Child, PathBuf), String> {
-    let home = std::env::home_dir().ok_or("there is no home folder")?;
-    let logs = home.join("Library/Logs/budwood");
+/// Where the budwood that runs the Android under `root` writes what happens.
+pub(crate) fn log(root: &Path) -> Option<PathBuf> {
     let name = serving::name(root).unwrap_or_default();
-    let log = logs.join(format!("android-{name}.log"));
+    let log = format!("Library/Logs/budwood/android-{name}.log");
+    Some(std::env::home_dir()?.join(log))
+}
+
+/// Starts the budwood at `program` to run Android, and gives where it writes
+/// what happens.
+fn launch(
+    root: &Path,
+    program: &Path,
+    hertz: u16,
+    arguments: &[OsString],
+) -> Result<(Child, PathBuf), String> {
+    let log = log(root).ok_or("there is no home folder")?;
+    let logs = log.parent().expect("in a directory");
     let failed = |e| format!("cannot write {}: {e}", log.display());
-    std::fs::create_dir_all(&logs).map_err(failed)?;
+    std::fs::create_dir_all(logs).map_err(failed)?;
     let file = File::create(&log).map_err(failed)?;
     let again = file.try_clone().map_err(failed)?;
-    let program = std::env::current_exe().map_err(|e| format!("cannot find budwood: {e}"))?;
     let child = Command::new(program)
         .arg("--serve")
-        .arg(app::hertz().to_string())
+        .arg(hertz.to_string())
         .args(arguments)
         .stdin(Stdio::null())
         .stdout(file)

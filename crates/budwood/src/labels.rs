@@ -60,10 +60,11 @@ unsafe extern "C" {
 
 /// How an app is shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Label {
-    pub(crate) name: String,
+pub struct Label {
+    /// Its name.
+    pub name: String,
     /// A PNG picture, or nothing.
-    pub(crate) icon: Vec<u8>,
+    pub icon: Vec<u8>,
 }
 
 /// How `package`'s app is shown by the launcher under `root`, or `launcher` if

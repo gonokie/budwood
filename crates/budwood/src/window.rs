@@ -157,16 +157,13 @@ macro_rules! send {
 
 pub mod app;
 mod controls;
-mod far;
+pub(crate) mod far;
 mod frame;
 mod lender;
-mod library;
-mod shelf;
 mod spin;
 
 use frame::Stage;
 pub(crate) use lender::Lender;
-pub use library::{open_path, run_library};
 
 /// Runs `body` with a pool for the objects it makes for a moment.
 fn pooled<T>(body: impl FnOnce() -> T) -> T {
@@ -889,7 +886,14 @@ pub fn run_app(setup: Setup, package: String, arguments: Vec<OsString>) -> Strin
     let joins = setup.clone();
     let inputs: Arc<dyn Input> = Arc::<far::Far>::clone(far::far());
     show(size, setup, Some(package), &inputs, move |_| {
-        app::fail(&far::join(&joins, &arguments, app::android_is_up))
+        let why = match std::env::current_exe() {
+            Ok(program) => {
+                let hertz = app::hertz();
+                far::join(&joins, &program, hertz, &arguments, app::android_is_up)
+            }
+            Err(e) => format!("cannot find budwood: {e}"),
+        };
+        app::fail(&why)
     })
 }
 

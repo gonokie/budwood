@@ -36,7 +36,8 @@ env -i $(sed -n 's/^ *export \([^ ]*\) \(.*\)/\1=\2/p' $root/init.environ.rc $ro
   /system/bin/app_process64 -Xzygote /system/bin --zygote --start-system-server --socket-name=zygote
 ```
 
-The mouse is a finger. On a trackpad, two fingers scroll and a pinch zooms:
+The mouse is a finger. On a trackpad, two fingers scroll, a pinch zooms, and two
+fingers that tap twice are a double tap, which zooms where an app has it:
 scroll up on the home screen for the app drawer. Escape is Back. Command and
 the left or right arrow key turn the screen. Apps can go online; add
 `--no-network` to keep Android offline. Close the window or press Ctrl-C to

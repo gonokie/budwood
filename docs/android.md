@@ -38,7 +38,9 @@ target/release/budwood --root ~/android-root --app com.android.settings
 ```
 
 `com.android.settings` is the app's package. Its window waits while Android
-starts, which nothing else is seen of. Closing the window quits the app.
+starts, which is not seen itself. Closing the window quits the app.
+
+![Three Android apps, each in a macOS window of its own: Settings, Calculator, which is wide, and Clock](demo/windows.webp)
 
 - **The window's shape** is the app's to choose. A game made for a wide screen
   opens wide. Others are laid out anew as you resize the window, and one that is
@@ -72,6 +74,10 @@ This shows all of Android, from its launcher on:
 ```sh
 target/release/budwood --root ~/android-root --window
 ```
+
+<img src="demo/android.webp" width="270" alt="Android 16 in a macOS window: the app drawer, Settings, this repository's page and Wikipedia in a browser, and the clock">
+
+<sub>Recorded on an M3 Max. A script drives Android; pauses are cut short, nothing is sped up.</sub>
 
 Scroll up on the home screen for the app drawer. Close the window or press Ctrl-C
 to stop it. The phone's window has Android to itself: quit the apps before you

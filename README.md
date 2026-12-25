@@ -20,42 +20,28 @@ with its own icon in the Dock. There is no virtual phone to boot: the apps run i
 a small virtual machine with no kernel inside, and budwood answers their system
 calls itself, in Rust, on macOS.
 
-<table>
-<tr>
-<td width="300" align="center">
-<img src="docs/demo/android.webp" width="270" alt="Android 16 in a macOS window: the app drawer, Settings, this repository's page and Wikipedia in a browser, and the clock">
-</td>
-<td>
+<div align="center">
 
-🪟 **Apps in windows of their own**<br>
-Resized, turned and closed like a Mac app's, each in the shape the app wants
+<img src="docs/demo/app.webp" width="820" alt="A tour of the budwood app: the store's front page, the page of an app, the apps on this Mac, and the permissions of Calendar being switched on one by one">
 
-🚀 **Android apps as Mac apps**<br>
-Opened from Finder, Spotlight or the Dock, and sharing one Android
+<sub>The budwood app, which is [in development](#two-ways-to-use-it). A script goes through its pages.</sub>
 
-📱 **Or the whole phone**<br>
-Android 16's launcher, Settings, a browser and more, from Google's own image
+</div>
 
-🎨 **The Mac's GPU**<br>
-Android draws through Vulkan on Metal, at 60 frames a second
+| | |
+|---|---|
+| 🪟 **Apps in windows of their own**<br>Resized and closed like a Mac app's, each in the shape the app wants | 🚀 **Android apps as Mac apps**<br>Opened from Finder, Spotlight or the Dock, and sharing one Android |
+| 🎨 **The Mac's GPU**<br>Android draws through Vulkan on Metal, at 60 frames a second | 🔊 **Sound**<br>What apps play comes out of the Mac |
+| 🖱️ **Mouse and keyboard**<br>The mouse is a finger, two scroll on the trackpad, and Escape is Back | 🌐 **Internet**<br>The Mac's own network, with Android's permissions enforced |
+| 📱 **Or the whole phone**<br>Android 16's launcher, Settings, a browser and more, from Google's own image | 🐧 **Linux programs**<br>Processes, threads, signals and job control, starting in milliseconds |
 
-🖱️ **Mouse and keyboard**<br>
-The mouse is a finger, two scroll on the trackpad, and Escape is Back
+<div align="center">
 
-🌐 **Internet**<br>
-The Mac's own network, with Android's permissions enforced
+<img src="docs/demo/windows.webp" width="820" alt="Three Android apps, each in a macOS window of its own: Settings, Calculator, which is wide, and Clock">
 
-🔊 **Sound**<br>
-What apps play comes out of the Mac
+<sub>Settings, Calculator and Clock from Android, each in a Mac window. The windows were put side by side for the picture.</sub>
 
-🐧 **Linux programs**<br>
-Processes, threads, signals and job control, starting in milliseconds
-
-</td>
-</tr>
-</table>
-
-<sub>Recorded on an M3 Max. A script drives Android; pauses are cut short, nothing is sped up.</sub>
+</div>
 
 > [!NOTE]
 > budwood is **alpha**: for trying out and contributing, not yet for everyday use.

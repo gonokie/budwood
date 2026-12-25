@@ -419,6 +419,11 @@ impl GuestRam {
         unsafe { core::ptr::write_bytes(dst, byte, to_usize(len)) };
     }
 
+    /// Where the 4 bytes at `ipa` are in the host's memory.
+    pub(crate) fn host_word(&self, ipa: u64) -> *mut u32 {
+        self.host_ptr(ipa, 4).cast()
+    }
+
     /// The `u64` at an 8-byte aligned `ipa`, as one atomic access.
     fn atomic_u64(&self, ipa: u64) -> &AtomicU64 {
         assert!(ipa.is_multiple_of(8), "unaligned u64 at {ipa:#x}");

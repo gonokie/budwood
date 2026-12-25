@@ -242,6 +242,12 @@ fn condition_broadcasts_requeue_waiters_onto_the_mutex() {
 }
 
 #[test]
+fn a_mutex_the_kernel_hands_on_has_one_owner_at_a_time() {
+    let r = run(&[], &guest("threads", Link::Static), &["owned-mutex"]).success();
+    assert_eq!(r.stdout, "owned in turn\n");
+}
+
+#[test]
 fn signals_reach_spinning_and_sleeping_threads() {
     let r = run(&[], &guest("threads", Link::Static), &["signal-threads"]).success();
     assert_eq!(r.stdout, "threads signalled\n");

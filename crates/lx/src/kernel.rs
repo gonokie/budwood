@@ -1201,6 +1201,23 @@ impl Kernel {
         crate::syscall::wake_futex_queue(&mut *futexes, &futex, i32::MAX, u32::MAX)
     }
 
+    /// Waits until a wake on the shared futex `futex`, by a program or the
+    /// runtime, if `unchanged` says that nothing happened yet. That is asked
+    /// while no wake can come, so none is missed. Only the runtime's own
+    /// threads wait so.
+    pub fn wait_shared_futex(&self, futex: SharedFutex, unchanged: impl FnOnce() -> bool) {
+        let waiter = Arc::new(Waiter::new());
+        {
+            let mut futexes = self.shared_futexes();
+            if !unchanged() {
+                return;
+            }
+            let queue = futexes.entry(futex).or_default();
+            queue.push_back((Arc::clone(&waiter), u32::MAX));
+        }
+        waiter.wait(None);
+    }
+
     /// Makes `service` take the datagrams sent to the socket path `path`
     /// (canonical in the guest), as Android's `logd` takes log records at
     /// `/dev/socket/logdw`.

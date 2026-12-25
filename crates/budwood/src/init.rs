@@ -55,6 +55,8 @@ pub const BOOT: &[&str] = &[
     "mediametrics",
     "mediaextractor",
     "media",
+    // Mixes sound, for the speaker budwood gives it.
+    crate::audio::SERVER,
     "statsd",
 ];
 

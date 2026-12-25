@@ -7,6 +7,7 @@
 pub mod android;
 pub mod apexservice;
 pub mod audio;
+pub mod audio_hal;
 pub mod bpfloader;
 pub mod cli;
 pub mod compositor;
@@ -34,6 +35,7 @@ pub mod scene;
 mod scheduler;
 pub mod settle;
 pub mod shim;
+pub mod speaker;
 pub mod suspend;
 #[cfg(test)]
 mod testing;

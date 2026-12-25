@@ -420,7 +420,9 @@ impl Process {
         if self.thread_count() == 1 {
             return SyscallResult::Exit(self.leader_status.unwrap_or(status));
         }
+        let tid = self.current_tid();
         self.remove_current_thread();
+        self.pi_owner_died(tid);
         // What `pthread_join` waits for. Linux does it only while other
         // threads share the address space, and ignores a bad address.
         if clear != 0 && self.mm.write_user(clear, &0u32.to_le_bytes()).is_ok() {

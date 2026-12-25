@@ -21,6 +21,7 @@
 
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::errno::Errno;
 use crate::layout::{
@@ -1786,6 +1787,35 @@ impl AddressSpace {
     /// Copies `data` into user memory at `addr` with the process's rights.
     pub fn write_user(&mut self, addr: u64, data: &[u8]) -> Result<(), Errno> {
         self.write_with(addr, data, Mode::User(Access::Write))
+    }
+
+    /// Makes the aligned word of user memory at `addr` `new` if it is `old`,
+    /// in one step that no other thread sees half of, and returns whether it
+    /// was.
+    pub fn swap_user(&mut self, addr: u64, old: u32, new: u32) -> Result<bool, Errno> {
+        if !addr.is_multiple_of(4) {
+            return Err(Errno::EINVAL);
+        }
+        let mut swapped = false;
+        self.for_each_page(
+            addr,
+            4,
+            Mode::User(Access::Write),
+            |ram, memory, offset, _| {
+                let word = match memory.expect("writes populate pages") {
+                    Memory::Frame(ipa) => ram.host_word(ipa + offset),
+                    Memory::Host(page) => page.as_ptr().wrapping_add(to_usize(offset)).cast(),
+                };
+                // SAFETY: the word is in a page that is mapped until this
+                // returns, is aligned as its address is, and programs share it
+                // only through their own atomic instructions.
+                let word = unsafe { AtomicU32::from_ptr(word) };
+                swapped = word
+                    .compare_exchange(old, new, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok();
+            },
+        )?;
+        Ok(swapped)
     }
 
     /// Copies `data` into user memory at `addr` regardless of protection, for

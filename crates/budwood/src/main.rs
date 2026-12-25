@@ -12,6 +12,7 @@ use budwood::android::DeclaredHal;
 use budwood::android::{self, AreaFull, PropertyArea};
 use budwood::apexservice::{self, ApexService};
 use budwood::audio;
+use budwood::audio_hal;
 use budwood::bpfloader;
 use budwood::cli::{self, Command};
 use budwood::compositor::{self, Compositor, Display, HEADLESS};
@@ -197,6 +198,7 @@ fn run(
     let shared_system = Arc::default();
     let mut bpf = Vec::new();
     let mut init_services = None;
+    let mut audio_module = None;
     let mut input_devices = Vec::new();
     let mut binder_services: Vec<(String, Arc<dyn HostService>)> = Vec::new();
     if root != Path::new("/") {
@@ -236,9 +238,11 @@ fn run(
             // The services init starts when asked, as its .rc files have
             // them, and those that start with Zygote.
             let services = init::Services::load(&root);
-            if sockets.iter().any(|s| s.name == init::ZYGOTE) {
+            let starts = sockets.iter().any(|s| s.name == init::ZYGOTE);
+            if starts {
                 services.boot();
             }
+            let hears = starts && services.named(audio::SERVER).is_some();
             init_services = Some(Arc::new(services));
             // What init and vold make in /data at boot, installd and
             // system_server expect.
@@ -305,11 +309,18 @@ fn run(
             binder_services.push(dnsresolver::service());
             // Its user is the Mac's, with no lock screen of Android's.
             binder_services.push(gatekeeper::service());
-            // And no sound but the Mac's.
-            binder_services.extend(audio::services());
+            // And no sound but the Mac's: audioserver mixes it if it runs, for
+            // a speaker of budwood's.
+            if hears {
+                let module = Arc::new(audio_hal::Module::default());
+                binder_services.extend(audio_hal::services(&module));
+                audio_module = Some(module);
+            } else {
+                binder_services.extend(audio::services());
+            }
             // And what it draws is in the Mac's memory.
             binder_services.push(gralloc::service());
-            let declared = [
+            let mut declared = vec![
                 DeclaredHal {
                     package: gralloc::PACKAGE,
                     version: gralloc::VERSION.number,
@@ -326,11 +337,18 @@ fn run(
                     instance: power::INSTANCE,
                 },
             ];
+            if hears {
+                declared.extend(audio_hal::DECLARED);
+            }
             if let Some(manifest) = android::vendor_manifest(&root, &declared, mapper::SUFFIX) {
                 provided.push((mapper::path().into_bytes(), Arc::from(mapper::library())));
                 provided.push((
                     android::VENDOR_MANIFEST_PATH.to_vec(),
                     Arc::from(manifest.into_bytes()),
+                ));
+                provided.push((
+                    android::EXTRACTOR_POLICY_PATH.to_vec(),
+                    Arc::from(android::EXTRACTOR_POLICY.as_bytes()),
                 ));
                 provided.push((
                     android::VENDOR_MATRIX_PATH.to_vec(),
@@ -390,6 +408,7 @@ fn run(
         inputs: input_devices,
         random,
         init_services,
+        audio: audio_module,
     };
     match machine::run(config, &launch) {
         Ok(Outcome::Exited(status)) => status,

@@ -17,7 +17,9 @@ use crate::layout::PAGE_SIZE;
 use crate::loader::{self, AuxInfo, Exec, LoadError, Loaded};
 use crate::mm::AddressSpace;
 use crate::signal::Signal;
-use crate::syscall::{Borrower, FutexQueue, Limits, RestartBlock, SignalState, ThreadSignals};
+use crate::syscall::{
+    Borrower, FutexQueue, Limits, PiQueue, RestartBlock, SignalState, ThreadSignals,
+};
 use crate::vendor::{Answer, Caller, VendorProcess};
 use crate::wait::Waiter;
 
@@ -162,6 +164,8 @@ pub struct Process {
     retired_mm: Option<AddressSpace>,
     /// Futex waiters by address, in arrival order, with their wake bitsets.
     pub(crate) futexes: BTreeMap<u64, FutexQueue>,
+    /// The threads waiting to own a futex, by its address.
+    pub(crate) pi_futexes: BTreeMap<u64, PiQueue>,
     /// Every thread blocked in a call, so the runtime can interrupt them.
     blocked: BTreeMap<Tid, Arc<Waiter>>,
     /// Running threads sent a signal to act on (see `take_kicks`).
@@ -249,6 +253,7 @@ impl Process {
             forked_child: None,
             retired_mm: None,
             futexes: BTreeMap::new(),
+            pi_futexes: BTreeMap::new(),
             blocked: BTreeMap::new(),
             kicks: Vec::new(),
             sigreturn_trampoline: 0,
@@ -730,6 +735,7 @@ impl Process {
             forked_child: None,
             retired_mm: None,
             futexes: BTreeMap::new(),
+            pi_futexes: BTreeMap::new(),
             blocked: BTreeMap::new(),
             kicks: Vec::new(),
             sigreturn_trampoline: self.sigreturn_trampoline,
@@ -805,6 +811,7 @@ impl Process {
         self.vendor = None;
         self.blocked.clear();
         self.futexes.clear();
+        self.pi_futexes.clear();
         self.kicks.clear();
         self.leader_status = None;
         self.other_files.clear();

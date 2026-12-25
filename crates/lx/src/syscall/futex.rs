@@ -24,8 +24,12 @@ const FUTEX_WAIT: u64 = 0;
 const FUTEX_WAKE: u64 = 1;
 const FUTEX_REQUEUE: u64 = 3;
 const FUTEX_CMP_REQUEUE: u64 = 4;
+const FUTEX_LOCK_PI: u64 = 6;
+const FUTEX_UNLOCK_PI: u64 = 7;
+const FUTEX_TRYLOCK_PI: u64 = 8;
 const FUTEX_WAIT_BITSET: u64 = 9;
 const FUTEX_WAKE_BITSET: u64 = 10;
+const FUTEX_LOCK_PI2: u64 = 13;
 const FUTEX_PRIVATE_FLAG: u64 = 128;
 const FUTEX_CLOCK_REALTIME: u64 = 256;
 
@@ -46,7 +50,7 @@ impl Process {
             None
         };
         let realtime = op & FUTEX_CLOCK_REALTIME != 0;
-        if realtime && cmd != FUTEX_WAIT_BITSET {
+        if realtime && ![FUTEX_WAIT_BITSET, FUTEX_LOCK_PI2].contains(&cmd) {
             return Err(Errno::ENOSYS.into());
         }
         match cmd {
@@ -137,6 +141,33 @@ impl Process {
                 Ok(SyscallResult::Return(
                     self.futex_requeue(addr, addr2, wake, requeue),
                 ))
+            }
+            FUTEX_LOCK_PI | FUTEX_LOCK_PI2 | FUTEX_TRYLOCK_PI | FUTEX_UNLOCK_PI => {
+                if !addr.is_multiple_of(4) {
+                    return Err(Errno::EINVAL.into());
+                }
+                if shared.is_some() {
+                    return Err(SysError::Unsupported(
+                        "owning a futex in a shared mapping".into(),
+                    ));
+                }
+                if cmd == FUTEX_UNLOCK_PI {
+                    return self.pi_unlock(addr);
+                }
+                let tries = cmd == FUTEX_TRYLOCK_PI;
+                // Only the newer call can use a clock no one sets.
+                let clock = if realtime || cmd == FUTEX_LOCK_PI {
+                    libc::CLOCK_REALTIME
+                } else {
+                    crate::clock::CLOCK_MONOTONIC
+                };
+                let deadline = if timeout == 0 || tries {
+                    None
+                } else {
+                    let time = self.read_timespec(timeout)?;
+                    Deadline::At { clock, time }.instant()
+                };
+                self.pi_lock(addr, deadline, tries)
             }
             _ => Err(SysError::Unsupported(format!("futex operation {cmd}"))),
         }
@@ -359,6 +390,29 @@ mod tests {
     }
 
     #[test]
+    fn shared_futexes_are_not_owned() {
+        let (_kernel, [(mut a, at_a), _], _dir) = sharing();
+        for op in [
+            FUTEX_LOCK_PI,
+            FUTEX_LOCK_PI2,
+            FUTEX_TRYLOCK_PI,
+            FUTEX_UNLOCK_PI,
+        ] {
+            let owned = a.syscall(nr::FUTEX, [at_a, op, 0, 0, 0, 0]);
+            assert!(
+                matches!(owned, Err(SyscallError::Unsupported(_))),
+                "{owned:?}"
+            );
+        }
+        // Private to the process, it can be, in shared memory too.
+        let lock = [at_a, FUTEX_LOCK_PI | FUTEX_PRIVATE_FLAG, 0, 0, 0, 0];
+        assert_eq!(a.syscall(nr::FUTEX, lock), ret(0));
+        let word = &mut [0; 4];
+        a.mm.read_user(at_a, word).unwrap();
+        assert_eq!(u32::from_le_bytes(*word), a.current_tid());
+    }
+
+    #[test]
     fn wakes_find_no_waiters() {
         let (mut p, scratch) = process();
         let wake = FUTEX_WAKE | FUTEX_PRIVATE_FLAG;
@@ -402,8 +456,8 @@ mod tests {
         let block = blocked(p.syscall(nr::FUTEX, [scratch, PRIVATE_WAIT, 7, 0, 0, 0]));
         assert_eq!(block.deadline(), None, "no timeout");
         assert_eq!(
-            p.syscall(nr::FUTEX, [scratch, 6, 0, 0, 0, 0]),
-            Err(SyscallError::Unsupported("futex operation 6".into()))
+            p.syscall(nr::FUTEX, [scratch, 5, 0, 0, 0, 0]),
+            Err(SyscallError::Unsupported("futex operation 5".into()))
         );
     }
 

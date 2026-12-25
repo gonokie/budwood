@@ -153,6 +153,13 @@ pub const VENDOR_MATRIX_PATH: &[u8] = b"/vendor/etc/vintf/compatibility_matrix.x
 /// cannot tell that the device and the system fit, and warns the user.
 pub const VENDOR_MATRIX: &str = "<compatibility-matrix version=\"1.0\" type=\"device\" />\n";
 
+/// Where a device's vendor adds to the system calls that mediaextractor,
+/// which reads sound and video files, may make.
+pub const EXTRACTOR_POLICY_PATH: &[u8] = b"/vendor/etc/seccomp_policy/mediaextractor.policy";
+/// The calls it needs on budwood, whose shared memory is memfds
+/// (`sys.use_memfd`): the image's policy expects `/dev/ashmem`.
+pub const EXTRACTOR_POLICY: &str = "memfd_create: 1\nftruncate: 1\nfcntl: 1\n";
+
 /// The vendor interface of the system in `root`, by the year and month of its
 /// release, such as 202504: the latest it has a compatibility matrix for.
 /// `None` for one from before 2024, which are numbered otherwise.

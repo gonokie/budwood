@@ -36,8 +36,13 @@ use. It grows one milestone and system call at a time, and today runs:
 - **An easy way to install an APK.** It takes a script inside Android.
 - **Google Play services**, which the image does not have, so apps that need
   them do not work ([#340](https://github.com/gonokie/budwood/issues/340)).
-- **Sound, a camera and Wi-Fi.** Apps find no audio device, and a wired
-  network rather than Wi-Fi ([#285](https://github.com/gonokie/budwood/issues/285)).
+- **Sound you can hear.** Android mixes what apps play for a speaker that
+  drops it ([#410](https://github.com/gonokie/budwood/issues/410)). There is
+  no microphone.
+- **Android's own sound and video decoders.** The browser brings its own;
+  apps that ask Android to decode find none.
+- **A camera and Wi-Fi.** Apps find a wired network rather than Wi-Fi
+  ([#285](https://github.com/gonokie/budwood/issues/285)).
 - **Most third-party apps and games** are untested. Expect many to stop at
   something budwood lacks.
 

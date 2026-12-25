@@ -51,14 +51,6 @@ unsafe extern "C" {
     fn objc_msgSend();
     fn objc_autoreleasePoolPush() -> Id;
     fn objc_autoreleasePoolPop(pool: Id);
-    fn objc_allocateClassPair(parent: Id, name: *const c_char, extra: usize) -> Id;
-    fn objc_registerClassPair(class: Id);
-    fn class_addMethod(
-        class: Id,
-        selector: Id,
-        method: unsafe extern "C" fn(Id, Id, Id),
-        types: *const c_char,
-    ) -> bool;
 }
 
 unsafe extern "C" {
@@ -145,6 +137,8 @@ macro_rules! send {
         unsafe { method(to, selector $(, $argument)*) }
     }};
 }
+
+mod controls;
 
 /// Runs `body` with a pool for the objects it makes for a moment.
 fn pooled<T>(body: impl FnOnce() -> T) -> T {
@@ -243,6 +237,8 @@ struct Shown {
     next: usize,
     /// The frame shown last.
     last: Frame,
+    /// Whether the display is on.
+    lit: bool,
 }
 
 // SAFETY: a `CALayer` may be changed from any thread within a transaction,
@@ -280,9 +276,66 @@ fn rate(frames: i64) -> u16 {
     u16::try_from(frames).map_or(FASTEST, |frames| frames.min(FASTEST))
 }
 
+impl Window {
+    /// What it shows, pixel by pixel, and its size. `None` before Android has
+    /// drawn, and while the display is off. Not for the main thread, which the one that shows frames may
+    /// wait for while it holds them.
+    fn picture(&self) -> Option<(Vec<u32>, (usize, usize))> {
+        /// `kIOSurfaceLockReadOnly`.
+        const TO_READ: u32 = 1;
+        let shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        if !shown.lit || shown.last == Frame::default() {
+            return None;
+        }
+        let (width, height) = shown.turn.size(self.size);
+        let count = shown.frames.len();
+        let surface = shown.frames[(shown.next + count - 1) % count].surface.0;
+        // SAFETY: a surface; nothing draws in it while `shown` is locked.
+        if unsafe { IOSurfaceLock(surface, TO_READ, null_mut()) } != 0 {
+            return None;
+        }
+        // SAFETY: as above.
+        let row = unsafe { IOSurfaceGetBytesPerRow(surface) } / 4;
+        // SAFETY: as above.
+        let base = unsafe { IOSurfaceGetBaseAddress(surface) }.cast::<u32>();
+        // SAFETY: it has `height` rows of `row` pixels.
+        let pixels = unsafe { std::slice::from_raw_parts(base, row * height) };
+        let rows = pixels.chunks(row).flat_map(|row| &row[..width]);
+        let copy = rows.copied().collect();
+        // SAFETY: locked above.
+        unsafe { IOSurfaceUnlock(surface, TO_READ, null_mut()) };
+        Some((copy, (width, height)))
+    }
+
+    /// Fades in what it shows, as when a picture is taken of it.
+    fn blink(&self) {
+        let shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        pooled(|| {
+            let path = string(c"opacity");
+            let fade = send!(class(c"CABasicAnimation"), c"animationWithKeyPath:", path => Id; Id);
+            let from = send!(class(c"NSNumber"), c"numberWithDouble:", 0.2 => f64; Id);
+            send!(fade, c"setFromValue:", from => Id; ());
+            send!(shown.layer, c"addAnimation:forKey:", fade => Id, path => Id; ());
+            // No event loop runs on this thread to do it.
+            send!(class(c"CATransaction"), c"flush"; ());
+        });
+    }
+}
+
 impl Screen for Window {
     fn hertz(&self) -> u16 {
         self.hertz
+    }
+
+    fn light(&self, on: bool) {
+        let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        shown.lit = on;
+        pooled(|| {
+            // What is behind it is black.
+            send!(shown.layer, c"setHidden:", !on => bool; ());
+            // No event loop runs on this thread to do it.
+            send!(class(c"CATransaction"), c"flush"; ());
+        });
     }
 
     fn when_turned(&self, ask: Ask) {
@@ -443,22 +496,6 @@ fn around(frame: Rect, old: Rect, visible: Rect) -> Rect {
     }
 }
 
-/// The menu's commands to turn the display.
-unsafe extern "C" fn turn_left(_: Id, _: Id, _: Id) {
-    ask_turn(true);
-}
-
-unsafe extern "C" fn turn_right(_: Id, _: Id, _: Id) {
-    ask_turn(false);
-}
-
-fn ask_turn(left: bool) {
-    // Android may not have come so far.
-    if let Some(ask) = ASK.get() {
-        ask(turned().next(left));
-    }
-}
-
 fn string(text: &CStr) -> Id {
     send!(class(c"NSString"), c"stringWithUTF8String:", text.as_ptr() => *const c_char; Id)
 }
@@ -466,52 +503,6 @@ fn string(text: &CStr) -> Id {
 fn selector(name: &CStr) -> Id {
     // SAFETY: `name` is a C string.
     unsafe { sel_registerName(name.as_ptr()) }
-}
-
-/// Gives the app its menus.
-fn add_menus(app: Id) {
-    type Command = unsafe extern "C" fn(Id, Id, Id);
-    let (left, right): (Command, Command) = (turn_left, turn_right);
-    // SAFETY: a new class of a name of budwood's own, made once.
-    let commands =
-        unsafe { objc_allocateClassPair(class(c"NSObject"), c"BudwoodCommands".as_ptr(), 0) };
-    for (name, command) in [(c"turnLeft:", left), (c"turnRight:", right)] {
-        // SAFETY: the class is not registered yet, and the method takes one
-        // object and returns nothing, as its type says.
-        unsafe { class_addMethod(commands, selector(name), command, c"v@:@".as_ptr()) };
-    }
-    // SAFETY: made above.
-    unsafe { objc_registerClassPair(commands) };
-    let commands = send!(commands, c"new"; Id);
-    let bar = send!(class(c"NSMenu"), c"new"; Id);
-    let menu = |title: &CStr, items: &[(&CStr, &CStr, &CStr, Id)]| {
-        let menu = send!(class(c"NSMenu"), c"alloc"; Id);
-        let menu = send!(menu, c"initWithTitle:", string(title) => Id; Id);
-        for &(title, action, key, target) in items {
-            let item = send!(
-                menu,
-                c"addItemWithTitle:action:keyEquivalent:",
-                string(title) => Id,
-                selector(action) => Id,
-                string(key) => Id;
-                Id
-            );
-            send!(item, c"setTarget:", target => Id; ());
-        }
-        let item = send!(class(c"NSMenuItem"), c"new"; Id);
-        send!(item, c"setSubmenu:", menu => Id; ());
-        send!(bar, c"addItem:", item => Id; ());
-    };
-    // macOS gives the first the app's name.
-    menu(TITLE, &[(c"Quit", c"terminate:", c"q", app)]);
-    // `NSLeftArrowFunctionKey` and `NSRightArrowFunctionKey`, with Command.
-    let (left, right) = (c"\u{f702}", c"\u{f703}");
-    let items = [
-        (c"Rotate Left", c"turnLeft:", left, commands),
-        (c"Rotate Right", c"turnRight:", right, commands),
-    ];
-    menu(c"Device", &items);
-    send!(app, c"setMainMenu:", bar => Id; ());
 }
 
 /// Opens a window for a display of `width` by `height`, and runs `guest` on
@@ -527,8 +518,9 @@ pub fn run(
     let Some((window, view)) = opened else {
         return "cannot make a window".into();
     };
-    let window: Arc<dyn Screen> = Arc::new(window);
+    let window = Arc::new(window);
     let inputs = Arc::new(Inputs::new(width, height));
+    controls::act_on(Arc::clone(&window), Arc::clone(&inputs));
     let heard = Arc::clone(&inputs);
     let spawned = std::thread::Builder::new()
         .name("budwood-guest".into())
@@ -802,12 +794,15 @@ fn open(app: Id, width: u16, height: u16) -> Option<(Window, Id)> {
     send!(layer, c"setContentsGravity:", gravity => Id; ());
     send!(layer, c"setOpaque:", true => bool; ());
     let backing = send!(view, c"layer"; Id);
+    let black = send!(class(c"NSColor"), c"blackColor"; Id);
+    let black = send!(black, c"CGColor"; Id);
+    send!(backing, c"setBackgroundColor:", black => Id; ());
     send!(backing, c"addSublayer:", layer => Id; ());
     // Closing the window ends the app, as `terminate:` does.
     let close = send!(window, c"standardWindowButton:", 0 => u64; Id);
     send!(close, c"setTarget:", app => Id; ());
     send!(close, c"setAction:", selector(c"terminate:") => Id; ());
-    add_menus(app);
+    controls::add(app, window);
     send!(window, c"center"; ());
     send!(window, c"makeKeyAndOrderFront:", null_mut() => Id; ());
     // Where the user is, even if another app fills the screen.
@@ -822,6 +817,7 @@ fn open(app: Id, width: u16, height: u16) -> Option<(Window, Id)> {
             frames: frames?,
             next: 0,
             last: Frame::default(),
+            lit: true,
         }),
     };
     Some((window, view))

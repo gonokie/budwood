@@ -29,6 +29,9 @@
 //! - The composition preference, the colours and format that buffers do best
 //!   to have: plain sRGB too, also for wide colours. An app's renderer stops
 //!   the app if it cannot have it.
+//! - The display's power: the window is dark while Android has it off.
+//! - No pictures of what is shown. Who asks for one is told at once that
+//!   there is none.
 //! - Boot display modes and brightness are unsupported; every other call
 //!   is an unsupported operation.
 //!
@@ -38,7 +41,7 @@
 //! their defaults, so the replies give only the fields up to the last one
 //! that matters.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use lx::binder::Sender;
 use lx::binder::host::{BAD_VALUE, HostService, Objects, UNKNOWN_TRANSACTION};
@@ -60,11 +63,17 @@ const CREATE_DISPLAY_EVENT_CONNECTION: u32 = 2;
 const CREATE_CONNECTION: u32 = 3;
 const GET_PHYSICAL_DISPLAY_IDS: u32 = 6;
 const GET_PHYSICAL_DISPLAY_TOKEN: u32 = 7;
+const SET_POWER_MODE: u32 = 9;
 const GET_DISPLAY_STATS: u32 = 10;
 const GET_STATIC_DISPLAY_INFO: u32 = 12;
 const GET_DYNAMIC_DISPLAY_INFO_FROM_ID: u32 = 13;
 const GET_DYNAMIC_DISPLAY_INFO_FROM_TOKEN: u32 = 14;
 const GET_BOOT_DISPLAY_MODE_SUPPORT: u32 = 19;
+/// These are one-way, and tell a listener once there is a picture. Android
+/// waits seconds for that, also before it turns the display off.
+const CAPTURE_DISPLAY: u32 = 26;
+const CAPTURE_DISPLAY_BY_ID: u32 = 27;
+const CAPTURE_LAYERS: u32 = 29;
 const GET_COMPOSITION_PREFERENCE: u32 = 34;
 const GET_DESIRED_DISPLAY_MODE_SPECS: u32 = 47;
 const GET_DISPLAY_BRIGHTNESS_SUPPORT: u32 = 48;
@@ -255,6 +264,37 @@ fn present(write: impl FnOnce(&mut Parcel)) -> Result<Parcel, i32> {
     Ok(reply)
 }
 
+/// `IScreenCaptureListener`'s call.
+const ON_SCREEN_CAPTURE_COMPLETED: u32 = 1;
+
+/// `onScreenCaptureCompleted(results)`'s parcel for a picture that could not
+/// be taken.
+fn no_picture() -> Parcel {
+    /// `INVALID_OPERATION`.
+    const STATUS: i32 = -38;
+    let mut call = Parcel::new();
+    call.interface_token("android.gui.IScreenCaptureListener");
+    // It is there. No buffer, and no fence but why.
+    call.i32(1).bool(false).bool(false).i32(STATUS);
+    // Nothing secure nor of a high range in it; its colours; no gain map, and
+    // the ratio of its range.
+    call.bool(false).bool(false).i32(0).bool(false).f32(1.0);
+    call
+}
+
+/// `HWC_POWER_MODE_OFF`. The others show something, if only a dim clock.
+const POWER_OFF: i32 = 0;
+
+/// The mode in `setPowerMode(display, mode)`'s parcel.
+fn power_mode(data: &[u8]) -> Option<i32> {
+    /// A `flat_binder_object`, and its stability.
+    const BINDER: usize = 24 + 4;
+    let mut args = Reader::new(data);
+    args.interface_token()?;
+    args.skip(BINDER)?;
+    args.i32()
+}
+
 /// What a call in the interface that is not answered gives.
 fn unsupported(code: u32, last: u32) -> Result<Parcel, i32> {
     if code > last {
@@ -279,6 +319,8 @@ pub struct Compositor {
     vsync: Arc<Vsync>,
     /// Whom those told of windows answer.
     publisher: Arc<dyn HostService>,
+    /// Where the display is shown, if it is.
+    screen: OnceLock<Arc<dyn Screen>>,
 }
 
 impl Compositor {
@@ -289,6 +331,7 @@ impl Compositor {
             token: Arc::new(Token),
             layers: Arc::default(),
             publisher: Arc::new(Publisher),
+            screen: OnceLock::new(),
             vsync: Vsync::new(DISPLAY_ID, display.period().unsigned_abs()),
         }
     }
@@ -297,6 +340,10 @@ impl Compositor {
     /// display is shown on `screen`, if there is one.
     pub fn transactions(&self, screen: Option<Arc<dyn Screen>>) -> Transactions {
         let size = (self.display.width, self.display.height);
+        if let Some(screen) = &screen {
+            // There is one, which main gives once.
+            let _ = self.screen.set(Arc::clone(screen));
+        }
         Transactions::new(
             Arc::clone(&self.layers),
             Arc::clone(&self.vsync),
@@ -330,11 +377,17 @@ impl HostService for Compositor {
                 Ok(reply)
             }
             (REMOVE_WINDOW_INFOS_LISTENER, _) => Parcel::ok(|_| {}),
+            // The listener is the last argument.
+            (CAPTURE_DISPLAY | CAPTURE_DISPLAY_BY_ID | CAPTURE_LAYERS, &[.., listener]) => {
+                let mut reply = unsupported(code, LAST_CALL)?;
+                reply.then_call(listener, ON_SCREEN_CAPTURE_COMPLETED, no_picture());
+                Ok(reply)
+            }
             _ => self.call(code, data, sender),
         }
     }
 
-    fn call(&self, code: u32, _data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
+    fn call(&self, code: u32, data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
         let display = self.display;
         match code {
             // There is no boot animation to end. WindowManager asks again and
@@ -357,6 +410,13 @@ impl HostService for Compositor {
             GET_PHYSICAL_DISPLAY_TOKEN => Parcel::ok(|r| {
                 r.service(Arc::clone(&self.token));
             }),
+            SET_POWER_MODE => {
+                let on = power_mode(data).ok_or(BAD_VALUE)? != POWER_OFF;
+                if let Some(screen) = self.screen.get() {
+                    screen.light(on);
+                }
+                Parcel::ok(|_| {})
+            }
             GET_DISPLAY_STATS => present(|p| display.write_stats(&self.vsync, p)),
             GET_STATIC_DISPLAY_INFO => present(|p| display.write_static(p)),
             GET_DYNAMIC_DISPLAY_INFO_FROM_ID | GET_DYNAMIC_DISPLAY_INFO_FROM_TOKEN => {
@@ -607,6 +667,8 @@ impl HostService for EventConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::Frame;
+    use crate::turn::Turn;
 
     const SENDER: Sender = Sender {
         tid: 1,
@@ -643,6 +705,57 @@ mod tests {
         );
         for code in [19, 48] {
             assert_eq!(call(&compositor, code), Ok(words(&[0, 0])), "unsupported");
+        }
+    }
+
+    #[test]
+    fn the_screen_is_dark_while_the_display_is_off() {
+        #[derive(Debug, Default)]
+        struct Lit(Mutex<Vec<bool>>);
+        impl Screen for Lit {
+            fn when_turned(&self, _: Box<dyn Fn(Turn) + Send + Sync>) {}
+            fn show(&self, _: Frame, _: Turn) {}
+            fn light(&self, on: bool) {
+                self.0.lock().unwrap().push(on);
+            }
+            fn hertz(&self) -> u16 {
+                60
+            }
+        }
+        let compositor = Compositor::new(HEADLESS);
+        let set = |mode| {
+            let mut data = Parcel::new();
+            data.interface_token(compositor.descriptor()).handle(1);
+            data.i32(mode);
+            let reply = compositor.call(9, data.data(), SENDER);
+            assert_eq!(reply.map(Parcel::into_data), Ok(words(&[0])));
+        };
+        set(0);
+        let screen = Arc::new(Lit::default());
+        compositor.transactions(Some(screen.clone()));
+        // Off, dozing, on.
+        for mode in [0, 1, 2] {
+            set(mode);
+        }
+        assert_eq!(*screen.0.lock().unwrap(), [false, true, true]);
+        assert_eq!(call(&compositor, 9), Err(BAD_VALUE), "no mode");
+    }
+
+    #[test]
+    fn who_wants_a_picture_is_told_at_once_there_is_none() {
+        let compositor = Compositor::new(HEADLESS);
+        for code in [26, 27, 29] {
+            let reply = compositor.call_with_binders(code, &[], &[5, 7], SENDER);
+            let reply = reply.unwrap();
+            let [(7, 1, results)] = reply.calls() else {
+                panic!("{:?}", reply.calls());
+            };
+            let mut results = Reader::new(results.data());
+            let token = results.interface_token();
+            assert_eq!(token.as_deref(), Some("android.gui.IScreenCaptureListener"));
+            let fields = std::iter::from_fn(|| results.i32()).collect::<Vec<_>>();
+            let one = f(1.0).cast_signed();
+            assert_eq!(fields, [1, 0, 0, -38, 0, 0, 0, 0, one]);
         }
     }
 
@@ -734,7 +847,7 @@ mod tests {
             EX_UNSUPPORTED_OPERATION,
             "budwood's display has no such feature",
         );
-        for code in [4, 9, 11, 33, 35, 65, 69, 76] {
+        for code in [4, 8, 11, 33, 35, 65, 69, 76] {
             assert_ne!(code, CREATE_CONNECTION);
             assert_eq!(
                 call(&compositor, code),

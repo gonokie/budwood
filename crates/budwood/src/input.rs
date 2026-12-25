@@ -7,6 +7,8 @@
 //! (`gestures.rs`), and a keyboard with a PC's keys. What the window hears
 //! ([`crate::window`]) is sent to them.
 //!
+//! A phone's buttons are a third device ([`Button`]).
+//!
 //! The Command key is macOS's own. Escape is Android's Back key.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,6 +24,7 @@ pub const DIRECTORY: &str = "/dev/input";
 /// The devices' names in it.
 const TOUCHSCREEN: &str = "event0";
 const KEYBOARD: &str = "event1";
+const BUTTONS: &str = "event2";
 
 /// `BUS_HOST`: part of the device, not plugged in.
 const BUS_HOST: u16 = 0x19;
@@ -156,6 +159,50 @@ const KEYS: &[(u16, u16)] = &[
     (114, 110),
 ];
 
+/// A button of a phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Button {
+    /// Goes to the home screen.
+    Home,
+    /// Goes back.
+    Back,
+    /// Shows the apps used last.
+    Recents,
+    /// Turns the display off and on, and has a menu if held.
+    Power,
+    /// Makes sound louder.
+    VolumeUp,
+    /// Makes sound quieter.
+    VolumeDown,
+    /// Makes no sound, or sound again.
+    Mute,
+}
+
+impl Button {
+    const ALL: [Self; 7] = [
+        Self::Home,
+        Self::Back,
+        Self::Recents,
+        Self::Power,
+        Self::VolumeUp,
+        Self::VolumeDown,
+        Self::Mute,
+    ];
+
+    /// Linux's key for it, which Android's `Generic.kl` gives that meaning.
+    fn key(self) -> u16 {
+        match self {
+            Self::Home => 172,
+            Self::Back => 158,
+            Self::Recents => 580,
+            Self::Power => 116,
+            Self::VolumeUp => 115,
+            Self::VolumeDown => 114,
+            Self::Mute => 113,
+        }
+    }
+}
+
 /// The fingers on the touchscreen.
 #[derive(Debug, Default)]
 struct Touch {
@@ -170,6 +217,7 @@ struct Touch {
 pub struct Inputs {
     touchscreen: Arc<Device>,
     keyboard: Arc<Device>,
+    buttons: Arc<Device>,
     touch: Mutex<Touch>,
     next_id: AtomicI32,
     keys: Mutex<BTreeSet<u16>>,
@@ -215,10 +263,15 @@ impl Inputs {
             keys: KEYS.iter().map(|&(_, key)| key).collect(),
             ..description("budwood keyboard", 2)
         };
+        let buttons = Description {
+            keys: Button::ALL.map(Button::key).into(),
+            ..description("budwood buttons", 3)
+        };
         let path = |name: &str| format!("{DIRECTORY}/{name}");
         Self {
             touchscreen: Device::new(&path(TOUCHSCREEN), touchscreen),
             keyboard: Device::new(&path(KEYBOARD), keyboard),
+            buttons: Device::new(&path(BUTTONS), buttons),
             touch: Mutex::default(),
             next_id: AtomicI32::new(0),
             keys: Mutex::default(),
@@ -226,15 +279,20 @@ impl Inputs {
     }
 
     /// The devices.
-    pub fn devices(&self) -> [Arc<Device>; 2] {
-        [Arc::clone(&self.touchscreen), Arc::clone(&self.keyboard)]
+    pub fn devices(&self) -> [Arc<Device>; 3] {
+        [&self.touchscreen, &self.keyboard, &self.buttons].map(Arc::clone)
+    }
+
+    /// `button` is pressed (`down`) or let go.
+    pub fn button(&self, button: Button, down: bool) {
+        self.buttons.send(&[(kind::KEY, button.key(), down.into())]);
     }
 
     /// A file system for [`DIRECTORY`], with the devices' names in it for
     /// programs to find.
     pub fn directory() -> io::Result<Arc<Tmpfs>> {
         let tmpfs = Tmpfs::new(0o755).map_err(|e| io::Error::other(format!("{e:?}")))?;
-        for name in [TOUCHSCREEN, KEYBOARD] {
+        for name in [TOUCHSCREEN, KEYBOARD, BUTTONS] {
             std::fs::write(tmpfs.host().join(name), [])?;
         }
         Ok(tmpfs)
@@ -462,6 +520,23 @@ mod tests {
     }
 
     #[test]
+    fn a_button_is_pressed_and_let_go() {
+        let kernel = lx::kernel::Kernel::new();
+        let inputs = Inputs::new(1080, 2400);
+        for device in inputs.devices() {
+            kernel.add_input(device);
+        }
+        let buttons = events(&kernel, "/dev/input/event2");
+        for button in Button::ALL {
+            inputs.button(button, true);
+            inputs.button(button, false);
+        }
+        let keys = [172, 158, 580, 116, 115, 114, 113];
+        let pressed = keys.into_iter().flat_map(|key| [(1, key, 1), (1, key, 0)]);
+        assert_eq!(read(&buttons), pressed.collect::<Vec<_>>());
+    }
+
+    #[test]
     fn every_key_is_there_once() {
         let macs: BTreeSet<u16> = KEYS.iter().map(|key| key.0).collect();
         let linux: BTreeSet<u16> = KEYS.iter().map(|key| key.1).collect();
@@ -478,10 +553,15 @@ mod tests {
         let names = std::fs::read_dir(directory.host()).unwrap();
         let mut names: Vec<_> = names.map(|name| name.unwrap().file_name()).collect();
         names.sort();
-        assert_eq!(names, ["event0", "event1"]);
+        assert_eq!(names, ["event0", "event1", "event2"]);
         let (inputs, touchscreen, _) = inputs();
         let paths = inputs.devices().map(|device| device.path().to_vec());
-        assert_eq!(paths, [b"/dev/input/event0", b"/dev/input/event1"]);
+        let all = [
+            b"/dev/input/event0",
+            b"/dev/input/event1",
+            b"/dev/input/event2",
+        ];
+        assert_eq!(paths, all);
         // As large as the display: EVIOCGABS of each axis.
         for (axis, last) in [
             (0x35, 1079),

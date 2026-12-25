@@ -218,7 +218,7 @@ pub(crate) fn install(composer: Arc<Composer>, paths: &[String]) -> Result<(), S
     done
 }
 
-/// The number in "Success: created install session [1]".
+/// The number in `Success: created install session [1]`.
 fn session(made: &str) -> Option<&str> {
     let (_, number) = made.split_once('[')?;
     let (number, _) = number.split_once(']')?;

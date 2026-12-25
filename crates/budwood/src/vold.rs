@@ -499,7 +499,8 @@ impl HostService for Vold {
                     return Parcel::unsupported(REFUSAL);
                 };
                 let mut reply = Parcel::ok(|_| {})?;
-                if let Some(listener) = self.volumes().listener {
+                let listener = self.volumes().listener;
+                if let Some(listener) = listener {
                     for (code, call) in told {
                         reply.then_call(listener, code, call);
                     }

@@ -574,6 +574,8 @@ then beta.
 
 ### Fixed
 
+- Android froze now and then when another of budwood's windows was used
+  ([#433](https://github.com/gonokie/budwood/issues/433)).
 - Android no longer waits 4 seconds for a picture of its screen when it turns
   its display off
   ([#415](https://github.com/gonokie/budwood/issues/415)).

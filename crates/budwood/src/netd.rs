@@ -107,7 +107,8 @@ impl HostService for Netd {
         if let Some(network) = &self.network {
             // The context manager is there, as the caller found this service.
             let callbacks = self.callbacks.lock();
-            if let Some(callbacks) = callbacks.unwrap_or_else(PoisonError::into_inner).take() {
+            let callbacks = callbacks.unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(callbacks) = callbacks {
                 network.start(callbacks);
             }
         }

@@ -4,6 +4,9 @@
 //! kernel. A tiny EL1 shim ([`shim`]) forwards every exception to the host,
 //! where [`machine`] hands it to the Linux personality in the `lx` crate.
 
+// A lock held by the way of an `if let` or a `match` has frozen Android.
+#![warn(clippy::significant_drop_in_scrutinee)]
+
 pub mod android;
 pub mod apexservice;
 pub mod apps;

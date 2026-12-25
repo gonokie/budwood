@@ -86,6 +86,8 @@ pub struct Axis {
 pub struct Description {
     /// Its name.
     pub name: String,
+    /// Where it is connected, if it says so.
+    pub physical: String,
     /// Its bus (`BUS_*`), vendor, product and version.
     pub id: [u16; 4],
     /// Its properties (`INPUT_PROP_*`).
@@ -295,6 +297,9 @@ impl Handle {
             // The programs here repeat keys themselves.
             ioctl::REPEAT => Ok((0, Vec::new())),
             ioctl::NAME => some([has.name.as_bytes(), b"\0"].concat()),
+            ioctl::PHYSICAL if !has.physical.is_empty() => {
+                some([has.physical.as_bytes(), b"\0"].concat())
+            }
             ioctl::PHYSICAL | ioctl::UNIQUE => Err(Errno::ENOENT),
             ioctl::PROPERTIES => some(bits(&has.properties, KINDS)),
             ioctl::SLOTS => {
@@ -398,6 +403,7 @@ mod tests {
             "/dev/input/event7",
             Description {
                 name: "a screen".into(),
+                physical: String::new(),
                 id: [0x19, 1, 2, 0x304],
                 properties: BTreeSet::from([1]),
                 keys: BTreeSet::from([30, TOUCH, 0x2ff]),
@@ -457,6 +463,14 @@ mod tests {
         for nothing in [0x07, 0x08] {
             assert_eq!(ask(&open, nothing, 79), Err(Errno::ENOENT));
         }
+        let physical = "a/port".into();
+        let connected = Description {
+            physical,
+            ..Description::default()
+        };
+        let connected = Device::new("/dev/input/event8", connected).open();
+        assert_eq!(ask(&connected, 0x07, 79), Ok((7, b"a/port\0".to_vec())));
+        assert_eq!(ask(&connected, 0x08, 79), Err(Errno::ENOENT));
         let (len, bits) = ask(&open, 0x09, 32).unwrap();
         assert_eq!((len, codes(&bits)), (4, vec![1]));
         // The programs repeat keys, and have nothing else to set.

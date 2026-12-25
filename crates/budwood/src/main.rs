@@ -359,7 +359,7 @@ fn run(
             let (screen, inputs) = window.unzip();
             if let Some(inputs) = inputs {
                 input_devices = inputs.devices().to_vec();
-                match Inputs::directory() {
+                match Inputs::directory([]) {
                     Ok(dir) => tmpfs.push((input::DIRECTORY.as_bytes().to_vec(), dir)),
                     Err(e) => return fail(format!("cannot make the input devices: {e}")),
                 }

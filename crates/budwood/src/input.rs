@@ -9,6 +9,10 @@
 //!
 //! A phone's buttons are a third device ([`Button`]).
 //!
+//! A display besides the first has a touchscreen of its own
+//! ([`Inputs::beside`]), and shares the rest. Android knows that they belong
+//! together by the port both are connected to ([`ports`]).
+//!
 //! The Command key is macOS's own. Escape is Android's Back key.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +34,11 @@ const BUTTONS: &str = "event2";
 const BUS_HOST: u16 = 0x19;
 /// `INPUT_PROP_DIRECT`: touched where it shows.
 const DIRECT: u16 = 1;
+/// Where Android reads which display a touchscreen on a port belongs to.
+pub const PORTS_PATH: &str = "/vendor/etc/input-port-associations.xml";
+/// How many places a touchscreen besides the first has along each side: the
+/// display changes size, and the device cannot.
+const FINE: i32 = 1 << 15;
 /// `BTN_TOUCH`.
 const BTN_TOUCH: u16 = 0x14a;
 /// `ABS_MT_POSITION_X`, `ABS_MT_POSITION_Y` and `ABS_MT_TRACKING_ID`.
@@ -220,7 +229,45 @@ pub struct Inputs {
     buttons: Arc<Device>,
     touch: Mutex<Touch>,
     next_id: AtomicI32,
-    keys: Mutex<BTreeSet<u16>>,
+    /// The keys that are down, whichever window heard them.
+    keys: Arc<Mutex<BTreeSet<u16>>>,
+    /// The size of the display, if the touchscreen's is not that.
+    size: Option<Mutex<(i32, i32)>>,
+}
+
+/// The port that display `id` is connected to, and its touchscreen.
+fn port(id: i64) -> String {
+    format!("budwood/{id}")
+}
+
+/// What [`PORTS_PATH`] says of the displays `ids`.
+pub fn ports(ids: impl IntoIterator<Item = i64>) -> String {
+    let port = |id| format!("<port display=\"{id}\" input=\"{}\"/>\n", port(id));
+    let ports: String = ids.into_iter().map(port).collect();
+    format!("<ports>\n{ports}</ports>\n")
+}
+
+fn touchscreen(path: &str, number: u16, last: (i32, i32), physical: String) -> Arc<Device> {
+    let axis = |max: i32| Axis {
+        min: 0,
+        max,
+        resolution: 0,
+    };
+    let has = Description {
+        name: "budwood touchscreen".into(),
+        physical,
+        id: [BUS_HOST, 0, number, 1],
+        properties: BTreeSet::from([DIRECT]),
+        keys: BTreeSet::from([BTN_TOUCH]),
+        axes: BTreeMap::from([
+            (ABS_MT_SLOT, axis(1)),
+            (POSITION_X, axis(last.0)),
+            (POSITION_Y, axis(last.1)),
+            (TOOL, axis(PALM)),
+            (TRACKING_ID, axis(LAST_ID)),
+        ]),
+    };
+    Device::new(path, has)
 }
 
 impl Touch {
@@ -237,28 +284,12 @@ impl Touch {
 impl Inputs {
     /// A keyboard, and a touchscreen of `width` by `height` pixels.
     pub fn new(width: u16, height: u16) -> Self {
-        let axis = |max: i32| Axis {
-            min: 0,
-            max,
-            resolution: 0,
-        };
         let description = |name: &str, product: u16| Description {
             name: name.to_owned(),
             id: [BUS_HOST, 0, product, 1],
             ..Description::default()
         };
-        let touchscreen = Description {
-            properties: BTreeSet::from([DIRECT]),
-            keys: BTreeSet::from([BTN_TOUCH]),
-            axes: BTreeMap::from([
-                (ABS_MT_SLOT, axis(1)),
-                (POSITION_X, axis(i32::from(width) - 1)),
-                (POSITION_Y, axis(i32::from(height) - 1)),
-                (TOOL, axis(PALM)),
-                (TRACKING_ID, axis(LAST_ID)),
-            ]),
-            ..description("budwood touchscreen", 1)
-        };
+        let last = (i32::from(width) - 1, i32::from(height) - 1);
         let keyboard = Description {
             keys: KEYS.iter().map(|&(_, key)| key).collect(),
             ..description("budwood keyboard", 2)
@@ -269,13 +300,59 @@ impl Inputs {
         };
         let path = |name: &str| format!("{DIRECTORY}/{name}");
         Self {
-            touchscreen: Device::new(&path(TOUCHSCREEN), touchscreen),
+            touchscreen: touchscreen(&path(TOUCHSCREEN), 1, last, String::new()),
             keyboard: Device::new(&path(KEYBOARD), keyboard),
             buttons: Device::new(&path(BUTTONS), buttons),
             touch: Mutex::default(),
             next_id: AtomicI32::new(0),
-            keys: Mutex::default(),
+            keys: Arc::default(),
+            size: None,
         }
+    }
+
+    /// Those of display `id`, of `size`: a touchscreen of its own, and the
+    /// rest of these.
+    pub fn beside(&self, id: i64, size: (i32, i32)) -> Self {
+        // The first display's devices are 0 to 2, and it is display 1.
+        let number = u16::try_from(id + 1).expect("few displays");
+        let path = format!("{DIRECTORY}/event{number}");
+        let last = (FINE - 1, FINE - 1);
+        Self {
+            touchscreen: touchscreen(&path, number + 1, last, port(id)),
+            keyboard: Arc::clone(&self.keyboard),
+            buttons: Arc::clone(&self.buttons),
+            touch: Mutex::default(),
+            next_id: AtomicI32::new(0),
+            keys: Arc::clone(&self.keys),
+            size: Some(Mutex::new(size)),
+        }
+    }
+
+    /// The display is of `size` now.
+    pub fn resize(&self, size: (i32, i32)) {
+        if let Some(now) = &self.size {
+            *now.lock().unwrap_or_else(PoisonError::into_inner) = size;
+        }
+    }
+
+    /// Where the touchscreen is touched by a finger at `x`, `y` on the
+    /// display.
+    fn on_device(&self, (x, y): (i32, i32)) -> (i32, i32) {
+        let Some(size) = &self.size else {
+            return (x, y);
+        };
+        let size = *size.lock().unwrap_or_else(PoisonError::into_inner);
+        // The middle of the pixel.
+        let along = |at: i32, side: i32| {
+            let place = (2 * i64::from(at) + 1) * i64::from(FINE) / (2 * i64::from(side.max(1)));
+            i32::try_from(place).map_or(FINE - 1, |place| place.clamp(0, FINE - 1))
+        };
+        (along(x, size.0), along(y, size.1))
+    }
+
+    /// The touchscreen alone.
+    pub fn touchscreen(&self) -> &Arc<Device> {
+        &self.touchscreen
     }
 
     /// The devices.
@@ -289,10 +366,12 @@ impl Inputs {
     }
 
     /// A file system for [`DIRECTORY`], with the devices' names in it for
-    /// programs to find.
-    pub fn directory() -> io::Result<Arc<Tmpfs>> {
+    /// programs to find, and those of the touchscreens of the displays `ids`.
+    pub fn directory(ids: impl IntoIterator<Item = i64>) -> io::Result<Arc<Tmpfs>> {
         let tmpfs = Tmpfs::new(0o755).map_err(|e| io::Error::other(format!("{e:?}")))?;
-        for name in [TOUCHSCREEN, KEYBOARD, BUTTONS] {
+        let names = [TOUCHSCREEN, KEYBOARD, BUTTONS].map(str::to_owned);
+        let others = ids.into_iter().map(|id| format!("event{}", id + 1));
+        for name in names.into_iter().chain(others) {
             std::fs::write(tmpfs.host().join(name), [])?;
         }
         Ok(tmpfs)
@@ -305,6 +384,7 @@ impl Inputs {
 
     /// These fingers touch, or move there, and those that are none lift.
     pub fn fingers(&self, fingers: [Option<(i32, i32)>; 2]) {
+        let fingers = fingers.map(|finger| finger.map(|at| self.on_device(at)));
         // Every update leaves it consistent.
         let mut touch = self.touch.lock().unwrap_or_else(PoisonError::into_inner);
         if touch.fingers == fingers {
@@ -462,6 +542,40 @@ mod tests {
     }
 
     #[test]
+    fn a_second_display_is_touched_on_its_own_screen() {
+        let (inputs, touchscreen, keyboard) = inputs();
+        let other = inputs.beside(2, (100, 50));
+        assert_eq!(other.touchscreen().path(), b"/dev/input/event3");
+        let kernel = lx::kernel::Kernel::new();
+        kernel.add_input(Arc::clone(other.touchscreen()));
+        let its = events(&kernel, "/dev/input/event3");
+        // EVIOCGPHYS: the port its display has too.
+        let (len, port) = its.ioctl(2 << 30 | 32 << 16 | 0x4507, &[0; 32]).unwrap();
+        assert_eq!((len, &port[..10]), (10, &b"budwood/2\0"[..]));
+        let port = "<port display=\"2\" input=\"budwood/2\"/>";
+        assert_eq!(ports([2]), format!("<ports>\n{port}\n</ports>\n"));
+        // The middles of pixels, of 32768 along each side.
+        let touched = |x, y| {
+            other.touch(x, y);
+            let happened = read(&its);
+            let at = |code| happened.iter().find(|event| event.1 == code).unwrap().2;
+            other.lift();
+            read(&its);
+            (at(0x35), at(0x36))
+        };
+        assert_eq!(touched(0, 0), (163, 327));
+        assert_eq!(touched(99, 49), (32604, 32440));
+        assert_eq!(touched(100, -1), (32767, 0), "past the edges");
+        other.resize((200, 25));
+        assert_eq!(touched(100, 12), (16465, 16384));
+        assert_eq!(read(&touchscreen), [], "the first is left alone");
+        // The keyboard is the same, and a key is down once.
+        other.key(0, true);
+        inputs.key(0, true);
+        assert_eq!(read(&keyboard), [(1, 30, 1)]);
+    }
+
+    #[test]
     fn two_fingers_touch_and_what_they_did_is_taken_back() {
         let (inputs, touchscreen, _keyboard) = inputs();
         let (slot, id, tool, button) = (0x2f, 0x39, 0x37, 0x14a);
@@ -549,11 +663,11 @@ mod tests {
 
     #[test]
     fn programs_find_the_devices_by_name() {
-        let directory = Inputs::directory().unwrap();
+        let directory = Inputs::directory([2]).unwrap();
         let names = std::fs::read_dir(directory.host()).unwrap();
         let mut names: Vec<_> = names.map(|name| name.unwrap().file_name()).collect();
         names.sort();
-        assert_eq!(names, ["event0", "event1", "event2"]);
+        assert_eq!(names, ["event0", "event1", "event2", "event3"]);
         let (inputs, touchscreen, _) = inputs();
         let paths = inputs.devices().map(|device| device.path().to_vec());
         let all = [

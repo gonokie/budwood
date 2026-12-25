@@ -21,10 +21,11 @@ use crate::priority;
 
 /// `DISPLAY_EVENT_VSYNC`: `'vsyn'`.
 const VSYNC: u32 = u32::from_be_bytes(*b"vsyn");
+/// `DISPLAY_EVENT_HOTPLUG`.
+const HOTPLUG: u32 = u32::from_be_bytes(*b"plug");
 /// How many frames' timelines an event has: the most it may.
 const TIMELINES: u64 = 7;
 /// The size of an `Event`.
-#[cfg(test)]
 const EVENT_SIZE: usize = 224;
 
 /// A refresh, by its number: how many periods the clock had counted.
@@ -56,6 +57,20 @@ fn event(display: i64, refresh: Refresh, period: u64) -> Vec<u8> {
     for i in 0..TIMELINES {
         timeline(refresh, period, i).into_iter().for_each(&mut long);
     }
+    event
+}
+
+/// The `Event` that says at `time` that display `display` is there, or no
+/// longer. One that was there already has changed.
+pub(crate) fn plugged(display: i64, on: bool, time: Duration) -> Vec<u8> {
+    let mut event = Vec::new();
+    let mut long = |value: u64| event.extend(value.to_le_bytes());
+    long(HOTPLUG.into());
+    long(display.cast_unsigned());
+    long(u64::try_from(time.as_nanos()).unwrap_or(u64::MAX));
+    // And no error.
+    long(on.into());
+    event.resize(EVENT_SIZE, 0);
     event
 }
 
@@ -102,7 +117,7 @@ impl Connection {
 
     /// Tells the program. One that does not read what it is told misses
     /// refreshes, as a slow one does on a device.
-    fn tell(&self, event: &[u8]) {
+    pub(crate) fn tell(&self, event: &[u8]) {
         let channel = lock(&self.channel).clone();
         if let Some(channel) = channel {
             let _ = channel.write(event, false);

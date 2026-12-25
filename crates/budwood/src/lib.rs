@@ -15,6 +15,7 @@ pub mod compositor;
 pub mod connectivity;
 pub mod core_audio;
 pub mod data;
+pub mod displays;
 mod dns;
 pub mod dnsresolver;
 mod elf;

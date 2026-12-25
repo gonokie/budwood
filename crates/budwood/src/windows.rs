@@ -10,6 +10,7 @@
 
 use lx::binder::parcel::{Parcel, Reader};
 
+use crate::displays::Placed;
 use crate::scene::{Map, Rect};
 use crate::turn::Turn;
 
@@ -260,12 +261,13 @@ impl WindowInfo {
         binders.into_iter().flatten()
     }
 
-    /// The window as it is on the display, as layer `id`, at `site`.
+    /// The window as it is on the display with `stack`, as layer `id`, at
+    /// `site`.
     #[expect(clippy::cast_possible_truncation, reason = "sides are small")]
-    pub(crate) fn placed(&self, id: i32, site: &Site) -> Self {
+    pub(crate) fn placed(&self, id: i32, stack: i32, site: &Site) -> Self {
         let mut placed = self.clone();
         placed.id = id;
-        placed.display = 0;
+        placed.display = stack;
         placed.frame = whole(site.frame);
         placed.alpha = site.alpha;
         placed.config = if site.visible {
@@ -328,11 +330,10 @@ impl WindowInfo {
     }
 }
 
-/// The call that tells a listener of `windows`, from the front to the back, on
-/// a panel of `size` with the display turned by `turn`, as they are at the
-/// refresh at `time`.
+/// The call that tells a listener of `windows`, those of each of `displays`
+/// from the front to the back, as they are at the refresh at `time`.
 #[expect(clippy::cast_precision_loss, reason = "sides are small")]
-pub(crate) fn changed(windows: &[WindowInfo], size: (i32, i32), turn: Turn, time: i64) -> Parcel {
+pub(crate) fn changed(windows: &[WindowInfo], displays: &[Placed], time: i64) -> Parcel {
     let mut p = Parcel::new();
     let count = i32::try_from(windows.len()).expect("few windows");
     // `WindowInfosUpdate`, present.
@@ -340,13 +341,16 @@ pub(crate) fn changed(windows: &[WindowInfo], size: (i32, i32), turn: Turn, time
     for window in windows {
         window.write(&mut p);
     }
-    // One display, 0: its size as it is turned, and the map to it from the
-    // panel, where touches are.
-    let (width, height) = turn.size(size);
-    p.i32(1).i32(0).i32(width).i32(height);
-    let to_panel = turn.to_panel((size.0 as f32, size.1 as f32));
-    for part in to_panel.inverse().unwrap_or(Map::IDENTITY).parts() {
-        p.f32(part);
+    // Each display: its number, its size as it is turned, and the map to it
+    // from the panel, where touches are.
+    p.i32(i32::try_from(displays.len()).expect("few displays"));
+    for &Placed { stack, size, turn } in displays {
+        let (width, height) = turn.size(size);
+        p.i32(stack).i32(width).i32(height);
+        let to_panel = turn.to_panel((size.0 as f32, size.1 as f32));
+        for part in to_panel.inverse().unwrap_or(Map::IDENTITY).parts() {
+            p.f32(part);
+        }
     }
     // The refresh, by its number and its time.
     p.i64(time).i64(time);
@@ -410,6 +414,14 @@ impl Focus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn first(size: (i32, i32), turn: Turn) -> Placed {
+        Placed {
+            stack: 0,
+            size,
+            turn,
+        }
+    }
 
     /// A window with something in every part.
     fn window() -> WindowInfo {
@@ -534,7 +546,7 @@ mod tests {
     fn a_turned_display_has_its_windows_on_the_panel() {
         let turn = Turn::from_rotation(1).unwrap();
         // On a panel of 1080 by 2400: the display's top is its right side.
-        let placed = window().placed(31, &site().seen_by(turn.to_panel((1080.0, 2400.0))));
+        let placed = window().placed(31, 0, &site().seen_by(turn.to_panel((1080.0, 2400.0))));
         assert_eq!(placed.frame, [990, 100, 1030, 121]);
         assert_eq!(placed.touchable[0], [1020, 100, 1030, 120]);
         // Down the panel is across the window, and to its left is down.
@@ -546,7 +558,7 @@ mod tests {
         assert_eq!(cropped.whole, Rect::new(985.0, 90.0, 1040.0, 130.0));
 
         // The display: its size as it is seen, and from the panel to it.
-        let news = changed(&[], (1080, 2400), turn, 1);
+        let news = changed(&[], &[first((1080, 2400), turn)], 1);
         let mut display = Parcel::new();
         display.i32(1).i32(0).i32(2400).i32(1080);
         for part in [0.0, 1.0, 0.0, -1.0, 0.0, 1080.0] {
@@ -558,7 +570,7 @@ mod tests {
 
     #[test]
     fn a_window_is_placed_on_the_display() {
-        let placed = window().placed(31, &site());
+        let placed = window().placed(31, 0, &site());
         assert_eq!((placed.id, placed.display), (31, 0));
         assert_eq!(placed.frame, [100, 50, 121, 90]);
         assert_eq!((placed.alpha, placed.content), (0.25, [20, 10]));
@@ -578,7 +590,7 @@ mod tests {
             tx: 0.0,
             ty: 0.0,
         };
-        let placed = window().placed(31, &turned);
+        let placed = window().placed(31, 0, &turned);
         assert_eq!(placed.transform, [0.0, 1.0, 0.0, -1.0, 0.0, 0.0]);
     }
 
@@ -586,21 +598,21 @@ mod tests {
     fn a_window_is_touched_where_it_and_its_crop_say() {
         let mut at = site();
         at.crop = Some(Rect::new(0.0, 55.0, 110.0, 60.0));
-        let placed = window().placed(1, &at);
+        let placed = window().placed(1, 0, &at);
         assert_eq!(placed.touchable, [[100, 55, 110, 60]], "the rest is out");
         let all = WindowInfo {
             replace: true,
             ..window()
         };
-        assert_eq!(all.placed(1, &at).touchable, [[0, 55, 110, 60]]);
-        assert_eq!(all.placed(1, &site()).touchable, [[90, 40, 130, 95]]);
+        assert_eq!(all.placed(1, 0, &at).touchable, [[0, 55, 110, 60]]);
+        assert_eq!(all.placed(1, 0, &site()).touchable, [[90, 40, 130, 95]]);
         // One with no size is touched nowhere, but if all of it is.
         let mut none = site();
         none.size = None;
-        assert_eq!(window().placed(1, &none).touchable, [[0; 4]; 0]);
-        assert_eq!(all.placed(1, &none).touchable.len(), 1);
+        assert_eq!(window().placed(1, 0, &none).touchable, [[0; 4]; 0]);
+        assert_eq!(all.placed(1, 0, &none).touchable.len(), 1);
         none.whole = Rect::new(4.0, 4.0, 4.0, 9.0);
-        assert_eq!(all.placed(1, &none).touchable, [[0; 4]; 0]);
+        assert_eq!(all.placed(1, 0, &none).touchable, [[0; 4]; 0]);
     }
 
     #[test]
@@ -612,7 +624,7 @@ mod tests {
                 trusted,
                 ..site()
             };
-            info.placed(1, &at).config
+            info.placed(1, 0, &at).config
         };
         assert_eq!(config(8, true, false), 8);
         assert_eq!(config(8, false, false), 8 | 2);
@@ -632,7 +644,7 @@ mod tests {
     #[test]
     fn the_news_has_the_windows_and_the_display() {
         let windows = [window(), window()];
-        let news = changed(&windows, (1080, 2400), Turn::default(), 1234);
+        let news = changed(&windows, &[first((1080, 2400), Turn::default())], 1234);
         let mut expected = Parcel::new();
         expected.interface_token("android.gui.IWindowInfosListener");
         expected.i32(1).i32(2);

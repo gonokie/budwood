@@ -348,7 +348,7 @@ impl Screen for Window {
         let _ = ASK.set(ask);
     }
 
-    fn show(&self, frame: Frame, turn: Turn) {
+    fn show(&self, frame: Frame, _: (usize, usize), turn: Turn) {
         // Every update leaves the frames consistent.
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
         let size = turn.size(self.size);

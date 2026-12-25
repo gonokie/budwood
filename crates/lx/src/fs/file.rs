@@ -229,8 +229,12 @@ pub struct DirEntry {
 pub enum Listing {
     /// `/proc/self/fd`: the reader's open descriptors.
     Fds,
-    /// `/proc/self/task`: the reader's threads.
-    Threads,
+    /// `/proc/<pid>/task`: that process's threads.
+    Threads(u32),
+    /// `/proc/<pid>`.
+    Process(u32),
+    /// `/proc/<pid>/task/<tid>`.
+    Thread,
 }
 
 /// `d_type` values (the same on Linux and macOS).
@@ -567,7 +571,7 @@ impl OpenFile {
         let host = opened.map_err(io)?;
         let mode = match listing {
             Listing::Fds => 0o500,
-            Listing::Threads => 0o555,
+            Listing::Threads(_) | Listing::Process(_) | Listing::Thread => 0o555,
         };
         host.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))
             .map_err(io)?;

@@ -317,19 +317,21 @@ impl Process {
             nr::RT_SIGRETURN => return Ok(SyscallResult::SigReturn),
             nr::SECCOMP => self.sys_seccomp(a0, a1, a2),
             nr::PRCTL => self.sys_prctl(a0, a1, a2, a3, a4),
-            nr::SCHED_GETSCHEDULER => self.sys_sched_getscheduler(a0),
+            nr::SCHED_GETSCHEDULER => return outcome(self.sys_sched_getscheduler(a0)),
             nr::SCHED_GET_PRIORITY_MIN => Self::sys_sched_get_priority(a0, false),
             nr::SCHED_GET_PRIORITY_MAX => Self::sys_sched_get_priority(a0, true),
             nr::GETCPU => self.sys_getcpu(a0, a1),
-            nr::SCHED_SETSCHEDULER => self.sys_sched_setscheduler(a0, Some(a1), a2),
-            nr::SCHED_SETPARAM => self.sys_sched_setscheduler(a0, None, a1),
+            nr::SCHED_SETSCHEDULER => {
+                return outcome(self.sys_sched_setscheduler(a0, Some(a1), a2));
+            }
+            nr::SCHED_SETPARAM => return outcome(self.sys_sched_setscheduler(a0, None, a1)),
             nr::SCHED_GETPARAM => self.sys_sched_getparam(a0, a1),
             nr::SCHED_GETAFFINITY => self.sys_sched_getaffinity(a0, a1, a2),
             // Each guest thread has a host thread of its own, so yielding
             // never keeps another guest thread from running.
             nr::SCHED_YIELD => Ok(0),
-            nr::GETPRIORITY => self.sys_getpriority(a0, a1),
-            nr::SETPRIORITY => self.sys_setpriority(a0, a1, a2),
+            nr::GETPRIORITY => return outcome(self.sys_getpriority(a0, a1)),
+            nr::SETPRIORITY => return outcome(self.sys_setpriority(a0, a1, a2)),
             nr::PRLIMIT64 => self.sys_prlimit64(a0, a1, a2, a3),
             nr::GETRUSAGE => self.sys_getrusage(a0, a1),
             nr::GETRLIMIT => self.sys_prlimit64(0, a0, 0, a1),

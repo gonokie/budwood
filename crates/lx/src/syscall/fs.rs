@@ -49,6 +49,7 @@ const FD_CLOEXEC: u64 = 1;
 const FS_IOC_ENABLE_VERITY: u64 = 0x4080_6685;
 const FS_IOC_MEASURE_VERITY: u64 = 0xc004_6686;
 /// A file's flags and the project it counts towards, of which none are kept.
+const FS_IOC_GETFLAGS: u64 = 0x8008_6601;
 const FS_IOC_FSGETXATTR: u64 = 0x801c_581f;
 const FS_IOC_FSSETXATTR: u64 = 0x401c_5820;
 
@@ -241,6 +242,22 @@ impl Process {
         Ok(directory(file)?.path().to_vec())
     }
 
+    /// The path at guest address `path`. If it starts at `dirfd` and that is a
+    /// directory the runtime lists, it is given from the root, by which what
+    /// the runtime makes up is known.
+    fn read_path_at(&mut self, dirfd: u64, path: u64) -> Result<Vec<u8>, SysError> {
+        let path = self.read_path(path)?;
+        if path.is_empty() || path.starts_with(b"/") {
+            return Ok(path);
+        }
+        let file = usize::try_from(dirfd_arg(dirfd)).ok();
+        let file = file.and_then(|fd| self.fds.get(fd).ok()?.host());
+        Ok(match file.filter(|file| file.listed().is_some()) {
+            Some(directory) => [directory.path(), b"/", &path].concat(),
+            None => path,
+        })
+    }
+
     /// Resolves `path` relative to `dirfd`, as the `*at` calls do. A
     /// followed `/proc/self` link leads to what it names, as on Linux, even
     /// if that has been renamed.
@@ -292,7 +309,7 @@ impl Process {
     }
 
     pub(super) fn sys_openat(&mut self, dirfd: u64, path: u64, flags: u64, mode: u64) -> SysResult {
-        let path = self.read_path(path)?;
+        let path = self.read_path_at(dirfd, path)?;
         let flags = OpenFlags((flags & 0xffff_ffff) as u32);
         if flags.has(OpenFlags::TMPFILE) {
             return Err(SysError::Unsupported("O_TMPFILE".into()));
@@ -892,7 +909,7 @@ impl Process {
     /// The `struct stat` of the file at `path` from `dirfd`, or with
     /// `AT_EMPTY_PATH` of `dirfd` itself.
     fn stat_at(&mut self, dirfd: u64, path: u64, flags: u64) -> Result<[u8; STAT_SIZE], SysError> {
-        let path = self.read_path(path)?;
+        let path = self.read_path_at(dirfd, path)?;
         Ok(if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
             if dirfd_arg(dirfd) == AT_FDCWD {
                 let cwd = self.root().resolve(b"/", self.cwd(), Follow::Yes)?;
@@ -932,7 +949,7 @@ impl Process {
         if mode & !0o7 != 0 || flags & !(AT_SYMLINK_NOFOLLOW | AT_EACCESS | AT_EMPTY_PATH) != 0 {
             return Err(Errno::EINVAL.into());
         }
-        let path = self.read_path(path)?;
+        let path = self.read_path_at(dirfd, path)?;
         // Binder devices are character devices anyone may read and write,
         // as Android's `ueventd` makes them.
         if self.is_binder_device(dirfd, &path) {
@@ -1050,7 +1067,7 @@ impl Process {
             .ok()
             .filter(|&s| s > 0)
             .ok_or(Errno::EINVAL)?;
-        let path = self.read_path(path)?;
+        let path = self.read_path_at(dirfd, path)?;
         let target = match self.proc_link(&path) {
             Some(target) => target?,
             None => {
@@ -1241,9 +1258,12 @@ impl Process {
             // every program must handle.
             // And no file system here is F2FS.
             // Nor does one keep flags or quotas.
-            TCGETS | TIOCGWINSZ | F2FS_IOC_GET_FEATURES | FS_IOC_FSGETXATTR | FS_IOC_FSSETXATTR => {
-                Err(Errno::ENOTTY.into())
-            }
+            TCGETS
+            | TIOCGWINSZ
+            | F2FS_IOC_GET_FEATURES
+            | FS_IOC_GETFLAGS
+            | FS_IOC_FSGETXATTR
+            | FS_IOC_FSSETXATTR => Err(Errno::ENOTTY.into()),
             // As an ext4 made without fs-verity.
             FS_IOC_ENABLE_VERITY | FS_IOC_MEASURE_VERITY if file.host().is_some() => {
                 Err(Errno::EOPNOTSUPP.into())
@@ -2839,7 +2859,12 @@ mod tests {
             g.call(nr::IOCTL, [fd, TCGETS, 0, 0, 0, 0]),
             err(Errno::ENOTTY)
         );
-        for request in [F2FS_IOC_GET_FEATURES, FS_IOC_FSGETXATTR, FS_IOC_FSSETXATTR] {
+        for request in [
+            F2FS_IOC_GET_FEATURES,
+            FS_IOC_GETFLAGS,
+            FS_IOC_FSGETXATTR,
+            FS_IOC_FSSETXATTR,
+        ] {
             let asked = g.call(nr::IOCTL, [fd, request, 0, 0, 0, 0]);
             assert_eq!(asked, err(Errno::ENOTTY), "{request:#x}");
         }

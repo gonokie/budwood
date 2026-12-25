@@ -505,7 +505,7 @@ impl Process {
     /// Adds a thread that starts with a copy of the current thread's
     /// signal mask and name, and returns its ID.
     pub(crate) fn add_thread(&mut self, clear_child_tid: u64) -> Tid {
-        let tid = self.kernel.alloc_id();
+        let tid = self.kernel.alloc_thread_id(self.ids.pid);
         let parent = self.thread();
         let (scheduling, nice) = parent.scheduling.inherit(parent.nice);
         let thread = Thread {

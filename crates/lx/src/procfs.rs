@@ -173,6 +173,11 @@ fn status_name(name: &[u8; 16]) -> String {
         .replace('\n', "\\n")
 }
 
+/// A thread's name as its `comm` file has it.
+fn comm(name: &[u8; 16]) -> Vec<u8> {
+    [until_nul(name), b"\n"].concat()
+}
+
 /// What a process's call needs of other processes, and was told.
 #[derive(Debug, Default)]
 pub(crate) struct Others {
@@ -185,9 +190,14 @@ pub(crate) struct Others {
 /// A `task/<tid>/<file>` path below `/proc/<pid>/`, as the tid and file.
 fn task_file(rest: &[u8]) -> Option<(Tid, &[u8])> {
     let task = rest.strip_prefix(b"task/")?;
-    let digits = task.iter().take_while(|b| b.is_ascii_digit()).count();
-    let tid = std::str::from_utf8(&task[..digits]).ok()?.parse().ok()?;
-    Some((tid, task[digits..].strip_prefix(b"/")?))
+    let slash = task.iter().position(|&b| b == b'/')?;
+    Some((id(&task[..slash])?, &task[slash + 1..]))
+}
+
+/// The process or thread ID that `name` is, only as the kernel writes it.
+fn id(name: &[u8]) -> Option<u32> {
+    let id: u32 = std::str::from_utf8(name).ok()?.parse().ok()?;
+    (id.to_string().as_bytes() == name).then_some(id)
 }
 
 /// A file under `/proc/<pid>/` that every process may read of another.
@@ -207,13 +217,11 @@ impl ProcessFile {
     fn at(path: &[u8]) -> Option<Self> {
         let rest = path.strip_prefix(b"/proc/")?;
         let slash = rest.iter().position(|&b| b == b'/')?;
-        let digits = std::str::from_utf8(&rest[..slash]).ok()?;
-        let pid: u32 = digits.parse().ok()?;
+        let pid = id(&rest[..slash])?;
         let name = &rest[slash + 1..];
-        let known = matches!(name, b"stat" | b"status" | b"cmdline")
-            || matches!(task_file(name), Some((_, b"stat" | b"status")));
-        // Only as the kernel would write the number.
-        (known && pid.to_string() == digits).then(|| Self {
+        let known = matches!(name, b"stat" | b"status" | b"cmdline" | b"comm")
+            || matches!(task_file(name), Some((_, b"stat" | b"status" | b"comm")));
+        known.then(|| Self {
             pid,
             name: name.to_vec(),
         })
@@ -261,6 +269,7 @@ impl Zombie {
                 Some(text.into_bytes())
             }
             b"cmdline" => Some(Vec::new()),
+            b"comm" => Some(comm(&self.name)),
             _ => None,
         }
     }
@@ -270,8 +279,14 @@ impl Kernel {
     /// The contents of another process's `file`, or `None` if there is no
     /// such process or thread. Must not be called with any process lock held.
     pub fn process_file(&self, file: &ProcessFile) -> Option<Vec<u8>> {
-        if let Some(process) = self.process(file.pid) {
+        // Any of its threads names a process, though only the first is listed.
+        let pid = self.process_of_thread(file.pid)?;
+        if let Some(process) = self.process(pid) {
             let process = process.lock().unwrap_or_else(PoisonError::into_inner);
+            if pid != file.pid && file.name != b"cmdline" {
+                let of_thread = [format!("task/{}/", file.pid).as_bytes(), &file.name].concat();
+                return process.process_file(&of_thread, false);
+            }
             return process.process_file(&file.name, false);
         }
         self.zombie(file.pid)?.file(file)
@@ -310,11 +325,13 @@ impl Process {
             b"stat" => self.stat_line(None, own).into_bytes(),
             b"status" => self.status(pid).into_bytes(),
             b"cmdline" => self.cmdline().to_vec(),
+            b"comm" => comm(&self.leader().name),
             _ => match task_file(name)? {
                 (tid, b"stat") if self.has_thread(tid) => {
                     self.stat_line(Some(tid), own).into_bytes()
                 }
                 (tid, b"status") if self.has_thread(tid) => self.status(tid).into_bytes(),
+                (tid, b"comm") if self.has_thread(tid) => comm(&self.thread_by_tid(tid).name),
                 _ => return None,
             },
         })
@@ -355,7 +372,12 @@ impl Process {
             return Some(OpenFile::from_host_path(path, &host));
         }
         if let Some(listing) = self.generated_listing(path) {
-            return Some(OpenFile::listing(path, listing));
+            // By number, as `self` is another process to whoever is given it.
+            let path = match (listing, path.strip_prefix(b"/proc/self")) {
+                (Listing::Fds, _) | (_, None) => path.to_vec(),
+                (_, Some(rest)) => [format!("/proc/{}", self.ids().pid).as_bytes(), rest].concat(),
+            };
+            return Some(OpenFile::listing(&path, listing));
         }
         let contents = self.generated_file(path)?;
         Some(OpenFile::from_contents(path, &contents))
@@ -375,20 +397,32 @@ impl Process {
         while let Some(rest) = path.strip_suffix(b"/") {
             path = rest;
         }
-        let own = format!("/proc/{}/", self.ids().pid);
-        match path
-            .strip_prefix(b"/proc/self/")
-            .or_else(|| path.strip_prefix(own.as_bytes()))?
-        {
-            b"fd" => Some(Listing::Fds),
-            b"task" => Some(Listing::Threads),
-            _ => None,
+        let path = path.strip_prefix(b"/proc/")?;
+        let slash = path.iter().position(|&b| b == b'/');
+        let (process, rest) = path.split_at(slash.unwrap_or(path.len()));
+        let own = self.ids().pid;
+        let pid = if process == b"self" {
+            own
+        } else {
+            id(process)?
+        };
+        // That of a process that ended is in use until its parent collects it.
+        let is_of = |tid| self.kernel().process_of_thread(tid) == Some(pid);
+        if !is_of(pid) {
+            return None;
+        }
+        match rest {
+            b"" => Some(Listing::Process(pid)),
+            b"/fd" if pid == own => Some(Listing::Fds),
+            b"/task" => Some(Listing::Threads(pid)),
+            _ => is_of(id(rest.strip_prefix(b"/task/")?)?).then_some(Listing::Thread),
         }
     }
 
     /// The entries of `listing` as this process sees it now: for
-    /// `/proc/self/fd`, a link for each open descriptor, and for
-    /// `/proc/self/task`, a directory for each thread.
+    /// `/proc/self/fd`, a link for each open descriptor, for
+    /// `/proc/<pid>/task`, a directory for each thread, and for the others,
+    /// what can be opened there.
     pub(crate) fn list(&self, listing: Listing) -> Vec<DirEntry> {
         // Linux's procfs makes up inode numbers too; these only differ.
         let entry = |ino: u64, kind: u8, name: String| DirEntry {
@@ -406,9 +440,32 @@ impl Process {
                 let fds = self.fds.open_fds();
                 entries.extend(fds.map(|fd| numbered(fd as u64, libc::DT_LNK)));
             }
-            Listing::Threads => {
-                let tids = self.tids();
+            Listing::Threads(pid) => {
+                let tids = self.kernel().threads_of(pid).into_iter();
                 entries.extend(tids.map(|tid| numbered(tid.into(), libc::DT_DIR)));
+            }
+            Listing::Process(pid) => {
+                let shared = [
+                    ("task", libc::DT_DIR),
+                    ("cgroup", libc::DT_REG),
+                    ("cmdline", libc::DT_REG),
+                    ("comm", libc::DT_REG),
+                    ("stat", libc::DT_REG),
+                    ("status", libc::DT_REG),
+                ];
+                let own = [
+                    ("exe", libc::DT_LNK),
+                    ("fd", libc::DT_DIR),
+                    ("maps", libc::DT_REG),
+                    ("mounts", libc::DT_REG),
+                ];
+                let own = own.into_iter().filter(|_| pid == self.ids().pid);
+                let names = (3..).zip(shared.into_iter().chain(own));
+                entries.extend(names.map(|(ino, (name, kind))| entry(ino, kind, name.into())));
+            }
+            Listing::Thread => {
+                let names = (3..).zip(["comm", "stat", "status"]);
+                entries.extend(names.map(|(ino, name)| entry(ino, libc::DT_REG, name.into())));
             }
         }
         entries
@@ -1228,6 +1285,86 @@ mod tests {
         ] {
             assert_eq!(read(&mut p, scratch, missing), NOT_FOUND, "{missing}");
         }
+    }
+
+    /// What `p`'s call `number` returns, asking for others' files as it needs.
+    fn call(p: &mut Process, number: u64, args: [u64; 4]) -> i64 {
+        let [a, b, c, d] = args;
+        loop {
+            match p.syscall(number, [a, b, c, d, 0, 0]) {
+                Ok(crate::syscall::SyscallResult::Return(value)) => return value.cast_signed(),
+                Ok(crate::syscall::SyscallResult::ProcessFile(file)) => {
+                    let contents = p.kernel().process_file(&file);
+                    p.answer(file, contents);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn another_process_has_a_directory() {
+        use crate::syscall::table::nr;
+
+        const CWD: u64 = (-100_i64).cast_unsigned();
+        const DIRECTORY: u64 = crate::fs::OpenFlags::DIRECTORY as u64;
+        let (mut p, scratch, other) = two();
+        let tid = lock(&other).add_thread(0);
+        lock(&other).thread_by_tid_mut(tid).name = *b"worker\0\0\0\0\0\0\0\0\0\0";
+        let names = |p: &Process, path: &str| -> Option<Vec<String>> {
+            let entries = p.list(p.generated_listing(path.as_bytes())?);
+            let names = entries
+                .into_iter()
+                .map(|e| String::from_utf8(e.name).unwrap());
+            Some(names.filter(|name| !name.starts_with('.')).collect())
+        };
+
+        let both = ["77".to_owned(), tid.to_string()];
+        assert_eq!(names(&p, "/proc/77/task").unwrap(), both);
+        let shared = ["task", "cgroup", "cmdline", "comm", "stat", "status"];
+        assert_eq!(names(&p, "/proc/77").unwrap(), shared);
+        let own = names(&p, "/proc/self/").unwrap();
+        assert_eq!(own[..6], shared);
+        assert_eq!(own[6..], ["exe", "fd", "maps", "mounts"]);
+        let of_thread = format!("/proc/77/task/{tid}");
+        assert_eq!(names(&p, &of_thread).unwrap(), ["comm", "stat", "status"]);
+        for missing in [
+            "/proc/78",
+            "/proc/077",
+            "/proc/77/fd",
+            "/proc/77/task/4242",
+            "/proc/4242/task/77",
+            &format!("/proc/{tid}/task"),
+        ] {
+            assert_eq!(names(&p, missing), None, "{missing}");
+        }
+
+        // By either of a thread's paths.
+        for path in [format!("{of_thread}/comm"), format!("/proc/{tid}/comm")] {
+            assert_eq!(read(&mut p, scratch, &path).unwrap(), b"worker\n");
+        }
+        assert_eq!(read(&mut p, scratch, "/proc/77/comm").unwrap(), b"acore\n");
+
+        // Paths may start at the directory, as crash_dump's do.
+        let mut at = |dirfd: u64, number: u64, path: &str, rest: [u64; 2]| {
+            let path = [path.as_bytes(), b"\0"].concat();
+            p.mm.write_user(scratch, &path).unwrap();
+            call(&mut p, number, [dirfd, scratch, rest[0], rest[1]])
+        };
+        let dir = at(CWD, nr::OPENAT, "/proc/77", [DIRECTORY, 0]).cast_unsigned();
+        assert!(at(dir, nr::OPENAT, "status", [0, 0]) > 0);
+        assert!(at(dir, nr::OPENAT, &format!("task/{tid}"), [DIRECTORY, 0]) > 0);
+        assert_eq!(at(dir, nr::OPENAT, "task/4242", [DIRECTORY, 0]), -2);
+        assert_eq!(at(dir, nr::FACCESSAT, "task", [0, 0]), 0);
+        let of_own = at(CWD, nr::OPENAT, "/proc/self", [DIRECTORY, 0]);
+        let of_own = usize::try_from(of_own).unwrap();
+        let file = p.fds.get(of_own).unwrap().host().unwrap();
+        assert_eq!(file.path(), b"/proc/4242", "whoever has it");
+
+        // Until its parent collects it.
+        lock(&other).abandon_thread(tid);
+        assert_eq!(names(&p, "/proc/77/task").unwrap(), ["77"]);
+        assert_eq!(names(&p, &of_thread), None);
     }
 
     #[test]

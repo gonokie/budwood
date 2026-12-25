@@ -12,7 +12,7 @@
 //! process's lock, and may then take one of the kernel's, never the other
 //! way round: the kernel's locks are taken last and held briefly.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 
@@ -178,33 +178,35 @@ pub struct ParentTold {
 #[derive(Debug)]
 struct IdAllocator {
     next: u32,
-    in_use: HashSet<u32>,
+    /// The IDs in use, each with the process it is of.
+    in_use: HashMap<u32, u32>,
 }
 
 impl Default for IdAllocator {
     fn default() -> Self {
         Self {
             next: 1,
-            in_use: HashSet::new(),
+            in_use: HashMap::new(),
         }
     }
 }
 
 impl IdAllocator {
     fn reserve(&mut self, id: u32) {
-        self.in_use.insert(id);
+        self.in_use.insert(id, id);
         if id >= self.next {
             self.next = id.wrapping_add(1);
         }
     }
 
-    fn alloc(&mut self) -> u32 {
-        while self.next == 0 || self.in_use.contains(&self.next) {
+    /// An ID for a thread of process `owner`, or for a new process.
+    fn alloc(&mut self, owner: Option<u32>) -> u32 {
+        while self.next == 0 || self.in_use.contains_key(&self.next) {
             self.next = self.next.wrapping_add(1);
         }
         let id = self.next;
         self.next = id.wrapping_add(1);
-        self.in_use.insert(id);
+        self.in_use.insert(id, owner.unwrap_or(id));
         id
     }
 
@@ -484,7 +486,27 @@ impl Kernel {
     /// Allocates a fresh system-wide PID or TID, as for a process started
     /// from outside every other.
     pub fn alloc_id(&self) -> u32 {
-        lock(&self.ids).alloc()
+        lock(&self.ids).alloc(None)
+    }
+
+    /// Allocates a fresh system-wide TID for a thread of process `pid`.
+    pub(crate) fn alloc_thread_id(&self, pid: u32) -> u32 {
+        lock(&self.ids).alloc(Some(pid))
+    }
+
+    /// The process that thread `tid` is of. A process's ID is its first
+    /// thread's.
+    pub(crate) fn process_of_thread(&self, tid: u32) -> Option<u32> {
+        lock(&self.ids).in_use.get(&tid).copied()
+    }
+
+    /// The threads of process `pid`, in ID order.
+    pub(crate) fn threads_of(&self, pid: u32) -> Vec<u32> {
+        let ids = lock(&self.ids);
+        let own = ids.in_use.iter().filter(|&(_, &owner)| owner == pid);
+        let mut tids: Vec<u32> = own.map(|(&tid, _)| tid).collect();
+        tids.sort_unstable();
+        tids
     }
 
     /// Releases a PID or TID back to the system-wide namespace.

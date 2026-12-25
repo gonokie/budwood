@@ -12,13 +12,15 @@
 
 What budwood's approach gives:
 
+- **Apps, not a phone.** An Android app has a window, a Dock icon and a place in
+  Spotlight, and several share one Android that is not seen.
 - **No system to boot.** A program starts straight away: creating the VM,
   loading a static program and running it to exit takes about 6 ms on an
   M3 Max.
 - **The Mac's own files.** Programs see a host directory (`--root`) as `/`,
   with no disk image to build or keep in sync.
-- **Ordinary processes.** Each guest session is one macOS process, which
-  Activity Monitor and `kill` see like any other, and its memory is only what
+- **Ordinary processes.** Each guest session, such as an Android and all its
+  apps, is one macOS process, which Activity Monitor and `kill` see like any other, and its memory is only what
   the guest processes use.
 
 What it gives up:

@@ -32,6 +32,7 @@ mod poll;
 mod process;
 mod process_vm;
 mod ptrace;
+mod reading;
 mod record_lock;
 mod route;
 mod seccomp;
@@ -70,6 +71,7 @@ pub(crate) use pi_futex::PiQueue;
 pub use process::NewProcess;
 pub(crate) use process_vm::may_access;
 pub(crate) use ptrace::Tracee;
+pub use reading::Reading;
 pub(crate) use signal::ThreadSignals;
 pub use signal::{ExternalSignal, SigAction, SignalOutcome, SignalState};
 pub(crate) use thread::RestartBlock;
@@ -122,6 +124,10 @@ pub enum SyscallResult {
     /// The call waits for the disk: the runtime runs this with the process
     /// unlocked, and the guest gets what it gives in `x0`.
     Flush(Flush),
+    /// The call reads much of a file: the runtime does this with the process
+    /// unlocked, and passes what it gives to [`Process::finish_reading`],
+    /// whose value the guest gets in `x0`.
+    Read(Reading),
     /// A vendor's call waits: as for [`SyscallResult::Flush`].
     Wait(Rest),
 }
@@ -210,7 +216,7 @@ impl Process {
         let ids = self.ids();
         let result = match number {
             nr::READ => return outcome(self.sys_read(a0, a1, a2)),
-            nr::PREAD64 => self.sys_pread64(a0, a1, a2, a3),
+            nr::PREAD64 => return outcome(self.sys_pread64(a0, a1, a2, a3)),
             nr::PWRITE64 => self.sys_pwrite64(a0, a1, a2, a3),
             nr::TRUNCATE => self.sys_truncate(a0, a1),
             nr::FTRUNCATE => self.sys_ftruncate(a0, a1),

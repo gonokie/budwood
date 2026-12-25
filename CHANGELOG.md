@@ -619,6 +619,9 @@ then beta.
 
 ### Fixed
 
+- A program's other threads go on while one reads much of a file, so that
+  games hitch less as they load what comes into sight
+  ([#474](https://github.com/gonokie/budwood/issues/474)).
 - Games no longer take the Mac for one with a single processor: there are
   `/proc/cpuinfo` and how fast each processor gets
   ([#470](https://github.com/gonokie/budwood/issues/470)).

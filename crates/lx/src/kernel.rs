@@ -20,6 +20,7 @@ use crate::alarm::Alarms;
 use crate::binder;
 use crate::bpf;
 use crate::cgroup::Cgroups;
+use crate::creds::Credentials;
 use crate::errno::Errno;
 use crate::fs::record_lock::RecordLocks;
 use crate::fs::{DatagramService, Ending, Name, Namespace, OpenFile, StreamService};
@@ -270,7 +271,8 @@ struct ProcessNode {
     ppid: u32,
     pgid: u32,
     sid: u32,
-    uid: u32,
+    /// Its credentials, as they last were.
+    creds: Credentials,
     /// The main thread's name.
     name: [u8; 16],
     exit_signal: Option<Signal>,
@@ -340,6 +342,8 @@ pub struct Kernel {
     vendor: OnceLock<Arc<dyn Vendor>>,
     /// The Mac's network, if programs may use it.
     network: OnceLock<Network>,
+    /// The group that sees every process, if others do not.
+    sees_processes: OnceLock<u32>,
     /// Files the runtime provides and changes, by canonical guest path: the
     /// host file each open opens, and its identity for shared futexes.
     live: RwLock<BTreeMap<Vec<u8>, LiveFile>>,
@@ -411,6 +415,7 @@ impl Kernel {
         let pgid = process.pgid();
         let sid = process.sid();
         let name = process.leader().name;
+        let creds = process.credentials().clone();
         let exit_signal = process.exit_signal();
         let auto_reap = process.auto_reap();
         let no_cldstop = process.no_cldstop();
@@ -432,7 +437,7 @@ impl Kernel {
                 ppid: ids.ppid,
                 pgid,
                 sid,
-                uid: ids.uid,
+                creds,
                 name,
                 exit_signal,
                 auto_reap,
@@ -652,7 +657,7 @@ impl Kernel {
             node.waiters.clear();
             node.ending.ended();
             let ppid = node.ppid;
-            let uid = node.uid;
+            let uid = node.creds.uid.real;
             let exit_signal = node.exit_signal;
 
             let parent_alive = tree
@@ -720,7 +725,7 @@ impl Kernel {
             }
         };
         node.job_event = Some(event);
-        let (ppid, uid) = (node.ppid, node.uid);
+        let (ppid, uid) = (node.ppid, node.creds.uid.real);
         let parent = tree.nodes.get(&ppid)?;
         if parent.exited.is_some() {
             return None;
@@ -847,7 +852,7 @@ impl Kernel {
                 if let Some(status) = status {
                     ready = Some(ReapedChild {
                         pid: child_pid,
-                        uid: node.uid,
+                        uid: node.creds.uid.real,
                         status,
                     });
                     break;
@@ -948,11 +953,18 @@ impl Kernel {
         Ok(())
     }
 
-    /// Records `pid`'s new real user ID, which its parent's `SIGCHLD` shows.
-    pub(crate) fn set_uid(&self, pid: u32, uid: u32) {
+    /// Records the credentials process `pid` now has.
+    pub(crate) fn set_credentials(&self, pid: u32, creds: &Credentials) {
         if let Some(node) = lock(&self.tree).nodes.get_mut(&pid) {
-            node.uid = uid;
+            node.creds.clone_from(creds);
         }
+    }
+
+    /// The credentials of process `pid`, running or a zombie. Needs no
+    /// process's lock.
+    pub(crate) fn credentials_of(&self, pid: u32) -> Option<Credentials> {
+        let tree = lock(&self.tree);
+        tree.nodes.get(&pid).map(|node| node.creds.clone())
     }
 
     /// Records the new name of `pid`'s main thread.
@@ -982,7 +994,7 @@ impl Kernel {
             ppid: node.ppid,
             pgid: node.pgid,
             sid: node.sid,
-            uid: node.uid,
+            uid: node.creds.uid.real,
         })
     }
 
@@ -1032,6 +1044,18 @@ impl Kernel {
     /// The network programs may use.
     pub(crate) fn network(&self) -> Option<&Network> {
         self.network.get()
+    }
+
+    /// Hides from each process those it may not trace, as if they did not
+    /// exist, unless it is in group `except`: what `/proc` mounted with
+    /// `hidepid=2,gid=<except>` does.
+    pub fn hide_processes(&self, except: u32) {
+        let _ = self.sees_processes.set(except);
+    }
+
+    /// The group that sees every process, if others do not.
+    pub(crate) fn sees_processes(&self) -> Option<u32> {
+        self.sees_processes.get().copied()
     }
 
     /// Has `vendor` answer the calls of the vendor's libraries, unless
@@ -1761,7 +1785,7 @@ mod tests {
         };
         let (child, _) = process_of(&kernel, ids, Path::new("/"));
         let child = kernel.add(child).unwrap();
-        kernel.set_uid(ids.pid, 10057);
+        kernel.set_credentials(ids.pid, &Credentials::new(10057, 10057));
         let notice = kernel.record_exit(ids.pid, ExitStatus::Exited(0)).unwrap();
         let expected = SigInfo::child(Signal::SIGCHLD, ids.pid, 10057, 1, 0);
         assert_eq!(notice.info.bytes(), expected.bytes());

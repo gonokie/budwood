@@ -382,6 +382,7 @@ fn run(
         shared_storage,
         shared_system,
         cgroups: init_services.is_some(),
+        sees_processes: init_services.is_some().then_some(android::READPROC),
         binder_services,
         properties: property_service,
         bpf,

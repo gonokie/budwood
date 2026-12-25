@@ -431,6 +431,9 @@ then beta.
   app has, nor raise the priority of the one in front: `setpriority`,
   `sched_setscheduler` and the like now take other processes' threads.
 - `linkat`, and `O_TMPFILE` for files that get their name once written.
+- Android's apps see only their own processes in `/proc`, as on a device; those
+  in the `readproc` group, such as system_server, see every one
+  ([#326](https://github.com/gonokie/budwood/issues/326)).
 
 ### Changed
 

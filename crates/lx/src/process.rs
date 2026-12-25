@@ -294,7 +294,7 @@ impl Process {
     ) -> T {
         let result = change(&mut self.creds);
         (self.ids.uid, self.ids.gid) = (self.creds.uid.real, self.creds.gid.real);
-        self.kernel.set_uid(self.ids.pid, self.ids.uid);
+        self.kernel.set_credentials(self.ids.pid, &self.creds);
         result
     }
 
@@ -819,7 +819,7 @@ impl Process {
     }
 
     fn apply_exec_metadata(&mut self, named: &[u8], loaded: Loaded, resolved_guest: Vec<u8>) {
-        self.creds.exec();
+        self.change_credentials(Credentials::exec);
         self.thread().security.lock().exec();
         // Linux names the thread after the last component of the path it was
         // given, even a link's: toybox run as `cat` is `cat`.

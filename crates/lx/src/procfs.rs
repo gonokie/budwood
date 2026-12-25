@@ -414,6 +414,30 @@ impl Process {
             || self.generated_file(path).is_some()
     }
 
+    /// Whether process `pid` exists as far as this one can tell from `/proc`
+    /// (see [`Kernel::hide_processes`]).
+    fn sees(&self, pid: u32) -> bool {
+        let Some(group) = self.kernel().sees_processes() else {
+            return true;
+        };
+        let own = self.credentials();
+        let may_trace = |other: Credentials| may_access(own, &other);
+        pid == self.ids().pid
+            || own.in_group(group)
+            || self.kernel().credentials_of(pid).is_some_and(may_trace)
+    }
+
+    /// Whether canonical guest path `path` is below the directory of a
+    /// process this one does not see.
+    fn is_hidden(&self, path: &[u8]) -> bool {
+        let below = path.strip_prefix(b"/proc/").unwrap_or_default();
+        let first = below.split(|&b| b == b'/').next();
+        let owner = first
+            .and_then(id)
+            .and_then(|tid| self.kernel().process_of_thread(tid));
+        owner.is_some_and(|pid| !self.sees(pid))
+    }
+
     /// The directory the runtime lists at canonical guest path `path`, or
     /// `None` if it is not one. Slashes may follow a directory's name.
     pub(crate) fn generated_listing(&self, mut path: &[u8]) -> Option<Listing> {
@@ -426,7 +450,10 @@ impl Process {
         let own = self.ids().pid;
         // Any of its threads names a process, though only the first is listed.
         // An ended one's ID is in use until its parent collects it.
-        let owner = |tid| self.kernel().process_of_thread(tid);
+        let owner = |tid| {
+            let pid = self.kernel().process_of_thread(tid)?;
+            self.sees(pid).then_some(pid)
+        };
         let pid = if process == b"self" {
             own
         } else {
@@ -511,6 +538,9 @@ impl Process {
                 b"mounts" => Some(self.root().list_mounts()),
                 _ => self.process_file(rest, true),
             };
+        }
+        if self.is_hidden(path) {
+            return None;
         }
         if let Some(file) = ProcessFile::at(path, self.credentials()) {
             return self.other_file(file);
@@ -1411,6 +1441,74 @@ mod tests {
         lock(&other).abandon_thread(tid);
         assert_eq!(names(&p, "/proc/77/task").unwrap(), ["77"]);
         assert_eq!(names(&p, &of_thread), None);
+    }
+
+    #[test]
+    fn a_process_sees_those_it_may_trace_if_others_are_hidden() {
+        use crate::kernel::ExitStatus;
+
+        let (mut p, scratch, other) = two();
+        let tid = lock(&other).add_thread(0);
+        let kernel = Arc::clone(p.kernel());
+        kernel.cgroups().enter(4242, 0);
+        kernel.cgroups().enter(77, 4242);
+        let paths = [
+            "/proc/77/stat".to_owned(),
+            "/proc/77/status".to_owned(),
+            "/proc/77/cmdline".to_owned(),
+            "/proc/77/comm".to_owned(),
+            "/proc/77/attr/current".to_owned(),
+            "/proc/77/cgroup".to_owned(),
+            format!("/proc/77/task/{tid}/stat"),
+            format!("/proc/{tid}/status"),
+        ];
+        let directories = [
+            "/proc/77".to_owned(),
+            "/proc/77/".to_owned(),
+            "/proc/77/task".to_owned(),
+            format!("/proc/77/task/{tid}"),
+            format!("/proc/{tid}"),
+        ];
+        let mut check = |creds: Credentials, seen: bool, what: &str| {
+            p.set_credentials(creds);
+            for path in &paths {
+                let file = read(&mut p, scratch, path);
+                assert_eq!(file.is_ok(), seen, "{what}: {path}: {file:?}");
+                assert!(seen || file == NOT_FOUND, "{what}: {path}");
+            }
+            for path in &directories {
+                let listing = p.generated_listing(path.as_bytes());
+                assert_eq!(listing.is_some(), seen, "{what}: {path}");
+            }
+            // Itself, always.
+            for path in ["/proc/self/stat", "/proc/4242/stat", "/proc/4242/cgroup"] {
+                assert!(read(&mut p, scratch, path).is_ok(), "{what}: {path}");
+            }
+            assert!(p.generated_listing(b"/proc/4242/task").is_some());
+            assert!(read(&mut p, scratch, "/proc/meminfo").is_ok());
+        };
+        let app = || Credentials::new(10001, 10001);
+        check(app(), true, "as Linux is by default");
+        kernel.hide_processes(3009);
+        check(app(), false, "another app");
+        check(Credentials::new(10056, 10001), false, "another group");
+        check(Credentials::new(10056, 10056), true, "the same app");
+        check(Credentials::new(0, 0), true, "root");
+        let service = |group| Credentials::service(1000, 1000, &[group], None);
+        check(service(3009), true, "in the group");
+        check(service(3008), false, "in another group");
+        // As its user is now, and was when it ended.
+        lock(&other).set_credentials(app());
+        check(app(), true, "one that became the same user");
+        lock(&other).abandon_thread(tid);
+        // Its parent is there to collect it.
+        let reader = kernel.add(p).unwrap();
+        kernel.record_exit(77, ExitStatus::Exited(0));
+        drop(other);
+        let mut p = lock(&reader);
+        assert!(read(&mut p, scratch, "/proc/77/stat").is_ok());
+        p.set_credentials(Credentials::new(10002, 10002));
+        assert_eq!(read(&mut p, scratch, "/proc/77/stat"), NOT_FOUND);
     }
 
     #[test]

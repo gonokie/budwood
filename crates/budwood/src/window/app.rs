@@ -92,9 +92,14 @@ struct App {
     /// How far it was turned for the shape that the window has. Used on the
     /// main thread only.
     shaped: AtomicI32,
-    /// Whether the display is on its side when the app is as usual: as it was at
-    /// first, or since the user gave the window another shape.
+    /// Whether the display is on its side when the app is as usual: as it was
+    /// soon after the start, or after the user gave the window another shape.
+    /// None until then.
     usual: Mutex<Option<bool>>,
+    /// The sides it had before it was last made wide or tall, and has since.
+    sides: Mutex<Option<[(f64, f64); 2]>>,
+    /// Whether the user has just rotated it, which the app may not take.
+    rotated: AtomicBool,
     /// Whether Android is to hear of a new size soon.
     resizing: AtomicBool,
     /// Whether it shows anything, and how often that changed.
@@ -371,16 +376,15 @@ unsafe extern "C" fn rests(_: Id, _: Id, notification: Id) {
 unsafe extern "C" fn formed(_: Id, _: Id, notification: Id) {
     if let Some(app) = said_by(notification) {
         app.reshape();
-        // Android may yet turn the display for this shape.
-        *lock(&app.usual) = None;
-        if let Some(&id) = app.id.get() {
-            after(TURNS, usual, without_provenance_mut(number(id)));
-        }
+        app.has_new_shape();
     }
 }
 
 unsafe extern "C" fn usual(id: *mut c_void) {
     if let Some(app) = on(id) {
+        app.rotated.store(false, Ordering::Relaxed);
+        let turn = Turn::from_rotation(app.shaped.load(Ordering::Relaxed)).unwrap_or_default();
+        *lock(&app.usual) = Some(turn.is_sideways());
         pooled(|| app.remember());
     }
 }
@@ -457,7 +461,7 @@ unsafe extern "C" fn appear(id: *mut c_void) {
     if let Some(app) = on(id) {
         pooled(|| {
             send!(app.spinner, c"removeFromSuperview"; ());
-            app.remember();
+            app.has_new_shape();
             // It is there already if it is alone, and may be behind others.
             if !is_alone() {
                 send!(app.window, c"makeKeyAndOrderFront:", null_mut() => Id; ());
@@ -587,6 +591,19 @@ pub(super) fn make_mac_app() {
     }
 }
 
+/// Makes the window that is used wide if it is tall, and tall if it is wide.
+/// Whether it is an app's.
+pub(super) fn rotate() -> bool {
+    let mac = send!(class(c"NSApplication"), c"sharedApplication"; Id);
+    let used = of(send!(mac, c"keyWindow"; Id));
+    // None is while another Mac app is in front.
+    let app = used.or_else(|| open_ones().first().filter(|_| is_alone()).cloned());
+    if let Some(app) = &app {
+        app.rotate();
+    }
+    app.is_some() || is_alone()
+}
+
 /// Tells the app whose window `event` is in of it. Whether it is in any, and
 /// if so whether AppKit is not to have it too.
 pub(super) fn heard(event: Id) -> Option<bool> {
@@ -696,6 +713,8 @@ impl App {
             turn: AtomicI32::new(0),
             shaped: AtomicI32::new(0),
             usual: Mutex::default(),
+            sides: Mutex::default(),
+            rotated: AtomicBool::new(false),
             resizing: AtomicBool::new(false),
             filled: AtomicBool::new(false),
             changes: AtomicU32::new(0),
@@ -712,6 +731,7 @@ impl App {
         ] {
             observe(observer(), window, method, what);
         }
+        super::controls::add_to_app(window);
         lock(&OPEN).push(Arc::clone(&app));
         app.describe(&label);
         Some(app)
@@ -873,6 +893,40 @@ impl App {
             self.fit();
             return;
         }
+        self.swap_sides();
+        self.remember();
+        if self.rotated.swap(false, Ordering::Relaxed) {
+            // The app does not take what the user asked for.
+            beep();
+        }
+    }
+
+    /// Has the window be the other of wide and tall, if the app takes that.
+    fn rotate(&self) {
+        let turn = Turn::from_rotation(self.turn.load(Ordering::Relaxed)).unwrap_or_default();
+        let is_full = send!(self.window, c"styleMask"; u64) & FILLS != 0;
+        // The app has it turned already, and would again.
+        if turn.is_sideways() || is_full || !self.filled.load(Ordering::Relaxed) {
+            return beep();
+        }
+        self.rotated.store(true, Ordering::Relaxed);
+        self.swap_sides();
+        self.has_new_shape();
+    }
+
+    /// It has its first shape, or another from the user. What Android makes of
+    /// that is as usual from then on.
+    fn has_new_shape(&self) {
+        // Android may yet turn the display for this shape.
+        *lock(&self.usual) = None;
+        if let Some(&id) = self.id.get() {
+            after(TURNS, usual, without_provenance_mut(number(id)));
+        }
+    }
+
+    /// Makes the window as wide as it is tall, and as tall as it is wide, on
+    /// the screen.
+    fn swap_sides(&self) {
         let screen = send!(self.window, c"screen"; Id);
         let screen = if screen.is_null() {
             send!(class(c"NSScreen"), c"mainScreen"; Id)
@@ -883,10 +937,15 @@ impl App {
         let old = send!(self.window, c"frame"; Rect);
         let bounds = send!(self.view, c"bounds"; Rect);
         let bar = old.height - bounds.height;
-        let (width, height) = across(
-            (bounds.width, bounds.height),
-            (visible.width, visible.height - bar),
-        );
+        let is = (bounds.width, bounds.height);
+        let mut sides = lock(&self.sides);
+        let (width, height) = match *sides {
+            // It may have been larger than the screen lets it be this way.
+            Some([before, since]) if since == is => before,
+            _ => across(is, (visible.width, visible.height - bar)),
+        };
+        *sides = Some([is, (width, height)]);
+        drop(sides);
         let new = Rect {
             width,
             height: height + bar,
@@ -895,7 +954,6 @@ impl App {
         let new = super::around(new, old, visible);
         // Android hears of the size that this makes.
         send!(self.window, c"setFrame:display:", new => Rect, true => bool; ());
-        self.remember();
     }
 
     /// Keeps the window's size and place for the next time, unless it is only
@@ -906,8 +964,8 @@ impl App {
         if !self.filled.load(Ordering::Relaxed) || is_full {
             return;
         }
-        let is_sideways = turn.is_sideways();
-        if *lock(&self.usual).get_or_insert(is_sideways) == is_sideways {
+        let usual = *lock(&self.usual);
+        if usual.is_none_or(|usual| usual == turn.is_sideways()) {
             let name = place_name(&self.package);
             send!(self.window, c"saveFrameUsingName:", string(&name) => Id; ());
         }

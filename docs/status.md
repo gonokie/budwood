@@ -28,6 +28,8 @@ use. It grows one milestone and system call at a time, and today runs:
 - Binder (`/dev/binder`) and Android's `servicemanager`, with system
   properties that programs set and wait for, so Android's `service` tool
   finds and calls services through it.
+- Sound: Android mixes what apps play, and with a window the Mac plays it
+  ([#410](https://github.com/gonokie/budwood/issues/410)).
 
 ## Not yet
 
@@ -36,9 +38,7 @@ use. It grows one milestone and system call at a time, and today runs:
 - **An easy way to install an APK.** It takes a script inside Android.
 - **Google Play services**, which the image does not have, so apps that need
   them do not work ([#340](https://github.com/gonokie/budwood/issues/340)).
-- **Sound you can hear.** Android mixes what apps play for a speaker that
-  drops it ([#410](https://github.com/gonokie/budwood/issues/410)). There is
-  no microphone.
+- **A microphone.** Apps play sound through the Mac, but cannot listen.
 - **Android's own sound and video decoders.** The browser brings its own;
   apps that ask Android to decode find none.
 - **A camera and Wi-Fi.** Apps find a wired network rather than Wi-Fi

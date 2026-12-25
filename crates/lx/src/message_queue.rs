@@ -162,20 +162,9 @@ impl MessageQueue {
             }
             rest = after;
         }
-        self.skip(from, len);
-        true
-    }
-
-    /// Passes over up to `len` bytes, and returns how many there were.
-    pub fn discard(&self, len: u64) -> u64 {
-        let len = len.min(self.readable());
-        self.skip(self.counter(READ_AT).load(Ordering::Relaxed), len);
-        len
-    }
-
-    fn skip(&self, from: u64, len: u64) {
         let read = from.wrapping_add(len);
         self.counter(READ_AT).store(read, Ordering::Release);
+        true
     }
 
     /// Puts `message` in the queue, or does nothing and returns false if it
@@ -307,8 +296,9 @@ mod tests {
             assert!(!queue.read(&mut read), "it is empty");
         }
         assert!(queue.write(&[7; 8]), "all of it can be used");
-        assert_eq!(queue.discard(3), 3);
-        assert_eq!(queue.discard(100), 5);
+        assert!(queue.read(&mut [0; 3]));
+        assert!(!queue.read(&mut [0; 6]));
+        assert!(queue.read(&mut [0; 5]));
         assert_eq!(queue.readable(), 0);
     }
 
@@ -320,7 +310,7 @@ mod tests {
             queue.counter(WRITE_AT).store(written, Ordering::Relaxed);
             assert_eq!(queue.readable(), 0);
             assert!(!queue.read(&mut [0; 4]));
-            assert_eq!(queue.discard(4), 0);
+            assert!(!queue.read(&mut [0; 1]));
         }
         // Past the end of what they can count, they still do.
         queue.counter(READ_AT).store(u64::MAX, Ordering::Relaxed);

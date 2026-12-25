@@ -434,8 +434,10 @@ then beta.
 - Android's apps see only their own processes in `/proc`, as on a device; those
   in the `readproc` group, such as system_server, see every one
   ([#326](https://github.com/gonokie/budwood/issues/326)).
-- Android's own `audioserver` runs, with a speaker of budwood's: apps play
-  sound at the pace a speaker takes it. Nothing is heard yet
+- Android's own `audioserver` runs, with a speaker of budwood's: with a window,
+  the Mac plays what apps play, and Android knows when each sound is heard,
+  so video keeps in step. Without a window, or where the Mac has no output,
+  it is dropped at the pace a speaker would take it
   ([#410](https://github.com/gonokie/budwood/issues/410)).
 - Futexes that the kernel hands from thread to thread (`FUTEX_LOCK_PI`), which
   `audioserver`'s mutexes are. Waiting for one raises no one's priority

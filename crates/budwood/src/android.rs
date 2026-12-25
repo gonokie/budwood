@@ -55,6 +55,9 @@ const DEVICE_PROPERTIES: &[(&str, &str)] = &[
     // It has no buttons of its own: Android draws a navigation bar, and
     // tells the launcher, whose taskbar is that bar, what is behind it.
     ("qemu.hw.mainkeys", "0"),
+    // As loud as it goes, until someone turns it down: the Mac has a volume
+    // of its own.
+    ("ro.config.media_vol_default", "15"),
     ("ro.dalvik.vm.enable_uffd_gc", "true"),
     ("ro.property_service.version", "2"),
     ("ro.zygote.disable_gl_preload", "true"),

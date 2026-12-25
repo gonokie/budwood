@@ -8,9 +8,12 @@
 //! room for more, which is what keeps audioserver, and with it every app
 //! that plays sound, to the time of a speaker.
 //!
-//! Nothing is heard yet: the samples are dropped once they would have
-//! played. The states a stream goes through, and what each command does in
-//! them, are `StreamDescriptor`'s in Android's audio HAL.
+//! With a window, the Mac plays it ([`crate::core_audio`]). Without one, or
+//! where the Mac has no output, the samples are dropped once they would have
+//! played, and Android cannot tell.
+//!
+//! The states a stream goes through, and what each command does in them, are
+//! `StreamDescriptor`'s in Android's audio HAL.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +22,9 @@ use std::time::Duration;
 use lx::errno::Errno;
 use lx::kernel::Kernel;
 use lx::message_queue::MessageQueue;
+
+use crate::core_audio::Output;
+use crate::priority;
 
 /// Samples a second, of each channel.
 pub const RATE: u32 = 48_000;
@@ -66,13 +72,13 @@ enum State {
 }
 
 /// How long `frames` play.
-fn duration_of(frames: u64) -> Duration {
+pub(crate) fn duration_of(frames: u64) -> Duration {
     let nanos = frames.saturating_mul(1_000_000_000);
     Duration::from_nanos(nanos.div_ceil(RATE.into()))
 }
 
 /// How many whole frames play in `time`.
-fn frames_in(time: Duration) -> u64 {
+pub(crate) fn frames_in(time: Duration) -> u64 {
     let frames = time.as_nanos() * u128::from(RATE) / 1_000_000_000;
     u64::try_from(frames).unwrap_or(u64::MAX)
 }
@@ -188,28 +194,134 @@ impl Reply {
     }
 }
 
+/// Where a stream's sound goes.
+#[derive(Debug)]
+enum Sink {
+    /// Nowhere, in the time it would take.
+    Pace(Pace),
+    /// To the Mac's output.
+    Mac(Output),
+}
+
+impl Sink {
+    /// No sound, after `played` frames.
+    fn silent(capacity: u64, played: u64) -> Self {
+        Self::Pace(Pace {
+            written: played,
+            base: played,
+            ..Pace::new(capacity)
+        })
+    }
+
+    fn written(&self) -> u64 {
+        match self {
+            Self::Pace(pace) => pace.written,
+            Self::Mac(output) => output.written(),
+        }
+    }
+
+    fn played(&mut self, now: Duration) -> u64 {
+        match self {
+            Self::Pace(pace) => pace.played(now),
+            Self::Mac(output) => output.played(now),
+        }
+    }
+
+    fn is_done(&mut self, now: Duration) -> bool {
+        self.played(now) == self.written()
+    }
+
+    /// Plays from `now` on. False if the Mac no longer does.
+    fn play(&mut self, now: Duration) -> bool {
+        match self {
+            Self::Pace(pace) => {
+                pace.play(now);
+                true
+            }
+            Self::Mac(output) => output.play(),
+        }
+    }
+
+    fn pause(&mut self, now: Duration) {
+        match self {
+            Self::Pace(pace) => pace.pause(now),
+            Self::Mac(output) => output.pause(),
+        }
+    }
+
+    fn flush(&mut self, now: Duration) {
+        match self {
+            Self::Pace(pace) => pace.flush(now),
+            Self::Mac(output) => output.flush(),
+        }
+    }
+
+    fn room(&self, now: Duration) -> u64 {
+        match self {
+            Self::Pace(pace) => pace.room(now),
+            Self::Mac(output) => output.room(),
+        }
+    }
+
+    fn until_room(&self, frames: u64, now: Duration) -> Duration {
+        match self {
+            Self::Pace(pace) => pace.until_room(frames, now),
+            Self::Mac(output) => output.until_room(frames),
+        }
+    }
+
+    /// Gives it `frames`, for which it has room.
+    fn write(&mut self, frames: &[u64]) {
+        match self {
+            Self::Pace(pace) => pace.written += frames.len() as u64,
+            Self::Mac(output) => output.write(frames),
+        }
+    }
+}
+
 /// A stream's state, apart from the queues it is reached through.
 #[derive(Debug)]
 struct Player {
     state: State,
-    pace: Pace,
+    sink: Sink,
+    /// Whether to play on the Mac, if it can.
+    heard: bool,
+    /// How many frames wait to be played at most.
+    capacity: u64,
     latency_ms: i32,
 }
 
 impl Player {
-    fn new(frames: u32) -> Self {
+    fn new(frames: u32, heard: bool) -> Self {
+        let capacity = (frames * BUFFERS).into();
         Self {
             state: State::Standby,
-            pace: Pace::new((frames * BUFFERS).into()),
+            sink: Sink::silent(capacity, 0),
+            heard,
+            capacity,
             latency_ms: latency_ms(frames),
         }
     }
 
-    fn reply(&self, status: i32, taken: u64, now: Duration) -> Reply {
+    /// Plays from `now` on: on the Mac if it is to be heard and macOS will,
+    /// and otherwise in silence, until the stream next leaves standby.
+    fn play(&mut self, now: Duration) {
+        if !self.sink.play(now) {
+            self.fall_silent(now);
+        }
+    }
+
+    /// Goes on without the Mac's output, which does not play.
+    fn fall_silent(&mut self, now: Duration) {
+        self.sink = Sink::silent(self.capacity, self.sink.written());
+        self.sink.play(now);
+    }
+
+    fn reply(&mut self, status: i32, taken: u64, now: Duration) -> Reply {
         Reply {
             status,
             taken,
-            played: self.pace.played(now),
+            played: self.sink.played(now),
             at: now,
             latency_ms: self.latency_ms,
             state: self.state,
@@ -243,9 +355,20 @@ impl Player {
             return self.reply(INVALID_OPERATION, 0, now);
         };
         match tag {
-            command::FLUSH => self.pace.flush(now),
-            command::PAUSE => self.pace.pause(now),
-            command::START if next != State::Idle => self.pace.play(now),
+            command::FLUSH => self.sink.flush(now),
+            command::PAUSE => self.sink.pause(now),
+            command::START if next != State::Idle => self.play(now),
+            command::START if self.heard && matches!(self.sink, Sink::Pace(_)) => {
+                let played = self.sink.written();
+                if let Some(output) = Output::open(self.capacity, played) {
+                    self.sink = Sink::Mac(output);
+                }
+            }
+            command::STANDBY => {
+                if let Sink::Mac(output) = &mut self.sink {
+                    output.stop();
+                }
+            }
             _ => {}
         }
         self.state = next;
@@ -254,26 +377,26 @@ impl Player {
 
     /// Ends a drain whose last frame has played by `now`.
     fn settle(&mut self, now: Duration) {
-        if self.state == State::Draining && self.pace.is_done(now) {
-            self.pace.pause(now);
+        if self.state == State::Draining && self.sink.is_done(now) {
+            self.sink.pause(now);
             self.state = State::Idle;
         }
     }
 
     /// Begins to take a burst of `frames` at `now`: how many of them it
-    /// takes, and how long until it can.
-    fn begin_burst(&mut self, frames: u64, now: Duration) -> (u64, Duration) {
+    /// takes, once there is room.
+    fn begin_burst(&mut self, frames: u64, now: Duration) -> u64 {
         self.settle(now);
         match self.state {
             State::Idle | State::Active | State::Draining => {
                 self.state = State::Active;
-                self.pace.play(now);
-                (frames, self.pace.until_room(frames, now))
+                self.play(now);
+                frames
             }
             // They wait to be played, as far as there is room.
             State::Standby | State::Paused | State::DrainPaused => {
                 self.state = State::Paused;
-                (frames.min(self.pace.room(now)), Duration::ZERO)
+                frames.min(self.sink.room(now))
             }
         }
     }
@@ -290,22 +413,26 @@ pub struct Stream {
     pub replies: MessageQueue,
     /// The samples.
     pub data: MessageQueue,
+    /// Whether the Mac is to play it.
+    heard: bool,
     closed: AtomicBool,
 }
 
 impl Stream {
-    /// A stream whose buffer holds `frames`, which nothing serves yet.
+    /// A stream whose buffer holds `frames`, which nothing serves yet, for
+    /// the Mac to play if it is to be `heard`.
     ///
     /// # Errors
     ///
     /// The memory for its queues cannot be had.
-    pub fn new(frames: u32) -> Result<Self, Errno> {
+    pub fn new(frames: u32, heard: bool) -> Result<Self, Errno> {
         let queue = |name: &[u8], size, waits| MessageQueue::new(name, size, waits);
         Ok(Self {
             frames,
             commands: queue(b"audio commands", COMMAND_SIZE as u64, true)?,
             replies: queue(b"audio replies", REPLY_SIZE as u64, true)?,
             data: queue(b"audio", u64::from(frames) * u64::from(FRAME_SIZE), false)?,
+            heard,
             closed: AtomicBool::new(false),
         })
     }
@@ -329,7 +456,11 @@ impl Stream {
     }
 
     fn run(&self, kernel: &Kernel) {
-        let mut player = Player::new(self.frames);
+        if self.heard {
+            // Late, it would be heard.
+            priority::user_waits();
+        }
+        let mut player = Player::new(self.frames, self.heard);
         let mut message = [0; COMMAND_SIZE];
         let closed = || self.closed.load(Ordering::Acquire);
         while self.commands.read_waiting(kernel, &mut message, closed) {
@@ -352,11 +483,35 @@ impl Stream {
         };
         let frame = u64::from(FRAME_SIZE);
         let frames = bytes.min(self.data.readable()) / frame;
-        let (frames, wait) = player.begin_burst(frames, now());
+        let frames = player.begin_burst(frames, now());
+        wait_for_room(player, frames);
+        let mut samples = vec![0; usize::try_from(frames * frame).expect("in memory")];
+        if !self.data.read(&mut samples) {
+            return player.reply(BAD_VALUE, 0, now());
+        }
+        let samples = samples.as_chunks().0.iter();
+        let samples: Vec<u64> = samples.map(|&frame| u64::from_ne_bytes(frame)).collect();
+        player.sink.write(&samples);
+        player.reply(OK, frames * frame, now())
+    }
+}
+
+/// Waits until `player` has room for `frames`. An output that makes none for
+/// longer than wireless headphones take to start is given up: Android's sound
+/// goes on, unheard.
+fn wait_for_room(player: &mut Player, frames: u64) {
+    const TOO_LONG: Duration = Duration::from_secs(3);
+    let start = now();
+    loop {
+        let wait = player.sink.until_room(frames, now());
+        if wait.is_zero() {
+            return;
+        }
+        if now() - start > TOO_LONG && matches!(player.sink, Sink::Mac(_)) {
+            player.fall_silent(now());
+            return;
+        }
         std::thread::sleep(wait);
-        let taken = self.data.discard(frames * frame);
-        player.pace.written += taken / frame;
-        player.reply(OK, taken, now())
     }
 }
 
@@ -426,9 +581,10 @@ mod tests {
     /// The state after each of `commands`, sent at once to a player in
     /// `state` with something to play, or the status that refuses it.
     fn after(state: State, commands: &[(u8, i32)]) -> Vec<Result<State, i32>> {
-        let mut player = Player::new(MIN_FRAMES);
+        let mut player = Player::new(MIN_FRAMES, false);
         player.state = state;
-        player.pace.written = 100;
+        player.sink = Sink::silent(player.capacity, 0);
+        player.sink.write(&[0; 100]);
         let run = |&(tag, value): &(u8, i32)| {
             let reply = player.command(tag, value, at(0));
             if reply.status == OK {
@@ -480,13 +636,13 @@ mod tests {
 
     #[test]
     fn a_drain_ends_with_its_last_frame() {
-        let mut player = Player::new(MIN_FRAMES);
+        let mut player = Player::new(MIN_FRAMES, false);
         player.command(command::START, 0, at(0));
         assert_eq!(
-            player.begin_burst(MIN_FRAMES.into(), at(0)).1,
-            Duration::ZERO
+            player.begin_burst(MIN_FRAMES.into(), at(0)),
+            u64::from(MIN_FRAMES)
         );
-        player.pace.written += u64::from(MIN_FRAMES);
+        player.sink.write(&[0; MIN_FRAMES as usize]);
         player.command(command::DRAIN, 1, at(1));
         let status = |player: &mut Player, ms| player.command(command::GET_STATUS, 0, at(ms));
         assert_eq!(status(&mut player, 19).state, State::Draining);
@@ -498,12 +654,13 @@ mod tests {
     #[test]
     fn a_stream_that_does_not_play_takes_what_fits() {
         for state in [State::Standby, State::Paused, State::DrainPaused] {
-            let mut player = Player::new(MIN_FRAMES);
+            let mut player = Player::new(MIN_FRAMES, false);
             player.state = state;
-            player.pace.written = u64::from(MIN_FRAMES) + 100;
+            player.sink = Sink::silent(player.capacity, 0);
+            player.sink.write(&[0; MIN_FRAMES as usize + 100]);
             let taken = u64::from(MIN_FRAMES) - 100;
             let begun = player.begin_burst(MIN_FRAMES.into(), at(0));
-            assert_eq!(begun, (taken, Duration::ZERO));
+            assert_eq!(begun, taken);
             assert_eq!(player.state, State::Paused);
         }
     }
@@ -540,9 +697,43 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_for_the_mac_keeps_time_and_ends_whether_or_not_it_can_play() {
+        let kernel = Kernel::new();
+        let stream = Arc::new(Stream::new(MIN_FRAMES, true).unwrap());
+        Arc::clone(&stream).serve(Arc::clone(&kernel)).unwrap();
+        ask(&kernel, &stream, command::START, 0);
+        // Silence, so that no one hears the tests.
+        let buffer = vec![0; (MIN_FRAMES * FRAME_SIZE) as usize];
+        let bytes = i32::try_from(buffer.len()).unwrap();
+        let mut last = 0;
+        for _ in 0..12 {
+            assert!(stream.data.write(&buffer));
+            let reply = ask(&kernel, &stream, command::BURST, bytes);
+            assert_eq!((reply[0], reply[1], reply[12]), (0, bytes, 3));
+            assert!(reply[2] >= last, "it never goes back");
+            last = reply[2];
+        }
+        assert!(last > 0, "some was heard");
+        ask(&kernel, &stream, command::DRAIN, 1);
+        let start = std::time::Instant::now();
+        let end = loop {
+            let reply = ask(&kernel, &stream, command::GET_STATUS, 0);
+            if reply[12] == State::Idle as i32 {
+                break reply;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "it ends");
+            std::thread::sleep(MS);
+        };
+        assert_eq!(end[2], 12 * MIN_FRAMES.cast_signed(), "all of it was heard");
+        let rest = ask(&kernel, &stream, command::STANDBY, 0);
+        assert_eq!((rest[2], rest[12]), (end[2], State::Standby as i32));
+        stream.close(&kernel);
+    }
+
+    #[test]
     fn an_open_stream_takes_sound_at_the_pace_of_a_speaker() {
         let kernel = Kernel::new();
-        let stream = Arc::new(Stream::new(MIN_FRAMES).unwrap());
+        let stream = Arc::new(Stream::new(MIN_FRAMES, false).unwrap());
         Arc::clone(&stream).serve(Arc::clone(&kernel)).unwrap();
         assert_eq!(ask(&kernel, &stream, command::START, 0)[12], 2);
         let buffer = vec![0; (MIN_FRAMES * FRAME_SIZE) as usize];

@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use lx::binder::Sender;
 use lx::binder::host::{HostService, UNKNOWN_TRANSACTION, Version};
 use lx::binder::parcel::{Parcel, Reader};
-use lx::fs::Description;
-use lx::gralloc::{Buffer, Descriptor, NAME_SIZE, Refusal};
+use lx::fs::{Description, OpenFile};
+use lx::gralloc::{Buffer, Descriptor, HEADER_SIZE, NAME_SIZE, Refusal};
 use lx::syscall::gralloc::{HANDLE_INTS, buffer_file};
 
 use crate::mapper;
@@ -58,17 +58,31 @@ impl From<Refusal> for Error {
 
 /// `IAllocator`.
 #[derive(Debug)]
-pub struct Allocator {
-    /// The next buffer's number.
-    next: AtomicU64,
+pub struct Allocator;
+
+/// A new buffer as `asked`, with a number no other has, and its file.
+fn buffer(asked: Descriptor) -> Result<(Buffer, OpenFile), Error> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let buffer = Buffer::new(NEXT.fetch_add(1, Ordering::Relaxed), asked)?;
+    let file = buffer_file(&buffer).map_err(|_| Error::NoResources)?;
+    Ok((buffer, file))
 }
 
-impl Default for Allocator {
-    fn default() -> Self {
-        Self {
-            next: AtomicU64::new(1),
-        }
-    }
+/// A new buffer as `asked`, of 32-bit pixels, with what `draw` draws in it: it
+/// is given the pixels, all 0, and how far apart rows are.
+pub(crate) fn drawn(
+    asked: Descriptor,
+    draw: impl FnOnce(&mut [u32], usize),
+) -> Option<(Buffer, Arc<Description>)> {
+    let (buffer, file) = buffer(asked).ok()?;
+    let stride = usize::try_from(buffer.stride()).ok()?;
+    let height = usize::try_from(buffer.descriptor.height).ok()?;
+    let mut pixels = vec![0; stride.checked_mul(height)?];
+    draw(&mut pixels, stride);
+    // SAFETY: any bytes are a `u8`.
+    let (_, bytes, _) = unsafe { pixels.align_to::<u8>() };
+    let written = file.pwrite(bytes, HEADER_SIZE).ok()?;
+    (written == bytes.len()).then(|| (buffer, Arc::new(Description::from(file))))
 }
 
 /// The `BufferDescriptorInfo` a call carries, and whether it asks for
@@ -121,10 +135,8 @@ impl Allocator {
         let mut stride = 0;
         let mut files = Vec::new();
         for _ in 0..count {
-            let id = self.next.fetch_add(1, Ordering::Relaxed);
-            let buffer = Buffer::new(id, asked.clone())?;
+            let (buffer, file) = buffer(asked.clone())?;
             stride = buffer.stride();
-            let file = buffer_file(&buffer).map_err(|_| Error::NoResources)?;
             files.push(Arc::new(Description::from(file)));
         }
         let mut reply = Parcel::new();
@@ -176,7 +188,7 @@ impl HostService for Allocator {
 
 /// The HAL, by its name in servicemanager.
 pub fn service() -> (String, Arc<dyn HostService>) {
-    (NAME.to_owned(), Arc::new(Allocator::default()))
+    (NAME.to_owned(), Arc::new(Allocator))
 }
 
 #[cfg(test)]
@@ -190,7 +202,7 @@ mod tests {
     /// `options` options.
     fn request(width: i32, options: i32, count: i32) -> Vec<u8> {
         let mut p = Parcel::new();
-        p.interface_token(Allocator::default().descriptor())
+        p.interface_token(Allocator.descriptor())
             .i32(1)
             .parcelable(|d| {
                 d.i32(128);
@@ -212,7 +224,7 @@ mod tests {
     }
 
     fn call(code: u32, data: &[u8]) -> Parcel {
-        Allocator::default().call(code, data, SENDER).unwrap()
+        Allocator.call(code, data, SENDER).unwrap()
     }
 
     fn error(data: &[u8]) -> i32 {
@@ -246,13 +258,29 @@ mod tests {
 
     #[test]
     fn each_buffer_has_a_number_of_its_own() {
-        let allocator = Allocator::default();
-        for next in [3, 5] {
-            allocator
-                .call(ALLOCATE2, &request(1, 0, 2), SENDER)
-                .unwrap();
-            assert_eq!(allocator.next.load(Ordering::Relaxed), next);
-        }
+        let asked = |width| Descriptor {
+            name: Vec::new(),
+            width,
+            height: 2,
+            layers: 1,
+            format: 1,
+            usage: 0x333,
+            reserved: 0,
+        };
+        let numbers = [(); 3].map(|()| buffer(asked(1)).unwrap().0.id);
+        assert!(numbers[0] < numbers[1] && numbers[1] < numbers[2]);
+        // One that is drawn has the pixels where the mapper has them.
+        let (made, file) = drawn(asked(1), |pixels, stride| {
+            assert_eq!((pixels.len(), stride), (128, 64));
+            pixels[64] = 0x0403_0201;
+        })
+        .unwrap();
+        let (found, pixels) = lx::syscall::gralloc::pixels(&file).unwrap();
+        assert_eq!(found, made);
+        // SAFETY: the two rows are in the mapping.
+        let pixels = unsafe { pixels.base().cast::<[[u32; 64]; 2]>().read() };
+        assert_eq!((pixels[0][0], pixels[1][0]), (0, 0x0403_0201));
+        assert!(drawn(asked(0), |_, _| ()).is_none());
     }
 
     #[test]
@@ -313,10 +341,10 @@ mod tests {
 
     #[test]
     fn it_names_the_mapper() {
-        let data = reply(&Allocator::default(), GET_IMAPPER_LIBRARY_SUFFIX).unwrap();
+        let data = reply(&Allocator, GET_IMAPPER_LIBRARY_SUFFIX).unwrap();
         let mut r = Reader::new(&data);
         assert_eq!(r.i32(), Some(0));
         assert_eq!(r.string(), Some(Some("budwood".to_owned())));
-        assert_eq!(reply(&Allocator::default(), 5), Err(UNKNOWN_TRANSACTION));
+        assert_eq!(reply(&Allocator, 5), Err(UNKNOWN_TRANSACTION));
     }
 }

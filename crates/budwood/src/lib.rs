@@ -9,6 +9,7 @@ pub mod apexservice;
 pub mod audio;
 pub mod audio_hal;
 pub mod bpfloader;
+mod capture;
 pub mod cli;
 pub mod compositor;
 pub mod connectivity;

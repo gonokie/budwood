@@ -30,8 +30,7 @@
 //!   to have: plain sRGB too, also for wide colours. An app's renderer stops
 //!   the app if it cannot have it.
 //! - The display's power: the window is dark while Android has it off.
-//! - No pictures of what is shown. Who asks for one is told at once that
-//!   there is none.
+//! - Pictures of the display and of layers ([`crate::capture`]).
 //! - Boot display modes and brightness are unsupported; every other call
 //!   is an unsupported operation.
 //!
@@ -48,8 +47,9 @@ use lx::binder::host::{BAD_VALUE, HostService, Objects, UNKNOWN_TRANSACTION};
 use lx::binder::parcel::{EX_UNSUPPORTED_OPERATION, Parcel, Reader};
 use lx::fs::{Description, SocketType, Ucred, UnixSocket};
 
+use crate::capture;
 use crate::scene::Screen;
-use crate::transactions::Transactions;
+use crate::transactions::{Composer, Transactions};
 use crate::vsync::{Connection, Vsync};
 
 /// The compositor's name in servicemanager.
@@ -69,11 +69,6 @@ const GET_STATIC_DISPLAY_INFO: u32 = 12;
 const GET_DYNAMIC_DISPLAY_INFO_FROM_ID: u32 = 13;
 const GET_DYNAMIC_DISPLAY_INFO_FROM_TOKEN: u32 = 14;
 const GET_BOOT_DISPLAY_MODE_SUPPORT: u32 = 19;
-/// These are one-way, and tell a listener once there is a picture. Android
-/// waits seconds for that, also before it turns the display off.
-const CAPTURE_DISPLAY: u32 = 26;
-const CAPTURE_DISPLAY_BY_ID: u32 = 27;
-const CAPTURE_LAYERS: u32 = 29;
 const GET_COMPOSITION_PREFERENCE: u32 = 34;
 const GET_DESIRED_DISPLAY_MODE_SPECS: u32 = 47;
 const GET_DISPLAY_BRIGHTNESS_SUPPORT: u32 = 48;
@@ -264,24 +259,6 @@ fn present(write: impl FnOnce(&mut Parcel)) -> Result<Parcel, i32> {
     Ok(reply)
 }
 
-/// `IScreenCaptureListener`'s call.
-const ON_SCREEN_CAPTURE_COMPLETED: u32 = 1;
-
-/// `onScreenCaptureCompleted(results)`'s parcel for a picture that could not
-/// be taken.
-fn no_picture() -> Parcel {
-    /// `INVALID_OPERATION`.
-    const STATUS: i32 = -38;
-    let mut call = Parcel::new();
-    call.interface_token("android.gui.IScreenCaptureListener");
-    // It is there. No buffer, and no fence but why.
-    call.i32(1).bool(false).bool(false).i32(STATUS);
-    // Nothing secure nor of a high range in it; its colours; no gain map, and
-    // the ratio of its range.
-    call.bool(false).bool(false).i32(0).bool(false).f32(1.0);
-    call
-}
-
 /// `HWC_POWER_MODE_OFF`. The others show something, if only a dim clock.
 const POWER_OFF: i32 = 0;
 
@@ -319,8 +296,8 @@ pub struct Compositor {
     vsync: Arc<Vsync>,
     /// Whom those told of windows answer.
     publisher: Arc<dyn HostService>,
-    /// Where the display is shown, if it is.
-    screen: OnceLock<Arc<dyn Screen>>,
+    /// What puts the layers on the display.
+    composer: OnceLock<Arc<Composer>>,
 }
 
 impl Compositor {
@@ -331,7 +308,7 @@ impl Compositor {
             token: Arc::new(Token),
             layers: Arc::default(),
             publisher: Arc::new(Publisher),
-            screen: OnceLock::new(),
+            composer: OnceLock::new(),
             vsync: Vsync::new(DISPLAY_ID, display.period().unsigned_abs()),
         }
     }
@@ -340,22 +317,41 @@ impl Compositor {
     /// display is shown on `screen`, if there is one.
     pub fn transactions(&self, screen: Option<Arc<dyn Screen>>) -> Transactions {
         let size = (self.display.width, self.display.height);
-        if let Some(screen) = &screen {
-            // There is one, which main gives once.
-            let _ = self.screen.set(Arc::clone(screen));
-        }
-        Transactions::new(
+        let transactions = Transactions::new(
             Arc::clone(&self.layers),
             Arc::clone(&self.vsync),
             screen,
             size,
-        )
+        );
+        // There is one, which main makes once.
+        let _ = self.composer.set(Arc::clone(transactions.composer()));
+        transactions
     }
 }
 
 impl HostService for Compositor {
     fn descriptor(&self) -> &str {
         "android.gui.ISurfaceComposer"
+    }
+
+    fn call_with_objects(
+        &self,
+        code: u32,
+        data: &[u8],
+        objects: &Objects,
+        sender: Sender,
+    ) -> Result<Parcel, i32> {
+        if let Some(composer) = self.composer.get() {
+            if (capture::DISPLAY..=capture::LAYERS).contains(&code) {
+                return composer.capture(code, data, objects, sender);
+            }
+            // Whether it may have pictures takes a while to find out.
+            if code == CREATE_CONNECTION {
+                composer.may(sender);
+            }
+        }
+        let binders: Vec<u32> = objects.binders.iter().map(|&(_, handle)| handle).collect();
+        self.call_with_binders(code, data, &binders, sender)
     }
 
     fn call_with_binders(
@@ -377,12 +373,6 @@ impl HostService for Compositor {
                 Ok(reply)
             }
             (REMOVE_WINDOW_INFOS_LISTENER, _) => Parcel::ok(|_| {}),
-            // The listener is the last argument.
-            (CAPTURE_DISPLAY | CAPTURE_DISPLAY_BY_ID | CAPTURE_LAYERS, &[.., listener]) => {
-                let mut reply = unsupported(code, LAST_CALL)?;
-                reply.then_call(listener, ON_SCREEN_CAPTURE_COMPLETED, no_picture());
-                Ok(reply)
-            }
             _ => self.call(code, data, sender),
         }
     }
@@ -412,7 +402,7 @@ impl HostService for Compositor {
             }),
             SET_POWER_MODE => {
                 let on = power_mode(data).ok_or(BAD_VALUE)? != POWER_OFF;
-                if let Some(screen) = self.screen.get() {
+                if let Some(screen) = self.composer.get().and_then(|c| c.screen()) {
                     screen.light(on);
                 }
                 Parcel::ok(|_| {})
@@ -739,24 +729,6 @@ mod tests {
         }
         assert_eq!(*screen.0.lock().unwrap(), [false, true, true]);
         assert_eq!(call(&compositor, 9), Err(BAD_VALUE), "no mode");
-    }
-
-    #[test]
-    fn who_wants_a_picture_is_told_at_once_there_is_none() {
-        let compositor = Compositor::new(HEADLESS);
-        for code in [26, 27, 29] {
-            let reply = compositor.call_with_binders(code, &[], &[5, 7], SENDER);
-            let reply = reply.unwrap();
-            let [(7, 1, results)] = reply.calls() else {
-                panic!("{:?}", reply.calls());
-            };
-            let mut results = Reader::new(results.data());
-            let token = results.interface_token();
-            assert_eq!(token.as_deref(), Some("android.gui.IScreenCaptureListener"));
-            let fields = std::iter::from_fn(|| results.i32()).collect::<Vec<_>>();
-            let one = f(1.0).cast_signed();
-            assert_eq!(fields, [1, 0, 0, -38, 0, 0, 0, 0, one]);
-        }
     }
 
     #[test]

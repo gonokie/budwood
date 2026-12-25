@@ -337,6 +337,7 @@ impl Process {
         if own_files {
             self.copy_files(tid);
         }
+        self.thread_by_tid_mut(tid).tracee = self.follow(tid, false, 0);
         // Linux ignores failures to store the ID, as here: the thread
         // exists either way.
         let id = tid.to_le_bytes();
@@ -362,7 +363,12 @@ impl Process {
         tls: u64,
         child_tid: u64,
     ) -> Result<SyscallResult, SysError> {
-        let unknown = flags & !(FORK_EXTRAS + CLONE_VFORK + CSIGNAL);
+        let mut unknown = flags & !(FORK_EXTRAS + CLONE_VFORK + CSIGNAL);
+        // Bionic's crash handler makes a child so, which only ends. It gets a
+        // copy of the descriptors, which differs once either changes its own.
+        if flags == CLONE_FILES {
+            unknown = 0;
+        }
         if unknown != 0 {
             return Err(SysError::Unsupported(format!(
                 "clone flags {unknown:#x} for a process"
@@ -384,6 +390,8 @@ impl Process {
             child.borrow_memory();
         }
         let pid = child.ids().pid;
+        let tracee = self.follow(pid, flags & CLONE_VFORK != 0, sig_num);
+        child.thread_mut().tracee = tracee;
         let id = pid.to_le_bytes();
         if flags & CLONE_PARENT_SETTID != 0 {
             let _ = self.mm.write_user(parent_tid, &id);
@@ -848,6 +856,20 @@ mod tests {
         let again = child.current_tid();
         child.switch_to(again);
         assert_eq!(child.umask, 1);
+    }
+
+    #[test]
+    fn a_child_that_only_ends_may_share_descriptors() {
+        let (mut p, _) = process();
+        let mut fork = |flags| p.syscall(nr::CLONE, [flags, 0, 0, 0, 0, 0]);
+        assert!(matches!(fork(CLONE_FILES), Ok(SyscallResult::Fork(_))));
+        for flags in [CLONE_FILES | 17, CLONE_FILES | CLONE_FS] {
+            let made = fork(flags);
+            assert!(
+                matches!(made, Err(SyscallError::Unsupported(_))),
+                "{made:?}"
+            );
+        }
     }
 
     #[test]

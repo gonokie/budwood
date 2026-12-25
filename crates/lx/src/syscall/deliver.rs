@@ -78,10 +78,11 @@ pub struct Fault {
 
 impl Process {
     /// Whether the current thread has a signal to act on: one pending for
-    /// it or for the process that it does not block.
+    /// it or for the process that it does not block. Being to stop for a
+    /// tracer counts, as it ends sleeping calls the same way.
     pub fn has_deliverable_signal(&self) -> bool {
         let pending = self.thread().signals.pending.set() | self.signals.pending.set();
-        pending & !self.thread().signals.mask != 0
+        pending & !self.thread().signals.mask != 0 || self.stops_for_tracer()
     }
 
     /// Threads other than the current one that were sent a signal to act
@@ -332,6 +333,20 @@ mod tests {
 
     fn mask(p: &Process) -> u64 {
         p.thread().signals.mask
+    }
+
+    #[test]
+    fn a_signal_sent_to_a_thread_and_its_process_is_pending() {
+        let (mut p, scratch) = process();
+        let pid = u64::from(IDS.pid);
+        install(&mut p, scratch, SIGUSR1, SA_SIGINFO, 0);
+        for (number, args) in [
+            (nr::KILL, [pid, SIGUSR1, 0, 0, 0, 0]),
+            (nr::TGKILL, [pid, pid, SIGUSR1, 0, 0, 0]),
+        ] {
+            assert_eq!(p.syscall(number, args), ret(0));
+            assert!(p.has_deliverable_signal());
+        }
     }
 
     #[test]

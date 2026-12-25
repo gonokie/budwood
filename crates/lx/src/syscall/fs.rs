@@ -21,6 +21,7 @@ use crate::selinux::ContextQuery;
 pub(super) const AT_FDCWD: i32 = -100;
 /// `AT_FDCWD` as a raw argument.
 pub(super) const CWD: u64 = (AT_FDCWD as i64).cast_unsigned();
+const AT_SYMLINK_FOLLOW: u64 = 0x400;
 pub(super) const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_EACCESS: u64 = 0x200;
 const AT_NO_AUTOMOUNT: u64 = 0x800;
@@ -49,6 +50,7 @@ const FD_CLOEXEC: u64 = 1;
 const FS_IOC_ENABLE_VERITY: u64 = 0x4080_6685;
 const FS_IOC_MEASURE_VERITY: u64 = 0xc004_6686;
 /// A file's flags and the project it counts towards, of which none are kept.
+const FS_IOC_GETFLAGS: u64 = 0x8008_6601;
 const FS_IOC_FSGETXATTR: u64 = 0x801c_581f;
 const FS_IOC_FSSETXATTR: u64 = 0x401c_5820;
 
@@ -241,6 +243,22 @@ impl Process {
         Ok(directory(file)?.path().to_vec())
     }
 
+    /// The path at guest address `path`. If it starts at `dirfd` and that is a
+    /// directory the runtime lists, it is given from the root, by which what
+    /// the runtime makes up is known.
+    fn read_path_at(&mut self, dirfd: u64, path: u64) -> Result<Vec<u8>, SysError> {
+        let path = self.read_path(path)?;
+        if path.is_empty() || path.starts_with(b"/") {
+            return Ok(path);
+        }
+        let file = usize::try_from(dirfd_arg(dirfd)).ok();
+        let file = file.and_then(|fd| self.fds.get(fd).ok()?.host());
+        Ok(match file.filter(|file| file.listed().is_some()) {
+            Some(directory) => [directory.path(), b"/", &path].concat(),
+            None => path,
+        })
+    }
+
     /// Resolves `path` relative to `dirfd`, as the `*at` calls do. A
     /// followed `/proc/self` link leads to what it names, as on Linux, even
     /// if that has been renamed.
@@ -292,10 +310,10 @@ impl Process {
     }
 
     pub(super) fn sys_openat(&mut self, dirfd: u64, path: u64, flags: u64, mode: u64) -> SysResult {
-        let path = self.read_path(path)?;
+        let path = self.read_path_at(dirfd, path)?;
         let flags = OpenFlags((flags & 0xffff_ffff) as u32);
         if flags.has(OpenFlags::TMPFILE) {
-            return Err(SysError::Unsupported("O_TMPFILE".into()));
+            return self.open_temporary(dirfd, &path, flags, mode);
         }
         // An exclusive create must not follow a link to an existing file.
         let follow =
@@ -378,6 +396,36 @@ impl Process {
             }
         }
         self.open_resolved(&resolved, OpenFlags(OpenFlags::WRONLY), 0)
+    }
+
+    /// Makes a file without a name in the directory `path` (`O_TMPFILE`).
+    fn open_temporary(
+        &mut self,
+        dirfd: u64,
+        path: &[u8],
+        flags: OpenFlags,
+        mode: u64,
+    ) -> SysResult {
+        if !flags.has(OpenFlags::DIRECTORY) || flags.access() == OpenFlags::RDONLY {
+            return Err(Errno::EINVAL.into());
+        }
+        let directory = self.resolve_at(dirfd, path, Follow::Yes)?;
+        let meta = std::fs::metadata(&directory.host).map_err(|e| Errno::from_io(&e))?;
+        if !meta.is_dir() {
+            return Err(Errno::ENOTDIR.into());
+        }
+        if directory.kept.is_some() {
+            return Err(Errno::EOPNOTSUPP.into());
+        }
+        let ids = self.root().ids();
+        access::check_create(ids, self.credentials(), &directory.host.join("new"))?;
+        let mode = u32::try_from(mode & 0o7777).expect("masked") & !self.umask;
+        let file = OpenFile::temporary(&directory, flags, mode)?;
+        access::own_new(ids, self.credentials(), file.host_path())?;
+        let fd = self
+            .fds
+            .insert(Arc::new(file.into()), flags.has(OpenFlags::CLOEXEC))?;
+        Ok(fd as u64)
     }
 
     /// Opens what a path was found to name, from where it is kept.
@@ -707,6 +755,53 @@ impl Process {
         Ok(0)
     }
 
+    /// `linkat(olddirfd, oldpath, newdirfd, newpath, flags)`.
+    pub(super) fn sys_linkat(
+        &mut self,
+        [old_dirfd, old]: [u64; 2],
+        [new_dirfd, new]: [u64; 2],
+        flags: u64,
+    ) -> SysResult {
+        if flags & !(AT_SYMLINK_FOLLOW + AT_EMPTY_PATH) != 0 {
+            return Err(Errno::EINVAL.into());
+        }
+        let mut old = self.read_path(old)?;
+        let new = self.read_path(new)?;
+        let mut follow = Follow::No;
+        if old.is_empty() && flags & AT_EMPTY_PATH != 0 {
+            old = format!("/proc/self/fd/{}", fd_arg(old_dirfd)?).into_bytes();
+            follow = Follow::Yes;
+        } else if flags & AT_SYMLINK_FOLLOW != 0 {
+            follow = Follow::Yes;
+        }
+        if follow == Follow::Yes
+            && let Some(ProcEntry::Fd(fd)) = self.proc_entry(&old)
+            && !self.fds.get(fd)?.host_or(Errno::EXDEV)?.is_linkable()
+        {
+            return Err(Errno::ENOENT.into());
+        }
+        let old = self.resolve_at(old_dirfd, &old, follow)?;
+        let new = self.resolve_at(new_dirfd, &new, Follow::No)?;
+        // A FUSE file system's have one name. The host refuses directories.
+        if old.kept.as_ref().or(new.kept.as_ref()).is_some() {
+            return Err(Errno::EPERM.into());
+        }
+        let (ids, who) = (self.root().ids(), self.credentials());
+        // As `fs.protected_hardlinks` has it: one's own files, and those one
+        // may read and write.
+        if !access::belongs_to(ids, &old.host, who.uid.fs)
+            && !who.capable(cap::FOWNER)
+            && access::check_open(ids, who, &old.host, OpenFlags(OpenFlags::RDWR)).is_err()
+        {
+            return Err(Errno::EPERM.into());
+        }
+        self.kernel().cgroups().check_names_change(&new.host)?;
+        access::check_create(ids, who, &new.host)?;
+        std::fs::hard_link(&old.host, &new.host).map_err(|e| Errno::from_io(&e))?;
+        self.notify_created(&new.host);
+        Ok(0)
+    }
+
     pub(super) fn sys_unlinkat(&mut self, dirfd: u64, path: u64, flags: u64) -> SysResult {
         if flags & !AT_REMOVEDIR != 0 {
             return Err(Errno::EINVAL.into());
@@ -892,7 +987,7 @@ impl Process {
     /// The `struct stat` of the file at `path` from `dirfd`, or with
     /// `AT_EMPTY_PATH` of `dirfd` itself.
     fn stat_at(&mut self, dirfd: u64, path: u64, flags: u64) -> Result<[u8; STAT_SIZE], SysError> {
-        let path = self.read_path(path)?;
+        let path = self.read_path_at(dirfd, path)?;
         Ok(if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
             if dirfd_arg(dirfd) == AT_FDCWD {
                 let cwd = self.root().resolve(b"/", self.cwd(), Follow::Yes)?;
@@ -932,7 +1027,7 @@ impl Process {
         if mode & !0o7 != 0 || flags & !(AT_SYMLINK_NOFOLLOW | AT_EACCESS | AT_EMPTY_PATH) != 0 {
             return Err(Errno::EINVAL.into());
         }
-        let path = self.read_path(path)?;
+        let path = self.read_path_at(dirfd, path)?;
         // Binder devices are character devices anyone may read and write,
         // as Android's `ueventd` makes them.
         if self.is_binder_device(dirfd, &path) {
@@ -1050,7 +1145,7 @@ impl Process {
             .ok()
             .filter(|&s| s > 0)
             .ok_or(Errno::EINVAL)?;
-        let path = self.read_path(path)?;
+        let path = self.read_path_at(dirfd, path)?;
         let target = match self.proc_link(&path) {
             Some(target) => target?,
             None => {
@@ -1241,9 +1336,12 @@ impl Process {
             // every program must handle.
             // And no file system here is F2FS.
             // Nor does one keep flags or quotas.
-            TCGETS | TIOCGWINSZ | F2FS_IOC_GET_FEATURES | FS_IOC_FSGETXATTR | FS_IOC_FSSETXATTR => {
-                Err(Errno::ENOTTY.into())
-            }
+            TCGETS
+            | TIOCGWINSZ
+            | F2FS_IOC_GET_FEATURES
+            | FS_IOC_GETFLAGS
+            | FS_IOC_FSGETXATTR
+            | FS_IOC_FSSETXATTR => Err(Errno::ENOTTY.into()),
             // As an ext4 made without fs-verity.
             FS_IOC_ENABLE_VERITY | FS_IOC_MEASURE_VERITY if file.host().is_some() => {
                 Err(Errno::EOPNOTSUPP.into())
@@ -1411,7 +1509,8 @@ mod tests {
                 nr::OPENAT,
                 [CWD, missing, u64::from(OpenFlags::TMPFILE), 0, 0, 0]
             ),
-            Err(SyscallError::Unsupported("O_TMPFILE".into()))
+            err(Errno::EINVAL),
+            "neither for a directory nor to write"
         );
         assert_eq!(
             g.call(nr::OPENAT, [CWD, 0x10, 0, 0, 0, 0]),
@@ -1566,6 +1665,118 @@ mod tests {
         assert_eq!(g.call(nr::UNLINKAT, [CWD, link, 0, 0, 0, 0]), ret(0));
         assert!(g._dir.path().join("usr/lib/libc.so").exists());
         assert!(g._dir.path().join("lib").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn a_file_gets_its_name_once_written() {
+        const TMPFILE: u64 = (OpenFlags::TMPFILE | OpenFlags::DIRECTORY | OpenFlags::RDWR) as u64;
+        let mut g = Guest::new();
+        let etc = g._dir.path().join("etc");
+        let on_host = || std::fs::read_dir(&etc).unwrap().count();
+        let before = on_host();
+        let shown = |g: &mut Guest| {
+            let dir = g.open("/etc", u64::from(OpenFlags::DIRECTORY));
+            let buf = g.scratch + 8192;
+            let len = g.value(nr::GETDENTS64, [dir, buf, 4096, 0, 0, 0]);
+            g.call(nr::CLOSE, [dir, 0, 0, 0, 0, 0]).unwrap();
+            len
+        };
+        let listed = shown(&mut g);
+
+        let fd = g.open("/etc", TMPFILE);
+        assert_eq!(on_host(), before + 1);
+        assert_eq!(shown(&mut g), listed, "it has no name");
+        let text = g.string(0, "report");
+        assert_eq!(g.call(nr::WRITE, [fd, text, 6, 0, 0, 0]), ret(6));
+        let link = g.string(1, &format!("/proc/self/fd/{fd}"));
+        let new = g.string(2, "/etc/tombstone_00");
+        let name = [CWD, link, CWD, new, AT_SYMLINK_FOLLOW, 0];
+        assert_eq!(g.call(nr::LINKAT, name), ret(0));
+        assert_eq!(g.call(nr::LINKAT, name), err(Errno::EEXIST));
+        assert_eq!(g.call(nr::WRITE, [fd, text, 6, 0, 0, 0]), ret(6));
+        assert_eq!(g.call(nr::CLOSE, [fd, 0, 0, 0, 0, 0]), ret(0));
+        assert_eq!(
+            std::fs::read(etc.join("tombstone_00")).unwrap(),
+            b"reportreport"
+        );
+        assert_eq!(on_host(), before + 1, "only that name is left");
+
+        // By descriptor, unless it was not to have a name.
+        let fd = g.open("/etc", TMPFILE | u64::from(OpenFlags::EXCL));
+        let (empty, other) = (g.string(3, ""), g.string(4, "/etc/other"));
+        let by_fd = [fd, empty, CWD, other, AT_EMPTY_PATH, 0];
+        assert_eq!(g.call(nr::LINKAT, by_fd), err(Errno::ENOENT));
+        assert_eq!(g.call(nr::CLOSE, [fd, 0, 0, 0, 0, 0]), ret(0));
+        let fd = g.open("/etc", TMPFILE);
+        assert_eq!(
+            g.call(nr::LINKAT, [fd, empty, CWD, other, AT_EMPTY_PATH, 0]),
+            ret(0)
+        );
+
+        // Its mode is what the umask leaves of the one asked for.
+        let umask = g.value(nr::UMASK, [0o022, 0, 0, 0, 0, 0]);
+        let at = g.string(5, "/etc");
+        let fd = g.value(nr::OPENAT, [CWD, at, TMPFILE, 0o10_0662, 0, 0]);
+        let file = g.p.fds.get(to_usize(fd)).unwrap().host().unwrap();
+        let meta = std::fs::metadata(file.host_path()).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
+        assert_eq!(mode & 0o7777, 0o640);
+        g.value(nr::UMASK, [umask, 0, 0, 0, 0, 0]);
+
+        let mut made = |path: &str, flags| {
+            let path = g.string(5, path);
+            g.call(nr::OPENAT, [CWD, path, flags, 0o600, 0, 0])
+        };
+        assert_eq!(made("/etc/hosts", TMPFILE), err(Errno::ENOTDIR));
+        assert_eq!(made("/missing", TMPFILE), err(Errno::ENOENT));
+        let read_only = u64::from(OpenFlags::TMPFILE | OpenFlags::DIRECTORY);
+        assert_eq!(made("/etc", read_only), err(Errno::EINVAL));
+        assert_eq!(
+            made("/etc", TMPFILE & !u64::from(OpenFlags::DIRECTORY)),
+            err(Errno::EINVAL)
+        );
+    }
+
+    #[test]
+    fn hard_links() {
+        let mut g = Guest::new();
+        let etc = g._dir.path().join("etc");
+        let hosts = g.string(0, "/etc/hosts");
+        let new = g.string(1, "/etc/linked");
+        let link = |old, new, flags| [CWD, old, CWD, new, flags, 0];
+        assert_eq!(g.call(nr::LINKAT, link(hosts, new, 0)), ret(0));
+        std::fs::write(etc.join("hosts"), "changed").unwrap();
+        assert_eq!(std::fs::read(etc.join("linked")).unwrap(), b"changed");
+        let another = g.string(2, "/etc/another");
+        assert_eq!(
+            g.call(nr::LINKAT, link(hosts, another, 1)),
+            err(Errno::EINVAL)
+        );
+        let dir = g.string(3, "/etc");
+        assert_eq!(g.call(nr::LINKAT, link(dir, another, 0)), err(Errno::EPERM));
+        let empty = g.string(5, "");
+        assert_eq!(
+            g.call(nr::LINKAT, link(empty, another, 0)),
+            err(Errno::ENOENT)
+        );
+        // A link itself, unless it is to be followed; and a path is a path.
+        symlink("hosts", etc.join("alias")).unwrap();
+        let alias = g.string(6, "/etc/alias");
+        for (name, flags, is_link) in [
+            ("itself", 0, true),
+            ("by-path", AT_EMPTY_PATH, true),
+            ("target", AT_SYMLINK_FOLLOW, false),
+        ] {
+            let to = g.string(7, &format!("/etc/{name}"));
+            assert_eq!(g.call(nr::LINKAT, link(alias, to, flags)), ret(0));
+            let meta = etc.join(name).symlink_metadata().unwrap();
+            assert_eq!(meta.is_symlink(), is_link, "{name}");
+        }
+        let missing = g.string(4, "/etc/missing");
+        assert_eq!(
+            g.call(nr::LINKAT, link(missing, another, 0)),
+            err(Errno::ENOENT)
+        );
     }
 
     #[test]
@@ -2839,7 +3050,12 @@ mod tests {
             g.call(nr::IOCTL, [fd, TCGETS, 0, 0, 0, 0]),
             err(Errno::ENOTTY)
         );
-        for request in [F2FS_IOC_GET_FEATURES, FS_IOC_FSGETXATTR, FS_IOC_FSSETXATTR] {
+        for request in [
+            F2FS_IOC_GET_FEATURES,
+            FS_IOC_GETFLAGS,
+            FS_IOC_FSGETXATTR,
+            FS_IOC_FSSETXATTR,
+        ] {
             let asked = g.call(nr::IOCTL, [fd, request, 0, 0, 0, 0]);
             assert_eq!(asked, err(Errno::ENOTTY), "{request:#x}");
         }

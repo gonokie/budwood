@@ -764,7 +764,9 @@ impl Shared<'_> {
             Outcome::Exited(code) => ExitStatus::Exited(code),
             Outcome::Signaled { signal, .. } => ExitStatus::Signaled(signal),
         };
-        self.tell_parent(pid, |kernel| kernel.record_exit(pid, status))
+        let told = self.tell_parent(pid, |kernel| kernel.record_exit(pid, status));
+        self.kernel.end_tracing(pid);
+        told
     }
 
     /// Stops every thread of process `pid` until `SIGCONT`, records the stop
@@ -1039,8 +1041,8 @@ fn park_syscall(
     }
 }
 
-/// Parks a guest thread blocked on a `userfaultfd` page wait until `waiter`
-/// ends, freeing the worker's vCPU immediately.
+/// Parks a guest thread blocked on a `userfaultfd` page wait, or stopped for
+/// its tracer, until `waiter` ends, freeing the worker's vCPU immediately.
 fn park_page_wait(scheduler: &Arc<Scheduler>, ctx: ThreadContext, waiter: &Waiter) {
     let sched = Arc::clone(scheduler);
     waiter.on_end(move |_end| {
@@ -1490,7 +1492,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                 self.park_for_job_stop(process, None)?
             } else {
                 match self.deliver_signals(&mut process, None)? {
-                    SignalAction::Continue => self.resume(&mut process)?,
+                    SignalAction::Continue => self.resume_unless_traced(process)?,
                     SignalAction::Stop(outcome) => Next::Stop(outcome),
                     SignalAction::JobStop(signal) => {
                         self.park_for_job_stop(process, Some(signal))?
@@ -1773,7 +1775,28 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
         if yield_vcpu {
             return self.park_for_job_stop(process, None);
         }
-        self.resume(&mut process)
+        self.resume_unless_traced(process)
+    }
+
+    /// [`Self::resume`], unless the thread is to stop for its tracer: then it
+    /// is parked until that lets it go on. The vCPU must hold the program's
+    /// registers as an exception leaves them.
+    fn resume_unless_traced(
+        &mut self,
+        mut process: MutexGuard<'_, Process>,
+    ) -> Result<Next, RunError> {
+        if !process.stops_for_tracer() {
+            return self.resume(&mut process);
+        }
+        let ctx = self.save_context()?;
+        let waiter = process.stop_for_tracer(&ctx.regs, ctx.tpidr_el0);
+        if let Some(flush) = self.flush.take() {
+            process.mm.return_flush(flush);
+        }
+        self.unmark_running();
+        drop(process);
+        park_page_wait(&self.shared.scheduler, ctx, &waiter);
+        Ok(Next::Leave)
     }
 
     /// Makes the vCPU hold the program's registers the way an exception
@@ -1877,7 +1900,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
         if let Ok(SyscallResult::Wait(rest)) = result {
             let Some((relocked, value)) = self.unlocked(process, || {
                 let value = rest.run();
-                let renewed = rest.writes_to().map(|pid| self.shared.renew_memory(pid));
+                let renewed = rest.disturbs().map(|pid| self.shared.renew_memory(pid));
                 renewed.transpose().map(|_| value)
             }) else {
                 return Ok(Next::Leave);
@@ -2079,13 +2102,17 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
         syscall: Option<u64>,
     ) -> Result<Next, RunError> {
         self.kick(&process.take_kicks())?;
+        // Something else woke it: its signals wait too.
+        if process.is_held_by_tracer() {
+            return self.resume_unless_traced(process);
+        }
         if let Delivery::Killed(_) | Delivery::BadStack(_) = delivery
             && let SignalAction::Stop(outcome) = self.enter(delivery, regs)?
         {
             return Ok(Next::Stop(outcome));
         }
         match self.deliver_signals(&mut process, syscall)? {
-            SignalAction::Continue => self.resume(&mut process),
+            SignalAction::Continue => self.resume_unless_traced(process),
             SignalAction::Stop(outcome) => Ok(Next::Stop(outcome)),
             SignalAction::JobStop(signal) => self.park_for_job_stop(process, Some(signal)),
         }

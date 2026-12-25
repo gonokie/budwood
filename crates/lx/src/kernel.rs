@@ -12,7 +12,7 @@
 //! process's lock, and may then take one of the kernel's, never the other
 //! way round: the kernel's locks are taken last and held briefly.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 
@@ -37,6 +37,10 @@ use crate::wait::Waiter;
 pub const CLD_EXITED: i32 = 1;
 /// `si_code` for a child killed by a signal (`CLD_KILLED`).
 pub const CLD_KILLED: i32 = 2;
+/// `si_code` for a traced thread that stopped (`CLD_TRAPPED`).
+pub const CLD_TRAPPED: i32 = 4;
+/// The signal a traced thread stops with.
+const SIGTRAP: i32 = 5;
 /// `si_code` for a child stopped by a signal (`CLD_STOPPED`).
 pub const CLD_STOPPED: i32 = 5;
 /// `si_code` for a stopped child continued by `SIGCONT` (`CLD_CONTINUED`).
@@ -62,6 +66,8 @@ pub enum WaitStatus {
     Stopped(Signal),
     /// Continued by `SIGCONT`.
     Continued,
+    /// A thread the caller traces stopped for this `PTRACE_EVENT_*`.
+    Traced(u8),
 }
 
 impl From<ExitStatus> for WaitStatus {
@@ -81,6 +87,7 @@ impl WaitStatus {
             Self::Signaled(signal) => i32::from(signal.number()),
             Self::Stopped(signal) => (i32::from(signal.number()) << 8) + 0x7f,
             Self::Continued => 0xffff,
+            Self::Traced(event) => (i32::from(event) << 16) + (SIGTRAP << 8) + 0x7f,
         }
     }
 
@@ -91,6 +98,7 @@ impl WaitStatus {
             Self::Signaled(signal) => (CLD_KILLED, i32::from(signal.number())),
             Self::Stopped(signal) => (CLD_STOPPED, i32::from(signal.number())),
             Self::Continued => (CLD_CONTINUED, i32::from(Signal::SIGCONT.number())),
+            Self::Traced(event) => (CLD_TRAPPED, (i32::from(event) << 8) + SIGTRAP),
         }
     }
 }
@@ -104,6 +112,9 @@ pub struct WaitEvents {
     pub stopped: bool,
     /// Report continued children (`WCONTINUED`).
     pub continued: bool,
+    /// Report traced threads that stopped (`WSTOPPED`; always true for
+    /// `wait4`).
+    pub traced: bool,
 }
 
 impl WaitEvents {
@@ -112,6 +123,7 @@ impl WaitEvents {
         exited: true,
         stopped: false,
         continued: false,
+        traced: true,
     };
 }
 
@@ -178,33 +190,35 @@ pub struct ParentTold {
 #[derive(Debug)]
 struct IdAllocator {
     next: u32,
-    in_use: HashSet<u32>,
+    /// The IDs in use, each with the process it is of.
+    in_use: HashMap<u32, u32>,
 }
 
 impl Default for IdAllocator {
     fn default() -> Self {
         Self {
             next: 1,
-            in_use: HashSet::new(),
+            in_use: HashMap::new(),
         }
     }
 }
 
 impl IdAllocator {
     fn reserve(&mut self, id: u32) {
-        self.in_use.insert(id);
+        self.in_use.insert(id, id);
         if id >= self.next {
             self.next = id.wrapping_add(1);
         }
     }
 
-    fn alloc(&mut self) -> u32 {
-        while self.next == 0 || self.in_use.contains(&self.next) {
+    /// An ID for a thread of process `owner`, or for a new process.
+    fn alloc(&mut self, owner: Option<u32>) -> u32 {
+        while self.next == 0 || self.in_use.contains_key(&self.next) {
             self.next = self.next.wrapping_add(1);
         }
         let id = self.next;
         self.next = id.wrapping_add(1);
-        self.in_use.insert(id);
+        self.in_use.insert(id, owner.unwrap_or(id));
         id
     }
 
@@ -275,9 +289,28 @@ struct ProcessNode {
 struct ProcessTree {
     init_pid: Option<u32>,
     nodes: BTreeMap<u32, ProcessNode>,
+    /// The traced threads.
+    traced: BTreeMap<Tid, Traced>,
+}
+
+/// What a tracer's `wait4` needs of a thread it traces.
+#[derive(Debug)]
+struct Traced {
+    /// The tracer's process.
+    tracer: u32,
+    /// The event it stopped for, until the tracer was told.
+    event: Option<u8>,
 }
 
 impl ProcessTree {
+    /// Thread `tid` is no longer traced, as it may have ended: its tracer has
+    /// nothing to wait for.
+    fn untrace(&mut self, tid: Tid) {
+        if let Some(traced) = self.traced.remove(&tid) {
+            self.wake_waiters(traced.tracer);
+        }
+    }
+
     fn wake_waiters(&self, pid: u32) {
         if let Some(node) = self.nodes.get(&pid) {
             for waiter in &node.waiters {
@@ -484,12 +517,65 @@ impl Kernel {
     /// Allocates a fresh system-wide PID or TID, as for a process started
     /// from outside every other.
     pub fn alloc_id(&self) -> u32 {
-        lock(&self.ids).alloc()
+        lock(&self.ids).alloc(None)
+    }
+
+    /// Allocates a fresh system-wide TID for a thread of process `pid`.
+    pub(crate) fn alloc_thread_id(&self, pid: u32) -> u32 {
+        lock(&self.ids).alloc(Some(pid))
+    }
+
+    /// The process that thread `tid` is of. A process's ID is its first
+    /// thread's.
+    pub(crate) fn process_of_thread(&self, tid: u32) -> Option<u32> {
+        lock(&self.ids).in_use.get(&tid).copied()
+    }
+
+    /// The threads of process `pid`, in ID order.
+    pub(crate) fn threads_of(&self, pid: u32) -> Vec<u32> {
+        let ids = lock(&self.ids);
+        let own = ids.in_use.iter().filter(|&(_, &owner)| owner == pid);
+        let mut tids: Vec<u32> = own.map(|(&tid, _)| tid).collect();
+        tids.sort_unstable();
+        tids
     }
 
     /// Releases a PID or TID back to the system-wide namespace.
     pub(crate) fn release_id(&self, id: u32) {
+        self.untrace(id);
         lock(&self.ids).release(id);
+    }
+
+    /// Records that process `tracer` traces thread `tid`.
+    pub(crate) fn trace(&self, tid: Tid, tracer: u32) {
+        let event = None;
+        lock(&self.tree)
+            .traced
+            .insert(tid, Traced { tracer, event });
+    }
+
+    /// Records that thread `tid` is no longer traced.
+    pub(crate) fn untrace(&self, tid: Tid) {
+        lock(&self.tree).untrace(tid);
+    }
+
+    /// Records that traced thread `tid` stopped for `event`, or goes on.
+    pub(crate) fn trace_event(&self, tid: Tid, event: Option<u8>) {
+        let mut tree = lock(&self.tree);
+        if let Some(traced) = tree.traced.get_mut(&tid) {
+            traced.event = event;
+            let tracer = traced.tracer;
+            if event.is_some() {
+                tree.wake_waiters(tracer);
+            }
+        }
+    }
+
+    /// The threads process `pid` traces.
+    pub(crate) fn traced_by(&self, pid: u32) -> Vec<Tid> {
+        let tree = lock(&self.tree);
+        let own = tree.traced.iter().filter(|(_, t)| t.tracer == pid);
+        own.map(|(&tid, _)| tid).collect()
     }
 
     /// Overrides the next ID to try, for unit tests of wrap-around and
@@ -505,6 +591,7 @@ impl Kernel {
     pub(crate) fn drop_unexited(&self, pid: u32) {
         let release = {
             let mut tree = lock(&self.tree);
+            tree.untrace(pid);
             match tree.nodes.get(&pid) {
                 Some(node) if node.exited.is_some() => false,
                 Some(node) => {
@@ -534,6 +621,7 @@ impl Kernel {
         let mut released_id = None;
         let notice = {
             let mut tree = lock(&self.tree);
+            tree.untrace(pid);
             let init_pid = tree.init_pid;
             // Reparent surviving children (alive or zombie) to init.
             let mut reparented_zombie = false;
@@ -706,6 +794,28 @@ impl Kernel {
         let mut release_pid = None;
         {
             let mut tree = lock(&self.tree);
+            // Traced threads count as children, whoever's they are.
+            for (&tid, traced) in &mut tree.traced {
+                let matches = match target {
+                    WaitTarget::Any => true,
+                    WaitTarget::Pid(want) => tid == want,
+                    WaitTarget::Pgid(_) => false,
+                };
+                if traced.tracer != parent_pid || !matches {
+                    continue;
+                }
+                found_match = true;
+                if let Some(event) = traced.event.filter(|_| events.traced) {
+                    if consume {
+                        traced.event = None;
+                    }
+                    return Ok(Some(ReapedChild {
+                        pid: tid,
+                        uid: 0,
+                        status: WaitStatus::Traced(event),
+                    }));
+                }
+            }
             for (&child_pid, node) in &tree.nodes {
                 if node.ppid != parent_pid {
                     continue;
@@ -749,6 +859,7 @@ impl Kernel {
                         tree.nodes.remove(&child.pid);
                         release_pid = Some(child.pid);
                     }
+                    WaitStatus::Traced(_) => unreachable!("returned above"),
                     WaitStatus::Stopped(_) | WaitStatus::Continued => {
                         if let Some(node) = tree.nodes.get_mut(&child.pid) {
                             node.job_event = None;
@@ -1453,6 +1564,8 @@ mod tests {
             (CLD_STOPPED, 20)
         );
         assert_eq!(WaitStatus::Continued.wait_status(), 0xffff);
+        assert_eq!(WaitStatus::Traced(3).wait_status(), 0x3057f);
+        assert_eq!(WaitStatus::Traced(3).siginfo_code_and_status(), (4, 0x305));
         assert_eq!(
             WaitStatus::Continued.siginfo_code_and_status(),
             (CLD_CONTINUED, 18)

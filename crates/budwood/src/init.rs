@@ -42,6 +42,8 @@ pub const BOOT: &[&str] = &[
     // Everything else is found through these two.
     "servicemanager",
     "hwservicemanager",
+    // Keeps the reports of programs that crash.
+    "tombstoned",
     // Keeps each package's files.
     "installd",
     // The vendor's software KeyMint, which keystore2 keeps its keys with.

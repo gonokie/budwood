@@ -77,6 +77,8 @@ pub(crate) struct Thread {
     pub(crate) security: crate::selinux::SharedAttrs,
     /// Which of the process's [`Files`] it uses.
     files: u32,
+    /// Its tracing, if another process traces it.
+    pub(crate) tracee: Option<Box<crate::syscall::Tracee>>,
 }
 
 /// How a thread asked to be scheduled. It is only kept: macOS schedules the
@@ -234,6 +236,7 @@ impl Process {
                     restart: None,
                     security: crate::selinux::SharedAttrs::default(),
                     files: 0,
+                    tracee: None,
                 },
             )]),
             current: ids.pid,
@@ -505,7 +508,7 @@ impl Process {
     /// Adds a thread that starts with a copy of the current thread's
     /// signal mask and name, and returns its ID.
     pub(crate) fn add_thread(&mut self, clear_child_tid: u64) -> Tid {
-        let tid = self.kernel.alloc_id();
+        let tid = self.kernel.alloc_thread_id(self.ids.pid);
         let parent = self.thread();
         let (scheduling, nice) = parent.scheduling.inherit(parent.nice);
         let thread = Thread {
@@ -519,6 +522,7 @@ impl Process {
             restart: None,
             security: parent.security.inherit(),
             files: parent.files,
+            tracee: None,
         };
         self.threads.insert(tid, thread);
         tid
@@ -695,6 +699,7 @@ impl Process {
         child_thread.signals.pending = Default::default();
         child_thread.clear_child_tid = clear_child_tid;
         child_thread.restart = None;
+        child_thread.tracee = None;
         (child_thread.scheduling, child_thread.nice) =
             child_thread.scheduling.inherit(child_thread.nice);
         child_thread.security = child_thread.security.inherit();

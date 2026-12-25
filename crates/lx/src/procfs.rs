@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::sync::PoisonError;
 
-use crate::creds::Ids;
+use crate::creds::{Credentials, Ids};
 use crate::errno::Errno;
 use crate::fs::{DirEntry, Listing, OpenFile};
 use crate::kernel::Kernel;
@@ -13,6 +13,7 @@ use crate::layout::PAGE_SIZE;
 use crate::mem::GuestRam;
 use crate::process::{Process, Tid};
 use crate::selinux::{AttrFile, AttrName};
+use crate::syscall::may_access;
 use crate::vma::{Backing, Vma, VmaKind};
 
 /// Where the name column starts in `/proc/self/maps` (Linux pads the
@@ -173,6 +174,11 @@ fn status_name(name: &[u8; 16]) -> String {
         .replace('\n', "\\n")
 }
 
+/// A thread's name as its `comm` file has it.
+fn comm(name: &[u8; 16]) -> Vec<u8> {
+    [until_nul(name), b"\n"].concat()
+}
+
 /// What a process's call needs of other processes, and was told.
 #[derive(Debug, Default)]
 pub(crate) struct Others {
@@ -185,9 +191,14 @@ pub(crate) struct Others {
 /// A `task/<tid>/<file>` path below `/proc/<pid>/`, as the tid and file.
 fn task_file(rest: &[u8]) -> Option<(Tid, &[u8])> {
     let task = rest.strip_prefix(b"task/")?;
-    let digits = task.iter().take_while(|b| b.is_ascii_digit()).count();
-    let tid = std::str::from_utf8(&task[..digits]).ok()?.parse().ok()?;
-    Some((tid, task[digits..].strip_prefix(b"/")?))
+    let slash = task.iter().position(|&b| b == b'/')?;
+    Some((id(&task[..slash])?, &task[slash + 1..]))
+}
+
+/// The process or thread ID that `name` is, only as the kernel writes it.
+fn id(name: &[u8]) -> Option<u32> {
+    let id: u32 = std::str::from_utf8(name).ok()?.parse().ok()?;
+    (id.to_string().as_bytes() == name).then_some(id)
 }
 
 /// A file under `/proc/<pid>/` that every process may read of another.
@@ -200,22 +211,26 @@ pub struct ProcessFile {
     pid: u32,
     /// Its path below `/proc/<pid>/`.
     name: Vec<u8>,
+    /// Who asks, if it is only for whoever may trace the process.
+    asks: Option<Credentials>,
 }
 
 impl ProcessFile {
-    /// The file at canonical guest path `path`, if it is one.
-    fn at(path: &[u8]) -> Option<Self> {
+    /// The file at canonical guest path `path`, if it is one, for `caller`.
+    fn at(path: &[u8], caller: &Credentials) -> Option<Self> {
         let rest = path.strip_prefix(b"/proc/")?;
         let slash = rest.iter().position(|&b| b == b'/')?;
-        let digits = std::str::from_utf8(&rest[..slash]).ok()?;
-        let pid: u32 = digits.parse().ok()?;
+        let pid = id(&rest[..slash])?;
         let name = &rest[slash + 1..];
-        let known = matches!(name, b"stat" | b"status" | b"cmdline")
-            || matches!(task_file(name), Some((_, b"stat" | b"status")));
-        // Only as the kernel would write the number.
-        (known && pid.to_string() == digits).then(|| Self {
+        let of_thread =
+            |name: &[u8]| matches!(name, b"stat" | b"status" | b"comm" | b"attr/current");
+        let known = matches!(name, b"cmdline" | b"maps")
+            || of_thread(name)
+            || task_file(name).is_some_and(|(_, name)| of_thread(name));
+        known.then(|| Self {
             pid,
             name: name.to_vec(),
+            asks: (name == b"maps").then(|| caller.clone()),
         })
     }
 }
@@ -261,6 +276,7 @@ impl Zombie {
                 Some(text.into_bytes())
             }
             b"cmdline" => Some(Vec::new()),
+            b"comm" => Some(comm(&self.name)),
             _ => None,
         }
     }
@@ -270,8 +286,20 @@ impl Kernel {
     /// The contents of another process's `file`, or `None` if there is no
     /// such process or thread. Must not be called with any process lock held.
     pub fn process_file(&self, file: &ProcessFile) -> Option<Vec<u8>> {
-        if let Some(process) = self.process(file.pid) {
+        // Any of its threads names a process, though only the first is listed.
+        let pid = self.process_of_thread(file.pid)?;
+        if let Some(process) = self.process(pid) {
             let process = process.lock().unwrap_or_else(PoisonError::into_inner);
+            // As if there were none, where Linux says `EACCES`.
+            if let Some(caller) = &file.asks
+                && !may_access(caller, process.credentials())
+            {
+                return None;
+            }
+            if pid != file.pid && !matches!(file.name.as_slice(), b"cmdline" | b"maps") {
+                let of_thread = [format!("task/{}/", file.pid).as_bytes(), &file.name].concat();
+                return process.process_file(&of_thread, false);
+            }
             return process.process_file(&file.name, false);
         }
         self.zombie(file.pid)?.file(file)
@@ -310,14 +338,26 @@ impl Process {
             b"stat" => self.stat_line(None, own).into_bytes(),
             b"status" => self.status(pid).into_bytes(),
             b"cmdline" => self.cmdline().to_vec(),
+            b"comm" => comm(&self.leader().name),
+            b"maps" => self.maps(),
+            b"attr/current" => self.label(pid),
             _ => match task_file(name)? {
                 (tid, b"stat") if self.has_thread(tid) => {
                     self.stat_line(Some(tid), own).into_bytes()
                 }
                 (tid, b"status") if self.has_thread(tid) => self.status(tid).into_bytes(),
+                (tid, b"comm") if self.has_thread(tid) => comm(&self.thread_by_tid(tid).name),
+                (tid, b"attr/current") if self.has_thread(tid) => self.label(tid),
                 _ => return None,
             },
         })
+    }
+
+    /// The SELinux context of thread `tid`, as others read it.
+    fn label(&self, tid: Tid) -> Vec<u8> {
+        let path = format!("/proc/{}/task/{tid}/attr/current", self.ids().pid);
+        self.attr_file(path.as_bytes())
+            .map_or_else(Vec::new, |attr| attr.contents())
     }
 
     /// The SELinux attribute file at canonical guest path `path`, if it is
@@ -355,7 +395,12 @@ impl Process {
             return Some(OpenFile::from_host_path(path, &host));
         }
         if let Some(listing) = self.generated_listing(path) {
-            return Some(OpenFile::listing(path, listing));
+            // By number, as `self` is another process to whoever is given it.
+            let path = match (listing, path.strip_prefix(b"/proc/self")) {
+                (Listing::Fds, _) | (_, None) => path.to_vec(),
+                (_, Some(rest)) => [format!("/proc/{}", self.ids().pid).as_bytes(), rest].concat(),
+            };
+            return Some(OpenFile::listing(&path, listing));
         }
         let contents = self.generated_file(path)?;
         Some(OpenFile::from_contents(path, &contents))
@@ -375,20 +420,30 @@ impl Process {
         while let Some(rest) = path.strip_suffix(b"/") {
             path = rest;
         }
-        let own = format!("/proc/{}/", self.ids().pid);
-        match path
-            .strip_prefix(b"/proc/self/")
-            .or_else(|| path.strip_prefix(own.as_bytes()))?
-        {
-            b"fd" => Some(Listing::Fds),
-            b"task" => Some(Listing::Threads),
-            _ => None,
+        let path = path.strip_prefix(b"/proc/")?;
+        let slash = path.iter().position(|&b| b == b'/');
+        let (process, rest) = path.split_at(slash.unwrap_or(path.len()));
+        let own = self.ids().pid;
+        // Any of its threads names a process, though only the first is listed.
+        // An ended one's ID is in use until its parent collects it.
+        let owner = |tid| self.kernel().process_of_thread(tid);
+        let pid = if process == b"self" {
+            own
+        } else {
+            owner(id(process)?)?
+        };
+        match rest {
+            b"" => Some(Listing::Process(pid)),
+            b"/fd" if pid == own => Some(Listing::Fds),
+            b"/task" => Some(Listing::Threads(pid)),
+            _ => (owner(id(rest.strip_prefix(b"/task/")?)?)? == pid).then_some(Listing::Thread),
         }
     }
 
     /// The entries of `listing` as this process sees it now: for
-    /// `/proc/self/fd`, a link for each open descriptor, and for
-    /// `/proc/self/task`, a directory for each thread.
+    /// `/proc/self/fd`, a link for each open descriptor, for
+    /// `/proc/<pid>/task`, a directory for each thread, and for the others,
+    /// what can be opened there.
     pub(crate) fn list(&self, listing: Listing) -> Vec<DirEntry> {
         // Linux's procfs makes up inode numbers too; these only differ.
         let entry = |ino: u64, kind: u8, name: String| DirEntry {
@@ -406,9 +461,32 @@ impl Process {
                 let fds = self.fds.open_fds();
                 entries.extend(fds.map(|fd| numbered(fd as u64, libc::DT_LNK)));
             }
-            Listing::Threads => {
-                let tids = self.tids();
+            Listing::Threads(pid) => {
+                let tids = self.kernel().threads_of(pid).into_iter();
                 entries.extend(tids.map(|tid| numbered(tid.into(), libc::DT_DIR)));
+            }
+            Listing::Process(pid) => {
+                let shared = [
+                    ("task", libc::DT_DIR),
+                    ("cgroup", libc::DT_REG),
+                    ("cmdline", libc::DT_REG),
+                    ("comm", libc::DT_REG),
+                    ("maps", libc::DT_REG),
+                    ("stat", libc::DT_REG),
+                    ("status", libc::DT_REG),
+                ];
+                let own = [
+                    ("exe", libc::DT_LNK),
+                    ("fd", libc::DT_DIR),
+                    ("mounts", libc::DT_REG),
+                ];
+                let own = own.into_iter().filter(|_| pid == self.ids().pid);
+                let names = (3..).zip(shared.into_iter().chain(own));
+                entries.extend(names.map(|(ino, (name, kind))| entry(ino, kind, name.into())));
+            }
+            Listing::Thread => {
+                let names = (3..).zip(["comm", "stat", "status"]);
+                entries.extend(names.map(|(ino, name)| entry(ino, libc::DT_REG, name.into())));
             }
         }
         entries
@@ -429,13 +507,12 @@ impl Process {
             .or_else(|| path.strip_prefix(format!("/proc/{pid}/").as_bytes()))
         {
             return match rest {
-                b"maps" => Some(self.maps()),
                 b"cgroup" => self.kernel().cgroups().membership(self.ids().pid),
                 b"mounts" => Some(self.root().list_mounts()),
                 _ => self.process_file(rest, true),
             };
         }
-        if let Some(file) = ProcessFile::at(path) {
+        if let Some(file) = ProcessFile::at(path, self.credentials()) {
             return self.other_file(file);
         }
         if let Some(contents) = crate::selinux::selinuxfs_file(path) {
@@ -928,12 +1005,7 @@ mod tests {
     #[test]
     fn status_describes_the_process() {
         let (mut p, scratch) = crate::syscall::testing::process();
-        p.set_credentials(crate::creds::Credentials::service(
-            1000,
-            1001,
-            &[3003, 1007],
-            Some(0b101),
-        ));
+        p.set_credentials(Credentials::service(1000, 1001, &[3003, 1007], Some(0b101)));
         p.umask = 0o77;
         p.thread_by_tid_mut(4242).name = *b"a\\b\nc\0ignored\0\0\0";
         p.thread_by_tid_mut(4242).no_new_privs = true;
@@ -1230,6 +1302,117 @@ mod tests {
         }
     }
 
+    /// What `p`'s call `number` returns, asking for others' files as it needs.
+    fn call(p: &mut Process, number: u64, args: [u64; 4]) -> i64 {
+        let [a, b, c, d] = args;
+        loop {
+            match p.syscall(number, [a, b, c, d, 0, 0]) {
+                Ok(crate::syscall::SyscallResult::Return(value)) => return value.cast_signed(),
+                Ok(crate::syscall::SyscallResult::ProcessFile(file)) => {
+                    let contents = p.kernel().process_file(&file);
+                    p.answer(file, contents);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn another_process_has_a_directory() {
+        use crate::syscall::table::nr;
+
+        const CWD: u64 = (-100_i64).cast_unsigned();
+        const DIRECTORY: u64 = crate::fs::OpenFlags::DIRECTORY as u64;
+        let (mut p, scratch, other) = two();
+        let tid = lock(&other).add_thread(0);
+        lock(&other).thread_by_tid_mut(tid).name = *b"worker\0\0\0\0\0\0\0\0\0\0";
+        let names = |p: &Process, path: &str| -> Option<Vec<String>> {
+            let entries = p.list(p.generated_listing(path.as_bytes())?);
+            let names = entries
+                .into_iter()
+                .map(|e| String::from_utf8(e.name).unwrap());
+            Some(names.filter(|name| !name.starts_with('.')).collect())
+        };
+
+        let both = ["77".to_owned(), tid.to_string()];
+        for path in ["/proc/77/task".to_owned(), format!("/proc/{tid}/task")] {
+            assert_eq!(names(&p, &path).unwrap(), both, "as crash_dump asks");
+        }
+        let shared = [
+            "task", "cgroup", "cmdline", "comm", "maps", "stat", "status",
+        ];
+        assert_eq!(names(&p, "/proc/77").unwrap(), shared);
+        let own = names(&p, "/proc/self/").unwrap();
+        assert_eq!(own[..7], shared);
+        assert_eq!(own[7..], ["exe", "fd", "mounts"]);
+        let of_thread = format!("/proc/77/task/{tid}");
+        assert_eq!(names(&p, &of_thread).unwrap(), ["comm", "stat", "status"]);
+        for missing in [
+            "/proc/78",
+            "/proc/077",
+            "/proc/77/fd",
+            "/proc/77/task/4242",
+            "/proc/4242/task/77",
+        ] {
+            assert_eq!(names(&p, missing), None, "{missing}");
+        }
+
+        // By either of a thread's paths.
+        for path in [format!("{of_thread}/comm"), format!("/proc/{tid}/comm")] {
+            assert_eq!(read(&mut p, scratch, &path).unwrap(), b"worker\n");
+        }
+        assert_eq!(read(&mut p, scratch, "/proc/77/comm").unwrap(), b"acore\n");
+        for file in ["comm", "attr/current"] {
+            let missing = format!("/proc/77/task/4242/{file}");
+            assert_eq!(read(&mut p, scratch, &missing), NOT_FOUND, "another's");
+        }
+
+        // Its label is anyone's to read, and its map whoever may trace it.
+        for path in [
+            "/proc/77/attr/current",
+            &format!("{of_thread}/attr/current"),
+        ] {
+            assert_eq!(
+                read(&mut p, scratch, path),
+                read(&mut p, scratch, "/proc/self/attr/current"),
+            );
+        }
+        let maps = lock(&other).maps();
+        assert_ne!(maps, b"");
+        for path in ["/proc/77/maps".to_owned(), format!("/proc/{tid}/maps")] {
+            p.set_credentials(Credentials::new(0, 0));
+            assert_eq!(
+                read(&mut p, scratch, &path).unwrap(),
+                maps[..maps.len().min(4096)]
+            );
+            p.set_credentials(Credentials::new(10001, 10001));
+            assert_eq!(read(&mut p, scratch, &path), NOT_FOUND);
+        }
+        p.set_credentials(Credentials::new(0, 0));
+
+        // Paths may start at the directory, as crash_dump's do.
+        let mut at = |dirfd: u64, number: u64, path: &str, rest: [u64; 2]| {
+            let path = [path.as_bytes(), b"\0"].concat();
+            p.mm.write_user(scratch, &path).unwrap();
+            call(&mut p, number, [dirfd, scratch, rest[0], rest[1]])
+        };
+        let dir = at(CWD, nr::OPENAT, "/proc/77", [DIRECTORY, 0]).cast_unsigned();
+        assert!(at(dir, nr::OPENAT, "status", [0, 0]) > 0);
+        assert!(at(dir, nr::OPENAT, "/proc/77/status", [0, 0]) > 0);
+        assert!(at(dir, nr::OPENAT, &format!("task/{tid}"), [DIRECTORY, 0]) > 0);
+        assert_eq!(at(dir, nr::OPENAT, "task/4242", [DIRECTORY, 0]), -2);
+        assert_eq!(at(dir, nr::FACCESSAT, "task", [0, 0]), 0);
+        let of_own = at(CWD, nr::OPENAT, "/proc/self", [DIRECTORY, 0]);
+        let of_own = usize::try_from(of_own).unwrap();
+        let file = p.fds.get(of_own).unwrap().host().unwrap();
+        assert_eq!(file.path(), b"/proc/4242", "whoever has it");
+
+        // Until its parent collects it.
+        lock(&other).abandon_thread(tid);
+        assert_eq!(names(&p, "/proc/77/task").unwrap(), ["77"]);
+        assert_eq!(names(&p, &of_thread), None);
+    }
+
     #[test]
     fn a_call_asks_for_what_another_process_has() {
         use crate::syscall::{SyscallResult, table::nr};
@@ -1237,7 +1420,7 @@ mod tests {
         let (mut p, scratch, _other) = two();
         p.mm.write_user(scratch, b"/proc/77/stat\0").unwrap();
         let open = [(-100_i64).cast_unsigned(), scratch, 0, 0, 0, 0];
-        let file = ProcessFile::at(b"/proc/77/stat").unwrap();
+        let file = ProcessFile::at(b"/proc/77/stat", p.credentials()).unwrap();
         let asks = Ok(SyscallResult::ProcessFile(file.clone()));
         assert_eq!(p.syscall(nr::OPENAT, open), asks);
         // The answer is to one call only, and to the question asked.
@@ -1247,7 +1430,8 @@ mod tests {
             Ok(SyscallResult::Return(fd)) if fd.cast_signed() >= 0
         ));
         assert_eq!(p.syscall(nr::OPENAT, open), asks);
-        p.answer(ProcessFile::at(b"/proc/77/status").unwrap(), None);
+        let status = ProcessFile::at(b"/proc/77/status", p.credentials());
+        p.answer(status.unwrap(), None);
         assert_eq!(p.syscall(nr::OPENAT, open), asks);
         // It can be looked at, and not written.
         for (mode, value) in [(4, 0), (2, -13)] {
@@ -1290,7 +1474,7 @@ mod tests {
         let kernel = Arc::clone(reader.kernel());
         // Its parent, the reader, is there to collect it.
         let reader = kernel.add(reader).unwrap();
-        lock(&other).set_credentials(crate::creds::Credentials::new(7, 8));
+        lock(&other).set_credentials(Credentials::new(7, 8));
         // It has the last name its main thread took, and no other thread's.
         lock(&other).name_thread(*b"provider\0\0\0\0\0\0\0\0");
         let tid = lock(&other).add_thread(0);
@@ -1314,6 +1498,8 @@ mod tests {
              TracerPid:\t0\nUid:\t7\t7\t7\t7\nThreads:\t1\n"
         );
         assert_eq!(read(&mut p, scratch, "/proc/77/cmdline"), Ok(vec![]));
+        let comm = read(&mut p, scratch, "/proc/77/comm");
+        assert_eq!(comm.unwrap(), b"provider\n");
         assert_eq!(read(&mut p, scratch, "/proc/77/task/77/stat"), NOT_FOUND);
         let collected = kernel.reap_child(4242, WaitTarget::Any, WaitEvents::EXITED, true);
         assert_eq!(collected.unwrap().unwrap().pid, 77);

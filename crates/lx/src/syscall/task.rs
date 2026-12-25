@@ -1,11 +1,13 @@
 //! Process attributes: `prctl` and scheduling queries.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
-use super::{SysError, SysResult};
-use crate::creds::cap;
+use super::{SysError, SysResult, SyscallResult};
+use crate::creds::{Credentials, cap};
 use crate::errno::Errno;
-use crate::process::{Process, Scheduling, Thread, Tid};
+use crate::kernel::Kernel;
+use crate::process::{Process, Scheduling, Tid};
+use crate::vendor::{Later, Rest};
 
 const PRIO_PROCESS: u64 = 0;
 const PRIO_PGRP: u64 = 1;
@@ -38,6 +40,52 @@ const SCHED_DEADLINE: u64 = 6;
 const SCHED_RESET_ON_FORK: u64 = 0x4000_0000;
 /// The guest's CPU mask is one `unsigned long`: at most 64 CPUs.
 const CPUMASK_SIZE: u64 = 8;
+
+/// What a call asks of one thread's scheduling.
+#[derive(Debug, Clone, Copy)]
+enum Ask {
+    Nice,
+    SetNice(i32),
+    Policy,
+    /// The policy, if it is to change, and the priority.
+    Schedule(Option<u64>, u32),
+}
+
+/// An [`Ask`] of another process's thread.
+#[derive(Debug)]
+struct Elsewhere {
+    kernel: Arc<Kernel>,
+    /// Who asks.
+    caller: Credentials,
+    tid: Tid,
+    ask: Ask,
+}
+
+impl Elsewhere {
+    fn result(&self) -> Result<u64, Errno> {
+        let pid = self.kernel.process_of_thread(self.tid);
+        let process = pid.and_then(|pid| self.kernel.process(pid));
+        let process = process.ok_or(Errno::ESRCH)?;
+        let mut process = process.lock().unwrap_or_else(PoisonError::into_inner);
+        // It may have ended meanwhile.
+        if !process.has_thread(self.tid) {
+            return Err(Errno::ESRCH);
+        }
+        let changes = matches!(self.ask, Ask::SetNice(_) | Ask::Schedule(..));
+        let user = process.credentials().uid;
+        let same = [user.real, user.effective].contains(&self.caller.uid.effective);
+        if changes && !same && !self.caller.capable(cap::SYS_NICE) {
+            return Err(Errno::EPERM);
+        }
+        process.answer_ask(self.tid, self.ask, &self.caller)
+    }
+}
+
+impl Later for Elsewhere {
+    fn run(&self) -> u64 {
+        self.result().unwrap_or_else(Errno::as_syscall_return)
+    }
+}
 
 /// The CPUs the guest may run on: as many as the host has, up to 64.
 fn cpu_mask() -> u64 {
@@ -144,28 +192,72 @@ impl Process {
         Ok(out)
     }
 
-    pub(super) fn sys_sched_getscheduler(&mut self, pid: u64) -> SysResult {
-        let Scheduling {
-            policy,
-            reset_on_fork,
-            ..
-        } = self.scheduled(pid)?.scheduling;
-        let flag = if reset_on_fork {
-            SCHED_RESET_ON_FORK
-        } else {
-            0
-        };
-        Ok(policy + flag)
+    pub(super) fn sys_sched_getscheduler(&mut self, pid: u64) -> Result<SyscallResult, SysError> {
+        self.ask_thread(pid, Ask::Policy)
     }
 
-    /// The thread `pid` names for the scheduling calls, 0 for the caller.
-    fn scheduled(&mut self, pid: u64) -> Result<&mut Thread, Errno> {
-        self.check_self(pid)?;
-        let tid = match pid & 0xffff_ffff {
+    /// Asks thread `tid`, 0 for the caller, which may be another process's.
+    fn ask_thread(&mut self, tid: u64, ask: Ask) -> Result<SyscallResult, SysError> {
+        let tid = match (tid & 0xffff_ffff) as u32 {
             0 => self.current_tid(),
-            tid => u32::try_from(tid).expect("32 bits"),
+            tid if i32::try_from(tid).is_err() => return Err(Errno::EINVAL.into()),
+            tid => tid,
         };
-        Ok(self.thread_by_tid_mut(tid))
+        let caller = self.credentials().clone();
+        if self.has_thread(tid) {
+            return Ok(SyscallResult::Return(self.answer_ask(tid, ask, &caller)?));
+        }
+        if self.kernel().process_of_thread(tid).is_none() {
+            return Err(Errno::ESRCH.into());
+        }
+        // The other's lock is not to be waited for with this one's held.
+        Ok(SyscallResult::Wait(Rest(Arc::new(Elsewhere {
+            kernel: Arc::clone(self.kernel()),
+            caller,
+            tid,
+            ask,
+        }))))
+    }
+
+    /// Does what `caller`, who may, asks of this process's thread `tid`.
+    fn answer_ask(&mut self, tid: Tid, ask: Ask, caller: &Credentials) -> Result<u64, Errno> {
+        match ask {
+            // The kernel returns 20 - nice so that the result is never
+            // negative; Bionic converts it back.
+            Ask::Nice => {
+                let nice = self.thread_by_tid(tid).nice;
+                Ok(u64::try_from(20 - nice).expect("nice is at most 19"))
+            }
+            Ask::SetNice(nice) => self.set_nice(tid, nice, caller).map(|()| 0),
+            Ask::Policy => {
+                let Scheduling {
+                    policy,
+                    reset_on_fork,
+                    ..
+                } = self.thread_by_tid(tid).scheduling;
+                let flag = if reset_on_fork {
+                    SCHED_RESET_ON_FORK
+                } else {
+                    0
+                };
+                Ok(policy + flag)
+            }
+            Ask::Schedule(policy, priority) => {
+                self.schedule(tid, policy, priority, caller).map(|()| 0)
+            }
+        }
+    }
+
+    /// Lowering a thread's nice value takes its `RLIMIT_NICE`, or
+    /// `CAP_SYS_NICE`.
+    fn set_nice(&mut self, tid: Tid, nice: i32, caller: &Credentials) -> Result<(), Errno> {
+        let may_lower = self.limits.allow_nice(nice) || caller.capable(cap::SYS_NICE);
+        let thread = self.thread_by_tid_mut(tid);
+        if nice < thread.nice && !may_lower {
+            return Err(Errno::EACCES);
+        }
+        thread.nice = nice;
+        Ok(())
     }
 
     /// `sched_setscheduler(pid, policy, param)`, or `sched_setparam(pid,
@@ -175,16 +267,25 @@ impl Process {
         pid: u64,
         policy: Option<u64>,
         param: u64,
-    ) -> SysResult {
+    ) -> Result<SyscallResult, SysError> {
         let negative = |int: u64| int >> 31 & 1 != 0;
-        let given = policy.map(|policy| policy & 0xffff_ffff);
-        if param == 0 || given.is_some_and(negative) || negative(pid) {
+        let policy = policy.map(|policy| policy & 0xffff_ffff);
+        if param == 0 || policy.is_some_and(negative) || negative(pid) {
             return Err(Errno::EINVAL.into());
         }
         let mut priority = [0; 4];
         self.mm.read_user(param, &mut priority)?;
-        let priority = u32::from_le_bytes(priority);
-        let thread = self.scheduled(pid)?;
+        self.ask_thread(pid, Ask::Schedule(policy, u32::from_le_bytes(priority)))
+    }
+
+    fn schedule(
+        &mut self,
+        tid: Tid,
+        given: Option<u64>,
+        priority: u32,
+        caller: &Credentials,
+    ) -> Result<(), Errno> {
+        let thread = self.thread_by_tid(tid);
         let (old, nice) = (thread.scheduling, thread.nice);
         let new = Scheduling {
             policy: given.map_or(old.policy, |policy| policy & !SCHED_RESET_ON_FORK),
@@ -198,7 +299,7 @@ impl Process {
             _ => false,
         };
         if !fits {
-            return Err(Errno::EINVAL.into());
+            return Err(Errno::EINVAL);
         }
         // What takes `CAP_SYS_NICE`, as `user_check_sched_setscheduler` has it.
         let limit = self.limits.real_time_priority();
@@ -208,11 +309,11 @@ impl Process {
         let left_idle =
             old.policy == SCHED_IDLE && new.policy != SCHED_IDLE && !self.limits.allow_nice(nice);
         let unmarked = old.reset_on_fork && !new.reset_on_fork;
-        if (raised || left_idle || unmarked) && !self.credentials().capable(cap::SYS_NICE) {
-            return Err(Errno::EPERM.into());
+        if (raised || left_idle || unmarked) && !caller.capable(cap::SYS_NICE) {
+            return Err(Errno::EPERM);
         }
-        self.scheduled(pid)?.scheduling = new;
-        Ok(0)
+        self.thread_by_tid_mut(tid).scheduling = new;
+        Ok(())
     }
 
     /// `sched_get_priority_min(policy)`, or `max` with `highest`.
@@ -239,7 +340,12 @@ impl Process {
 
     pub(super) fn sys_sched_getparam(&mut self, pid: u64, param: u64) -> SysResult {
         // `struct sched_param`: only the priority.
-        let priority = self.scheduled(pid)?.scheduling.priority;
+        self.check_self(pid)?;
+        let tid = match (pid & 0xffff_ffff) as u32 {
+            0 => self.current_tid(),
+            tid => tid,
+        };
+        let priority = self.thread_by_tid(tid).scheduling.priority;
         self.mm.write_user(param, &priority.to_le_bytes())?;
         Ok(0)
     }
@@ -254,27 +360,14 @@ impl Process {
         Ok(CPUMASK_SIZE)
     }
 
-    /// Accepts 0 or this process's ID, the only process there is.
-    /// Whether `(which, who)` names this process for `getpriority(2)` and
-    /// `setpriority(2)`: the process, its group (which it leads) or its
-    /// user, 0 meaning the caller's own.
     /// The threads `which` and `who` name, as `getpriority` and
-    /// `setpriority` take them. With `PRIO_PROCESS`, `who` is one thread: 0
-    /// for the caller, or a thread ID (the process ID names the main
-    /// thread). The process is its own group and its user's only process,
-    /// so `PRIO_PGRP` and `PRIO_USER` name every thread.
+    /// `setpriority` take them, but for `PRIO_PROCESS`, which names one: 0
+    /// for `who` is the caller's own. The process is taken to be its own
+    /// group and its user's only process, so both name every thread.
     fn priority_targets(&self, which: u64, who: u64) -> Result<Vec<Tid>, Errno> {
         let ids = self.ids();
         let who = (who & 0xffff_ffff) as u32;
         let own = match which {
-            PRIO_PROCESS => {
-                let tid = if who == 0 { self.current_tid() } else { who };
-                return if self.has_thread(tid) {
-                    Ok(vec![tid])
-                } else {
-                    Err(Errno::ESRCH)
-                };
-            }
             PRIO_PGRP => ids.pid,
             PRIO_USER => ids.uid,
             _ => return Err(Errno::EINVAL),
@@ -286,7 +379,14 @@ impl Process {
         }
     }
 
-    pub(super) fn sys_getpriority(&mut self, which: u64, who: u64) -> SysResult {
+    pub(super) fn sys_getpriority(
+        &mut self,
+        which: u64,
+        who: u64,
+    ) -> Result<SyscallResult, SysError> {
+        if which == PRIO_PROCESS {
+            return self.ask_priority(who, Ask::Nice);
+        }
         // The best (lowest) nice value of the threads named.
         let nice = self
             .priority_targets(which, who)?
@@ -294,28 +394,39 @@ impl Process {
             .map(|tid| self.thread_by_tid(tid).nice)
             .min()
             .expect("priority_targets names at least one thread");
-        // The kernel returns 20 - nice so that the result is never negative;
-        // Bionic converts it back.
-        Ok(u64::try_from(20 - nice).expect("nice is at most 19"))
+        let value = u64::try_from(20 - nice).expect("nice is at most 19");
+        Ok(SyscallResult::Return(value))
     }
 
-    pub(super) fn sys_setpriority(&mut self, which: u64, who: u64, nice: u64) -> SysResult {
-        let targets = self.priority_targets(which, who)?;
+    pub(super) fn sys_setpriority(
+        &mut self,
+        which: u64,
+        who: u64,
+        nice: u64,
+    ) -> Result<SyscallResult, SysError> {
         let nice = ((nice & 0xffff_ffff) as u32).cast_signed().clamp(-20, 19);
-        let may_lower = self.limits.allow_nice(nice) || self.credentials().capable(cap::SYS_NICE);
-        // Each thread is set on its own, as Linux does: lowering a thread's
-        // nice value takes RLIMIT_NICE or CAP_SYS_NICE, and a refusal leaves
+        if which == PRIO_PROCESS {
+            return self.ask_priority(who, Ask::SetNice(nice));
+        }
+        // Each thread is set on its own, as Linux does: a refusal leaves
         // the others set.
-        let mut result = Ok(0);
-        for tid in targets {
-            let thread = self.thread_by_tid_mut(tid);
-            if nice < thread.nice && !may_lower {
-                result = Err(Errno::EACCES.into());
-            } else {
-                thread.nice = nice;
+        let caller = self.credentials().clone();
+        let mut result = Ok(SyscallResult::Return(0));
+        for tid in self.priority_targets(which, who)? {
+            if let Err(errno) = self.set_nice(tid, nice, &caller) {
+                result = Err(errno.into());
             }
         }
         result
+    }
+
+    /// [`Self::ask_thread`] for the priority calls, which know no thread by a
+    /// negative ID, where the scheduling calls refuse it.
+    fn ask_priority(&mut self, who: u64, ask: Ask) -> Result<SyscallResult, SysError> {
+        if who >> 31 & 1 != 0 {
+            return Err(Errno::ESRCH.into());
+        }
+        self.ask_thread(who, ask)
     }
 
     /// Checks that `pid` is `0` or names a live thread of this process.
@@ -337,7 +448,7 @@ mod tests {
     use crate::creds::Credentials;
     use crate::syscall::SyscallError;
     use crate::syscall::table::nr;
-    use crate::syscall::testing::{err, process, ret};
+    use crate::syscall::testing::{IDS, err, process, process_of, ret};
 
     #[test]
     fn names() {
@@ -548,6 +659,76 @@ mod tests {
             p.syscall(nr::GETPRIORITY, [3, 0, 0, 0, 0, 0]),
             err(Errno::EINVAL)
         );
+    }
+
+    /// What `p`'s call returns, once done, if another process has a part in it.
+    fn done(p: &mut Process, number: u64, args: [u64; 3]) -> i64 {
+        let [a, b, c] = args;
+        match p.syscall(number, [a, b, c, 0, 0, 0]) {
+            Ok(SyscallResult::Return(value)) => value.cast_signed(),
+            Ok(SyscallResult::Wait(rest)) => rest.run().cast_signed(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn another_processs_threads_can_be_scheduled() {
+        const PID: u32 = 77;
+        const EPERM: i64 = -1;
+        const ESRCH: i64 = -3;
+        const EACCES: i64 = -13;
+
+        let kernel = Kernel::new();
+        let dir = crate::fs::testing::TempDir::new();
+        let (mut p, scratch) = process_of(&kernel, IDS, dir.path());
+        let ids = crate::process::Identity { pid: PID, ..IDS };
+        let (mut other, _) = process_of(&kernel, ids, dir.path());
+        let tid = other.add_thread(0);
+        let other = kernel.add(other).unwrap();
+        let who = u64::from(tid);
+        let nice = |tid| other.lock().unwrap().thread_by_tid(tid).nice;
+
+        // As a user that may do nothing special.
+        let plain = Credentials::new(IDS.uid, IDS.gid);
+        p.set_credentials(plain.clone());
+        other.lock().unwrap().set_credentials(plain);
+        let five = [PRIO_PROCESS, who, 5];
+        assert_eq!(done(&mut p, nr::SETPRIORITY, five), 0);
+        assert_eq!((nice(tid), nice(PID)), (5, 0), "only the thread named");
+        assert_eq!(done(&mut p, nr::GETPRIORITY, five), 15);
+        let lower = [PRIO_PROCESS, who, 4];
+        assert_eq!(done(&mut p, nr::SETPRIORITY, lower), EACCES);
+        p.mm.write_user(scratch, &[0; 4]).unwrap();
+        let batch = [who, SCHED_BATCH, scratch];
+        assert_eq!(done(&mut p, nr::SCHED_SETSCHEDULER, batch), 0);
+        assert_eq!(done(&mut p, nr::SCHED_GETSCHEDULER, [who, 0, 0]), 3);
+
+        let negative = [PRIO_PROCESS, 0xffff_ffff, 0];
+        assert_eq!(done(&mut p, nr::GETPRIORITY, negative), ESRCH);
+        assert_eq!(
+            done(&mut p, nr::SCHED_GETSCHEDULER, [0xffff_ffff, 0, 0]),
+            -22
+        );
+
+        // Another user's can be looked at, but not changed.
+        let theirs = Credentials::new(IDS.uid + 1, IDS.gid);
+        other.lock().unwrap().set_credentials(theirs);
+        let six = [PRIO_PROCESS, who, 6];
+        assert_eq!(done(&mut p, nr::SETPRIORITY, six), EPERM);
+        assert_eq!(done(&mut p, nr::SCHED_SETSCHEDULER, batch), EPERM);
+        assert_eq!(done(&mut p, nr::GETPRIORITY, six), 15);
+        p.set_credentials(Credentials::new(0, 0));
+        assert_eq!(done(&mut p, nr::SETPRIORITY, lower), 0, "root may");
+        assert_eq!(nice(tid), 4);
+
+        // One that ends between the call and its answer.
+        let asked = p.syscall(nr::GETPRIORITY, [PRIO_PROCESS, who, 0, 0, 0, 0]);
+        let Ok(SyscallResult::Wait(rest)) = asked else {
+            panic!("{asked:?}");
+        };
+        other.lock().unwrap().abandon_thread(tid);
+        assert_eq!(rest.run().cast_signed(), ESRCH);
+        assert_eq!(done(&mut p, nr::GETPRIORITY, six), ESRCH);
     }
 
     #[test]

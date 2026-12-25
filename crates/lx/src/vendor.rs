@@ -51,9 +51,10 @@ pub trait Later: Send + Sync + fmt::Debug {
     /// Waits, and gives what the call returns.
     fn run(&self) -> u64;
 
-    /// The process whose memory it writes, if another's: its threads may be
-    /// running, and are to look at their memory anew after.
-    fn writes_to(&self) -> Option<u32> {
+    /// The process whose threads, which may be running, are to leave the
+    /// program for a moment after: to look at their memory anew, as it was
+    /// written, or to stop.
+    fn disturbs(&self) -> Option<u32> {
         None
     }
 }
@@ -68,9 +69,9 @@ impl Rest {
         self.0.run()
     }
 
-    /// The process whose threads are to look at their memory anew after.
-    pub fn writes_to(&self) -> Option<u32> {
-        self.0.writes_to()
+    /// The process whose threads are to leave the program for a moment after.
+    pub fn disturbs(&self) -> Option<u32> {
+        self.0.disturbs()
     }
 }
 
@@ -219,7 +220,7 @@ mod tests {
         };
         let (one, other) = (later(), later());
         assert!(one == one.clone() && one != other);
-        assert_eq!((one.run(), one.writes_to()), (14, None));
+        assert_eq!((one.run(), one.disturbs()), (14, None));
         drop(child);
         assert_eq!(vendor.gone.load(Ordering::Relaxed), 1);
     }

@@ -765,6 +765,15 @@ mod tests {
             self.p.set_ids_for_test(uid);
         }
 
+        fn link(&mut self, old: &str, new: &str) -> SyscallResult {
+            const CWD: u64 = (-100_i64).cast_unsigned();
+            let paths = [old.as_bytes(), b"\0", new.as_bytes(), b"\0"].concat();
+            self.p.mm.write_user(self.scratch, &paths).unwrap();
+            let new = self.scratch + old.len() as u64 + 1;
+            let args = [CWD, self.scratch, CWD, new, 0, 0];
+            self.p.syscall(nr::LINKAT, args).unwrap()
+        }
+
         fn chdir(&mut self, path: &str) -> SyscallResult {
             let path = [path.as_bytes(), b"\0"].concat();
             self.p.mm.write_user(self.scratch, &path).unwrap();
@@ -965,6 +974,23 @@ mod tests {
         g.directory("open", 0o777, (0, 0));
         g.file("open/other", 0o600, (1000, 1000));
         assert_eq!(g.unlink("/open/other"), OK, "not a sticky one");
+    }
+
+    #[test]
+    fn a_link_is_to_a_file_of_ones_own_or_to_change() {
+        let mut g = Guest::new();
+        g.directory("open", 0o777, (0, 0));
+        g.directory("shut", 0o755, (0, 0));
+        g.file("open/own", 0o400, (APP, APP));
+        g.file("open/read", 0o644, (1000, 1000));
+        g.file("open/shared", 0o666, (1000, 1000));
+        g.become_user(APP);
+        assert_eq!(g.link("/open/own", "/open/1"), OK);
+        assert_eq!(g.link("/open/read", "/open/2"), EPERM);
+        assert_eq!(g.link("/open/shared", "/open/2"), OK);
+        assert_eq!(g.link("/open/own", "/shut/3"), EACCES);
+        g.become_user(0);
+        assert_eq!(g.link("/open/read", "/shut/3"), OK);
     }
 
     #[test]

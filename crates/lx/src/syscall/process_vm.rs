@@ -24,7 +24,7 @@ type Ranges = Vec<(u64, u64)>;
 
 /// Whether `caller` may use the memory of a process with `other`'s
 /// credentials, as `ptrace` allows it.
-fn may_access(caller: &Credentials, other: &Credentials) -> bool {
+pub(crate) fn may_access(caller: &Credentials, other: &Credentials) -> bool {
     let same = |own: u32, ids: crate::creds::Ids| [ids.real, ids.effective, ids.saved] == [own; 3];
     caller.capable(cap::SYS_PTRACE)
         || same(caller.uid.fs, other.uid) && same(caller.gid.fs, other.gid)
@@ -154,7 +154,7 @@ impl Later for Between {
         result.unwrap_or_else(Errno::as_syscall_return)
     }
 
-    fn writes_to(&self) -> Option<u32> {
+    fn disturbs(&self) -> Option<u32> {
         (self.to.0 == self.other).then_some(self.other)
     }
 }
@@ -262,7 +262,7 @@ mod tests {
             SyscallResult::Wait(rest) => {
                 drop(p);
                 assert_eq!(
-                    rest.writes_to(),
+                    rest.disturbs(),
                     (number == nr::PROCESS_VM_WRITEV).then_some(pid)
                 );
                 Ok(SyscallResult::Return(rest.run()))

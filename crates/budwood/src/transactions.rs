@@ -617,6 +617,8 @@ struct State {
     /// there.
     manager: Option<u32>,
     tasks: Option<u32>,
+    /// And that for the apps there are.
+    packages: Option<u32>,
     /// Its service for power, until that is told to keep the screen on.
     power: Option<u32>,
     /// What is in the buffers sent so far, by their IDs.
@@ -1014,7 +1016,7 @@ impl Composer {
             let mut state = lock(&self.state);
             let mut news = state.refresh(time.cast_signed(), period, &self.layers);
             if let Some((manager, tasks)) = state.manager.zip(state.tasks) {
-                let ready = others.iter().filter_map(|other| other.take_task());
+                let ready = others.iter().filter_map(|other| other.take_new());
                 let calls =
                     ready.flat_map(|(stack, task)| apps::settle(manager, tasks, stack, task));
                 news.calls.extend(calls);
@@ -1082,6 +1084,13 @@ impl Composer {
             };
             expected::expect(&callbacks, apps::TASKS, Box::new(on_tasks));
             let composer = Arc::downgrade(self);
+            let on_packages = move |service| {
+                if let Some(composer) = composer.upgrade() {
+                    lock(&composer.state).packages = Some(service);
+                }
+            };
+            expected::expect(&callbacks, apps::PACKAGES, Box::new(on_packages));
+            let composer = Arc::downgrade(self);
             let on_power = move |service| {
                 if let Some(composer) = composer.upgrade() {
                     let mut state = lock(&composer.state);
@@ -1126,12 +1135,23 @@ impl Composer {
     /// Makes call `code` to Android's service for tasks, and gives `on_reply`
     /// the reply, or nothing if the service is not there.
     pub(crate) fn ask_tasks(&self, code: u32, call: Parcel, on_reply: OnReply) {
-        let Some(tasks) = lock(&self.state).tasks else {
+        let tasks = lock(&self.state).tasks;
+        self.ask(tasks, code, call, on_reply);
+    }
+
+    /// As [`Composer::ask_tasks`], of the service for the apps there are.
+    pub(crate) fn ask_packages(&self, code: u32, call: Parcel, on_reply: OnReply) {
+        let packages = lock(&self.state).packages;
+        self.ask(packages, code, call, on_reply);
+    }
+
+    fn ask(&self, service: Option<u32>, code: u32, call: Parcel, on_reply: OnReply) {
+        let Some(service) = service else {
             on_reply(None);
             return;
         };
         let callbacks = lock(&self.callbacks).clone();
-        callbacks.ask(tasks, code, call, on_reply);
+        callbacks.ask(service, code, call, on_reply);
     }
 
     /// Makes call `code` to it, if it is there, and waits for no reply.

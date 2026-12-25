@@ -51,6 +51,7 @@ fn main() -> ExitCode {
             sockets,
             vulkan,
             window,
+            app,
             offline,
             program,
             args,
@@ -66,6 +67,7 @@ fn main() -> ExitCode {
                 unsafe { std::env::set_var("MVK_CONFIG_LOG_LEVEL", "1") };
             }
             open_many_files();
+            let apps = root.clone();
             let run = move |window| {
                 run(
                     &config,
@@ -80,7 +82,9 @@ fn main() -> ExitCode {
             if window {
                 let side = |n: i32| u16::try_from(n).expect("a small display");
                 let size = (side(HEADLESS.width), side(HEADLESS.height));
-                let why = budwood::window::run(size, |screen, inputs| run(Some((screen, inputs))));
+                let why = budwood::window::run(size, apps.as_deref(), app, |screen, inputs| {
+                    run(Some((screen, inputs)))
+                });
                 eprintln!("budwood: {why}");
                 ExitCode::from(EXIT_RUNTIME_ERROR)
             } else {
@@ -241,6 +245,9 @@ fn run(
             let starts = sockets.iter().any(|s| s.name == init::ZYGOTE);
             if starts {
                 services.boot();
+            }
+            if window.is_some() {
+                services.when_up(budwood::window::app::android_is_up);
             }
             let hears = starts && services.named(audio::SERVER).is_some();
             init_services = Some(Arc::new(services));

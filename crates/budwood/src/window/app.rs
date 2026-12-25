@@ -3,8 +3,12 @@
 //! Each shows a display Android has for one app ([`crate::apps`]), as large as
 //! the window: the app is laid out again as that is resized. Closing it ends
 //! the app, and once the app is over the window closes.
+//!
+//! An app may be all there is to see (`--app`): its window is there from the
+//! start, the phone's is never shown, and budwood ends with the last window.
 
 use std::ffi::{CString, c_char, c_void};
+use std::path::{Path, PathBuf};
 use std::ptr::{null_mut, without_provenance_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -16,10 +20,11 @@ use super::{
     Ask, BUFFERED, Face, Frames, Id, Point, Rect, STYLE, after, class, hear, kCAGravityTopLeft,
     now, objc_msgSend, pooled, rate, sel_registerName, selector, soon, string,
 };
-use crate::apps::{Apps, Task};
+use crate::apps::{Apps, Launcher, Task};
 use crate::compositor::Display;
 use crate::gestures::Gestures;
 use crate::input::Inputs;
+use crate::labels::{self, Label};
 use crate::scene::{Frame, Screen};
 use crate::turn::Turn;
 
@@ -60,10 +65,19 @@ const PAUSES: f64 = 2.0;
 /// input service has to have heard of the one before the other.
 const AGAIN: f64 = 0.2;
 
+/// How often to ask Android again, or the launcher for a name, and how many
+/// times: an app cannot start before the home screen has.
+const RETRY: f64 = 0.5;
+const TRIES: u32 = 60;
+
 /// An app's window.
 #[derive(Debug)]
 struct App {
+    /// The app's package.
+    package: String,
     window: Id,
+    /// What turns until the app shows something.
+    spinner: Id,
     view: Id,
     layer: Id,
     /// Pixels to a point.
@@ -94,6 +108,10 @@ static INPUTS: OnceLock<Vec<Inputs>> = OnceLock::new();
 static OPEN: Mutex<Vec<Arc<App>>> = Mutex::new(Vec::new());
 /// What puts apps on their displays, once Android runs.
 static APPS: OnceLock<Apps> = OnceLock::new();
+/// The app that is all there is to see, if one is.
+static ALONE: OnceLock<String> = OnceLock::new();
+/// Android's root, where the names of apps are.
+static ROOT: OnceLock<PathBuf> = OnceLock::new();
 /// What hears of the windows, an Objective-C object by its address.
 static OBSERVER: AtomicUsize = AtomicUsize::new(0);
 
@@ -119,6 +137,150 @@ pub fn touchscreens() -> Vec<Arc<Device>> {
 pub fn serve(apps: Apps) {
     // There is one compositor, which says so once.
     let _ = APPS.set(apps);
+}
+
+/// Shows only the app `package`, if there is one, of those under `root`.
+pub(super) fn show_only(package: Option<String>, root: &Path) {
+    // `window::run` is called once.
+    let _ = ROOT.set(root.to_path_buf());
+    if let Some(package) = package {
+        let _ = ALONE.set(package);
+    }
+}
+
+/// Whether an app is all there is to see, and no phone.
+pub(super) fn is_alone() -> bool {
+    ALONE.get().is_some()
+}
+
+/// Opens the window of the app that is alone, if one is. Whether that worked.
+pub(super) fn open_alone() -> bool {
+    let Some(package) = ALONE.get() else {
+        return true;
+    };
+    App::make(package).is_some_and(|app| {
+        send!(app.window, c"makeKeyAndOrderFront:", null_mut() => Id; ());
+        true
+    })
+}
+
+/// Android has started: so may the app that is alone.
+pub fn android_is_up() {
+    soon(begin, null_mut());
+}
+
+unsafe extern "C" fn begin(_: *mut c_void) {
+    if is_alone()
+        && let Some(app) = open_ones().first()
+    {
+        app.ask(0);
+    }
+}
+
+/// What an app's window waits for: Android's answer, for the window at an
+/// address, after so many before.
+struct Answer<T> {
+    window: usize,
+    tries: u32,
+    what: T,
+}
+
+impl<T> Answer<T> {
+    /// Has the main thread do `work` with it soon, or after `seconds`.
+    fn send(self, seconds: Option<f64>, work: super::Work) {
+        let answer = Box::into_raw(Box::new(self)).cast();
+        match seconds {
+            Some(seconds) => after(seconds, work, answer),
+            None => soon(work, answer),
+        }
+    }
+
+    /// Takes one that was sent, and the app, unless its window was closed.
+    ///
+    /// # Safety
+    ///
+    /// `answer` is from [`Answer::send`] of the same type, and taken once.
+    unsafe fn take(answer: *mut c_void) -> Option<(Arc<App>, Self)> {
+        // SAFETY: as the caller says.
+        let answer = *unsafe { Box::from_raw(answer.cast::<Self>()) };
+        let mut open = open_ones().into_iter();
+        let app = open.find(|app| app.window.addr() == answer.window)?;
+        Some((app, answer))
+    }
+}
+
+unsafe extern "C" fn ask_again(answer: *mut c_void) {
+    // SAFETY: from `App::ask_later`, which sends this.
+    if let Some((app, answer)) = unsafe { Answer::<()>::take(answer) } {
+        app.ask(answer.tries);
+    }
+}
+
+/// Android has said what opens an app.
+unsafe extern "C" fn found(answer: *mut c_void) {
+    type Found = Option<Option<Launcher>>;
+    // SAFETY: from `App::ask`, which sends this.
+    let Some((app, answer)) = (unsafe { Answer::<Found>::take(answer) }) else {
+        return;
+    };
+    let waits = is_alone() && app.id.get().is_none();
+    let launcher = match answer.what {
+        Some(Some(launcher)) => launcher,
+        Some(None) if waits => fail(&app.package, "Android has no such app that opens"),
+        Some(None) => return,
+        None => return app.ask_later(answer.tries, waits),
+    };
+    let label = ROOT
+        .get()
+        .and_then(|root| labels::find(root, &app.package, Some(&launcher)));
+    match label {
+        Some(label) => pooled(|| app.describe(&label)),
+        // The launcher has not come to it.
+        None => app.ask_later(answer.tries, false),
+    }
+    if waits && let Some(apps) = APPS.get() {
+        pooled(|| app.plug(apps, None));
+        app.start(&launcher, 0);
+    }
+}
+
+unsafe extern "C" fn start_again(answer: *mut c_void) {
+    // SAFETY: from `started`, which sends this.
+    if let Some((app, answer)) = unsafe { Answer::<Launcher>::take(answer) } {
+        app.start(&answer.what, answer.tries);
+    }
+}
+
+/// Android has said whether an app started: if not, what to start again.
+unsafe extern "C" fn started(answer: *mut c_void) {
+    // SAFETY: from `App::start`, which sends this.
+    let Some((app, answer)) = (unsafe { Answer::<Option<Launcher>>::take(answer) }) else {
+        return;
+    };
+    let Answer {
+        window,
+        tries,
+        what,
+    } = answer;
+    match what {
+        None => app.watch(STARTS),
+        Some(_) if tries >= TRIES => fail(&app.package, "Android does not start it"),
+        Some(what) => {
+            let tries = tries + 1;
+            let again = Answer {
+                window,
+                tries,
+                what,
+            };
+            again.send(Some(RETRY), start_again);
+        }
+    }
+}
+
+/// Ends budwood, as the app that is all there is to see cannot be shown.
+fn fail(package: &str, why: &str) -> ! {
+    eprintln!("budwood: cannot open {package}: {why}");
+    std::process::exit(super::FAILED);
 }
 
 fn inputs(id: i64) -> Option<&'static Inputs> {
@@ -224,7 +386,13 @@ unsafe extern "C" fn resize(id: *mut c_void) {
 
 unsafe extern "C" fn appear(id: *mut c_void) {
     if let Some(app) = on(id) {
-        pooled(|| send!(app.window, c"makeKeyAndOrderFront:", null_mut() => Id; ()));
+        pooled(|| {
+            send!(app.spinner, c"removeFromSuperview"; ());
+            // It is there already if it is alone, and may be behind others.
+            if !is_alone() {
+                send!(app.window, c"makeKeyAndOrderFront:", null_mut() => Id; ());
+            }
+        });
         // The app may have heard that it lost the keyboard on the display it
         // left after it got it on this one. So it gets it again.
         if let Some(apps) = APPS.get() {
@@ -318,8 +486,15 @@ pub(super) fn open_front() {
 unsafe extern "C" fn open(task: *mut c_void) {
     // SAFETY: from `open_front`, which made it for this.
     let task = *unsafe { Box::from_raw(task.cast::<Option<Task>>()) };
-    let opened = pooled(|| Some(App::open(APPS.get()?, &task?)));
-    if opened.flatten().is_none() {
+    let opened = pooled(|| {
+        let (apps, task) = (APPS.get()?, task?);
+        let app = App::make(&task.package)?;
+        app.plug(apps, Some(&task));
+        app.watch(STARTS);
+        app.ask(0);
+        Some(())
+    });
+    if opened.is_none() {
         beep();
     }
 }
@@ -328,7 +503,10 @@ unsafe extern "C" fn open(task: *mut c_void) {
 /// if so whether AppKit is not to have it too.
 pub(super) fn heard(event: Id) -> Option<bool> {
     let app = of(send!(event, c"window"; Id))?;
-    let inputs = inputs(*app.id.get()?)?;
+    let Some(inputs) = app.id.get().and_then(|&id| inputs(id)) else {
+        // Android has not come to it.
+        return Some(false);
+    };
     let mut gestures = lock(&app.gestures);
     Some(hear(app.face(), event, inputs, &mut gestures))
 }
@@ -360,9 +538,9 @@ pub(super) fn release() {
 }
 
 impl App {
-    /// Makes a window for `task`, which `apps` has shown there. None if there
-    /// are as many as there may be.
-    fn open(apps: &Apps, task: &Task) -> Option<()> {
+    /// Makes a window for the app `package`. None if there are as many as there
+    /// may be.
+    fn make(package: &str) -> Option<Arc<Self>> {
         if lock(&OPEN).len() >= MOST {
             return None;
         }
@@ -394,8 +572,6 @@ impl App {
         };
         // An `NSSize` is as an `NSPoint`.
         send!(window, c"setContentMinSize:", smallest => Point; ());
-        let title = CString::new(task.package.as_str()).unwrap_or_default();
-        send!(window, c"setTitle:", string(&title) => Id; ());
         send!(window, c"center"; ());
         let view = send!(window, c"contentView"; Id);
         send!(view, c"setWantsLayer:", true => bool; ());
@@ -413,7 +589,9 @@ impl App {
         send!(layer, c"setAutoresizingMask:", 2 | 16 => u32; ());
         send!(send!(view, c"layer"; Id), c"addSublayer:", layer => Id; ());
         let app = Arc::new(Self {
+            package: package.to_owned(),
             window,
+            spinner: add_spinner(view),
             view,
             layer,
             scale,
@@ -434,7 +612,100 @@ impl App {
             observe(window, method, what);
         }
         lock(&OPEN).push(Arc::clone(&app));
-        let (width, height) = app.size();
+        // As far as is known before Android runs.
+        let label = ROOT
+            .get()
+            .and_then(|root| labels::find(root, package, None));
+        app.describe(&label.unwrap_or_else(|| Label {
+            name: package.to_owned(),
+            icon: Vec::new(),
+        }));
+        Some(app)
+    }
+
+    /// Shows it as `label` says: the window, and in the Dock if it is alone.
+    fn describe(&self, label: &Label) {
+        let name = CString::new(label.name.as_str()).unwrap_or_default();
+        send!(self.window, c"setTitle:", string(&name) => Id; ());
+        if label.icon.is_empty() {
+            return;
+        }
+        let bytes = label.icon.as_ptr().cast::<c_void>();
+        let data = send!(
+            class(c"NSData"),
+            c"dataWithBytes:length:",
+            bytes => *const c_void,
+            label.icon.len() => usize;
+            Id
+        );
+        let image = send!(class(c"NSImage"), c"alloc"; Id);
+        let image = send!(image, c"initWithData:", data => Id; Id);
+        if image.is_null() {
+            return;
+        }
+        let image = send!(image, c"autorelease"; Id);
+        if is_alone() {
+            let mac = send!(class(c"NSApplication"), c"sharedApplication"; Id);
+            send!(mac, c"setApplicationIconImage:", image => Id; ());
+        } else {
+            send!(self.window, c"setMiniwindowImage:", image => Id; ());
+        }
+    }
+
+    /// Asks Android what opens the app, which also has its name.
+    fn ask(&self, tries: u32) {
+        let Some(apps) = APPS.get() else {
+            return;
+        };
+        let window = self.window.addr();
+        let on_launcher = move |what| {
+            let answer = Answer {
+                window,
+                tries,
+                what,
+            };
+            // On the main thread, with Binder free.
+            answer.send(None, found);
+        };
+        apps.launcher(&self.package, Box::new(on_launcher));
+    }
+
+    /// Asks that again in a while, unless it was asked often. The app cannot be
+    /// shown without if it `waits`.
+    fn ask_later(&self, tries: u32, waits: bool) {
+        if tries < TRIES {
+            let again = Answer {
+                window: self.window.addr(),
+                tries: tries + 1,
+                what: (),
+            };
+            again.send(Some(RETRY), ask_again);
+        } else if waits {
+            fail(&self.package, "Android does not say what opens it");
+        }
+    }
+
+    /// Starts the app on its display.
+    fn start(&self, launcher: &Launcher, tries: u32) {
+        let Some((apps, &id)) = APPS.get().zip(self.id.get()) else {
+            return;
+        };
+        let window = self.window.addr();
+        let what = launcher.clone();
+        let on_start = move |has: bool| {
+            let answer = Answer {
+                window,
+                tries,
+                what: (!has).then_some(what),
+            };
+            answer.send(None, started);
+        };
+        apps.start(id, launcher, Box::new(on_start));
+    }
+
+    /// Has `apps` show it on a display, with `task` if there is one yet.
+    fn plug(self: &Arc<Self>, apps: &Apps, task: Option<&Task>) {
+        let (width, height) = self.size();
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
@@ -443,17 +714,15 @@ impl App {
         let display = Display {
             width,
             height,
-            dpi: (POINTS * scale) as u16,
-            hertz: app.hertz,
+            dpi: (POINTS * self.scale) as u16,
+            hertz: self.hertz,
         };
-        let id = apps.open(display, app.clone(), task);
+        let id = apps.open(display, self.clone(), task);
         // It is not shown anything before Android heard of it.
-        let _ = app.id.set(id);
+        let _ = self.id.set(id);
         if let Some(inputs) = inputs(id) {
             inputs.resize((width, height));
         }
-        app.watch(STARTS);
-        Some(())
     }
 
     /// Its size in pixels.
@@ -519,16 +788,51 @@ impl App {
             }
             apps.close(id);
         }
-        lock(&OPEN).retain(|app| !Arc::ptr_eq(app, self));
+        let mut open = lock(&OPEN);
+        open.retain(|app| !Arc::ptr_eq(app, self));
+        if is_alone() && open.is_empty() {
+            // Once the window has closed.
+            soon(quit, null_mut());
+        }
     }
 }
 
 impl Drop for App {
     fn drop(&mut self) {
         // The compositor's thread may be the last to let go of it.
+        soon(let_go, self.spinner);
         soon(let_go, self.layer);
         soon(let_go, self.window);
     }
+}
+
+unsafe extern "C" fn quit(_: *mut c_void) {
+    pooled(|| {
+        let mac = send!(class(c"NSApplication"), c"sharedApplication"; Id);
+        send!(mac, c"terminate:", null_mut() => Id; ());
+    });
+}
+
+/// Adds what turns while `view` has nothing to show, in its middle.
+fn add_spinner(view: Id) -> Id {
+    /// Its side, in points.
+    const SIDE: f64 = 32.0;
+    let bounds = send!(view, c"bounds"; Rect);
+    let area = Rect {
+        x: (bounds.width - SIDE) / 2.0,
+        y: (bounds.height - SIDE) / 2.0,
+        width: SIDE,
+        height: SIDE,
+    };
+    let spinner = send!(class(c"NSProgressIndicator"), c"alloc"; Id);
+    let spinner = send!(spinner, c"initWithFrame:", area => Rect; Id);
+    // `NSProgressIndicatorStyleSpinning`.
+    send!(spinner, c"setStyle:", 1 => u64; ());
+    // As far from each edge: `NSViewMinXMargin`, `MaxX`, `MinY` and `MaxY`.
+    send!(spinner, c"setAutoresizingMask:", 1 | 4 | 8 | 32 => u64; ());
+    send!(spinner, c"startAnimation:", null_mut() => Id; ());
+    send!(view, c"addSubview:", spinner => Id; ());
+    spinner
 }
 
 unsafe extern "C" fn let_go(object: *mut c_void) {

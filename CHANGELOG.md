@@ -10,6 +10,11 @@ then beta.
 
 ### Added
 
+- `--app PACKAGE` opens an installed app straight into a window of its own, and
+  no phone is seen. The window has the app's name, and budwood its icon in the
+  Dock. Closing the last window ends budwood. Windows opened from the phone have
+  the app's name too
+  ([#428](https://github.com/gonokie/budwood/issues/428)).
 - Android's screen stays on while budwood runs, instead of going black after a
   minute without a touch. The Power button still turns it off, and then a click
   or a key in any of budwood's windows turns it on again

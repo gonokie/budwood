@@ -12,6 +12,7 @@
 //! little of it, and no other crate.
 
 use std::ffi::{CStr, c_char, c_void};
+use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -337,6 +338,9 @@ static TURNED: AtomicI32 = AtomicI32::new(0);
 type Ask = Box<dyn Fn(Turn) + Send + Sync>;
 static ASK: OnceLock<Ask> = OnceLock::new();
 
+/// The exit status for an app that cannot be shown.
+const FAILED: i32 = 125;
+
 /// What the main thread is asked to do, with a context.
 type Work = unsafe extern "C" fn(*mut c_void);
 
@@ -459,6 +463,10 @@ impl Screen for Window {
     }
 
     fn show(&self, frame: Frame, _: (usize, usize), turn: Turn) {
+        // Nothing is drawn that is not seen.
+        if app::is_alone() {
+            return;
+        }
         // Every update leaves the frames consistent.
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
         // Until the window has its shape, should it fail once.
@@ -575,9 +583,12 @@ fn selector(name: &CStr) -> Id {
 /// if there can be no window, with why.
 pub fn run(
     (width, height): (u16, u16),
+    root: Option<&Path>,
+    alone: Option<String>,
     guest: impl FnOnce(Arc<dyn Screen>, Arc<Inputs>) -> u8 + Send + 'static,
 ) -> String {
     let app = send!(class(c"NSApplication"), c"sharedApplication"; Id);
+    app::show_only(alone, root.unwrap_or(Path::new("/")));
     let opened = pooled(|| open(app, width, height));
     let Some(window) = opened else {
         return "cannot make a window".into();
@@ -586,7 +597,13 @@ pub fn run(
     let window = Arc::new(window);
     let inputs = Arc::new(Inputs::new(width, height));
     controls::act_on(Arc::clone(&window), Arc::clone(&inputs));
-    pooled(|| app::prepare(stage.window, &inputs));
+    let shown = pooled(|| {
+        app::prepare(stage.window, &inputs);
+        app::open_alone()
+    });
+    if !shown {
+        return "cannot make the app's window".into();
+    }
     let heard = Arc::clone(&inputs);
     let spawned = std::thread::Builder::new()
         .name("budwood-guest".into())
@@ -901,7 +918,9 @@ fn open(app: Id, width: u16, height: u16) -> Option<Window> {
     send!(close, c"setAction:", selector(c"terminate:") => Id; ());
     controls::add(app, window);
     send!(window, c"center"; ());
-    send!(window, c"makeKeyAndOrderFront:", null_mut() => Id; ());
+    if !app::is_alone() {
+        send!(window, c"makeKeyAndOrderFront:", null_mut() => Id; ());
+    }
     // Where the user is, even if another app fills the screen.
     send!(app, c"activateIgnoringOtherApps:", true => bool; ());
     Some(Window {

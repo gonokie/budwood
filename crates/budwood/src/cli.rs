@@ -50,6 +50,10 @@ Options:
                        Experimental
       --window         Show Android's display in a macOS window. Needs an
                        Android root. The mouse is a finger on it
+      --app <PACKAGE>  Open the installed app PACKAGE, such as
+                       com.android.settings, in a macOS window of its own once
+                       Android has started, and show no phone. Closing its last
+                       window ends budwood. Needs what --window does
       --network        Let programs use the Mac's network: TCP and UDP. They
                        reach each other on 127.0.0.1, but not the Mac itself,
                        and nothing outside can connect to them. The default
@@ -80,6 +84,8 @@ pub enum Command {
         vulkan: Option<PathBuf>,
         /// Whether to show Android's display in a macOS window.
         window: bool,
+        /// The app to show alone in windows, if one is.
+        app: Option<String>,
         /// Whether the network was turned off, and so stays off for Android.
         offline: bool,
         /// The program's guest path.
@@ -119,6 +125,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
     let mut sockets = Vec::new();
     let mut vulkan = None;
     let mut window = false;
+    let mut app = None;
     let mut offline = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -126,6 +133,10 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
             Some("-V" | "--version") => return Ok(Command::Version),
             Some("--trace") => config.trace = true,
             Some("--window") => window = true,
+            Some("--app") => {
+                app = Some(parse_app(&args.next().ok_or("--app needs a value")?)?);
+                window = true;
+            }
             Some("--permissive") => config.permissive = true,
             Some("--memory") => {
                 let value = args.next().ok_or("--memory needs a value")?;
@@ -165,14 +176,14 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
             }
             Some("--") => {
                 let program = args.next().ok_or("missing program")?;
-                let options = (root, sockets, vulkan, window, offline);
+                let options = (root, sockets, vulkan, window, app, offline);
                 return Ok(run(config, options, program, args));
             }
             Some(option) if option.starts_with('-') => {
                 return Err(format!("unknown option {option}"));
             }
             _ => {
-                let options = (root, sockets, vulkan, window, offline);
+                let options = (root, sockets, vulkan, window, app, offline);
                 return Ok(run(config, options, arg, args));
             }
         }
@@ -186,12 +197,13 @@ type Options = (
     Vec<InitSocket>,
     Option<PathBuf>,
     bool,
+    Option<String>,
     bool,
 );
 
 fn run(
     config: Config,
-    (root, sockets, vulkan, window, offline): Options,
+    (root, sockets, vulkan, window, app, offline): Options,
     program: OsString,
     rest: impl Iterator<Item = OsString>,
 ) -> Command {
@@ -202,10 +214,21 @@ fn run(
         sockets,
         vulkan,
         window,
+        app,
         offline,
         program,
         args,
     }
+}
+
+/// An `--app` value: a package's name.
+fn parse_app(value: &OsString) -> Result<String, String> {
+    let legal = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+    value
+        .to_str()
+        .filter(|name| !name.is_empty() && name.chars().all(legal))
+        .map(str::to_owned)
+        .ok_or_else(|| format!("invalid --app value {}", value.to_string_lossy()))
 }
 
 /// A `--network-allow` value: `ADDRESS:PORT`.
@@ -260,6 +283,26 @@ mod tests {
     }
 
     #[test]
+    fn an_app_may_be_shown_alone() {
+        let parsed = |args: &[&str]| match parse_strs(args) {
+            Ok(Command::Run { window, app, .. }) => Ok((window, app)),
+            Ok(_) => unreachable!(),
+            Err(why) => Err(why),
+        };
+        let settings = Some("com.android.settings".to_owned());
+        assert_eq!(
+            parsed(&["--app", "com.android.settings", "p"]),
+            Ok((true, settings)),
+            "in a window"
+        );
+        assert_eq!(parsed(&["--window", "p"]), Ok((true, None)));
+        for bad in ["", "a/b", "a b", "é"] {
+            assert!(parsed(&["--app", bad, "p"]).is_err(), "{bad}");
+        }
+        assert!(parsed(&["--app"]).is_err());
+    }
+
+    #[test]
     fn sockets_as_init_makes_them() {
         let Command::Run { sockets, .. } = parse_strs(&[
             "--socket",
@@ -309,6 +352,7 @@ mod tests {
             sockets,
             vulkan,
             window,
+            app,
             offline,
             program,
             args,
@@ -318,7 +362,7 @@ mod tests {
         };
         assert!(config.trace && !config.permissive);
         assert_eq!(root, None);
-        assert!(sockets.is_empty() && vulkan.is_none() && !window && !offline);
+        assert!(sockets.is_empty() && vulkan.is_none() && !window && app.is_none() && !offline);
         assert_eq!(program, "./hello");
         assert_eq!(
             args,

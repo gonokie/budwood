@@ -43,6 +43,10 @@ the left or right arrow key turn the screen. Apps can go online; add
 `--no-network` to keep Android offline. Close the window or press Ctrl-C to
 stop it.
 
+To open one app by itself, with no phone around it, give its package in place of
+`--window`, such as `--app com.android.settings`. Its window waits while Android
+starts. Closing the last window ends budwood.
+
 Around the screen is a phone, with the power and volume buttons at its edge:
 hold one with the mouse to hold it down. Drag the phone to move the window. The
 title bar has buttons for Home, a screenshot and turning the screen. The menus

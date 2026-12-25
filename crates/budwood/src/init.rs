@@ -25,7 +25,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use lx::fs::SocketType;
@@ -403,6 +403,8 @@ pub struct Services {
     limits: Vec<Rlimit>,
     state: Mutex<State>,
     asked: Condvar,
+    /// What else is to happen once Android has started.
+    when_up: OnceLock<fn()>,
 }
 
 #[derive(Debug, Default)]
@@ -501,11 +503,20 @@ impl Services {
         }
     }
 
+    /// Has `then` called once Android has started. It must not wait.
+    pub fn when_up(&self, then: fn()) {
+        // There is one window to tell.
+        let _ = self.when_up.set(then);
+    }
+
     /// Asks for the services that start once Android has
     /// ([`ONCE_STARTED`]).
     pub fn started_up(&self) {
         for name in ONCE_STARTED {
             self.control("start", name);
+        }
+        if let Some(then) = self.when_up.get() {
+            then();
         }
     }
 

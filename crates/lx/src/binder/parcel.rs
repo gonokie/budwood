@@ -151,6 +151,19 @@ impl Parcel {
         self
     }
 
+    /// A string as UTF-8 (`writeString8`): its length in bytes, then those and
+    /// a NUL, padded to a word; `None` is length -1.
+    pub fn string8(&mut self, value: Option<&str>) -> &mut Self {
+        let Some(value) = value else {
+            return self.i32(-1);
+        };
+        self.i32(i32::try_from(value.len()).expect("a short string"));
+        self.data.extend_from_slice(value.as_bytes());
+        self.data.push(0);
+        self.data.resize(self.data.len().next_multiple_of(4), 0);
+        self
+    }
+
     /// The token that starts a call to `interface` (`writeInterfaceToken`).
     pub fn interface_token(&mut self, interface: &str) -> &mut Self {
         self.i32(STRICT_MODE_PENALTY_GATHER)
@@ -330,6 +343,19 @@ impl<'a> Reader<'a> {
         String::from_utf16(&units).ok().map(Some)
     }
 
+    /// A string as UTF-8 (`readString8`), `Some(None)` if null.
+    pub fn string8(&mut self) -> Option<Option<String>> {
+        let len = self.i32()?;
+        if len == -1 {
+            return Some(None);
+        }
+        let len = usize::try_from(len).ok()?;
+        let bytes = self.take(len.checked_add(1)?.checked_next_multiple_of(4)?)?;
+        std::str::from_utf8(&bytes[..len])
+            .ok()
+            .map(|text| Some(text.to_owned()))
+    }
+
     /// The token that starts a call (`enforceInterface`): the interface it
     /// names.
     pub fn interface_token(&mut self) -> Option<String> {
@@ -345,6 +371,26 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strings_of_bytes_are_read_as_written() {
+        let mut parcel = Parcel::new();
+        let texts = [Some("abc"), Some("four"), Some("é"), Some(""), None];
+        for text in texts {
+            parcel.string8(text);
+        }
+        let data = parcel.into_data();
+        assert_eq!(data[..8], [3, 0, 0, 0, b'a', b'b', b'c', 0]);
+        assert_eq!(data[8..20], *b"\x04\0\0\0four\0\0\0\0");
+        let mut r = Reader::new(&data);
+        for text in texts {
+            assert_eq!(r.string8(), Some(text.map(str::to_owned)));
+        }
+        assert_eq!((r.at(), r.string8()), (data.len(), None));
+        let bad = [[2, 0, 0, 0], [0xff, 0xff, 0, 0]].concat();
+        assert_eq!(Reader::new(&bad).string8(), None, "not UTF-8");
+        assert_eq!(Reader::new(&[0xfe, 0xff, 0xff, 0xff]).string8(), None);
+    }
 
     #[test]
     fn what_is_not_wanted_is_passed_over() {

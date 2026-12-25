@@ -31,6 +31,7 @@ pub mod gralloc;
 pub mod health;
 pub mod init;
 pub mod input;
+mod labels;
 pub mod lmkd;
 pub mod logd;
 pub mod machine;

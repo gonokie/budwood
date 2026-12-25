@@ -22,9 +22,13 @@ const MAX_SIDE: u32 = 16384;
 const MAX_LAYERS: u32 = 2048;
 /// The largest buffer, which a signed 32-bit size still counts.
 const MAX_SIZE: u64 = 1 << 31;
-/// Rows are a multiple of this many pixels, so their bytes are a multiple
-/// of what Metal and the video hardware want.
-const ROW_PIXELS: u32 = 64;
+/// Rows are a multiple of this many bytes, and no longer than that takes:
+/// just those that Metal has in an image as wide, so that the GPU draws in
+/// buffers, and from them, where they are.
+const ROW_SIZE: u32 = 16;
+/// The rows of formats with several planes are a multiple of this many
+/// pixels, so those of every plane are a multiple of [`ROW_SIZE`] too.
+const PLANAR_ROW_PIXELS: u32 = 64;
 
 /// The start of each header.
 const MAGIC: [u8; 8] = *b"BWBUFFER";
@@ -299,10 +303,13 @@ impl Buffer {
     pub fn stride(&self) -> u32 {
         let width = self.descriptor.width.unsigned_abs();
         if self.descriptor.format == format::BLOB {
-            width
-        } else {
-            width.next_multiple_of(ROW_PIXELS)
+            return width;
         }
+        width.next_multiple_of(match &self.format().planes[..] {
+            // As few pixels as are whole in that many bytes.
+            [only] => ROW_SIZE >> (only.increment / 8).trailing_zeros(),
+            _ => PLANAR_ROW_PIXELS,
+        })
     }
 
     /// Where the first layer's planes lie, one after the other.
@@ -605,10 +612,13 @@ mod tests {
     #[test]
     fn planes_follow_one_another() {
         use format::*;
-        assert_eq!(planes(RGBA_8888, 100, 10), [(0, 128 * 4, 10)]);
+        assert_eq!(planes(RGBA_8888, 100, 10), [(0, 100 * 4, 10)]);
+        assert_eq!(planes(RGBA_8888, 101, 10), [(0, 104 * 4, 10)]);
+        assert_eq!(planes(R_8, 17, 10), [(0, 32, 10)]);
         assert_eq!(planes(RGB_888, 64, 10), [(0, 64 * 3, 10)]);
-        assert_eq!(planes(RGB_565, 65, 10), [(0, 128 * 2, 10)]);
-        assert_eq!(planes(RGBA_FP16, 1, 1), [(0, 64 * 8, 1)]);
+        assert_eq!(planes(RGB_888, 65, 10), [(0, 80 * 3, 10)]);
+        assert_eq!(planes(RGB_565, 65, 10), [(0, 72 * 2, 10)]);
+        assert_eq!(planes(RGBA_FP16, 1, 1), [(0, 2 * 8, 1)]);
         assert_eq!(planes(BLOB, 1001, 1), [(0, 1001, 1)]);
         // Half a pixel's row and column still take a sample.
         let y = 128 * 11;
@@ -758,9 +768,9 @@ mod tests {
         assert_eq!(long(metadata::USAGE), [0x33]);
         assert_eq!(long(metadata::PIXEL_FORMAT_MODIFIER), [0]);
         assert_eq!(long(metadata::PROTECTED_CONTENT), [0]);
-        assert_eq!(long(metadata::ALLOCATION_SIZE), [65536 + 16384]);
+        assert_eq!(long(metadata::ALLOCATION_SIZE), [49152 + 16384]);
         assert_eq!(int(metadata::PIXEL_FORMAT_REQUESTED), format::RGBA_8888);
-        assert_eq!(int(metadata::STRIDE), 128);
+        assert_eq!(int(metadata::STRIDE), 100);
         assert_eq!(int(metadata::DATASPACE), 0);
         assert_eq!(int(metadata::BLEND_MODE), 0);
         assert_eq!(b.metadata(metadata::PIXEL_FORMAT_FOURCC).unwrap(), b"AB24");

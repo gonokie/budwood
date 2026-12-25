@@ -29,6 +29,7 @@ use lx::binder::host::{BAD_VALUE, Callbacks, HostService, Objects, UNKNOWN_TRANS
 use lx::binder::parcel::{Parcel, Reader};
 use lx::fs::{Description, SocketType};
 
+use crate::capture::{self, Asked, May, Planned};
 use crate::compositor::Layers;
 use crate::expected;
 use crate::scene::{Frame, Picture, Place, Rect, Scene, Screen};
@@ -597,6 +598,14 @@ struct State {
     /// have the keyboard before it was.
     input: Option<u32>,
     focus: Option<Focus>,
+    /// The pictures to take at the next refresh, each with whose it is.
+    asked: Vec<(u32, Asked)>,
+    /// What each user may have in a picture, or `None` while that is asked.
+    may: HashMap<u32, Option<May>>,
+    /// Those to ask it of, with a process of each.
+    wonder: Vec<(u32, u32)>,
+    /// Android's service that says so, once it is there.
+    permissions: Option<u32>,
 }
 
 impl State {
@@ -629,6 +638,31 @@ impl State {
             news.calls.push((input, code, focus.call()));
             news.done.extend(focus.token);
         }
+    }
+
+    /// What is in the picture `asked` for, on a panel of `size`, by one who may
+    /// have what `may` says; or why there is none.
+    #[expect(clippy::cast_precision_loss, reason = "sides are small")]
+    fn plan(&self, asked: &Asked, may: May, size: (i32, i32)) -> Result<Planned, i32> {
+        let what = asked.what.as_ref().map_err(|&why| why)?;
+        if !may.have(what) {
+            return Err(capture::DENIED);
+        }
+        what.plan(&self.scene, self.turn.size((size.0 as f32, size.1 as f32)))
+    }
+
+    /// The pictures to take now, each with whom to tell: all but those of
+    /// users who may or may not have them.
+    fn pictures_due(&mut self, size: (i32, i32)) -> Vec<(u32, Result<Planned, i32>)> {
+        let mut due = Vec::new();
+        for (uid, asked) in std::mem::take(&mut self.asked) {
+            let known = May::always(uid).or(self.may.get(&uid).copied().flatten());
+            match (asked.listener, known) {
+                (Some(listener), Some(may)) => due.push((listener, self.plan(&asked, may, size))),
+                _ => self.asked.push((uid, asked)),
+            }
+        }
+        due
     }
 
     /// Applies the transactions that wait at the refresh at `time`, but
@@ -786,7 +820,7 @@ impl Layer {
 
 /// What applies the transactions, and tells the programs.
 #[derive(Debug)]
-struct Composer {
+pub(crate) struct Composer {
     state: Mutex<State>,
     layers: Arc<Layers>,
     vsync: Arc<Vsync>,
@@ -809,9 +843,103 @@ impl Composer {
     fn queue(self: &Arc<Self>, transaction: Transaction) {
         let mut state = lock(&self.state);
         state.waiting.push_back(transaction);
-        if !state.due {
-            state.due = true;
+        self.wake(&mut state);
+    }
+
+    /// Has the next refresh come even if no transaction waits.
+    fn wake(self: &Arc<Self>, state: &mut State) {
+        if !std::mem::replace(&mut state.due, true) {
             self.wait();
+        }
+    }
+
+    /// Where the display is shown, if it is.
+    pub(crate) fn screen(&self) -> Option<&Arc<dyn Screen>> {
+        self.screen.as_ref()
+    }
+
+    /// What `sender` may have in a picture, if that is known. If not, it is
+    /// asked, for when it is.
+    pub(crate) fn may(self: &Arc<Self>, sender: Sender) -> Option<May> {
+        if let Some(may) = May::always(sender.euid) {
+            return Some(may);
+        }
+        let mut state = lock(&self.state);
+        if let Some(&may) = state.may.get(&sender.euid) {
+            return may;
+        }
+        state.may.insert(sender.euid, None);
+        state.wonder.push((sender.euid, sender.pid));
+        self.wake(&mut state);
+        None
+    }
+
+    /// Answers call `code` for a picture ([`capture::read`]).
+    pub(crate) fn capture(
+        self: &Arc<Self>,
+        code: u32,
+        data: &[u8],
+        objects: &Objects,
+        sender: Sender,
+    ) -> Result<Parcel, i32> {
+        let asked = capture::read(code, data, objects, &self.layers).ok_or(BAD_VALUE)?;
+        let may = self.may(sender);
+        let mut reply = Parcel::new();
+        reply.no_exception();
+        if let Some(listener) = asked.listener {
+            // Those before it may still change what is seen.
+            reply.keep(listener);
+            let mut state = lock(&self.state);
+            state.asked.push((sender.euid, asked));
+            self.wake(&mut state);
+        } else {
+            // Drawn with the state locked: no buffer is given back meanwhile.
+            let state = lock(&self.state);
+            let planned = state.plan(&asked, may.unwrap_or_default(), self.size);
+            let taken = planned.and_then(|planned| planned.take());
+            capture::write(&mut reply, taken.as_ref().map_err(|&why| why));
+        }
+        Ok(reply)
+    }
+
+    /// Asks Android what those wondered about may.
+    fn ask_permissions(self: &Arc<Self>, callbacks: &Callbacks) {
+        let (service, wonder) = {
+            let mut state = lock(&self.state);
+            let Some(service) = state.permissions else {
+                return;
+            };
+            (service, std::mem::take(&mut state.wonder))
+        };
+        for (uid, pid) in wonder {
+            let ask = |permission: &str, on_reply| {
+                let call = capture::check(permission, pid, uid);
+                callbacks.ask(service, capture::CHECK_PERMISSION, call, on_reply);
+            };
+            let [read, secure] = May::PERMISSIONS;
+            let composer = Arc::downgrade(self);
+            let known = Arc::new(Mutex::new(May::default()));
+            let first = Arc::clone(&known);
+            ask(
+                read,
+                Box::new(move |reply| {
+                    lock(&first).read = capture::is_granted(reply.map(|(data, _)| data));
+                    Parcel::new()
+                }),
+            );
+            ask(
+                secure,
+                Box::new(move |reply| {
+                    let mut may = *lock(&known);
+                    may.secure = capture::is_granted(reply.map(|(data, _)| data));
+                    if let Some(composer) = composer.upgrade() {
+                        let mut state = lock(&composer.state);
+                        state.may.insert(uid, Some(may));
+                        composer.wake(&mut state);
+                    }
+                    Parcel::new()
+                }),
+            );
         }
     }
 
@@ -825,7 +953,7 @@ impl Composer {
     #[expect(clippy::cast_precision_loss, reason = "sides are small")]
     fn refresh(self: &Arc<Self>, time: u64) {
         let period = self.vsync.period().cast_signed();
-        let (news, frame) = {
+        let (mut news, frame, pictures) = {
             let mut state = lock(&self.state);
             let mut news = state.refresh(time.cast_signed(), period, &self.layers);
             state.tell_windows(&mut news, &self.layers, self.size, time.cast_signed());
@@ -839,8 +967,15 @@ impl Composer {
                 let frame = Frame(state.scene.flatten(width, height));
                 (screen, frame, turn)
             });
-            (news, frame)
+            let pictures = state.pictures_due(self.size);
+            (news, frame, pictures)
         };
+        for (listener, planned) in pictures {
+            let taken = planned.and_then(|planned| planned.take());
+            let call = capture::completed(taken.as_ref().map_err(|&why| why));
+            news.calls.push((listener, capture::ON_COMPLETED, call));
+            news.done.push(listener);
+        }
         // Not with the state locked: a call holds the device's lock when it
         // takes that one.
         let callbacks = lock(&self.callbacks).clone();
@@ -860,7 +995,17 @@ impl Composer {
                 }
             };
             expected::expect(&callbacks, windows::WINDOW_MANAGER, Box::new(on_manager));
+            let composer = Arc::downgrade(self);
+            let on_permissions = move |service| {
+                if let Some(composer) = composer.upgrade() {
+                    let mut state = lock(&composer.state);
+                    state.permissions = Some(service);
+                    composer.wake(&mut state);
+                }
+            };
+            expected::expect(&callbacks, capture::PERMISSIONS, Box::new(on_permissions));
         }
+        self.ask_permissions(&callbacks);
         callbacks.send(news.calls, &news.done);
         // Before the next refresh, so before a buffer in it is given back.
         if let Some((screen, frame, turn)) = frame {
@@ -899,6 +1044,11 @@ pub struct Transactions {
 }
 
 impl Transactions {
+    /// What it hands them to.
+    pub(crate) fn composer(&self) -> &Arc<Composer> {
+        &self.composer
+    }
+
     /// Takes transactions for `layers`, and applies them at `vsync`'s
     /// refreshes.
     pub(crate) fn new(
@@ -1688,6 +1838,32 @@ mod tests {
         // Forgotten, it is still shown, and then no more.
         assert_eq!(refresh(&mut state, buffer(5, 4), vec![5]), 1);
         assert_eq!(refresh(&mut state, buffer(5, 5), Vec::new()), 0);
+    }
+
+    #[test]
+    fn a_picture_waits_until_its_asker_is_known() {
+        let mut state = State::default();
+        let mut ask = |uid| {
+            let asked = Asked {
+                what: Err(-2),
+                listener: Some(uid),
+            };
+            state.asked.push((uid, asked));
+        };
+        for uid in [1000, 10117, 10118] {
+            ask(uid);
+        }
+        let due = |state: &mut State| {
+            let due = state.pictures_due((4, 4)).into_iter();
+            due.map(|(listener, picture)| (listener, picture.unwrap_err()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(due(&mut state), [(1000, -2)]);
+        state.may.insert(10117, None);
+        assert_eq!(due(&mut state), []);
+        state.may.insert(10118, Some(May::default()));
+        assert_eq!(due(&mut state), [(10118, -2)]);
+        assert_eq!(state.asked.len(), 1);
     }
 
     #[test]

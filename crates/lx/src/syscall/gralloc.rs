@@ -558,7 +558,7 @@ mod tests {
             assert_eq!(g.p.mm.read_user(gone, &mut [0]), Err(Errno::EFAULT));
         }
         assert_eq!(g.call(Call::FreeBuffer, &[two]), BAD_BUFFER);
-        assert_eq!(g.metadata(one, metadata::STRIDE), 128i32.to_le_bytes());
+        assert_eq!(g.metadata(one, metadata::STRIDE), 100i32.to_le_bytes());
         assert_eq!(g.call(Call::FreeBuffer, &[one]), OK);
         assert_eq!(g.p.mm.vmas().count(), maps);
     }

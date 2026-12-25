@@ -1,5 +1,5 @@
 //! Memory that both a program and the host's Vulkan use: what programs map,
-//! and the graphics buffers Android's windows are made of.
+//! and Android's graphics buffers, which its windows and pictures are in.
 //!
 //! The host's library cannot put its memory in a program's, so it is the
 //! other way about: the memory is made where the program sees it, and
@@ -17,8 +17,31 @@ const HOST_ALLOCATION: u32 = 0x80;
 const SUBMIT_INFO: u32 = 4;
 const MEMORY_ALLOCATE_INFO: u32 = 5;
 const NATIVE_BUFFER: u32 = 1_000_010_000;
+const EXTERNAL_IMAGE_FORMAT_INFO: u32 = 1_000_071_000;
+const EXTERNAL_IMAGE_FORMAT: u32 = 1_000_071_001;
+const EXTERNAL_MEMORY_BUFFER: u32 = 1_000_072_000;
 const EXTERNAL_MEMORY_IMAGE: u32 = 1_000_072_001;
+const DEDICATED_ALLOCATE_INFO: u32 = 1_000_127_001;
+const HARDWARE_BUFFER_USAGE: u32 = 1_000_129_000;
+const HARDWARE_BUFFER_FORMAT: u32 = 1_000_129_002;
+const IMPORT_HARDWARE_BUFFER: u32 = 1_000_129_003;
+const HARDWARE_BUFFER_FORMAT_2: u32 = 1_000_129_006;
 const IMPORT_HOST_POINTER: u32 = 1_000_178_000;
+
+/// `VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID`.
+const HARDWARE_BUFFER: u64 = 0x400;
+/// `VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT | ..._IMPORTABLE_BIT`: what
+/// programs can do with images of hardware buffers.
+const IMPORTABLE: u64 = 4;
+const DEDICATED_ONLY: u64 = 1;
+/// `VK_IMAGE_USAGE_SAMPLED_BIT` and `VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT`,
+/// with the `AHARDWAREBUFFER_USAGE_*` of each.
+const USAGES: [(u64, u64); 2] = [(4, 0x100), (0x10, 0x200)];
+
+/// Where an `AHardwareBuffer`, which is a `GraphicBuffer`, has its
+/// `ANativeWindowBuffer`'s magic number, `_bfr`, and its `native_handle_t`.
+const BUFFER_MAGIC: (u64, u64) = (0x10, 0x5f62_6672);
+const BUFFER_HANDLE: u64 = 0x70;
 
 /// `VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT`.
 const HOST_VISIBLE: u32 = 2;
@@ -47,6 +70,12 @@ impl Record {
     pub(crate) fn long(mut self, value: u64) -> Self {
         self.0.resize(self.0.len().next_multiple_of(8), 0);
         self.0.extend(value.to_ne_bytes());
+        self
+    }
+
+    /// `count` words of 0.
+    fn zeros(mut self, count: usize) -> Self {
+        self.0.resize(self.0.len() + 4 * count, 0);
         self
     }
 
@@ -125,9 +154,21 @@ impl Host {
         self.submit(queue, (0, 0), semaphore, fence)
     }
 
-    /// Gives the host's new `image`, of `device`, the memory of `pixels`,
-    /// and gives that memory's handle. `types` are those programs may map.
-    pub(crate) fn bind(self, device: u64, image: u64, pixels: &Pixels, types: u32) -> Option<u64> {
+    /// What `physical` can do with linear images of `format`, as
+    /// `VkFormatFeatureFlags`.
+    pub(crate) fn features(self, physical: u64, format: u32) -> u64 {
+        let properties = Block::new(&[0; 16]);
+        let asked = [physical, format.into(), properties.address()];
+        // SAFETY: the device is a live one, and the block is no smaller than
+        // what the function writes.
+        unsafe { self.call("vkGetPhysicalDeviceFormatProperties", &asked) };
+        properties.number(0, false)
+    }
+
+    /// Whether the host has the pixels of `image`, a linear one of `device`,
+    /// where every other user of `pixels` does: then, which types of memory
+    /// the image can have.
+    fn fits(self, device: u64, image: u64, pixels: &Pixels) -> Option<u32> {
         let layout = Block::new(&[0; 40]);
         let part = Record::default().int(COLOR).int(0).int(0).block();
         let requirements = Block::new(&[0; 24]);
@@ -141,9 +182,15 @@ impl Host {
         unsafe { self.call(name, &[device, image, requirements.address()]) }?;
         let (offset, row) = (layout.number(0, true), layout.number(16, true));
         let size = requirements.number(0, true);
-        let types = u32::try_from(requirements.number(16, false)).ok()? & types;
-        // The host must have the pixels where every other user does.
-        if offset != 0 || row != pixels.row || size > pixels.host.size() || types == 0 {
+        let fits = offset == 0 && row == pixels.row && size <= pixels.host.size();
+        fits.then_some(u32::try_from(requirements.number(16, false)).ok()?)
+    }
+
+    /// Gives the host's new `image`, of `device`, the memory of `pixels`,
+    /// and gives that memory's handle. `types` are those programs may map.
+    pub(crate) fn bind(self, device: u64, image: u64, pixels: &Pixels, types: u32) -> Option<u64> {
+        let types = self.fits(device, image, pixels)? & types;
+        if types == 0 {
             return None;
         }
         let import = import(0, pixels.host.as_ref());
@@ -250,26 +297,216 @@ pub(crate) fn share(call: &mut Call<'_>, info: u64, types: u32) -> Result<Option
     Ok(Some(Shared { at, host }))
 }
 
-/// The graphics buffer that `vkCreateImage` is to make an image of, if any.
-/// The program's `VkImageCreateInfo` is at `at`.
-pub(crate) fn pixels(memory: &mut dyn Memory, at: u64) -> Result<Option<Pixels>, Refused> {
-    let mut long = |at: u64| {
-        let mut bytes = [0; 8];
-        let read = memory.read(at, &mut bytes);
-        read.then(|| u64::from_le_bytes(bytes)).ok_or(Refused)
-    };
+/// The program's 64 bits at `offset` from `at`.
+fn long(memory: &mut dyn Memory, at: u64, offset: u64) -> Result<u64, Refused> {
+    let mut bytes = [0; 8];
+    let read = memory.read(at.checked_add(offset).ok_or(Refused)?, &mut bytes);
+    read.then(|| u64::from_le_bytes(bytes)).ok_or(Refused)
+}
+
+/// Where the program has the structure of type `kind` in the chain of the
+/// one at `at`, if there is any.
+fn chained(memory: &mut dyn Memory, at: u64, kind: u32) -> Result<Option<u64>, Refused> {
     let mut next = at;
     for _ in 0..LONGEST_CHAIN {
-        next = long(next.checked_add(8).ok_or(Refused)?)?;
+        next = long(memory, next, 8)?;
         if next == 0 {
             return Ok(None);
         }
-        if long(next)? & 0xffff_ffff == u64::from(NATIVE_BUFFER) {
-            let handle = long(next.checked_add(16).ok_or(Refused)?)?;
-            return memory.buffer(handle).ok_or(Refused).map(Some);
+        if long(memory, next, 0)? & 0xffff_ffff == u64::from(kind) {
+            return Ok(Some(next));
         }
     }
     Err(Refused)
+}
+
+/// Where the copy of the structure of type `kind` is in the chain of the
+/// copy at `at`, if there is any.
+fn copied(call: &Call<'_>, at: u64, kind: u32) -> Result<Option<u64>, Refused> {
+    let mut next = call.number(at, 8, true)?;
+    while next != 0 && call.number(next, 0, false)? != u64::from(kind) {
+        next = call.number(next, 8, true)?;
+    }
+    Ok((next != 0).then_some(next))
+}
+
+/// The graphics buffer that `vkCreateImage` is to make an image of, if any.
+/// The program's `VkImageCreateInfo` is at `at`.
+pub(crate) fn pixels(memory: &mut dyn Memory, at: u64) -> Result<Option<Pixels>, Refused> {
+    let Some(native) = chained(memory, at, NATIVE_BUFFER)? else {
+        return Ok(None);
+    };
+    let handle = long(memory, native, 16)?;
+    memory.buffer(handle).ok_or(Refused).map(Some)
+}
+
+/// The pixels of the program's `AHardwareBuffer` at `at`.
+fn hardware_buffer(memory: &mut dyn Memory, at: u64) -> Result<Pixels, Refused> {
+    let (offset, magic) = BUFFER_MAGIC;
+    if long(memory, at, offset)? & 0xffff_ffff != magic {
+        return Err(Refused);
+    }
+    let handle = long(memory, at, BUFFER_HANDLE)?;
+    memory.buffer(handle).ok_or(Refused)
+}
+
+/// The hardware buffer whose memory `vkAllocateMemory` is to give, if any.
+/// The program's `VkMemoryAllocateInfo` is at `at`.
+pub(crate) fn imported(memory: &mut dyn Memory, at: u64) -> Result<Option<Pixels>, Refused> {
+    let Some(import) = chained(memory, at, IMPORT_HARDWARE_BUFFER)? else {
+        return Ok(None);
+    };
+    let buffer = long(memory, import, 16)?;
+    hardware_buffer(memory, buffer).map(Some)
+}
+
+/// Has `vkAllocateMemory`, whose arguments are copied, give the memory of
+/// `pixels`, for the image it names if it names one. It is to be of one of
+/// the `types` that programs may map.
+pub(crate) fn take(
+    call: &mut Call<'_>,
+    host: Host,
+    (device, info): (u64, u64),
+    pixels: &Pixels,
+    types: u32,
+) -> Result<(), Refused> {
+    let kind = u32::try_from(call.number(info, 24, false)?).map_err(|_| Refused)?;
+    let mut types = types;
+    if let Some(dedicated) = copied(call, info, DEDICATED_ALLOCATE_INFO)? {
+        let image = call.number(dedicated, 16, true)?;
+        if image != 0 {
+            types &= host.fits(device, image, pixels).ok_or(Refused)?;
+        }
+    }
+    if types.checked_shr(kind).unwrap_or(0) & 1 == 0 {
+        return Err(Refused);
+    }
+    // The host takes no memory for one image only.
+    let import = call.add(import(0, pixels.host.as_ref()));
+    call.set(info, 8, import, true)?;
+    call.set(info, 16, pixels.host.size(), true)
+}
+
+/// Vulkan's number for Android's pixel `format`, or 0
+/// (`VK_FORMAT_UNDEFINED`): of buffers with several planes, the GPU takes
+/// none yet.
+const fn vulkan_format(format: i32) -> u32 {
+    match format {
+        // RGBA, with and without alpha; and where the program does not say.
+        0x1 | 0x2 | 0x22 => 37,
+        // RGB.
+        0x3 => 23,
+        // RGB in 16 bits.
+        0x4 => 4,
+        // BGRA.
+        0x5 => 44,
+        // RGBA in 64 bits.
+        0x16 => 97,
+        // RGBA with 2 bits of alpha.
+        0x2b => 64,
+        // One component.
+        0x38 => 9,
+        _ => 0,
+    }
+}
+
+/// `vkGetAndroidHardwareBufferPropertiesANDROID`: tells the program, at `to`,
+/// what the hardware buffer at `at` is to Vulkan. Its memory is of the
+/// `types` that programs may map.
+pub(crate) fn describe(
+    memory: &mut dyn Memory,
+    (host, physical, types): (Host, u64, u32),
+    at: u64,
+    to: u64,
+) -> Result<(), Refused> {
+    let pixels = hardware_buffer(memory, at)?;
+    let format = vulkan_format(pixels.format);
+    let features = match format {
+        0 => 0,
+        _ => host.features(physical, format),
+    };
+    let about = Record::default().long(pixels.host.size()).int(types);
+    let mut write = vec![(to, about)];
+    // Its colours are as they are, and all there. The program must be told
+    // some format of Android's, though that is never 0.
+    let external = u64::from(pixels.format.unsigned_abs());
+    let common = || Record::default().int(format).long(external);
+    if let Some(at) = chained(memory, to, HARDWARE_BUFFER_FORMAT)? {
+        let features = u32::try_from(features).map_err(|_| Refused)?;
+        write.push((at, common().int(features).zeros(8)));
+    }
+    if let Some(at) = chained(memory, to, HARDWARE_BUFFER_FORMAT_2)? {
+        write.push((at, common().long(features).zeros(8)));
+    }
+    // Each after its type and its pointer to the next.
+    let written = |(at, record): (u64, Record)| memory.write(at + 16, &record.0);
+    write.into_iter().all(written).then_some(()).ok_or(Refused)
+}
+
+/// Has `vkCreateImage` or `vkCreateBuffer`, whose arguments are copied, make
+/// one that can have the memory of a hardware buffer, if it is to have it.
+///
+/// The host has the rows of a linear image as budwood has those of buffers.
+/// [`take`] makes sure of it, once the program says which buffer it is.
+pub(crate) fn prepare(call: &mut Call<'_>, info: u64) -> Result<(), Refused> {
+    for kind in [EXTERNAL_MEMORY_IMAGE, EXTERNAL_MEMORY_BUFFER] {
+        let Some(external) = copied(call, info, kind)? else {
+            continue;
+        };
+        if call.number(external, 16, false)? & HARDWARE_BUFFER == 0 {
+            continue;
+        }
+        call.set(external, 16, HOST_ALLOCATION.into(), false)?;
+        if kind == EXTERNAL_MEMORY_IMAGE {
+            if !is_plain(call, info)? {
+                return Err(Refused);
+            }
+            call.set(info, 52, LINEAR, false)?;
+        }
+    }
+    Ok(())
+}
+
+/// Has `vkGetPhysicalDeviceImageFormatProperties2`, whose arguments are
+/// copied, tell of the images that [`prepare`] makes, if it is asked about
+/// images of hardware buffers. Whether it is.
+pub(crate) fn ask(call: &mut Call<'_>, info: u64) -> Result<bool, Refused> {
+    let Some(external) = copied(call, info, EXTERNAL_IMAGE_FORMAT_INFO)? else {
+        return Ok(false);
+    };
+    if call.number(external, 16, false)? != HARDWARE_BUFFER {
+        return Ok(false);
+    }
+    call.set(external, 16, HOST_ALLOCATION.into(), false)?;
+    call.set(info, 24, LINEAR, false)?;
+    Ok(true)
+}
+
+/// Makes the host's answer to that, at `to`, one about hardware buffers.
+pub(crate) fn answer(call: &mut Call<'_>, info: u64, to: u64) -> Result<(), Refused> {
+    if let Some(external) = copied(call, to, EXTERNAL_IMAGE_FORMAT)? {
+        let can = call.number(external, 16, false)? & IMPORTABLE;
+        let features = if can == 0 { 0 } else { can | DEDICATED_ONLY };
+        // What can be done; what such memory can be had as; and with.
+        call.set(external, 16, features, false)?;
+        call.set(external, 20, 0, false)?;
+        call.set(external, 24, HARDWARE_BUFFER, false)?;
+    }
+    if let Some(usage) = copied(call, to, HARDWARE_BUFFER_USAGE)? {
+        let asked = call.number(info, 28, false)?;
+        let used = USAGES.iter().filter(|(vulkan, _)| asked & vulkan != 0);
+        call.set(usage, 16, used.map(|(_, android)| android).sum(), true)?;
+    }
+    Ok(())
+}
+
+/// Whether the image that `vkCreateImage`, whose arguments are copied, is to
+/// make has two dimensions, one level, one layer and one sample.
+fn is_plain(call: &Call<'_>, info: u64) -> Result<bool, Refused> {
+    let one = |at| Ok(call.number(info, at, false)? == 1);
+    [20, 36, 40, 44, 48]
+        .into_iter()
+        .try_fold(true, |all, at| Ok(all && one(at)?))
 }
 
 /// Has `vkCreateImage`, whose arguments are copied, make an image that can
@@ -281,9 +518,7 @@ pub(crate) fn pixels(memory: &mut dyn Memory, at: u64) -> Result<Option<Pixels>,
 pub(crate) fn lay(call: &mut Call<'_>, info: u64, pixels: &Pixels) -> Result<(), Refused> {
     let int = |at| call.number(info, at, false);
     let (width, height) = (int(28)?, int(32)?);
-    // Two dimensions; one deep, one level, one layer and one sample.
-    let plain = int(20)? == 1 && [36, 40, 44, 48].iter().all(|&at| int(at) == Ok(1));
-    if !plain || width > pixels.width || height > pixels.height {
+    if !is_plain(call, info)? || width > pixels.width || height > pixels.height {
         return Err(Refused);
     }
     call.set(info, 28, pixels.width, false)?;

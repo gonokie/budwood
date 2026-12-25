@@ -26,7 +26,9 @@ from dataclasses import dataclass, field
 # What budwood's driver may offer besides Vulkan 1.3, where the host has it.
 EXTENSIONS = [
     # Android's, which budwood answers itself.
+    "VK_ANDROID_external_memory_android_hardware_buffer",
     "VK_ANDROID_native_buffer",
+    "VK_EXT_queue_family_foreign",
     "VK_KHR_device_group_creation",
     "VK_KHR_external_fence_capabilities",
     "VK_KHR_external_memory_capabilities",
@@ -381,7 +383,9 @@ class Tables:
                 for member, at in self.registry.layout(self.registry.resolve(param.type))[2]:
                     find[f"{param.name}->{member.name}"] = f"Len::Within({i}, {at})"
             elif param.pointers:
-                wide = param.type != "void" and self.registry.size(param.type)[0] == 8
+                # Android's own buffers have no size here.
+                sized = param.type not in ("void", "AHardwareBuffer")
+                wide = sized and self.registry.size(param.type)[0] == 8
                 find[param.name] = f"Len::At({i}, {str(wide).lower()})"
             else:
                 find[param.name] = f"Len::Param({i})"

@@ -4,7 +4,9 @@
 // Linked to the image's libraries, as the NDK links a program. Prints what
 // EGL is, then clears a window's buffers to colours and reads them back:
 // through OpenGL ES, and then in the graphics buffer itself, as the CPU finds
-// it. Then draws a texture with shaders. Exits with the number of the first check that fails, or 0.
+// it. Then draws a texture with shaders, and a picture that is in a graphics
+// buffer; and draws in that. Exits with the number of the first check that
+// fails, or 0.
 
 typedef void *Display;
 Display eglGetDisplay(void *);
@@ -19,6 +21,10 @@ unsigned eglMakeCurrent(Display, void *, void *, void *);
 unsigned eglSwapBuffers(Display, void *);
 unsigned eglDestroySurface(Display, void *);
 unsigned eglDestroyContext(Display, void *);
+
+void *eglGetNativeClientBufferANDROID(const void *);
+void *eglCreateImageKHR(Display, void *, unsigned, void *, const int *);
+unsigned eglDestroyImageKHR(Display, void *);
 
 void glClearColor(float, float, float, float);
 void glClear(unsigned);
@@ -44,6 +50,12 @@ void glTexImage2D(unsigned, int, int, int, int, int, unsigned, unsigned, const v
 void glVertexAttribPointer(unsigned, int, unsigned, unsigned char, int, const void *);
 void glEnableVertexAttribArray(unsigned);
 void glDrawArrays(unsigned, int, int);
+void glEGLImageTargetTexture2DOES(unsigned, void *);
+void glGenFramebuffers(int, unsigned *);
+void glBindFramebuffer(unsigned, unsigned);
+void glFramebufferTexture2D(unsigned, unsigned, unsigned, unsigned, int);
+unsigned glCheckFramebufferStatus(unsigned);
+void glFinish(void);
 
 // A window whose images this program takes itself.
 int AImageReader_newWithUsage(int, int, int, unsigned long, int, void **);
@@ -57,6 +69,8 @@ typedef struct {
     unsigned long usage;
     unsigned stride, reserved[3];
 } BufferDescription;
+int AHardwareBuffer_allocate(const BufferDescription *, void **);
+void AHardwareBuffer_release(void *);
 void AHardwareBuffer_describe(const void *, BufferDescription *);
 int AHardwareBuffer_lock(void *, unsigned long, int, const void *, void **);
 int AHardwareBuffer_unlock(void *, int *);
@@ -142,6 +156,71 @@ static int texture(void) {
     return 0;
 }
 
+// What a picture has at each place, all different.
+static unsigned painted(unsigned x, unsigned y) { return 0xff000000 | y << 8 | x; }
+
+// Draws a picture that is in a graphics buffer as a texture, as Android does
+// with every bitmap it leaves to the GPU, then has the GPU draw in it. The
+// texture's shaders are in use, and leave the red out.
+static int picture(Display display) {
+    BufferDescription is = {.width = WIDTH + 1, .height = HEIGHT, .layers = 1, .format = 1};
+    is.usage = 0x333;
+    void *buffer = 0;
+    unsigned *at = 0;
+    CHECK(40, !AHardwareBuffer_allocate(&is, &buffer));
+    AHardwareBuffer_describe(buffer, &is);
+    CHECK(41, !AHardwareBuffer_lock(buffer, 0x30, -1, 0, (void **)&at));
+    for (unsigned y = 0; y < HEIGHT; y++)
+        for (unsigned x = 0; x < is.width; x++)
+            at[y * is.stride + x] = painted(x, y);
+    CHECK(42, !AHardwareBuffer_unlock(buffer, 0));
+
+    const int kept[] = {0x30d2, 1, 0x3038};
+    void *client = eglGetNativeClientBufferANDROID(buffer);
+    CHECK(43, client);
+    // EGL_NATIVE_BUFFER_ANDROID.
+    void *image = eglCreateImageKHR(display, 0, 0x3140, client, kept);
+    CHECK(44, image);
+    unsigned name = 0, frame = 0;
+    glGenTextures(1, &name);
+    glBindTexture(0x0de1, name);
+    glTexParameteri(0x0de1, 0x2801, 0x2600);
+    glTexParameteri(0x0de1, 0x2800, 0x2600);
+    glTexParameteri(0x0de1, 0x2802, 0x812f);
+    glTexParameteri(0x0de1, 0x2803, 0x812f);
+    glEGLImageTargetTexture2DOES(0x0de1, image);
+    CHECK(45, !glGetError());
+    glDrawArrays(5, 0, 4);
+    static unsigned pixels[WIDTH * HEIGHT];
+    glReadPixels(0, 0, WIDTH, HEIGHT, 0x1908, 0x1401, pixels);
+    CHECK(46, !glGetError());
+    for (unsigned y = 0; y < HEIGHT; y++) {
+        // The whole of it, from its first column to its last.
+        CHECK(47, pixels[y * WIDTH] == painted(0, y));
+        CHECK(48, pixels[y * WIDTH + WIDTH - 1] == (painted(is.width - 1, y) & ~0xffu));
+    }
+
+    glGenFramebuffers(1, &frame);
+    glBindFramebuffer(0x8d40, frame);
+    glFramebufferTexture2D(0x8d40, 0x8ce0, 0x0de1, name, 0);
+    CHECK(49, glCheckFramebufferStatus(0x8d40) == 0x8cd5);
+    glEnable(0x0c11);
+    glScissor(is.width - 1, 0, 1, 1);
+    glClearColor(0, 1, 0, 1);
+    glClear(0x4000);
+    glFinish();
+    CHECK(50, !glGetError());
+    glBindFramebuffer(0x8d40, 0);
+    CHECK(51, !AHardwareBuffer_lock(buffer, 3, -1, 0, (void **)&at));
+    CHECK(52, at[is.width - 1] == 0xff00ff00 && at[is.width - 2] == painted(is.width - 2, 0));
+    CHECK(53, at[is.stride] == painted(0, 1));
+    CHECK(54, !AHardwareBuffer_unlock(buffer, 0));
+    CHECK(55, eglDestroyImageKHR(display, image));
+    AHardwareBuffer_release(buffer);
+    puts("a picture");
+    return 0;
+}
+
 static int draw(Display display) {
     void *reader = 0, *window = 0, *image = 0, *buffer = 0, *config = 0;
     // RGBA_8888; read by the CPU, and drawn in and read by the GPU.
@@ -191,6 +270,8 @@ static int draw(Display display) {
     }
     puts("6 frames");
     int drawn = texture();
+    if (!drawn)
+        drawn = picture(display);
     if (drawn)
         return drawn;
     CHECK(25, eglMakeCurrent(display, 0, 0, 0));

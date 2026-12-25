@@ -274,7 +274,7 @@ mod tests {
             reserved: 10,
         };
         let buffer = Buffer::new(1, descriptor).unwrap();
-        assert_eq!(buffer.row_size(), 512);
+        assert_eq!(buffer.row_size(), 400);
         let file = Arc::new(buffer_file(&buffer).unwrap());
         file.pwrite(&9u32.to_le_bytes(), HEADER_SIZE + 4).unwrap();
         let fd = p

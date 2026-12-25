@@ -44,6 +44,10 @@ mod change {
 /// `eIgnoreDestinationFrame`.
 const HIDDEN: i32 = 0x1;
 const OPAQUE: i32 = 0x2;
+/// `eLayerSkipScreenshot` and `eLayerSecure`: in no picture of the display, and
+/// black in one.
+const SKIPS_PICTURES: i32 = 0x40;
+const SECURE: i32 = 0x80;
 const IGNORE_DESTINATION_FRAME: i32 = 0x400;
 
 /// A buffer's transform: mirrored left to right, upside down, and then
@@ -53,7 +57,7 @@ const FLIP_V: i32 = 2;
 const ROT_90: i32 = 4;
 
 /// The `PixelFormat`s shown: 8 bits a channel, with alpha last or none.
-const RGBA_8888: i32 = 1;
+pub(crate) const RGBA_8888: i32 = 1;
 const RGBX_8888: i32 = 2;
 
 /// A layer deeper than this is not shown, nor one in a loop.
@@ -120,6 +124,22 @@ impl Frame {
     /// pixels apart and `width` long: red in the lowest byte, then green, blue
     /// and an alpha of 255. Many rows are drawn on several cores.
     pub fn draw(&self, width: usize, pixels: &mut [u32], stride: usize, which: &Rows) {
+        self.draw_over(255 << 24, width, pixels, stride, which);
+    }
+
+    /// Draws them as [`Frame::draw`] does, but over nothing, not black.
+    pub(crate) fn draw_clear(&self, width: usize, pixels: &mut [u32], stride: usize, which: &Rows) {
+        self.draw_over(0, width, pixels, stride, which);
+    }
+
+    fn draw_over(
+        &self,
+        ground: u32,
+        width: usize,
+        pixels: &mut [u32],
+        stride: usize,
+        which: &Rows,
+    ) {
         let rows = pixels.chunks_exact_mut(stride).enumerate();
         let mut rows: Vec<_> = rows.filter(|&(y, _)| which.has(y)).collect();
         let cores = rows.len().div_ceil(ROWS_A_CORE).clamp(1, MAX_CORES);
@@ -128,10 +148,10 @@ impl Frame {
         let first = parts.next();
         std::thread::scope(|scope| {
             for part in parts {
-                scope.spawn(priority::kept(|| compose(&self.0, width, part)));
+                scope.spawn(priority::kept(|| compose(&self.0, ground, width, part)));
             }
             if let Some(part) = first {
-                compose(&self.0, width, part);
+                compose(&self.0, ground, width, part);
             }
         });
     }
@@ -529,6 +549,23 @@ struct Placed {
     alpha: f32,
     hidden: bool,
     trusted: bool,
+    secure: bool,
+}
+
+/// A picture to take of the display, or of some layers.
+#[derive(Debug)]
+pub(crate) struct View<'a> {
+    /// The layer it is of, if not the display, and whether only of those in
+    /// it.
+    pub(crate) layer: Option<(i32, bool)>,
+    /// The part of the layer or the display that is in it.
+    pub(crate) crop: Rect,
+    /// How much of that a pixel of it is, across and down.
+    pub(crate) scale: (f32, f32),
+    /// The layers that are not, nor those in them.
+    pub(crate) without: &'a [i32],
+    /// Whether it shows what is secure, which is black otherwise.
+    pub(crate) secure: bool,
 }
 
 /// Every layer, by ID.
@@ -656,7 +693,86 @@ impl Scene {
             .collect()
     }
 
-    fn flat(&self, width: f32, height: f32) -> Flat<'_> {
+    /// The size of what layer `id` shows itself, 0 if that is nothing; `None`
+    /// if there is no such layer.
+    pub(crate) fn size_of(&self, id: i32) -> Option<(f32, f32)> {
+        let layer = self.layers.get(&id)?;
+        let shown = match layer.size() {
+            Some(size) if layer.place.crop.is_empty() => size,
+            Some(size) => size.intersect(layer.place.crop),
+            None => layer.place.crop,
+        };
+        Some((shown.width().max(0.0), shown.height().max(0.0)))
+    }
+
+    /// What is in the picture `view` asks for, from the back to the front, and
+    /// whether any of it is secure.
+    pub(crate) fn view(&self, view: &View<'_>) -> (Vec<Item>, bool) {
+        /// Farther than anything is: a layer need not be on the display.
+        const FAR: f32 = 1e6;
+        let far = Rect::new(-FAR, -FAR, FAR, FAR);
+        let mut flat = self.flat(FAR, FAR);
+        flat.picture = Some(view);
+        flat.display = far;
+        let mut from = Map::IDENTITY;
+        match view.layer {
+            Some((id, children_only)) => {
+                // As it is by itself, whatever it is in: where it is only
+                // counts for what is ordered in it but has another parent.
+                let place = &self.layers[&id].place;
+                from = flat.place(id, 0).map_or(Map::IDENTITY, |placed| placed.map);
+                let own = |flag: i32| place.flags & flag != 0;
+                let shown = if children_only || place.crop.is_empty() {
+                    view.crop
+                } else {
+                    view.crop.intersect(place.crop)
+                };
+                let placed = Placed {
+                    map: from,
+                    bounds: match self.layers[&id].size() {
+                        Some(size) if !children_only => shown.intersect(size),
+                        _ => shown,
+                    },
+                    alpha: if children_only { 1.0 } else { place.color[3] },
+                    hidden: !children_only && own(HIDDEN),
+                    trusted: false,
+                    secure: own(SECURE),
+                };
+                flat.placed = BTreeMap::from([(id, Some(placed))]);
+                flat.visit(id, false, 0);
+            }
+            None => {
+                for &(_, id) in &flat.children.get(&None).cloned().unwrap_or_default() {
+                    flat.visit(id, false, 0);
+                }
+            }
+        }
+        let secure = flat.secure;
+        let from = from.after(Map {
+            a: view.scale.0,
+            d: view.scale.1,
+            tx: view.crop.left,
+            ty: view.crop.top,
+            ..Map::IDENTITY
+        });
+        let size = (
+            view.crop.width() / view.scale.0,
+            view.crop.height() / view.scale.1,
+        );
+        let whole = Rect::new(0.0, 0.0, size.0, size.1);
+        let seen = flat.items.into_iter().filter_map(|item| {
+            let map = item.map.after(from);
+            let on_display = map.inverse()?.bounds(item.bounds).intersect(whole);
+            (!on_display.is_empty()).then_some(Item {
+                map,
+                on_display,
+                ..item
+            })
+        });
+        (seen.collect(), secure)
+    }
+
+    fn flat<'a>(&'a self, width: f32, height: f32) -> Flat<'a> {
         // Those in each layer, or above or below it, in order.
         let mut children: BTreeMap<Option<i32>, Vec<(i32, i32)>> = BTreeMap::new();
         for (&id, layer) in &self.layers {
@@ -676,6 +792,8 @@ impl Scene {
             display: Rect::new(0.0, 0.0, width, height),
             placed: BTreeMap::new(),
             items: Vec::new(),
+            picture: None,
+            secure: false,
         }
     }
 }
@@ -689,6 +807,10 @@ struct Flat<'a> {
     /// Where the layers worked out so far are.
     placed: BTreeMap<i32, Option<Placed>>,
     items: Vec<Item>,
+    /// The picture it is for, if not the display.
+    picture: Option<&'a View<'a>>,
+    /// Whether any of the items is secure.
+    secure: bool,
 }
 
 impl Flat<'_> {
@@ -702,7 +824,11 @@ impl Flat<'_> {
             return;
         };
         let hidden = hidden || placed.hidden;
-        if hidden {
+        let left_out = self.picture.is_some_and(|picture| {
+            let flags = self.scene.layers[&id].place.flags;
+            flags & SKIPS_PICTURES != 0 || picture.without.contains(&id)
+        });
+        if hidden || left_out {
             return;
         }
         let children = self.children.get(&Some(id)).cloned().unwrap_or_default();
@@ -710,7 +836,11 @@ impl Flat<'_> {
         for &(_, child) in below {
             self.visit(child, hidden, depth + 1);
         }
-        self.items.extend(self.item(id, placed));
+        if self.picture.is_none_or(|p| p.layer != Some((id, true))) {
+            let item = self.item(id, placed);
+            self.secure |= placed.secure && item.is_some();
+            self.items.extend(item);
+        }
         for &(_, child) in above {
             self.visit(child, hidden, depth + 1);
         }
@@ -814,6 +944,7 @@ impl Flat<'_> {
                 alpha: 1.0,
                 hidden: false,
                 trusted: false,
+                secure: false,
             }),
         };
         let placed = parent.and_then(|parent| {
@@ -834,6 +965,7 @@ impl Flat<'_> {
                     0 => parent.trusted,
                     own => own == TRUSTED,
                 },
+                secure: parent.secure || layer.place.flags & SECURE != 0,
             })
         });
         self.placed.insert(id, placed);
@@ -849,6 +981,7 @@ impl Flat<'_> {
         if alpha == 0 || placed.bounds.is_empty() || on_display.is_empty() {
             return None;
         }
+        let black = placed.secure && self.picture.is_some_and(|picture| !picture.secure);
         let paint = match &layer.picture {
             Some(picture) => Paint::Picture {
                 picture: Arc::clone(picture),
@@ -861,6 +994,11 @@ impl Flat<'_> {
                 Paint::Color(255 << 24 | b << 16 | g << 8 | r)
             }
             None => return None,
+        };
+        let paint = if black {
+            Paint::Color(255 << 24)
+        } else {
+            paint
         };
         Some(Item {
             map: placed.map.inverse()?,
@@ -945,9 +1083,9 @@ fn over(color: u32, alpha: u32, under: u32) -> u32 {
     add(low, under_low) | add(high, under_high) << 8
 }
 
-/// Draws `items`, from the back to the front, over black: into `rows`, each
+/// Draws `items`, from the back to the front, over `ground`: into `rows`, each
 /// with where it is on the display, of `width` pixels, red lowest.
-fn compose(items: &[Item], width: usize, rows: &mut [(usize, &mut [u32])]) {
+fn compose(items: &[Item], ground: u32, width: usize, rows: &mut [(usize, &mut [u32])]) {
     // The row of each item's picture read last: rows next to each other
     // often want the same.
     let mut read: Vec<(Option<usize>, Vec<u32>)> = vec![(None, Vec::new()); items.len()];
@@ -960,7 +1098,7 @@ fn compose(items: &[Item], width: usize, rows: &mut [(usize, &mut [u32])]) {
         let covers = |item: &Item| item.covered(width).is_some_and(|rows| rows.contains(y));
         let seen = items.iter().rposition(covers);
         if seen.is_none() {
-            row.fill(255 << 24);
+            row.fill(ground);
         }
         let seen = seen.unwrap_or(0);
         for (item, read) in items[seen..].iter().zip(&mut read[seen..]) {
@@ -2221,5 +2359,160 @@ mod tests {
         let bare = Frame(frame(red, app, app).0[..1].to_vec());
         let gone = bare.changes(&frame(red, app, app), (4, 40));
         assert!((0..40).all(|y| gone.has(y) == (10..30).contains(&y)));
+    }
+
+    /// The pixels of the picture `view` asks for, and whether any of it is
+    /// secure.
+    fn view(scene: &Scene, view: &View<'_>, width: usize, height: usize) -> (Vec<u32>, bool) {
+        let (items, secure) = scene.view(view);
+        let mut pixels = vec![9; width * height];
+        Frame(items).draw_clear(width, &mut pixels, width, &Rows::all(height));
+        (pixels, secure)
+    }
+
+    /// Layer 1 is hidden, at (10, 0), and has 2, all red but its last column;
+    /// and 3 in it, green, in its second column.
+    fn hidden() -> Scene {
+        let mut scene = Scene::default();
+        scene.add(1, None, true, false);
+        let place = Place {
+            x: 10.0,
+            ..Place::default()
+        };
+        set(&mut scene, 1, change::POSITION, place);
+        color(
+            &mut scene,
+            2,
+            1,
+            [1.0, 0.0, 0.0],
+            0,
+            Rect::new(0.0, 0.0, 3.0, 1.0),
+        );
+        color(
+            &mut scene,
+            3,
+            2,
+            [0.0, 1.0, 0.0],
+            1,
+            Rect::new(1.0, 0.0, 2.0, 1.0),
+        );
+        scene
+    }
+
+    #[test]
+    fn a_layers_picture_is_of_it_alone_wherever_it_is() {
+        let scene = hidden();
+        let of = |layer, without: &[i32], crop, scale| {
+            let asked = View {
+                layer: Some(layer),
+                crop,
+                scale,
+                without,
+                secure: true,
+            };
+            view(&scene, &asked, 4, 1)
+        };
+        let (crop, one) = (Rect::new(0.0, 0.0, 4.0, 1.0), (1.0, 1.0));
+        // Nothing is behind it.
+        let all = vec![RED, GREEN, RED, 0];
+        assert_eq!(of((1, true), &[], crop, one), (all.clone(), false));
+        assert_eq!(of((2, false), &[], crop, one).0, all);
+        assert_eq!(of((2, true), &[], crop, one).0, [0, GREEN, 0, 0]);
+        assert_eq!(of((1, true), &[3], crop, one).0, [RED, RED, RED, 0]);
+        assert_eq!(of((1, true), &[2], crop, one).0, [0; 4]);
+        assert_eq!(of((1, false), &[], crop, one).0, [0; 4], "hidden itself");
+        // A part of it, twice as large.
+        let part = Rect::new(1.0, 0.0, 3.0, 1.0);
+        let twice = of((1, true), &[], part, (0.5, 1.0)).0;
+        assert_eq!(twice, [GREEN, GREEN, RED, RED]);
+        assert_eq!(scene.size_of(2), Some((3.0, 1.0)));
+        assert_eq!(
+            (scene.size_of(1), scene.size_of(9)),
+            (Some((0.0, 0.0)), None)
+        );
+    }
+
+    #[test]
+    fn what_is_ordered_in_a_layer_is_in_its_picture_where_it_is() {
+        let mut scene = hidden();
+        // Layer 4 is at the top, over the third column of layer 1.
+        color(
+            &mut scene,
+            4,
+            1,
+            [0.0; 3],
+            0,
+            Rect::new(12.0, 0.0, 13.0, 1.0),
+        );
+        let place = Place {
+            relative: Some(2),
+            z: 5,
+            ..Place::default()
+        };
+        set(
+            &mut scene,
+            4,
+            change::RELATIVE_LAYER | change::REPARENT,
+            place,
+        );
+        let asked = View {
+            layer: Some((1, true)),
+            crop: Rect::new(0.0, 0.0, 4.0, 1.0),
+            scale: (1.0, 1.0),
+            without: &[],
+            secure: true,
+        };
+        // With no parent it is nowhere.
+        assert_eq!(view(&scene, &asked, 4, 1).0, [RED, GREEN, RED, 0]);
+        scene.add(5, None, false, false);
+        let place = Place {
+            parent: Some(5),
+            relative: Some(2),
+            z: 5,
+            ..Place::default()
+        };
+        set(
+            &mut scene,
+            4,
+            change::RELATIVE_LAYER | change::REPARENT,
+            place,
+        );
+        assert_eq!(view(&scene, &asked, 4, 1).0, [RED, GREEN, BLACK, 0]);
+    }
+
+    #[test]
+    fn what_is_secure_is_black_in_a_picture_but_not_on_the_display() {
+        let mut scene = scene();
+        let all = Rect::new(0.0, 0.0, 2.0, 1.0);
+        color(&mut scene, 2, 1, [1.0, 0.0, 0.0], 0, all);
+        color(
+            &mut scene,
+            3,
+            2,
+            [0.0, 1.0, 0.0],
+            1,
+            Rect::new(1.0, 0.0, 2.0, 1.0),
+        );
+        let flags = |flags| Place {
+            flags,
+            mask: flags,
+            ..Place::default()
+        };
+        let asked = |secure| View {
+            layer: None,
+            crop: all,
+            scale: (1.0, 1.0),
+            without: &[],
+            secure,
+        };
+        assert_eq!(view(&scene, &asked(false), 2, 1), (vec![RED, GREEN], false));
+        // So is what is in it.
+        set(&mut scene, 2, change::FLAGS, flags(SECURE));
+        assert_eq!(view(&scene, &asked(false), 2, 1), (vec![BLACK; 2], true));
+        assert_eq!(view(&scene, &asked(true), 2, 1), (vec![RED, GREEN], true));
+        assert_eq!(draw(&scene, 2, 1), [RED, GREEN]);
+        set(&mut scene, 3, change::FLAGS, flags(SKIPS_PICTURES));
+        assert_eq!(view(&scene, &asked(true), 2, 1).0, [RED, RED]);
+        assert_eq!(draw(&scene, 2, 1), [RED, GREEN]);
     }
 }

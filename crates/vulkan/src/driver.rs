@@ -19,6 +19,8 @@ const INCOMPLETE: i32 = 5;
 const MAP_FAILED: i32 = -5;
 /// `VK_ERROR_EXTENSION_NOT_PRESENT`.
 const EXTENSION_NOT_PRESENT: i32 = -7;
+/// `VK_ERROR_INVALID_EXTERNAL_HANDLE`.
+const INVALID_HANDLE: i32 = -1_000_072_003;
 /// `VK_ERROR_UNKNOWN`: what a call gets that Vulkan leaves undefined.
 const UNKNOWN: i32 = -13;
 
@@ -32,7 +34,15 @@ const NAME_SIZE: usize = 256;
 /// The extension through which Android's Vulkan loader makes swapchains,
 /// which budwood answers itself, and the version of it.
 const NATIVE_BUFFER: &str = "VK_ANDROID_native_buffer";
-const NATIVE_BUFFER_VERSION: u32 = 8;
+/// The extensions of devices that budwood answers itself, with their
+/// versions: that; the one through which programs have images of Android's
+/// hardware buffers; and what that needs, by which they say that others use
+/// them too, which changes nothing here.
+pub(crate) const OWN: [(&str, u32); 3] = [
+    (NATIVE_BUFFER, 8),
+    ("VK_ANDROID_external_memory_android_hardware_buffer", 5),
+    ("VK_EXT_queue_family_foreign", 1),
+];
 /// `GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_RENDER`: what a swapchain's
 /// buffers are for.
 const SWAPCHAIN_USAGE: u32 = 0x100 + 0x200;
@@ -182,6 +192,9 @@ pub struct Driver {
     /// The graphics buffers that images are of, by the image, with the
     /// host's `VkDeviceMemory` of each.
     buffers: HashMap<u64, (u64, Box<dyn HostMemory>)>,
+    /// The hardware buffers whose memory the program has as Vulkan's, by its
+    /// `VkDeviceMemory`.
+    imports: HashMap<u64, Box<dyn HostMemory>>,
     /// What the last call has still to wait for.
     wait: Option<Wait>,
     /// Those waits that go on.
@@ -198,6 +211,7 @@ impl Driver {
             objects: Objects::default(),
             shared: HashMap::new(),
             buffers: HashMap::new(),
+            imports: HashMap::new(),
             wait: None,
             waits: Arc::default(),
         }
@@ -231,6 +245,8 @@ impl Driver {
             FUNCTIONS[index].name,
             "vkGetSwapchainGrallocUsageANDROID"
                 | "vkAcquireImageANDROID"
+                | "vkGetAndroidHardwareBufferPropertiesANDROID"
+                | "vkGetMemoryAndroidHardwareBufferANDROID"
                 | "vkMapMemory"
                 | "vkQueueSignalReleaseImageANDROID"
         );
@@ -321,6 +337,19 @@ impl Driver {
                 return Some(result(SUCCESS));
             }
             "vkAcquireImageANDROID" => return self.acquire(&given),
+            "vkGetAndroidHardwareBufferPropertiesANDROID" => {
+                let types = self.mappable(given[0])?;
+                let physical = self.objects.owned.get(&given[0])?.parent;
+                let physical = self.objects.host(Object::PhysicalDevice, physical)?;
+                let about = (self.host(), physical, types);
+                let told = memory::describe(memory, about, given[1], given[2]);
+                return told.ok().map(|()| result(SUCCESS));
+            }
+            // Hardware buffers become Vulkan's memory, and none is made of
+            // Vulkan's.
+            "vkGetMemoryAndroidHardwareBufferANDROID" => {
+                return Some(result(INVALID_HANDLE));
+            }
             "vkQueueSignalReleaseImageANDROID" => {
                 return self.release(memory, function, &given);
             }
@@ -338,7 +367,10 @@ impl Driver {
         let entry = self.entry(index)?;
         let host = self.host();
         let (types, pixels) = match function.name {
-            "vkAllocateMemory" => (self.mappable(given[0])?, None),
+            "vkAllocateMemory" => {
+                let pixels = memory::imported(memory, given[1]).ok()?;
+                (self.mappable(given[0])?, pixels)
+            }
             "vkCreateImage" => {
                 let pixels = memory::pixels(memory, given[1]).ok()?;
                 (self.mappable(given[0])?, pixels)
@@ -348,13 +380,26 @@ impl Driver {
         let mut call = Call::new(memory, &mut self.objects);
         let arguments = call.arguments(function, &given).ok()?;
         let info = arguments.whole[1];
-        let mut shared = None;
-        if function.name == "vkCreateDevice" {
-            memory::enable(&mut call, info).ok()?;
-        } else if function.name == "vkAllocateMemory" {
-            shared = memory::share(&mut call, info, types).ok()?;
-        } else if let Some(pixels) = &pixels {
-            memory::lay(&mut call, info, pixels).ok()?;
+        let (mut shared, mut about_buffers) = (None, false);
+        match (function.name, &pixels) {
+            ("vkCreateDevice", _) => memory::enable(&mut call, info).ok()?,
+            ("vkAllocateMemory", None) => {
+                shared = memory::share(&mut call, info, types).ok()?;
+            }
+            ("vkAllocateMemory", Some(pixels)) => {
+                let at = (arguments.whole[0], info);
+                memory::take(&mut call, host, at, pixels, types).ok()?;
+            }
+            ("vkCreateImage", Some(pixels)) => memory::lay(&mut call, info, pixels).ok()?,
+            ("vkCreateImage" | "vkCreateBuffer", None) => {
+                memory::prepare(&mut call, info).ok()?;
+            }
+            (
+                "vkGetPhysicalDeviceImageFormatProperties2"
+                | "vkGetPhysicalDeviceImageFormatProperties2KHR",
+                _,
+            ) => about_buffers = memory::ask(&mut call, info).ok()?,
+            _ => {}
         }
         // SAFETY: the function is the host's, and its arguments are of its
         // own objects and of copies that live until `call` goes.
@@ -366,19 +411,26 @@ impl Driver {
             call.memory().unshare(*at, host.size());
             return Some(returned);
         }
-        let mut buffer = None;
+        if about_buffers {
+            memory::answer(&mut call, info, arguments.whole[2]).ok()?;
+        }
+        let (mut buffer, mut import) = (None, None);
         if let Some(pixels) = pixels {
             if returned != 0 {
                 return Some(returned);
             }
-            let device = arguments.whole[0];
-            let image = call.number(arguments.whole[3], 0, true).ok()?;
-            let Some(memory) = host.bind(device, image, &pixels, types) else {
-                // SAFETY: both are live, and nothing uses the image after.
-                unsafe { host.call("vkDestroyImage", &[device, image, 0]) };
-                return None;
-            };
-            buffer = Some((memory, pixels.host));
+            if function.name == "vkAllocateMemory" {
+                import = Some(pixels.host);
+            } else {
+                let device = arguments.whole[0];
+                let image = call.number(arguments.whole[3], 0, true).ok()?;
+                let Some(memory) = host.bind(device, image, &pixels, types) else {
+                    // SAFETY: both are live, and nothing uses the image after.
+                    unsafe { host.call("vkDestroyImage", &[device, image, 0]) };
+                    return None;
+                };
+                buffer = Some((memory, pixels.host));
+            }
         }
         // The object a new one goes with: the pool it came from, or the
         // first argument.
@@ -395,6 +447,7 @@ impl Driver {
         if let Some(&(_, made)) = call.made.first() {
             self.shared.extend(shared.map(|shared| (made, shared)));
             self.buffers.extend(buffer.map(|buffer| (made, buffer)));
+            self.imports.extend(import.map(|import| (made, import)));
         }
         self.after(memory, function, &given, &passed);
         finished.ok()?;
@@ -470,6 +523,7 @@ impl Driver {
             // Nothing more can be freed of a device that is gone.
             let device = self.objects.host(Object::Device, given[0]);
             for guest in gone {
+                self.imports.remove(&guest);
                 if let Some(shared) = self.shared.remove(&guest) {
                     memory.unshare(shared.at, shared.host.size());
                 }
@@ -516,9 +570,12 @@ impl Driver {
         } else {
             Vec::new()
         };
-        let mut native_buffer = NATIVE_BUFFER.as_bytes().to_vec();
-        native_buffer.resize(NAME_SIZE, 0);
-        native_buffer.extend(NATIVE_BUFFER_VERSION.to_le_bytes());
+        let own = OWN.map(|(name, version)| {
+            let mut extension = name.as_bytes().to_vec();
+            extension.resize(NAME_SIZE, 0);
+            extension.extend(version.to_le_bytes());
+            extension
+        });
         let mut offered: Vec<&[u8]> = host
             .chunks(EXTENSION_SIZE)
             .filter(|extension| {
@@ -528,7 +585,7 @@ impl Driver {
             })
             .collect();
         if layer == 0 && device != 0 {
-            offered.push(&native_buffer);
+            offered.extend(own.iter().map(Vec::as_slice));
         }
         let mut count = [0; 4];
         if !memory.read(count_at, &mut count) {
@@ -799,6 +856,7 @@ mod tests {
         fn buffer(&mut self, handle: u64) -> Option<Pixels> {
             let (at, [width, height, row], size) = self.buffer?;
             (at == handle).then(|| Pixels {
+                format: 1,
                 width,
                 height,
                 row,
@@ -1037,6 +1095,32 @@ mod tests {
         ask(format!("free memory {memory:x} of {device:x}"));
     }
 
+    /// Linear images, and others, of the format.
+    extern "C" fn format(gpu: u64, format: u32, to: u64) {
+        assert_eq!(gpu, GPU);
+        poke(to, 0x1000 | format);
+        poke(to + 4, 0xffffu32);
+    }
+
+    /// Of host memory, all can be done; of any other, nothing.
+    extern "C" fn image_format(_: u64, info: u64, to: u64) -> i32 {
+        let kind: u32 = peek(peek::<u64>(info + 8) + 16);
+        ask(format!("images {} of {kind:x}", peek::<u32>(info + 24)));
+        poke(to + 16, 4096u32);
+        let external: u64 = peek(to + 8);
+        for (at, can) in [(16, 6u32), (20, 0x80), (24, 0x80)] {
+            poke(external + at, if kind == 0x80 { can } else { 0 });
+        }
+        0
+    }
+
+    extern "C" fn create_buffer(_: u64, info: u64, _: u64, to: u64) -> i32 {
+        let kind: u32 = peek(peek::<u64>(info + 8) + 16);
+        ask(format!("buffer of {kind:x}"));
+        poke(to, 0x9000u64);
+        0
+    }
+
     extern "C" fn create_image(_: u64, info: u64, _: u64, to: u64) -> i32 {
         let next: u64 = peek(info + 8);
         let external = if next == 0 { 0 } else { peek::<u32>(next + 16) };
@@ -1130,6 +1214,9 @@ mod tests {
         }
         match name {
             b"vkGetPhysicalDeviceMemoryProperties" => memories as *const c_void,
+            b"vkGetPhysicalDeviceFormatProperties" => format as *const c_void,
+            b"vkGetPhysicalDeviceImageFormatProperties2" => image_format as *const c_void,
+            b"vkCreateBuffer" => create_buffer as *const c_void,
             b"vkAllocateMemory" => allocate as *const c_void,
             b"vkFreeMemory" => free as *const c_void,
             b"vkCreateImage" => create_image as *const c_void,
@@ -1356,7 +1443,7 @@ mod tests {
         let count = p.words(&[0]);
         assert_eq!(p.call(list, &[0, count, 0]), 0);
         assert_eq!(p.word(count), 2);
-        let to = p.put(&[0xff; 780]);
+        let to = p.put(&[0xff; 5 * 260]);
         p.memory.write(count, &1u32.to_le_bytes());
         assert_eq!(p.call(list, &[0, count, to]), result(INCOMPLETE));
         assert_eq!((p.word(count), p.word(to + 260)), (1, 0xffff_ffff));
@@ -1375,11 +1462,14 @@ mod tests {
         let instance = p.instance();
         let gpu = p.gpu(instance);
         let list = "vkEnumerateDeviceExtensionProperties";
-        p.memory.write(count, &3u32.to_le_bytes());
+        p.memory.write(count, &5u32.to_le_bytes());
         assert_eq!(p.call(list, &[gpu, 0, count, to]), 0);
-        let name = text(&mut p.memory, to + 520);
-        assert_eq!(name.as_deref(), Some(NATIVE_BUFFER));
-        assert_eq!((p.word(count), p.word(to + 776)), (3, 8));
+        for (i, (name, version)) in (2..).zip(OWN) {
+            let at = to + 260 * i;
+            assert_eq!(text(&mut p.memory, at).as_deref(), Some(name));
+            assert_eq!(p.word(at + 256), version);
+        }
+        assert_eq!(p.word(count), 5);
         assert_eq!(p.call(list, &[gpu, layer, count, 0]), 0);
         assert_eq!(p.word(count), 0);
         assert_eq!(p.call(list, &[instance, 0, count, 0]), result(UNKNOWN));
@@ -1422,7 +1512,7 @@ mod tests {
         // The host's lacks it; the tables cannot describe it; none is so
         // called.
         for name in [
-            "vkCreateBuffer",
+            "vkCreateEvent",
             "vkUpdateDescriptorSetWithTemplate",
             "vkNothing",
             "",
@@ -1711,6 +1801,159 @@ mod tests {
             other[at] = value;
             assert_eq!(create(other), result(UNKNOWN), "{at}");
         }
+    }
+
+    impl Program {
+        /// An `AHardwareBuffer` whose handle is 0x500.
+        fn hardware_buffer(&mut self) -> u64 {
+            let mut words = [0; 15];
+            words[2] = 0x5f62_6672;
+            words[14] = 0x500;
+            self.words(&words)
+        }
+
+        /// An image that is to have the memory of a hardware buffer.
+        fn unbound(&mut self, device: u64, width: u64, levels: u64) -> (u64, u64) {
+            let external = self.words(&[1_000_072_001, 0, 0x400]);
+            let (first, second) = (37 | width << 32, 50 | 1 << 32);
+            let info = [
+                14,
+                external,
+                1 << 32,
+                first,
+                second,
+                levels | 1 << 32,
+                1,
+                4,
+                0,
+                0,
+                0,
+            ];
+            let (info, to) = (self.words(&info), self.words(&[0]));
+            let done = self.call("vkCreateImage", &[device, info, 0, to]);
+            (self.long(to), done)
+        }
+
+        /// Memory of type `kind` that is the hardware buffer at `buffer`'s,
+        /// for `image`.
+        fn import(&mut self, device: u64, buffer: u64, image: u64, kind: u64) -> (u64, u64) {
+            let import = self.words(&[1_000_129_003, 0, buffer]);
+            let dedicated = self.words(&[1_000_127_001, import, image, 0]);
+            let (info, to) = (self.words(&[5, dedicated, 7, kind]), self.words(&[0]));
+            let done = self.call("vkAllocateMemory", &[device, info, 0, to]);
+            (self.long(to), done)
+        }
+    }
+
+    #[test]
+    fn programs_have_images_of_hardware_buffers() {
+        let mut p = Program::new();
+        let device = p.device();
+        p.memory.buffer = Some((0x500, [100, 50, 400], 0x8000));
+        let buffer = p.hardware_buffer();
+        asked();
+        let (image, done) = p.unbound(device, 100, 1);
+        assert_eq!((done, asked()), (0, vec!["image 100x50 1 80".to_owned()]));
+        // As large as the buffer, whatever the program says.
+        let (memory, done) = p.import(device, buffer, image, 1);
+        assert_eq!(done, 0);
+        assert_eq!(asked(), ["allocate 32768 of 1 from 1000178000 80 0"]);
+        // It has the buffer until the program frees it.
+        p.call("vkFreeMemory", &[device, memory, 0]);
+        assert_eq!(asked(), ["free memory a000 of 3000", "unmap 32768"]);
+        // Without an image, as for a buffer of Vulkan's.
+        let external = p.words(&[1_000_072_000, 0, 0x400]);
+        let (info, to) = (p.words(&[12, external, 0, 64, 1, 0, 0]), p.words(&[0]));
+        assert_eq!(p.call("vkCreateBuffer", &[device, info, 0, to]), 0);
+        assert_eq!(p.import(device, buffer, 0, 1).1, 0);
+        assert_eq!(asked()[0], "buffer of 80");
+        // Nothing is made of Vulkan's memory.
+        let export = "vkGetMemoryAndroidHardwareBufferANDROID";
+        assert!(p.offered(device, export));
+        assert_eq!(p.call(export, &[device, 0, 0]), result(INVALID_HANDLE));
+    }
+
+    #[test]
+    fn memory_that_is_no_images_is_refused() {
+        let mut p = Program::new();
+        let device = p.device();
+        p.memory.buffer = Some((0x500, [100, 50, 400], 0x8000));
+        let buffer = p.hardware_buffer();
+        // Only a plain image can be a buffer.
+        assert_eq!(p.unbound(device, 100, 2), (0, result(UNKNOWN)));
+        // The host would have other rows.
+        let (wide, _) = p.unbound(device, 104, 1);
+        let (image, _) = p.unbound(device, 100, 1);
+        // Not of a type that programs may map; or no such buffer.
+        let other = p.words(&[0; 15]);
+        asked();
+        for (buffer, image, kind) in [
+            (buffer, wide, 1),
+            (buffer, image, 0),
+            (buffer, image, 32),
+            (other, image, 1),
+        ] {
+            let refused = (0, result(UNKNOWN));
+            assert_eq!(p.import(device, buffer, image, kind), refused);
+        }
+        assert!(asked().iter().all(|asked| asked == "unmap 32768"));
+        // The host's own errors are the program's to see.
+        p.memory.buffer = Some((0x500, [100, 50, 400], 0x10_0008));
+        let (memory, done) = p.import(device, buffer, image, 1);
+        assert_eq!((memory, done), (0, result(-2)));
+    }
+
+    #[test]
+    fn programs_are_told_what_hardware_buffers_are() {
+        let mut p = Program::new();
+        let device = p.device();
+        p.memory.buffer = Some((0x500, [100, 50, 400], 0x8000));
+        let buffer = p.hardware_buffer();
+        let about = "vkGetAndroidHardwareBufferPropertiesANDROID";
+        assert!(p.offered(device, about));
+        let second = p.words(&[1_000_129_006, 0, 9, 9, 9, 9, 9, 9, 9]);
+        let first = p.words(&[1_000_129_002, second, 9, 9, 9, 9, 9, 9, 9]);
+        let to = p.words(&[1_000_129_001, first, 9, 9]);
+        assert_eq!(p.call(about, &[device, buffer, to]), 0);
+        // Its size, and the one type that programs may map.
+        assert_eq!((p.long(to + 16), p.word(to + 24)), (0x8000, 2));
+        // RGBA, which is 37, and 1 is Android's; what linear images can do.
+        let mut words = |at| [16, 24, 32, 40, 48, 56, 64].map(|i| p.long(at + i));
+        assert_eq!(words(first), [37, 1, 0x1025, 0, 0, 0, 0]);
+        assert_eq!(words(second), [37, 1, 0x1025, 0, 0, 0, 0]);
+        // The chain is as it was.
+        assert_eq!((p.long(to + 8), p.long(first + 8)), (first, second));
+        // Not a buffer.
+        let other = p.words(&[0; 15]);
+        assert_eq!(p.call(about, &[device, other, to]), result(UNKNOWN));
+    }
+
+    #[test]
+    fn formats_are_asked_about_for_hardware_buffers() {
+        let mut p = Program::new();
+        let instance = p.instance();
+        let gpu = p.gpu(instance);
+        let ask = "vkGetPhysicalDeviceImageFormatProperties2";
+        let mut answer = |kind: u64| {
+            let external = p.words(&[1_000_071_000, 0, kind]);
+            // Optimal tiling, to be sampled and copied to.
+            let info = p.words(&[1_000_059_004, external, 37 | 1 << 32, 6 << 32, 0]);
+            let usage = p.words(&[1_000_129_000, 0, 9]);
+            let external = p.words(&[1_000_071_001, usage, 9, 9]);
+            let to = p.words(&[1_000_059_003, external, 0, 0, 0, 0]);
+            assert_eq!(p.call(ask, &[gpu, info, to]), 0);
+            assert_eq!(p.word(to + 16), 4096);
+            let can = [16, 20, 24].map(|at| p.word(external + at));
+            (can, p.long(usage + 16))
+        };
+        asked();
+        // To be imported, for one image; and Android's name of sampled.
+        assert_eq!(answer(0x400), ([5, 0, 0x400], 0x100));
+        assert_eq!(asked(), ["images 1 of 80"]);
+        // Others are the host's to answer.
+        assert_eq!(answer(0x80), ([6, 0x80, 0x80], 9));
+        assert_eq!(answer(1), ([0, 0, 0], 9));
+        assert_eq!(asked(), ["images 0 of 80", "images 0 of 1"]);
     }
 
     impl Program {

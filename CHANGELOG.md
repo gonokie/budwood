@@ -10,6 +10,15 @@ then beta.
 
 ### Added
 
+- Android can take pictures of its own screen. Recent Apps shows what each app
+  looked like, its screenshots work, and so does `screencap`. Apps get none
+  without Android's permission, and windows marked secure are black in them
+  ([#421](https://github.com/gonokie/budwood/issues/421)).
+- OpenGL ES and Vulkan can draw from Android's hardware buffers, and in them,
+  with nothing copied
+  (`VK_ANDROID_external_memory_android_hardware_buffer`). Android keeps many of
+  its bitmaps there, which were not drawn before
+  ([#421](https://github.com/gonokie/budwood/issues/421)).
 - Controls around Android's screen, as Xcode's Simulator has. The window's title
   bar has buttons for Home, a screenshot and turning the screen. The menus have
   those too, and Back, Recent Apps, Power, the volume and Mute, each but Mute
@@ -538,9 +547,9 @@ then beta.
 
 ### Fixed
 
-- Android no longer waits 4 seconds for a picture of its screen that never
-  comes, as when it turns its display off: budwood says at once that there is
-  none ([#415](https://github.com/gonokie/budwood/issues/415)).
+- Android no longer waits 4 seconds for a picture of its screen when it turns
+  its display off
+  ([#415](https://github.com/gonokie/budwood/issues/415)).
 - `/proc/<pid>/cmdline` shows a program's arguments as they are in its memory
   now, where programs write names. Android names each app so, and an app that
   asks what its process is called was told Zygote's name: TikTok left out its

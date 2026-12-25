@@ -22,6 +22,10 @@ const IDENTIFIER: &str = "io.github.gonokie.budwood.";
 const PROGRAM: &str = "Contents/MacOS/budwood";
 const ARGUMENTS: &str = "Contents/Resources/arguments";
 const NAME: &str = "Contents/Resources/name";
+/// Which budwood made it.
+const MAKER: &str = "Contents/Resources/maker";
+/// What the budwood app is in place of a package: no package has no dot.
+const LIBRARY: &str = "library";
 const VULKAN: &str = "Contents/Frameworks/libMoltenVK.dylib";
 /// Where Homebrew has that library.
 const HOMEBREW: [&str; 2] = [
@@ -79,12 +83,17 @@ fn split(arguments: &[u8]) -> Vec<OsString> {
     parts.into_iter().map(owned).collect()
 }
 
-/// The arguments that open `package` as `setup` says.
+/// The arguments that open `package`, or the budwood app, as `setup` says.
 fn join(setup: &Setup, package: &str) -> Vec<u8> {
     let root = [OsStr::new("--root"), setup.root.as_os_str()];
     let app = [OsStr::new("--app"), OsStr::new(package)];
+    let app = if package == LIBRARY {
+        &[OsStr::new("--library")][..]
+    } else {
+        &app
+    };
     let network = setup.network.iter().map(OsString::as_os_str);
-    let all = root.into_iter().chain(app).chain(network);
+    let all = root.into_iter().chain(app.iter().copied()).chain(network);
     all.flat_map(|part| [part.as_bytes(), b"\0"].concat())
         .collect()
 }
@@ -161,8 +170,12 @@ fn file_name(name: &str, package: &str) -> String {
 
 /// What the Mac app of one with `name` is called: the Mac has a Clock and a
 /// Settings of its own.
-fn shown(name: &str) -> String {
-    format!("{name} (Android)")
+fn shown(name: &str, package: &str) -> String {
+    if package == LIBRARY {
+        name.to_owned()
+    } else {
+        format!("{name} (Android)")
+    }
 }
 
 /// Whether the app at `path` was made here, of `package`.
@@ -177,7 +190,7 @@ fn is_of(path: &Path, package: &str) -> bool {
 fn place(directory: &Path, name: &str, package: &str) -> Option<PathBuf> {
     // Two apps may have the same name.
     let names = [
-        format!("{}.app", shown(name)),
+        format!("{}.app", shown(name, package)),
         format!("{name} ({package}).app"),
     ];
     let mut paths = names.into_iter().map(|name| directory.join(name));
@@ -192,6 +205,65 @@ fn remove_old(directory: &Path, name: &str, package: &str) {
         // One that stays does no harm.
         let _ = fs::remove_dir_all(path);
     }
+}
+
+/// What tells the budwood at `program` from others. The one in an app is as
+/// the one that made it, though it was signed again.
+fn maker(program: &Path) -> Vec<u8> {
+    let own = own().and_then(|bundle| fs::read(bundle.join(MAKER)).ok());
+    own.unwrap_or_else(|| {
+        let program = fs::read(program).unwrap_or_default();
+        // FNV-1a.
+        let hash = program.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+        });
+        format!("{hash:016x}").into_bytes()
+    })
+}
+
+/// The user's own folder of apps, there if it was not.
+fn applications() -> Result<PathBuf, String> {
+    let home = std::env::home_dir().ok_or("there is no home folder")?;
+    let applications = home.join("Applications");
+    let failed = |e| format!("cannot make {}: {e}", applications.display());
+    fs::create_dir_all(&applications).map_err(failed)?;
+    Ok(applications)
+}
+
+/// The Mac app of `package`'s app, shown as `label` says: the one there is, or
+/// a new one if this budwood, started as `setup` says, did not make that.
+pub(crate) fn made(setup: &Setup, package: &str, label: &Label) -> Result<PathBuf, String> {
+    let program = std::env::current_exe().map_err(|e| e.to_string())?;
+    made_in(&applications()?, &program, setup, package, label)
+}
+
+fn made_in(
+    directory: &Path,
+    program: &Path,
+    setup: &Setup,
+    package: &str,
+    label: &Label,
+) -> Result<PathBuf, String> {
+    let has = |path: &Path, file, what: &[u8]| fs::read(path.join(file)).is_ok_and(|is| is == what);
+    let name = file_name(&label.name, package);
+    match place(directory, &name, package) {
+        Some(path)
+            if has(&path, MAKER, &maker(program))
+                && has(&path, ARGUMENTS, &join(setup, package)) =>
+        {
+            Ok(path)
+        }
+        _ => make(directory, program, setup, package, label),
+    }
+}
+
+/// The budwood app, for the Android of `setup`.
+pub fn library(setup: &Setup) -> Result<PathBuf, String> {
+    let label = Label {
+        name: "budwood".into(),
+        icon: include_bytes!("../../../docs/assets/budwood.png").to_vec(),
+    };
+    made(setup, LIBRARY, &label)
 }
 
 /// Runs one of macOS's own programs.
@@ -235,7 +307,9 @@ pub(crate) fn make(
         let _ = fs::remove_dir_all(&new);
     }
     made.map(|()| {
-        remove_old(directory, &name, package);
+        if package != LIBRARY {
+            remove_old(directory, &name, package);
+        }
         place
     })
 }
@@ -265,6 +339,7 @@ fn fill(
     }
     fs::write(bundle.join(ARGUMENTS), join(setup, package)).map_err(failed)?;
     fs::write(bundle.join(NAME), &label.name).map_err(failed)?;
+    fs::write(bundle.join(MAKER), maker(program)).map_err(failed)?;
     let resources = bundle.join("Contents/Resources");
     let has_icon = !label.icon.is_empty() && {
         let picture = resources.join("icon.png");
@@ -277,7 +352,7 @@ fn fill(
         fs::remove_file(&picture).map_err(failed)?;
         converted.is_ok() && icon.is_file()
     };
-    let info = info(&shown(&label.name), package, has_icon);
+    let info = info(&shown(&label.name, package), package, has_icon);
     fs::write(bundle.join("Contents/Info.plist"), info).map_err(failed)?;
     // Not in the bundle, whose contents are signed.
     let entitlements = std::env::temp_dir().join(format!("budwood-{}.plist", std::process::id()));
@@ -349,6 +424,20 @@ mod tests {
         // One of another package has a place of its own.
         let other = super::make(&directory, &program, &setup, "x.y", &label);
         assert_eq!(other, Ok(directory.join("R&D (x.y).app")));
+        // It is made again only if it would be another.
+        let mark = made.join("mark");
+        fs::write(&mark, "").unwrap();
+        let has = |setup| made_in(&directory, &program, setup, "a.b_c", &label);
+        assert_eq!((has(&setup).as_ref(), mark.exists()), (Ok(&made), true));
+        let moved = Setup {
+            root: "/other".into(),
+            ..Setup::default()
+        };
+        assert_eq!((has(&moved).as_ref(), mark.exists()), (Ok(&made), false));
+        let library = super::make(&directory, &program, &setup, LIBRARY, &label);
+        assert_eq!(library, Ok(directory.join("R&D.app")));
+        let arguments = fs::read(directory.join("R&D.app").join(ARGUMENTS)).unwrap();
+        assert_eq!(split(&arguments), ["--root", "/root", "--library"]);
         fs::remove_dir_all(&directory).unwrap();
     }
 }

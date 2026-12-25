@@ -10,6 +10,10 @@ then beta.
 
 ### Added
 
+- The budwood app shows the Android apps there are, and opens them with a
+  double-click, each as a Mac app of its own. `budwood --root DIR --library`
+  makes it in the user's Applications folder and opens it
+  ([#439](https://github.com/gonokie/budwood/issues/439)).
 - Mac apps made of Android apps, and apps opened with `--app`, share one Android
   for each root, so several can be open at once. The first starts it, and it
   ends 30 seconds after the last has closed. Each app is a process of its own,

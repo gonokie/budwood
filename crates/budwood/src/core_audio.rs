@@ -5,13 +5,15 @@
 //! first of them will be heard. It must never wait, so what is to play lies
 //! in a ring that one thread fills and Core Audio's empties, with no lock.
 //!
-//! The output is the one the user has chosen, which macOS changes it to when
-//! they choose another, and macOS converts to that output's own format.
+//! The output is the one the user has chosen, and macOS moves the sound when
+//! they choose another, as when headphones connect. It converts to that
+//! output's own format. How late the sound is heard is each output's own, so
+//! [`changes`] tells when to ask again.
 
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use crate::speaker::{FRAME_SIZE, RATE, duration_of, frames_in};
@@ -66,6 +68,8 @@ struct Buffer {
     size: u32,
     data: *mut c_void,
 }
+
+type Listener = unsafe extern "C" fn(u32, u32, *const Address, *mut c_void) -> Status;
 
 type Render =
     unsafe extern "C" fn(*mut c_void, *mut u32, *const TimeStamp, u32, u32, *mut Buffers) -> Status;
@@ -122,6 +126,12 @@ unsafe extern "C" {
         size: *mut u32,
         value: *mut c_void,
     ) -> Status;
+    fn AudioObjectAddPropertyListener(
+        object: u32,
+        address: *const Address,
+        listener: Listener,
+        context: *mut c_void,
+    ) -> Status;
     fn AudioConvertHostTimeToNanos(host: u64) -> u64;
 }
 
@@ -136,6 +146,35 @@ const RENDER_CALLBACK: u32 = 23;
 const CURRENT_DEVICE: u32 = 2000;
 const GLOBAL: u32 = 0;
 const INPUT: u32 = 1;
+
+/// `kAudioObjectSystemObject`.
+const SYSTEM: u32 = 1;
+
+/// How many times the Mac's output has become another.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// Core Audio's callback for when the Mac's output becomes another.
+unsafe extern "C" fn changed(_: u32, _: u32, _: *const Address, _: *mut c_void) -> Status {
+    CHANGES.fetch_add(1, Ordering::Release);
+    0
+}
+
+/// How many times the Mac's output has become another since this was first
+/// asked.
+pub fn changes() -> u64 {
+    static LISTENS: Once = Once::new();
+    LISTENS.call_once(|| {
+        let output = Address {
+            selector: code(*b"dOut"),
+            scope: code(*b"glob"),
+            element: 0,
+        };
+        // SAFETY: the address is one, and the callback needs no context. If
+        // it cannot be added, the output is taken to stay as it is.
+        unsafe { AudioObjectAddPropertyListener(SYSTEM, &raw const output, changed, null_mut()) };
+    });
+    CHANGES.load(Ordering::Acquire)
+}
 
 /// `size_of`, as Core Audio takes it.
 fn size_of<T>() -> u32 {
@@ -407,12 +446,17 @@ impl Output {
         Duration::try_from_secs_f64(f64::from(frames) / rate).ok()
     }
 
+    /// Learns how late sound is heard on the output it plays on now.
+    pub fn follow(&mut self) {
+        let delay = self.delay().unwrap_or_default().as_nanos();
+        let delay = u64::try_from(delay).unwrap_or(0);
+        self.ring.delay.store(delay, Ordering::Relaxed);
+    }
+
     /// Begins to play, or goes on. False if macOS will not.
     pub fn play(&mut self) -> bool {
         if !self.runs {
-            let delay = self.delay().unwrap_or_default().as_nanos();
-            let delay = u64::try_from(delay).unwrap_or(0);
-            self.ring.delay.store(delay, Ordering::Relaxed);
+            self.follow();
             // SAFETY: the unit is initialised.
             self.runs = unsafe { AudioOutputUnitStart(self.unit) } == 0;
         }
@@ -575,6 +619,18 @@ mod tests {
         }
         assert_eq!(output.room(), 4800);
         output.stop();
+    }
+
+    #[test]
+    fn an_output_learns_the_delay_of_another() {
+        let Some(mut output) = Output::open(960, 0) else {
+            return;
+        };
+        output.follow();
+        let delay = output.ring.delay.load(Ordering::Relaxed);
+        output.ring.delay.store(delay + 1, Ordering::Relaxed);
+        output.follow();
+        assert_eq!(output.ring.delay.load(Ordering::Relaxed), delay);
     }
 
     #[test]

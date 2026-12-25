@@ -23,7 +23,7 @@ use lx::errno::Errno;
 use lx::kernel::Kernel;
 use lx::message_queue::MessageQueue;
 
-use crate::core_audio::Output;
+use crate::core_audio::{self, Output};
 use crate::priority;
 
 /// Samples a second, of each channel.
@@ -286,6 +286,8 @@ struct Player {
     sink: Sink,
     /// Whether to play on the Mac, if it can.
     heard: bool,
+    /// How many changes of the Mac's output it knows of.
+    changes: u64,
     /// How many frames wait to be played at most.
     capacity: u64,
     latency_ms: i32,
@@ -298,16 +300,38 @@ impl Player {
             state: State::Standby,
             sink: Sink::silent(capacity, 0),
             heard,
+            changes: if heard { core_audio::changes() } else { 0 },
             capacity,
             latency_ms: latency_ms(frames),
         }
     }
 
     /// Plays from `now` on: on the Mac if it is to be heard and macOS will,
-    /// and otherwise in silence, until the stream next leaves standby.
+    /// and otherwise in silence, until the stream next leaves standby or the
+    /// Mac's output becomes another.
     fn play(&mut self, now: Duration) {
         if !self.sink.play(now) {
             self.fall_silent(now);
+        }
+    }
+
+    /// Has the Mac play what comes, if it has an output.
+    fn open_mac(&mut self) {
+        if let Some(output) = Output::open(self.capacity, self.sink.written()) {
+            self.sink = Sink::Mac(output);
+        }
+    }
+
+    /// Follows the Mac's output if it has become another, of which there were
+    /// `changes`. Sound that had none to play on is heard from here on.
+    fn follow(&mut self, changes: u64) {
+        if !self.heard || changes == self.changes {
+            return;
+        }
+        self.changes = changes;
+        match &mut self.sink {
+            Sink::Mac(output) => output.follow(),
+            Sink::Pace(_) => self.open_mac(),
         }
     }
 
@@ -359,10 +383,7 @@ impl Player {
             command::PAUSE => self.sink.pause(now),
             command::START if next != State::Idle => self.play(now),
             command::START if self.heard && matches!(self.sink, Sink::Pace(_)) => {
-                let played = self.sink.written();
-                if let Some(output) = Output::open(self.capacity, played) {
-                    self.sink = Sink::Mac(output);
-                }
+                self.open_mac();
             }
             command::STANDBY => {
                 if let Sink::Mac(output) = &mut self.sink {
@@ -483,6 +504,9 @@ impl Stream {
         };
         let frame = u64::from(FRAME_SIZE);
         let frames = bytes.min(self.data.readable()) / frame;
+        if self.heard {
+            player.follow(core_audio::changes());
+        }
         let frames = player.begin_burst(frames, now());
         wait_for_room(player, frames);
         let mut samples = vec![0; usize::try_from(frames * frame).expect("in memory")];
@@ -694,6 +718,22 @@ mod tests {
         assert!(stream.replies.read_waiting(kernel, &mut reply, || false));
         let words = reply.as_chunks().0.iter();
         words.map(|&word| i32::from_le_bytes(word)).collect()
+    }
+
+    #[test]
+    fn sound_without_an_output_is_heard_once_the_mac_has_another() {
+        let mut player = Player::new(MIN_FRAMES, true);
+        player.sink.write(&[0; 100]);
+        player.follow(player.changes);
+        assert!(matches!(player.sink, Sink::Pace(_)), "nothing changed");
+        player.follow(player.changes + 1);
+        // The Mac may have no output, as in CI.
+        if let Sink::Mac(output) = &mut player.sink {
+            assert_eq!((output.written(), output.played(at(1))), (100, 100));
+        }
+        let mut unheard = Player::new(MIN_FRAMES, false);
+        unheard.follow(1);
+        assert!(matches!(unheard.sink, Sink::Pace(_)));
     }
 
     #[test]

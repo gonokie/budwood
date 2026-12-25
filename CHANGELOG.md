@@ -436,7 +436,8 @@ then beta.
   ([#326](https://github.com/gonokie/budwood/issues/326)).
 - Android's own `audioserver` runs, with a speaker of budwood's: with a window,
   the Mac plays what apps play, and Android knows when each sound is heard,
-  so video keeps in step. Without a window, or where the Mac has no output,
+  so video keeps in step. The sound follows the Mac's output when it becomes
+  another, as when headphones connect. Without a window, or where the Mac has no output,
   it is dropped at the pace a speaker would take it
   ([#410](https://github.com/gonokie/budwood/issues/410)).
 - Futexes that the kernel hands from thread to thread (`FUTEX_LOCK_PI`), which

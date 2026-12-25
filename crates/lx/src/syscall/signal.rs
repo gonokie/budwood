@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use super::pending::{Pending, Sender, SigInfo};
 use super::{SysError, SysResult, SyscallResult};
+use crate::creds::{Credentials, cap};
 use crate::errno::Errno;
 use crate::process::{Process, Tid};
 use crate::signal::{DefaultAction, Signal};
@@ -452,14 +453,23 @@ impl Process {
     pub(super) fn sys_kill(&mut self, pid: u64, signal: u64) -> Result<SyscallResult, SysError> {
         let raw = i64::from(((pid & 0xffff_ffff) as u32).cast_signed());
         let own = self.ids().pid;
-        let (include_self, others) = self.resolve_kill_targets(raw, own);
+        let (include_self, mut others) = self.resolve_kill_targets(raw, own);
         if !include_self && others.is_empty() {
             return Err(Errno::ESRCH.into());
         }
-        if signal == 0 {
-            return Ok(SyscallResult::Return(0));
+        let sig = Signal::from_number(signal);
+        if signal != 0 && sig.is_none() {
+            return Err(Errno::EINVAL.into());
         }
-        let sig = Signal::from_number(signal).ok_or(Errno::EINVAL)?;
+        // Of several, it goes to those it may go to.
+        others.retain(|&pid| self.may_signal(pid, sig));
+        if !include_self && others.is_empty() {
+            return Err(Errno::EPERM.into());
+        }
+        // 0 only asks whether it could be sent.
+        let Some(sig) = sig else {
+            return Ok(SyscallResult::Return(0));
+        };
         if others.is_empty() {
             return self.send_self(signal, Some(Target::Process), Sender::Kill);
         }
@@ -474,6 +484,20 @@ impl Process {
             self_outcome,
             info,
         }))
+    }
+
+    /// Whether this process may send `signal`, or one that is not named, to
+    /// process `pid`, which is another: Linux's `check_kill_permission`.
+    pub(super) fn may_signal(&self, pid: u32, signal: Option<Signal>) -> bool {
+        let own = self.credentials();
+        let same_user = |other: Credentials| {
+            let theirs = [other.uid.real, other.uid.saved];
+            theirs.contains(&own.uid.effective) || theirs.contains(&own.uid.real)
+        };
+        own.capable(cap::KILL)
+            || self.kernel().credentials_of(pid).is_some_and(same_user)
+            // A shell's jobs, whoever they became.
+            || signal == Some(Signal::SIGCONT) && self.kernel().sid(pid) == Some(self.sid())
     }
 
     fn resolve_kill_targets(&self, raw: i64, own: u32) -> (bool, Vec<u32>) {

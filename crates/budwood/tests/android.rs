@@ -529,6 +529,19 @@ fn an_app_sees_only_its_own_processes() {
 }
 
 #[test]
+fn an_app_cannot_signal_other_users_processes() {
+    let Some(root) = android_root() else { return };
+    let script = "sleep 30 & P=$!
+         for user in 10001 0; do
+           /system/xbin/su $user sh -c 'kill -9 $0 2>/dev/null; echo $?' $P
+         done
+         wait $P; echo $?
+         /system/xbin/su 10001 sh -c 'sleep 30 & kill -9 $!; echo $?; wait $!; echo $?'";
+    let r = android(&root, &[], "/system/bin/sh", &["-c", script]).success();
+    assert_eq!(r.stdout, "1\n0\n137\n0\n137\n");
+}
+
+#[test]
 fn programs_start_with_the_limits_init_sets() {
     let Some(root) = android_root() else { return };
     // init.rc's `setrlimit nice 40 40`: any priority, for anyone.

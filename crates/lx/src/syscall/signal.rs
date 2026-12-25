@@ -17,6 +17,9 @@ use crate::process::{Process, Tid};
 use crate::signal::{DefaultAction, Signal};
 use crate::wait::Waiter;
 
+/// The code of a signal the kernel itself sends.
+pub(super) const SI_KERNEL: i32 = 0x80;
+
 const NSIG: usize = Signal::MAX as usize;
 /// Size of the kernel's `sigset_t`.
 pub(super) const SIGSET_SIZE: u64 = 8;
@@ -70,6 +73,15 @@ impl ExternalSignal {
             targets,
             self_outcome: SignalOutcome::Delivered,
             info: SigInfo::sent(signal, super::pending::SI_USER, 0, 0),
+        }
+    }
+
+    /// `SIGALRM` for process `pid`, whose timer went off: from the kernel.
+    pub fn alarm(pid: u32) -> Self {
+        Self {
+            targets: vec![pid],
+            self_outcome: SignalOutcome::Delivered,
+            info: SigInfo::sent(Signal::SIGALRM, SI_KERNEL, 0, 0),
         }
     }
 

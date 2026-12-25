@@ -20,8 +20,8 @@
 
 use super::pending::SigInfo;
 use super::signal::{
-    Origin, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER, SIG_DFL, SIG_IGN,
-    SigAction, UNBLOCKABLE,
+    Origin, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER, SI_KERNEL, SIG_DFL,
+    SIG_IGN, SigAction, UNBLOCKABLE,
 };
 use super::table::nr;
 use crate::errno::Errno;
@@ -261,7 +261,6 @@ impl Process {
     /// stack from the frame at `regs.sp`. A frame that cannot be read or
     /// restored is a fault (`SIGSEGV`), as on Linux.
     pub fn sigreturn(&mut self, regs: &mut UserRegs) -> Delivery {
-        const SI_KERNEL: i32 = 0x80;
         let bad = |process: &mut Self, regs: &mut UserRegs| {
             let fault = Fault {
                 signal: Signal::SIGSEGV,

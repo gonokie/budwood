@@ -45,6 +45,15 @@ then beta.
   the `INTERNET` permission gets no internet sockets. DNS queries that apps
   write themselves are answered by macOS too
   ([#378](https://github.com/gonokie/budwood/issues/378)).
+- More of the calls Android and its apps make
+  ([#398](https://github.com/gonokie/budwood/issues/398)): `setitimer` and
+  `getitimer` for real time, which `alarm` uses; `process_vm_readv` and
+  `process_vm_writev`; `pidfd_open`, `pidfd_send_signal`, and `waitid` for a
+  pidfd; `splice`, without which apps could not read some shared files;
+  `truncate`, `fadvise64`, `getcpu`, `sched_get_priority_min` and
+  `sched_get_priority_max`; `madvise`'s `MADV_REMOVE`; `fcntl`'s
+  `F_SETPIPE_SZ` and `F_GETPIPE_SZ`; and `seccomp` filters for every thread
+  at once.
 - `sendmmsg` and `recvmmsg`, and the socket options Android's browser and
   large apps ask for: `TCP_INFO`, `IP_MTU_DISCOVER`, `IP_MULTICAST_ALL`, and
   `SO_LINGER` on Unix sockets

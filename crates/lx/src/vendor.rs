@@ -50,6 +50,12 @@ pub enum Answer {
 pub trait Later: Send + Sync + fmt::Debug {
     /// Waits, and gives what the call returns.
     fn run(&self) -> u64;
+
+    /// The process whose memory it writes, if another's: its threads may be
+    /// running, and are to look at their memory anew after.
+    fn writes_to(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// A [`Later`] for the runtime to run with the process unlocked.
@@ -58,8 +64,13 @@ pub struct Rest(pub(crate) Arc<dyn Later>);
 
 impl Rest {
     /// Waits, and gives what the call returns.
-    pub fn run(self) -> u64 {
+    pub fn run(&self) -> u64 {
         self.0.run()
+    }
+
+    /// The process whose threads are to look at their memory anew after.
+    pub fn writes_to(&self) -> Option<u32> {
+        self.0.writes_to()
     }
 }
 
@@ -208,7 +219,7 @@ mod tests {
         };
         let (one, other) = (later(), later());
         assert!(one == one.clone() && one != other);
-        assert_eq!(one.run(), 14);
+        assert_eq!((one.run(), one.writes_to()), (14, None));
         drop(child);
         assert_eq!(vendor.gone.load(Ordering::Relaxed), 1);
     }

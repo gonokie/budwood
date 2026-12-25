@@ -9,6 +9,7 @@
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("lx requires a 64-bit host");
 
+pub mod alarm;
 pub mod arch;
 pub mod binder;
 pub mod bpf;

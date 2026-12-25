@@ -737,6 +737,30 @@ impl AddressSpace {
         self.discard_range(addr, len, true)
     }
 
+    /// Makes the pages of shared files in `addr..addr + len` zeros, in the
+    /// files too, as `MADV_REMOVE` does: `EINVAL` for other memory and for
+    /// locked pages, `EACCES` for a mapping that may never be written.
+    pub fn remove(&mut self, addr: u64, len: u64) -> Result<(), Errno> {
+        let (pieces, checked) = self.advised_pieces(addr, len)?;
+        for vma in pieces {
+            let Backing::Shared { window, offset, .. } = &vma.backing else {
+                return Err(if matches!(vma.backing, Backing::File { .. }) {
+                    Errno::EACCES
+                } else {
+                    Errno::EINVAL
+                });
+            };
+            if vma.locked {
+                return Err(Errno::EINVAL);
+            }
+            if !window.writable() {
+                return Err(Errno::EACCES);
+            }
+            window.file().punch(*offset, vma.end - vma.start)?;
+        }
+        checked
+    }
+
     fn discard_range(&mut self, addr: u64, len: u64, anonymous_only: bool) -> Result<(), Errno> {
         let (pieces, checked) = self.advised_pieces(addr, len)?;
         if anonymous_only
@@ -841,6 +865,7 @@ impl AddressSpace {
             .map(|v| Vma {
                 start: v.start.max(addr),
                 end: v.end.min(end),
+                backing: v.backing.advanced(addr.saturating_sub(v.start)),
                 ..v.clone()
             })
             .collect();

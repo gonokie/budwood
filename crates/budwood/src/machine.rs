@@ -489,11 +489,28 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
                 priority::kept(move || {
                     let _guard = PanicGuard(timer_shared);
                     timer_shared.scheduler.run_timer(timer_shared.vm);
+                    timer_shared.kernel.alarms().close();
                 }),
             );
         if let Err(error) = timer {
             shared.finish(Err(RunError::Internal(format!(
                 "cannot start scheduler timer: {error}"
+            ))));
+            return;
+        }
+        let alarm_shared = &shared;
+        let alarms = std::thread::Builder::new()
+            .name("budwood-alarms".into())
+            .spawn_scoped(
+                scope,
+                priority::kept(move || {
+                    let _guard = PanicGuard(alarm_shared);
+                    alarm_shared.send_alarms();
+                }),
+            );
+        if let Err(error) = alarms {
+            shared.finish(Err(RunError::Internal(format!(
+                "cannot start the thread for alarms: {error}"
             ))));
             return;
         }
@@ -695,6 +712,7 @@ impl Shared<'_> {
             }
             *outcome = Some(result);
         }
+        self.kernel.alarms().close();
         // Mark stopping and stop every worker vCPU before waking sleepers so
         // woken callbacks drop cleanly instead of re-entering the run queue.
         if let Err(error) = self.scheduler.stop(self.vm) {
@@ -799,6 +817,29 @@ impl Shared<'_> {
             SignalOutcome::Stopped(sig) => self.handle_process_stop(pid, sig, None),
             SignalOutcome::Continued => self.handle_process_continue(pid),
         }
+    }
+
+    /// Sends processes `SIGALRM` as their timers go off, until the VM ends.
+    fn send_alarms(&self) {
+        while let Some(pid) = self.kernel.alarms().next_due() {
+            match self.deliver_external_signal(&ExternalSignal::alarm(pid)) {
+                Ok(None) => {}
+                Ok(Some(outcome)) => self.finish(Ok(outcome)),
+                Err(error) => self.finish(Err(error)),
+            }
+        }
+    }
+
+    /// Has the running threads of process `pid` leave their vCPUs, which
+    /// makes them see what was written to its memory from outside: a page
+    /// may have moved.
+    fn renew_memory(&self, pid: u32) -> Result<(), RunError> {
+        let Some(process) = self.kernel.process(pid) else {
+            return Ok(());
+        };
+        let threads = lock(&process).thread_ids();
+        self.scheduler.kick_threads(self.vm, &threads)?;
+        Ok(())
     }
 
     /// Delivers a cross-process signal to every target process (caller must not
@@ -1834,11 +1875,15 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             result = Ok(SyscallResult::Return(value));
         }
         if let Ok(SyscallResult::Wait(rest)) = result {
-            let Some((relocked, value)) = self.unlocked(process, || rest.run()) else {
+            let Some((relocked, value)) = self.unlocked(process, || {
+                let value = rest.run();
+                let renewed = rest.writes_to().map(|pid| self.shared.renew_memory(pid));
+                renewed.transpose().map(|_| value)
+            }) else {
                 return Ok(Next::Leave);
             };
             process = relocked;
-            result = Ok(SyscallResult::Return(value));
+            result = Ok(SyscallResult::Return(value?));
         }
         if let Ok(SyscallResult::Block(block)) = result {
             self.unmark_running();

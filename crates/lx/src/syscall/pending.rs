@@ -25,7 +25,7 @@ use crate::wait::{WaitEnd, Waiter};
 /// `si_code` for `kill`.
 pub(super) const SI_USER: i32 = 0;
 /// `si_code` for `tkill` and `tgkill`.
-const SI_TKILL: i32 = -6;
+pub(super) const SI_TKILL: i32 = -6;
 
 /// A `siginfo_t` for a queued signal.
 #[derive(Clone, PartialEq, Eq)]

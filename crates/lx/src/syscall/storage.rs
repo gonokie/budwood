@@ -20,6 +20,8 @@ use crate::process::Process;
 use crate::shared::SharedFile;
 use crate::wait::{WaitEnd, Waiter, events};
 
+/// The highest advice `fadvise64` takes.
+const POSIX_FADV_NOREUSE: u64 = 5;
 /// `sync_file_range` flags.
 const SYNC_FILE_RANGE_ALL: u64 = 0b111;
 /// `fallocate` modes.
@@ -60,7 +62,7 @@ fn flush(dirty: Vec<Dirty>, then: u64) -> SyscallResult {
 }
 
 impl Process {
-    fn description(&self, fd: u64) -> Result<Arc<Description>, Errno> {
+    pub(super) fn description(&self, fd: u64) -> Result<Arc<Description>, Errno> {
         Ok(Arc::clone(self.fds.get(fd_arg(fd)?)?))
     }
 
@@ -103,6 +105,20 @@ impl Process {
             Some(host) if host.is_regular_or_directory() => Ok(0),
             _ => Err(Errno::ESPIPE.into()),
         }
+    }
+
+    /// `fadvise64(fd, offset, len, advice)`: how the program will read the
+    /// file, which macOS is left to find out for itself.
+    pub(super) fn sys_fadvise64(&mut self, fd: u64, len: u64, advice: u64) -> SysResult {
+        let file = self.description(fd)?;
+        let host_fifo = file.host().is_some_and(|host| host.is_fifo());
+        if host_fifo || matches!(file.object_ref(), Some(Object::Pipe(_))) {
+            return Err(Errno::ESPIPE.into());
+        }
+        if len.cast_signed() < 0 || advice & 0xffff_ffff > POSIX_FADV_NOREUSE {
+            return Err(Errno::EINVAL.into());
+        }
+        Ok(0)
     }
 
     /// `fallocate(fd, mode, offset, len)`, for the modes a regular file
@@ -323,7 +339,9 @@ impl Process {
             && let Some(errno) = stopped
         {
             if errno == Errno::EAGAIN && output.host().is_none() && !output.is_nonblocking() {
-                return Ok(self.wait_for_room(&output, out_fd, in_fd, offset, count));
+                return Ok(self.try_again_after(&output, events::OUT, move |p| {
+                    p.sys_sendfile(out_fd, in_fd, offset, count)
+                }));
             }
             return Err(errno.into());
         }
@@ -335,28 +353,27 @@ impl Process {
         Ok(SyscallResult::Return(sent))
     }
 
-    /// Sleeps until `output` has room, then tries the `sendfile` again.
-    fn wait_for_room(
+    /// Sleeps until any of `wanted` may have happened to `file`, then tries
+    /// the call again.
+    pub(super) fn try_again_after(
         &mut self,
-        output: &Description,
-        out_fd: u64,
-        in_fd: u64,
-        offset: u64,
-        count: u64,
+        file: &Description,
+        wanted: u32,
+        again: impl FnOnce(&mut Self) -> SyscallOutcome + Send + 'static,
     ) -> SyscallResult {
         if self.has_deliverable_signal() {
             return SyscallResult::Return(Errno::ERESTARTSYS.as_syscall_return());
         }
         let waiter = Arc::new(Waiter::new());
-        output.wait(&waiter, events::OUT);
+        file.wait(&waiter, wanted);
         self.block_on(&waiter);
         let resume: Resume = Box::new(move |p, end| match end {
             WaitEnd::Interrupted => Ok(SyscallResult::Return(
                 Errno::ERESTARTSYS.as_syscall_return(),
             )),
-            WaitEnd::Woken | WaitEnd::TimedOut => p.sys_sendfile(out_fd, in_fd, offset, count),
+            WaitEnd::Woken | WaitEnd::TimedOut => again(p),
         });
-        SyscallResult::Block(Block::for_retry(waiter, output.next_instant(), resume))
+        SyscallResult::Block(Block::for_retry(waiter, file.next_instant(), resume))
     }
 
     /// `copy_file_range(fd_in, off_in, fd_out, off_out, len, flags)`:
@@ -421,7 +438,7 @@ impl Process {
 
     /// The offset `pointer` holds (`EINVAL` if negative), or `file`'s
     /// offset if it is null.
-    fn offset_arg(&mut self, pointer: u64, file: &OpenFile) -> Result<u64, Errno> {
+    pub(super) fn offset_arg(&mut self, pointer: u64, file: &OpenFile) -> Result<u64, Errno> {
         if pointer == 0 {
             return file.seek(0, 1);
         }
@@ -1500,5 +1517,158 @@ mod tests {
             err(Errno::EPERM)
         );
         assert_eq!(f.offset(input), 0, "nothing consumed");
+    }
+
+    #[test]
+    fn truncate_sets_the_size_of_a_file_by_its_path() {
+        let mut f = Fixture::new();
+        let shared = f.file("f", b"abcdef", O_RDWR);
+        std::fs::create_dir(f.host("dir")).unwrap();
+        let fifo = std::ffi::CString::new(f.host("fifo").to_str().unwrap()).unwrap();
+        // SAFETY: the path is a C string.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        // A page past the new end is gone from mappings too.
+        const SHARED: u64 = 1;
+        let Ok(SyscallResult::Return(map)) = f.call(nr::MMAP, [0, 4096, 1, SHARED, shared, 0])
+        else {
+            panic!("mmap");
+        };
+        assert_eq!(f.read(map, 3), b"abc");
+        let mut truncate = |name: &str, length: u64| {
+            let path = f.scratch;
+            let text = format!("{name}\0");
+            f.p.mm.write_user(path, text.as_bytes()).unwrap();
+            f.call(nr::TRUNCATE, [path, length, 0, 0, 0, 0])
+        };
+        assert_eq!(truncate("/f", 3), ret(0));
+        assert_eq!(truncate("/f", u64::MAX), err(Errno::EINVAL));
+        assert_eq!(truncate("/none", 0), err(Errno::ENOENT));
+        assert_eq!(truncate("/dir", 0), err(Errno::EISDIR));
+        assert_eq!(truncate("/fifo", 0), err(Errno::EINVAL));
+        assert_eq!(f.contents("f"), b"abc");
+        assert_eq!(f.read(map, 3), b"abc");
+        let path = f.scratch;
+        f.p.mm.write_user(path, b"/f\0").unwrap();
+        assert_eq!(f.call(nr::TRUNCATE, [path, 0, 0, 0, 0, 0]), ret(0));
+        assert_eq!(f.contents("f"), b"");
+        assert_eq!(f.p.mm.read_user(map, &mut [0]), Err(Errno::EFAULT));
+    }
+
+    #[test]
+    fn advice_on_reading_is_checked() {
+        let mut f = Fixture::new();
+        let fd = f.file("f", b"abcd", O_RDWR);
+        let (read, _) = f.pipe(0);
+        let mut advise = |fd, len: u64, advice| f.call(nr::FADVISE64, [fd, 0, len, advice, 0, 0]);
+        for advice in 0..=5 {
+            assert_eq!(advise(fd, 0, advice), ret(0));
+        }
+        assert_eq!(advise(fd, i64::MAX as u64, 3), ret(0));
+        assert_eq!(advise(fd, 0, 6), err(Errno::EINVAL));
+        assert_eq!(advise(fd, 1 << 63, 3), err(Errno::EINVAL));
+        assert_eq!(advise(read, 0, 9), err(Errno::ESPIPE));
+        assert_eq!(advise(99, 0, 0), err(Errno::EBADF));
+    }
+
+    #[test]
+    fn a_pipe_holds_as_much_as_asked() {
+        const SET: u64 = 1031;
+        const GET: u64 = 1032;
+        const MIB: u64 = 1 << 20;
+        let mut f = Fixture::new();
+        let file = f.file("f", b"", O_RDWR);
+        let (read, write) = f.pipe(0);
+        let mut fcntl = |fd, cmd, arg| f.call(nr::FCNTL, [fd, cmd, arg, 0, 0, 0]);
+        assert_eq!(fcntl(read, GET, 0), ret(65536));
+        // Whole pages, and a power of two of them, from either end.
+        assert_eq!(fcntl(write, SET, 0x21000), ret(0x40000));
+        assert_eq!(fcntl(read, GET, 0), ret(0x40000));
+        assert_eq!(fcntl(read, SET, 0), ret(4096));
+        assert_eq!(fcntl(read, SET, MIB), ret(MIB));
+        assert_eq!(fcntl(read, SET, MIB + 1), err(Errno::EPERM));
+        assert_eq!(fcntl(read, SET, (1 << 31) + 1), err(Errno::EINVAL));
+        assert_eq!(fcntl(file, SET, 4096), err(Errno::EBADF));
+        assert_eq!(fcntl(file, GET, 0), err(Errno::EBADF));
+        // Never less than is in it.
+        f.p.mm.write_user(f.scratch, &[1; 4097]).unwrap();
+        let args = [write, f.scratch, 4097, 0, 0, 0];
+        assert_eq!(f.call(nr::WRITE, args), ret(4097));
+        let smallest = [read, SET, 4096, 0, 0, 0];
+        assert_eq!(f.call(nr::FCNTL, smallest), err(Errno::EBUSY));
+        let args = [read, f.scratch, 1, 0, 0, 0];
+        assert_eq!(f.call(nr::READ, args), ret(1));
+        assert_eq!(f.call(nr::FCNTL, smallest), ret(4096));
+        // Root may ask for more, and keeps it from then on.
+        let own = f.p.credentials().clone();
+        f.p.set_credentials(crate::creds::Credentials::new(0, 0));
+        assert_eq!(
+            f.call(nr::FCNTL, [read, SET, 2 * MIB, 0, 0, 0]),
+            ret(2 * MIB)
+        );
+        f.p.set_credentials(own);
+        assert_eq!(
+            f.call(nr::FCNTL, [read, SET, 2 * MIB, 0, 0, 0]),
+            ret(2 * MIB)
+        );
+        let more = f.call(nr::FCNTL, [read, SET, 4 * MIB, 0, 0, 0]);
+        assert_eq!(more, err(Errno::EPERM));
+        f.p.set_credentials(crate::creds::Credentials::new(0, 0));
+        let most = f.call(nr::FCNTL, [read, SET, 1 << 31, 0, 0, 0]);
+        assert_eq!(most, ret(1 << 31));
+        f.p.set_credentials(crate::creds::Credentials::new(501, 20));
+        // One of the host's is as big as it is.
+        let name = std::ffi::CString::new(f.host("fifo").to_str().unwrap()).unwrap();
+        // SAFETY: the path is a C string.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let fifo = f.open("fifo", O_RDWR);
+        let mut fcntl = |cmd, arg| f.call(nr::FCNTL, [fifo, cmd, arg, 0, 0, 0]);
+        assert_eq!(fcntl(GET, 0), ret(65536));
+        assert_eq!(fcntl(SET, 4096), ret(65536));
+        assert_eq!(fcntl(SET, 65537), err(Errno::EPERM));
+    }
+
+    #[test]
+    fn files_have_no_verity() {
+        let mut f = Fixture::new();
+        let file = f.file("f", b"", O_RDWR);
+        let (read, _) = f.pipe(0);
+        for request in [0x4080_6685, 0xc004_6686] {
+            let refused = f.call(nr::IOCTL, [file, request, 0, 0, 0, 0]);
+            assert_eq!(refused, err(Errno::EOPNOTSUPP));
+            assert!(f.call(nr::IOCTL, [read, request, 0, 0, 0, 0]).is_err());
+        }
+    }
+
+    #[test]
+    fn removing_pages_zeroes_them_in_the_file() {
+        const REMOVE: u64 = 9;
+        const SHARED: u64 = 1;
+        const PRIVATE: u64 = 2;
+        let mut f = Fixture::new();
+        let fd = f.file("f", &[7; 3 * 4096 + 5], O_RDWR);
+        let read_only = f.open("f", 0);
+        let mut map = |prot, flags, fd| {
+            let args = [0, 4 * 4096, prot, flags, fd, 0];
+            match f.call(nr::MMAP, args) {
+                Ok(SyscallResult::Return(at)) => at,
+                other => panic!("mmap: {other:?}"),
+            }
+        };
+        let (shared, private) = (map(3, SHARED, fd), map(3, PRIVATE, fd));
+        let never_written = map(1, SHARED, read_only);
+        let anonymous = map(3, PRIVATE | 0x20, 0);
+        let mut remove = |at, pages: u64| f.call(nr::MADVISE, [at, pages * 4096, REMOVE, 0, 0, 0]);
+        assert_eq!(remove(shared + 4096, 1), ret(0));
+        assert_eq!(remove(shared + 3 * 4096, 1), ret(0));
+        assert_eq!(remove(private, 1), err(Errno::EACCES));
+        assert_eq!(remove(never_written, 1), err(Errno::EACCES));
+        assert_eq!(remove(anonymous, 1), err(Errno::EINVAL));
+        assert_eq!(remove(shared + 1, 1), err(Errno::EINVAL));
+        let left = [vec![7; 4096], vec![0; 4096], vec![7; 4096], vec![0; 5]].concat();
+        assert_eq!(f.contents("f"), left);
+        assert_eq!(f.read(shared, 3 * 4096), left[..3 * 4096]);
+        assert_eq!(f.call(nr::MLOCK, [shared, 4096, 0, 0, 0, 0]), ret(0));
+        let locked = f.call(nr::MADVISE, [shared, 4096, REMOVE, 0, 0, 0]);
+        assert_eq!(locked, err(Errno::EINVAL));
     }
 }

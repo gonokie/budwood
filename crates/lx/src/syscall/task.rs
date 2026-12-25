@@ -26,6 +26,11 @@ const PR_SET_VMA_ANON_NAME: u64 = 0;
 const ANON_VMA_NAME_MAX_LEN: usize = 80;
 
 const SCHED_OTHER: u64 = 0;
+const SCHED_FIFO: u64 = 1;
+const SCHED_RR: u64 = 2;
+const SCHED_BATCH: u64 = 3;
+const SCHED_IDLE: u64 = 5;
+const SCHED_DEADLINE: u64 = 6;
 /// The guest's CPU mask is one `unsigned long`: at most 64 CPUs.
 const CPUMASK_SIZE: u64 = 8;
 
@@ -135,6 +140,28 @@ impl Process {
     pub(super) fn sys_sched_getscheduler(&mut self, pid: u64) -> SysResult {
         self.check_self(pid)?;
         Ok(SCHED_OTHER)
+    }
+
+    /// `sched_get_priority_min(policy)`, or `max` with `highest`.
+    pub(super) fn sys_sched_get_priority(policy: u64, highest: bool) -> SysResult {
+        match policy & 0xffff_ffff {
+            SCHED_FIFO | SCHED_RR => Ok(if highest { 99 } else { 1 }),
+            SCHED_OTHER | SCHED_BATCH | SCHED_IDLE | SCHED_DEADLINE => Ok(0),
+            _ => Err(Errno::EINVAL.into()),
+        }
+    }
+
+    /// `getcpu(cpu, node)`. Which of the Mac's CPUs a thread runs on is not
+    /// known, and changes. Programs ask so as to keep threads out of each
+    /// other's way, for which each thread has a CPU here.
+    pub(super) fn sys_getcpu(&mut self, cpu: u64, node: u64) -> SysResult {
+        let of_thread = self.current_tid() % cpu_mask().count_ones();
+        for (at, value) in [(cpu, of_thread), (node, 0)] {
+            if at != 0 {
+                self.mm.write_user(at, &value.to_le_bytes())?;
+            }
+        }
+        Ok(0)
     }
 
     pub(super) fn sys_sched_getparam(&mut self, pid: u64, param: u64) -> SysResult {
@@ -605,5 +632,38 @@ mod tests {
             p.syscall(nr::SCHED_GETAFFINITY, [0, 8, 0x10, 0, 0, 0]),
             err(Errno::EFAULT)
         );
+    }
+
+    #[test]
+    fn policies_have_their_priorities() {
+        let (mut p, _) = process();
+        let mut range = |policy: u64| {
+            let args = [policy, 0, 0, 0, 0, 0];
+            [nr::SCHED_GET_PRIORITY_MIN, nr::SCHED_GET_PRIORITY_MAX].map(|n| p.syscall(n, args))
+        };
+        for policy in [0, 3, 5, 6] {
+            assert_eq!(range(policy), [ret(0), ret(0)], "{policy}");
+        }
+        for policy in [1, 2] {
+            assert_eq!(range(policy), [ret(1), ret(99)], "{policy}");
+        }
+        for policy in [4, 99, u64::MAX] {
+            assert_eq!(range(policy), [err(Errno::EINVAL), err(Errno::EINVAL)]);
+        }
+    }
+
+    #[test]
+    fn a_thread_has_a_cpu() {
+        let (mut p, scratch) = process();
+        p.mm.write_user(scratch, &[0xff; 12]).unwrap();
+        let call = |p: &mut Process, cpu, node| p.syscall(nr::GETCPU, [cpu, node, 0, 0, 0, 0]);
+        assert_eq!(call(&mut p, scratch, scratch + 4), ret(0));
+        let mut out = [0; 12];
+        p.mm.read_user(scratch, &mut out).unwrap();
+        let cpu = u32::from_le_bytes(out[..4].try_into().unwrap());
+        assert_eq!(cpu, p.current_tid() % cpu_mask().count_ones());
+        assert_eq!(out[4..], [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
+        assert_eq!(call(&mut p, 0, 0), ret(0));
+        assert_eq!(call(&mut p, 0x10, 0), err(Errno::EFAULT));
     }
 }

@@ -10,13 +10,20 @@
 use std::time::{Duration, Instant};
 
 use super::thread::{Block, RestartBlock};
-use super::{SysError, SyscallResult};
+use super::{SysError, SysResult, SyscallResult};
 use crate::clock::{Deadline, host_clock};
 use crate::errno::Errno;
+use crate::fs::TimerSetting;
 use crate::process::Process;
 use crate::wait::{WaitEnd, Waiter};
 
 const NSEC_PER_SEC: u64 = 1_000_000_000;
+const USEC_PER_SEC: u64 = 1_000_000;
+/// `setitimer`'s timers: of time as it passes, and of the CPU time the
+/// process takes without and with the kernel's part.
+const ITIMER_REAL: u64 = 0;
+const ITIMER_VIRTUAL: u64 = 1;
+const ITIMER_PROF: u64 = 2;
 /// `clock_nanosleep` flag: the time is absolute, not relative.
 const TIMER_ABSTIME: u64 = 1;
 
@@ -41,6 +48,75 @@ impl Process {
         ts[..8].copy_from_slice(&sec.to_le_bytes());
         ts[8..].copy_from_slice(&i64::from(duration.subsec_nanos()).to_le_bytes());
         self.mm.write_user(addr, &ts)
+    }
+
+    /// `setitimer(which, new, old)`.
+    pub(super) fn sys_setitimer(&mut self, which: u64, new: u64, old: u64) -> SysResult {
+        // Linux takes no setting at all for one that stops the timer.
+        let setting = if new == 0 {
+            TimerSetting::default()
+        } else {
+            TimerSetting {
+                interval: self.read_timeval(new)?,
+                value: self.read_timeval(new + 16)?,
+            }
+        };
+        let previous = match which {
+            ITIMER_REAL => self.kernel().alarms().set(self.ids().pid, setting),
+            // Never started, they have nothing to stop.
+            ITIMER_VIRTUAL | ITIMER_PROF if setting.value.is_zero() => TimerSetting::default(),
+            ITIMER_VIRTUAL | ITIMER_PROF => {
+                return Err(SysError::Unsupported(format!(
+                    "setitimer on CPU time (timer {which})"
+                )));
+            }
+            _ => return Err(Errno::EINVAL.into()),
+        };
+        if old != 0 {
+            self.write_itimerval(old, previous)?;
+        }
+        Ok(0)
+    }
+
+    /// `getitimer(which, current)`.
+    pub(super) fn sys_getitimer(&mut self, which: u64, current: u64) -> SysResult {
+        let setting = match which {
+            ITIMER_REAL => self.kernel().alarms().get(self.ids().pid),
+            ITIMER_VIRTUAL | ITIMER_PROF => TimerSetting::default(),
+            _ => return Err(Errno::EINVAL.into()),
+        };
+        self.write_itimerval(current, setting)?;
+        Ok(0)
+    }
+
+    /// Reads a `struct timeval` that says how long.
+    fn read_timeval(&mut self, addr: u64) -> Result<Duration, Errno> {
+        let mut words = [0; 16];
+        self.mm.read_user(addr, &mut words)?;
+        let (sec, usec) = words.split_at(8);
+        let [sec, usec] = [sec, usec].map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes")));
+        if sec.cast_signed() < 0 || usec >= USEC_PER_SEC {
+            return Err(Errno::EINVAL);
+        }
+        Ok(Duration::from_secs(sec) + Duration::from_micros(usec))
+    }
+
+    /// Writes a `struct itimerval`: the interval, then the time left, which
+    /// is never 0 for a timer that is running.
+    fn write_itimerval(&mut self, addr: u64, setting: TimerSetting) -> Result<(), Errno> {
+        let mut out = [0; 32];
+        for (field, time) in out
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip([setting.interval, setting.value])
+        {
+            let shortest = Duration::from_micros(u64::from(!time.is_zero()));
+            let time = time.max(shortest);
+            field[..8].copy_from_slice(&time.as_secs().to_le_bytes());
+            field[8..].copy_from_slice(&u64::from(time.subsec_micros()).to_le_bytes());
+        }
+        self.mm.write_user(addr, &out)
     }
 
     /// `nanosleep(req, rem)`: sleeps on `CLOCK_MONOTONIC` for `req`.
@@ -367,5 +443,70 @@ mod tests {
             p.syscall(nr::FUTEX, [scratch + 96, 0x80, 0, 0, 0, 0]),
             err(Errno::ERESTARTSYS)
         );
+    }
+
+    #[test]
+    fn interval_timers_are_set_and_read() {
+        let (mut p, scratch) = process();
+        let old = scratch + 64;
+        let set = |p: &mut Process, which, words: [u64; 4], old| {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            p.mm.write_user(scratch, &bytes).unwrap();
+            p.syscall(nr::SETITIMER, [which, scratch, old, 0, 0, 0])
+        };
+        let read = |p: &mut Process| {
+            let mut bytes = [0; 32];
+            p.mm.read_user(old, &mut bytes).unwrap();
+            let words = bytes.as_chunks::<8>().0;
+            [0, 1, 2, 3].map(|i: usize| u64::from_le_bytes(words[i]))
+        };
+        assert_eq!(set(&mut p, 0, [7, 8, 100, 999_999], old), ret(0));
+        assert_eq!(read(&mut p), [0; 4]);
+        assert_eq!(p.syscall(nr::GETITIMER, [0, old, 0, 0, 0, 0]), ret(0));
+        let [sec, usec, left, _] = read(&mut p);
+        assert_eq!((sec, usec), (7, 8));
+        assert!(left == 100 || left == 99);
+        for bad in [
+            [0, 0, 0, 1_000_000],
+            [0, 0, u64::MAX, 0],
+            [1 << 63, 0, 1, 0],
+        ] {
+            assert_eq!(set(&mut p, 0, bad, 0), err(Errno::EINVAL));
+        }
+        // How it was is not asked for, and then it is.
+        assert_eq!(set(&mut p, 0, [7, 8, 100, 0], 0), ret(0));
+        p.mm.write_user(old, &[0; 32]).unwrap();
+        // No setting stops it, as 0 does.
+        assert_eq!(p.syscall(nr::SETITIMER, [0, 0, old, 0, 0, 0]), ret(0));
+        assert_eq!(read(&mut p)[0], 7);
+        assert_eq!(p.syscall(nr::GETITIMER, [0, old, 0, 0, 0, 0]), ret(0));
+        assert_eq!(read(&mut p), [0; 4]);
+        // Those of CPU time can only be stopped.
+        for which in [1, 2] {
+            assert_eq!(set(&mut p, which, [1, 0, 0, 0], old), ret(0));
+            assert_eq!(p.syscall(nr::GETITIMER, [which, old, 0, 0, 0, 0]), ret(0));
+            assert_eq!(read(&mut p), [0; 4]);
+            assert!(matches!(
+                set(&mut p, which, [0, 0, 1, 0], 0),
+                Err(SyscallError::Unsupported(_))
+            ));
+        }
+        assert_eq!(set(&mut p, 3, [0; 4], 0), err(Errno::EINVAL));
+        let args = [3, old, 0, 0, 0, 0];
+        assert_eq!(p.syscall(nr::GETITIMER, args), err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn a_timer_about_to_go_off_has_time_left() {
+        let (mut p, scratch) = process();
+        let setting = TimerSetting {
+            value: Duration::from_nanos(1),
+            interval: Duration::ZERO,
+        };
+        p.write_itimerval(scratch, setting).unwrap();
+        let mut bytes = [0; 32];
+        p.mm.read_user(scratch, &mut bytes).unwrap();
+        assert_eq!(bytes[24], 1);
+        assert_eq!(bytes.iter().map(|&b| u32::from(b)).sum::<u32>(), 1);
     }
 }

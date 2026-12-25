@@ -23,6 +23,9 @@ const GET_NOTIF_SIZES: u64 = 3;
 /// change nothing here.
 const HARMLESS_FLAGS: u64 = 2 | 4;
 
+/// `SECCOMP_FILTER_FLAG_TSYNC`: for every thread.
+const TSYNC: u64 = 1;
+
 /// The highest error a filter can give (`MAX_ERRNO`).
 const MAX_ERRNO: u16 = 4095;
 
@@ -78,7 +81,11 @@ impl Process {
     /// `seccomp(operation, flags, args)`.
     pub(super) fn sys_seccomp(&mut self, operation: u64, flags: u64, args: u64) -> SysResult {
         match operation {
-            SET_MODE_FILTER if flags & !HARMLESS_FLAGS == 0 => self.add_filter(args),
+            // How programs see whether the call is there.
+            SET_MODE_STRICT if flags != 0 || args != 0 => Err(Errno::EINVAL.into()),
+            SET_MODE_FILTER if flags & !(HARMLESS_FLAGS + TSYNC) == 0 => {
+                self.add_filter(args, flags & TSYNC != 0)
+            }
             GET_ACTION_AVAIL if flags == 0 => {
                 let mut action = [0; 4];
                 self.mm.read_user(args, &mut action)?;
@@ -96,8 +103,10 @@ impl Process {
         }
     }
 
-    /// Adds the filter a `struct sock_fprog` at `at` names.
-    fn add_filter(&mut self, at: u64) -> SysResult {
+    /// Adds the filter a `struct sock_fprog` at `at` names. With `to_all`,
+    /// every thread then has the caller's filters, unless one has some that
+    /// the caller lacks: that one's ID is given, and nothing changes.
+    fn add_filter(&mut self, at: u64, to_all: bool) -> SysResult {
         let mut header = [0; 16];
         self.mm.read_user(at, &mut header)?;
         let count = usize::from(u16::from_le_bytes([header[0], header[1]]));
@@ -109,7 +118,22 @@ impl Process {
         let mut bytes = vec![0; count * INSTRUCTION_SIZE];
         self.mm.read_user(start, &mut bytes)?;
         let program = Program::new(&bytes)?;
+        if to_all {
+            let own = &self.thread().filters;
+            let mut threads = self.threads_with_ids();
+            if let Some((other, _)) = threads.find(|(_, t)| !own.start_with(&t.filters)) {
+                return Ok(other.into());
+            }
+        }
         self.thread_mut().filters.add(program)?;
+        if to_all {
+            let filters = self.thread().filters.clone();
+            let no_new_privs = self.thread().no_new_privs;
+            for thread in self.threads_mut() {
+                thread.filters = filters.clone();
+                thread.no_new_privs |= no_new_privs;
+            }
+        }
         Ok(0)
     }
 }
@@ -203,11 +227,20 @@ mod tests {
         }
         assert_eq!(seccomp(&mut p, [4, 0, at]), err(Errno::EINVAL));
         assert_eq!(seccomp(&mut p, [2, 1, at]), err(Errno::EINVAL));
+        // Strict mode takes neither flags nor an argument.
+        assert_eq!(seccomp(&mut p, [0, 1, 0]), err(Errno::EINVAL));
+        assert_eq!(seccomp(&mut p, [0, 0, at]), err(Errno::EINVAL));
+        assert!(matches!(
+            seccomp(&mut p, [0, 0, 0]),
+            Err(SyscallError::Unsupported(_))
+        ));
+        // How programs see that filters can go to every thread.
+        assert_eq!(seccomp(&mut p, [1, 1, 0]), err(Errno::EFAULT));
         assert!(matches!(
             p.syscall(nr::PRCTL, [PR_SET_SECCOMP, 1, 0, 0, 0, 0]),
             Err(SyscallError::Unsupported(_))
         ));
-        for (operation, flags) in [(0, 0), (1, 1), (1, 8), (3, 0)] {
+        for (operation, flags) in [(1, 8), (1, 16), (3, 0)] {
             assert!(
                 matches!(
                     seccomp(&mut p, [operation, flags, at]),
@@ -317,5 +350,43 @@ mod tests {
         assert_eq!([word(0), word(4), word(8)], [31, 7, 1]);
         assert_eq!([word(16), word(20)], [0x5000, 0]);
         assert_eq!([word(24), word(28)], [173, crate::seccomp::ARCH]);
+    }
+
+    #[test]
+    fn a_filter_can_go_to_every_thread() {
+        const TSYNC: u64 = 1;
+        let (mut p, scratch) = process();
+        let own = p.current_tid();
+        let at = write_filter(&mut p, scratch, 0x0005_0001);
+        let add = |p: &mut Process, flags| p.syscall(nr::SECCOMP, [1, flags, at, 0, 0, 0]);
+        // pthread_create's flags.
+        let ids = scratch + 4096;
+        let Ok(SyscallResult::Spawn(thread)) =
+            p.syscall(nr::CLONE, [0x3d_0f00, ids, ids, 0, ids, 0])
+        else {
+            panic!("clone");
+        };
+        let count = |p: &Process, tid| {
+            let mut threads = p.threads_with_ids();
+            let (_, thread) = threads.find(|&(id, _)| id == tid).unwrap();
+            (thread.filters.count(), thread.no_new_privs)
+        };
+        p.thread_mut().no_new_privs = true;
+        assert_eq!(add(&mut p, 0), ret(0));
+        assert_eq!(
+            (count(&p, own), count(&p, thread.tid)),
+            ((1, true), (0, false))
+        );
+        assert_eq!(add(&mut p, TSYNC), ret(0));
+        assert_eq!(
+            (count(&p, own), count(&p, thread.tid)),
+            ((2, true), (2, true))
+        );
+        // One with a filter of its own is in the way.
+        p.switch_to(thread.tid);
+        assert_eq!(add(&mut p, 0), ret(0));
+        p.switch_to(own);
+        assert_eq!(add(&mut p, TSYNC), ret(thread.tid.into()));
+        assert_eq!((count(&p, own).0, count(&p, thread.tid).0), (2, 3));
     }
 }

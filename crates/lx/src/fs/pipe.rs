@@ -2,7 +2,7 @@
 //! `read` would block the runtime thread while it holds the process lock,
 //! which the writer (another guest thread) needs.
 //!
-//! The semantics are Linux's (`pipe(7)`): a 64 KiB buffer; reading an empty
+//! The semantics are Linux's (`pipe(7)`): a 64 KiB buffer, unless asked for another; reading an empty
 //! pipe with no writers left returns end of file; writing with no readers
 //! left fails with `EPIPE` (the caller also raises `SIGPIPE`); a write of
 //! at most [`PIPE_BUF`] bytes goes in whole or not at all.
@@ -20,15 +20,28 @@ use crate::wait::{WaitQueue, Waiter, events};
 
 /// Writes up to this size are atomic.
 pub const PIPE_BUF: usize = 4096;
-/// The buffer size, Linux's default of 16 pages.
-const CAPACITY: usize = 16 * 4096;
+/// The buffer size a pipe starts with, Linux's default of 16 pages.
+pub(crate) const CAPACITY: usize = 16 * 4096;
+/// The largest a program without `CAP_SYS_RESOURCE` may ask for, Linux's
+/// default for `/proc/sys/fs/pipe-max-size`.
+pub(crate) const MAX_CAPACITY: usize = 1 << 20;
 
 #[derive(Debug, Default)]
 struct State {
     buffer: VecDeque<u8>,
+    /// How many bytes the buffer may hold.
+    capacity: usize,
     readers: usize,
     writers: usize,
     queue: WaitQueue,
+}
+
+impl State {
+    /// How many more bytes fit.
+    fn room(&self) -> usize {
+        // `splice` may have put more in.
+        self.capacity.saturating_sub(self.buffer.len())
+    }
 }
 
 /// A pipe's shared state.
@@ -58,6 +71,7 @@ pub fn pipe() -> (PipeEnd, PipeEnd) {
     static NEXT_INO: AtomicU64 = AtomicU64::new(1);
     let pipe = Arc::new(Pipe {
         state: Mutex::new(State {
+            capacity: CAPACITY,
             readers: 1,
             writers: 1,
             ..State::default()
@@ -85,6 +99,23 @@ impl PipeEnd {
     /// How many bytes are waiting to be read, seen from either end.
     pub fn available(&self) -> usize {
         self.pipe.lock().buffer.len()
+    }
+
+    /// How many bytes the pipe holds (`F_GETPIPE_SZ`).
+    pub fn capacity(&self) -> usize {
+        self.pipe.lock().capacity
+    }
+
+    /// Has the pipe hold `capacity` bytes, or fails with `EBUSY` if more are
+    /// in it already.
+    pub(crate) fn set_capacity(&self, capacity: usize) -> Result<(), Errno> {
+        let mut state = self.pipe.lock();
+        if state.buffer.len() > capacity {
+            return Err(Errno::EBUSY);
+        }
+        state.capacity = capacity;
+        state.queue.notify(events::OUT);
+        Ok(())
     }
 
     /// Reads into `buf`: some bytes, 0 at end of file, or `EAGAIN` if the
@@ -120,7 +151,7 @@ impl PipeEnd {
         if state.readers == 0 {
             return Err(Errno::EPIPE);
         }
-        let room = CAPACITY - state.buffer.len();
+        let room = state.room();
         if room == 0 || (atomic && room < data.len()) {
             return Err(Errno::EAGAIN);
         }
@@ -128,6 +159,37 @@ impl PipeEnd {
         state.buffer.extend(&data[..n]);
         state.queue.notify(events::IN);
         Ok(n)
+    }
+
+    /// How many more bytes fit, or `EPIPE` if no reader is left.
+    pub(crate) fn room(&self) -> Result<usize, Errno> {
+        let state = self.pipe.lock();
+        if state.readers == 0 {
+            return Err(Errno::EPIPE);
+        }
+        Ok(state.room())
+    }
+
+    /// Whether the two are ends of one pipe.
+    pub(crate) fn same_pipe(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pipe, &other.pipe)
+    }
+
+    /// Puts in all of `data`, for which there was room when it was read from
+    /// elsewhere: it is nowhere else now.
+    pub(crate) fn put(&self, data: &[u8]) {
+        let mut state = self.pipe.lock();
+        state.buffer.extend(data);
+        state.queue.notify(events::IN);
+    }
+
+    /// Puts `data`, just read, back to be read next.
+    pub(crate) fn put_back(&self, data: &[u8]) {
+        let mut state = self.pipe.lock();
+        for &byte in data.iter().rev() {
+            state.buffer.push_front(byte);
+        }
+        state.queue.notify(events::IN);
     }
 
     /// The end's readiness, as `poll` reports it.
@@ -140,7 +202,7 @@ impl PipeEnd {
         if self.write {
             match state.readers {
                 0 => events::OUT | events::WRNORM | events::ERR,
-                _ if CAPACITY - state.buffer.len() >= room => events::OUT | events::WRNORM,
+                _ if state.room() >= room => events::OUT | events::WRNORM,
                 _ => 0,
             }
         } else {

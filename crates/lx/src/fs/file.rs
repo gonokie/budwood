@@ -1251,6 +1251,10 @@ const LOCK_EXCLUSIVE: libc::c_int = libc::LOCK_EX | libc::LOCK_NB;
 const ZERO_CHUNK: u64 = 65_536;
 
 impl SharedFile for OpenFile {
+    fn punch(&self, offset: u64, len: u64) -> Result<(), Errno> {
+        self.zero(offset, len.min(self.size()?.saturating_sub(offset)))
+    }
+
     fn is_memory(&self) -> bool {
         self.memfd.is_some() || self.path == SHARED_ANONYMOUS
     }

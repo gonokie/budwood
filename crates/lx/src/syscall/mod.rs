@@ -26,13 +26,16 @@ mod messages;
 mod mount;
 mod objects;
 mod pending;
+mod pidfd;
 mod poll;
 mod process;
+mod process_vm;
 mod record_lock;
 mod route;
 mod seccomp;
 mod signal;
 mod socket;
+mod splice;
 mod storage;
 pub mod table;
 mod task;
@@ -204,11 +207,13 @@ impl Process {
             nr::READ => return outcome(self.sys_read(a0, a1, a2)),
             nr::PREAD64 => self.sys_pread64(a0, a1, a2, a3),
             nr::PWRITE64 => self.sys_pwrite64(a0, a1, a2, a3),
+            nr::TRUNCATE => self.sys_truncate(a0, a1),
             nr::FTRUNCATE => self.sys_ftruncate(a0, a1),
             nr::FSYNC | nr::FDATASYNC => return outcome(self.sys_fsync(a0)),
             nr::SYNC => Ok(storage::sys_sync()),
             nr::SYNCFS => return outcome(self.sys_syncfs(a0)),
             nr::SYNC_FILE_RANGE => self.sys_sync_file_range(a0, a1, a2, a3),
+            nr::FADVISE64 => self.sys_fadvise64(a0, a2, a3),
             nr::FALLOCATE => self.sys_fallocate(a0, a1, a2, a3),
             nr::FLOCK => return outcome(self.sys_flock(a0, a1)),
             nr::MSYNC => return outcome(self.sys_msync(a0, a1, a2)),
@@ -217,6 +222,7 @@ impl Process {
             nr::PREADV2 => return outcome(self.sys_preadv(a0, a1, a2, a3, a5)),
             nr::PWRITEV2 => return outcome(self.sys_pwritev(a0, a1, a2, a3, a5)),
             nr::SENDFILE => return outcome(self.sys_sendfile(a0, a1, a2, a3)),
+            nr::SPLICE => return outcome(self.sys_splice(args)),
             nr::COPY_FILE_RANGE => self.sys_copy_file_range(a0, a1, a2, a3, a4, a5),
             nr::MEMFD_CREATE => self.sys_memfd_create(a0, a1),
             nr::READV => return outcome(self.sys_readv(a0, a1, a2)),
@@ -312,6 +318,9 @@ impl Process {
             nr::SECCOMP => self.sys_seccomp(a0, a1, a2),
             nr::PRCTL => self.sys_prctl(a0, a1, a2, a3, a4),
             nr::SCHED_GETSCHEDULER => self.sys_sched_getscheduler(a0),
+            nr::SCHED_GET_PRIORITY_MIN => Self::sys_sched_get_priority(a0, false),
+            nr::SCHED_GET_PRIORITY_MAX => Self::sys_sched_get_priority(a0, true),
+            nr::GETCPU => self.sys_getcpu(a0, a1),
             nr::SCHED_GETPARAM => self.sys_sched_getparam(a0, a1),
             nr::SCHED_GETAFFINITY => self.sys_sched_getaffinity(a0, a1, a2),
             // Each guest thread has a host thread of its own, so yielding
@@ -323,7 +332,15 @@ impl Process {
             nr::GETRUSAGE => self.sys_getrusage(a0, a1),
             nr::GETRLIMIT => self.sys_prlimit64(0, a0, 0, a1),
             nr::SETRLIMIT => self.sys_prlimit64(0, a0, a1, 0),
+            nr::SETITIMER => self.sys_setitimer(a0, a1, a2),
+            nr::GETITIMER => self.sys_getitimer(a0, a1),
             nr::GETTIMEOFDAY => self.sys_gettimeofday(a0, a1),
+            nr::PIDFD_OPEN => self.sys_pidfd_open(a0, a1),
+            nr::PIDFD_SEND_SIGNAL => {
+                return outcome(self.sys_pidfd_send_signal(a0, a1, a2, a3));
+            }
+            nr::PROCESS_VM_READV => return outcome(self.sys_process_vm(args, false)),
+            nr::PROCESS_VM_WRITEV => return outcome(self.sys_process_vm(args, true)),
             nr::KILL => return outcome(self.sys_kill(a0, a1)),
             nr::TKILL => {
                 let target = self.tkill_target(a0);

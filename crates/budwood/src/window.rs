@@ -1092,6 +1092,21 @@ fn on_display(at: Point, bounds: Rect, size: (u16, u16)) -> (i32, i32) {
     )
 }
 
+/// A new window with room for `content`, if there can be one.
+fn new_window(content: Rect, style: u64) -> Option<Id> {
+    let window = send!(class(c"NSWindow"), c"alloc"; Id);
+    let window = send!(
+        window,
+        c"initWithContentRect:styleMask:backing:defer:",
+        content => Rect,
+        style => u64,
+        BUFFERED => u64,
+        false => bool;
+        Id
+    );
+    (!window.is_null()).then_some(window)
+}
+
 /// Makes the app and its window.
 fn open(app: Id, width: u16, height: u16) -> Option<Window> {
     send!(app, c"setActivationPolicy:", REGULAR => i64; bool);
@@ -1107,19 +1122,7 @@ fn open(app: Id, width: u16, height: u16) -> Option<Window> {
     let visible = send!(screen, c"visibleFrame"; Rect);
     frame::recall();
     let content = frame::content(size, scale, visible);
-    let window = send!(class(c"NSWindow"), c"alloc"; Id);
-    let window = send!(
-        window,
-        c"initWithContentRect:styleMask:backing:defer:",
-        content => Rect,
-        STYLE | FULL_SIZE => u64,
-        BUFFERED => u64,
-        false => bool;
-        Id
-    );
-    if window.is_null() {
-        return None;
-    }
+    let window = new_window(content, STYLE | FULL_SIZE)?;
     send!(window, c"setTitle:", string(TITLE) => Id; ());
     // A layer of our own: AppKit draws in the view's.
     let layer = send!(class(c"CALayer"), c"alloc"; Id);

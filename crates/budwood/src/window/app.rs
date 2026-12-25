@@ -15,9 +15,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use super::controls::beep;
 use super::{
-    Ask, BUFFERED, Face, Frames, Id, Point, Rect, STYLE, Surface, after, class, hear, image,
-    kCAGravityTopLeft, listener, now, objc_msgSend, observe, pooled, rate, sel_registerName, soon,
-    string,
+    Ask, Face, Frames, Id, Point, Rect, STYLE, Surface, after, class, hear, image,
+    kCAGravityTopLeft, listener, new_window, now, objc_msgSend, observe, pooled, rate,
+    sel_registerName, soon, string,
 };
 use crate::apps::{Launcher, Manage, Task};
 use crate::bundle::{self, Setup};
@@ -564,19 +564,7 @@ impl App {
             width: SIZE.0,
             height: SIZE.1,
         };
-        let window = send!(class(c"NSWindow"), c"alloc"; Id);
-        let window = send!(
-            window,
-            c"initWithContentRect:styleMask:backing:defer:",
-            area => Rect,
-            STYLE | RESIZABLE => u64,
-            BUFFERED => u64,
-            false => bool;
-            Id
-        );
-        if window.is_null() {
-            return None;
-        }
+        let window = new_window(area, STYLE | RESIZABLE)?;
         // It is let go of with the app.
         send!(window, c"setReleasedWhenClosed:", false => bool; ());
         let smallest = Point {

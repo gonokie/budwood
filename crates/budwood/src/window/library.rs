@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use super::{
-    BUFFERED, HERTZ, Id, Point, REGULAR, Rect, STYLE, alert, class, far, image, listener,
+    HERTZ, Id, Point, REGULAR, Rect, STYLE, alert, class, far, image, listener, new_window,
     objc_msgSend, observe, pooled, rate, sel_registerName, selector, soon, string,
 };
 use crate::apps::{Launcher, Manage};
@@ -98,19 +98,9 @@ fn open(mac: Id) -> bool {
         width: SIZE.0,
         height: SIZE.1,
     };
-    let window = send!(class(c"NSWindow"), c"alloc"; Id);
-    let window = send!(
-        window,
-        c"initWithContentRect:styleMask:backing:defer:",
-        area => Rect,
-        STYLE | RESIZABLE => u64,
-        BUFFERED => u64,
-        false => bool;
-        Id
-    );
-    if window.is_null() {
+    let Some(window) = new_window(area, STYLE | RESIZABLE) else {
         return false;
-    }
+    };
     send!(window, c"setTitle:", string(c"budwood") => Id; ());
     let smallest = Point {
         x: SMALLEST.0,

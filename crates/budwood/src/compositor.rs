@@ -1,23 +1,24 @@
-//! Android's compositor, answered by budwood, with one display nothing is
-//! drawn on yet.
+//! Android's compositor, answered by budwood.
 //!
 //! On a device SurfaceFlinger composes the screen, through the GPU and the
 //! display HAL, and tells the framework what displays there are. budwood
 //! has neither, and a program's window is a macOS window, which macOS
 //! composes: so budwood answers the compositor's interface itself
 //! (`android.gui.ISurfaceComposer`, as `SurfaceFlingerAIDL`), and
-//! describes one [`Display`] to DisplayManager.
+//! describes each [`Display`] to DisplayManager: the first, and those that
+//! come and go ([`crate::displays`]).
 //!
-//! - The display: its ID and token, its static and dynamic information
+//! - The displays: each one's ID and token, its static and dynamic information
 //!   (one mode), and the mode specs DisplayManager wants before it takes a
 //!   display as its default.
 //! - Its stats: the time between refreshes, which Vulkan's loader needs for
 //!   a swapchain, and when the last one was.
 //! - Display event connections, whose channel is a socket pair, as on a
 //!   device. Each is told of the display's refreshes when it asks
-//!   ([`crate::vsync`]). No other event is sent on it yet.
+//!   ([`crate::vsync`]), and when a display comes, goes or changes.
 //! - Client connections (`ISurfaceComposerClient`), which make layers:
-//!   each has a handle and its own ID.
+//!   each has a handle and its own ID. A copy of a layer or a display is a
+//!   layer that stays empty.
 //! - Transactions, which libgui sends to the older `ISurfaceComposer`
 //!   (as `SurfaceFlinger`): applied and answered ([`crate::transactions`]).
 //! - Listeners for region sampling, FPS, tunnel mode and HDR layers are
@@ -48,6 +49,7 @@ use lx::binder::parcel::{EX_UNSUPPORTED_OPERATION, Parcel, Reader};
 use lx::fs::{Description, SocketType, Ucred, UnixSocket};
 
 use crate::capture;
+use crate::displays::{Displays, Named, Other};
 use crate::scene::Screen;
 use crate::transactions::{Composer, Transactions};
 use crate::vsync::{Connection, Vsync};
@@ -91,6 +93,8 @@ const LAST_CALL: u32 = 76;
 
 /// `ISurfaceComposerClient`'s.
 const CREATE_SURFACE: u32 = 1;
+const MIRROR_SURFACE: u32 = 4;
+const MIRROR_DISPLAY: u32 = 5;
 /// Its last call: `getSchedulingPolicy`.
 const LAST_CLIENT_CALL: u32 = 6;
 /// The flags a layer may be made with: `eHidden`, `eNoColorFill`, and the
@@ -108,16 +112,16 @@ const GET_LATEST_VSYNC_EVENT_DATA: u32 = 4;
 /// Its last call: `getSchedulingPolicy`.
 const LAST_EVENT_CALL: u32 = 5;
 
-/// The display's physical ID. There is one display, so any ID a caller
-/// gives names it.
-const DISPLAY_ID: i64 = 1;
-/// `DisplayConnectionType.INTERNAL`.
+/// The first display's physical ID.
+pub(crate) const DISPLAY_ID: i64 = 1;
+/// `DisplayConnectionType`'s `INTERNAL`, for the first, and `EXTERNAL`.
 const INTERNAL: i32 = 0;
+const EXTERNAL: i32 = 1;
 /// `Rotation.ROTATION_0`.
 const ROTATION_0: i32 = 0;
 /// `ColorMode.NATIVE`.
 const NATIVE: i32 = 0;
-/// The one mode's ID, and its group.
+/// The first display's one mode, and the group of every display's.
 const MODE: i32 = 0;
 /// `HAL_PIXEL_FORMAT_RGBA_8888`.
 const RGBA_8888: i32 = 1;
@@ -159,9 +163,9 @@ impl Display {
         1_000_000_000 / i64::from(self.hertz)
     }
 
-    /// Its `StaticDisplayInfo`.
-    fn write_static(self, p: &mut Parcel) {
-        p.i32(INTERNAL)
+    /// Its `StaticDisplayInfo`, connected as `connection` says.
+    fn write_static(self, connection: i32, p: &mut Parcel) {
+        p.i32(connection)
             // No `DeviceProductInfo`: there is no EDID.
             .i32(0)
             .f32(f32::from(self.dpi) / DENSITY_MEDIUM)
@@ -170,10 +174,10 @@ impl Display {
             .i32(ROTATION_0);
     }
 
-    /// Its one `DisplayMode`.
-    fn write_mode(self, p: &mut Parcel) {
+    /// Its one `DisplayMode`, with `id`.
+    fn write_mode(self, id: i32, p: &mut Parcel) {
         let hertz = f32::from(self.hertz);
-        p.i32(MODE).i32(1).parcelable(|size| {
+        p.i32(id).i32(1).parcelable(|size| {
             size.i32(self.width).i32(self.height);
         });
         p.f32(f32::from(self.dpi))
@@ -190,11 +194,11 @@ impl Display {
             .i32(MODE);
     }
 
-    /// Its `DynamicDisplayInfo`.
-    fn write_dynamic(self, p: &mut Parcel) {
+    /// Its `DynamicDisplayInfo`, with its mode's ID.
+    fn write_dynamic(self, mode: i32, p: &mut Parcel) {
         // One mode, present.
-        p.i32(1).i32(1).parcelable(|mode| self.write_mode(mode));
-        p.i32(MODE)
+        p.i32(1).i32(1).parcelable(|p| self.write_mode(mode, p));
+        p.i32(mode)
             .f32(f32::from(self.hertz))
             // One color mode, the native one, active.
             .i32(1)
@@ -208,7 +212,7 @@ impl Display {
     }
 
     /// Its `DisplayModeSpecs`: its mode, at its rate.
-    fn write_specs(self, p: &mut Parcel) {
+    fn write_specs(self, mode: i32, p: &mut Parcel) {
         let hertz = f32::from(self.hertz);
         // `RefreshRateRanges`: the physical and render ranges.
         let ranges = |p: &mut Parcel| {
@@ -221,7 +225,7 @@ impl Display {
             });
         };
         // No group switching.
-        p.i32(MODE).bool(false);
+        p.i32(mode).bool(false);
         // The primary ranges, then the app's.
         ranges(p);
         ranges(p);
@@ -285,12 +289,23 @@ fn unsupported(code: u32, last: u32) -> Result<Parcel, i32> {
     Ok(reply)
 }
 
+/// A `CreateSurfaceResult`: the layer's handle, its ID, its name as
+/// SurfaceFlinger makes it unique, and no transform hint.
+fn created(id: i32, handle: Arc<dyn HostService>, name: &str) -> Result<Parcel, i32> {
+    present(|p| {
+        p.service(handle)
+            .i32(id)
+            .string(Some(&format!("{name}#{id}")))
+            .i32(0);
+    })
+}
+
 /// `ISurfaceComposer`.
 #[derive(Debug)]
 pub struct Compositor {
     display: Display,
-    /// The display's token.
-    token: Arc<dyn HostService>,
+    /// Which others there are, and the tokens of all.
+    displays: Arc<Displays>,
     /// The layers made, through every client.
     layers: Arc<Layers>,
     vsync: Arc<Vsync>,
@@ -301,11 +316,11 @@ pub struct Compositor {
 }
 
 impl Compositor {
-    /// The compositor, with `display` its one display.
+    /// The compositor, with `display` its first display.
     pub fn new(display: Display) -> Self {
         Self {
             display,
-            token: Arc::new(Token),
+            displays: Arc::default(),
             layers: Arc::default(),
             publisher: Arc::new(Publisher),
             composer: OnceLock::new(),
@@ -313,12 +328,18 @@ impl Compositor {
         }
     }
 
-    /// Its older interface, for the same layers and display. What is on the
-    /// display is shown on `screen`, if there is one.
+    /// The displays besides the first.
+    pub fn displays(&self) -> &Arc<Displays> {
+        &self.displays
+    }
+
+    /// Its older interface, for the same layers and displays. What is on the
+    /// first is shown on `screen`, if there is one.
     pub fn transactions(&self, screen: Option<Arc<dyn Screen>>) -> Transactions {
         let size = (self.display.width, self.display.height);
         let transactions = Transactions::new(
             Arc::clone(&self.layers),
+            Arc::clone(&self.displays),
             Arc::clone(&self.vsync),
             screen,
             size,
@@ -326,6 +347,41 @@ impl Compositor {
         // There is one, which main makes once.
         let _ = self.composer.set(Arc::clone(transactions.composer()));
         transactions
+    }
+}
+
+/// The display a call means: one of those that give its ID or its token first.
+fn named(displays: &Displays, code: u32, data: &[u8], objects: &Objects) -> Named {
+    let mut args = Reader::new(data);
+    if args.interface_token().is_none() {
+        return Named::First;
+    }
+    match code {
+        GET_PHYSICAL_DISPLAY_TOKEN | GET_STATIC_DISPLAY_INFO | GET_DYNAMIC_DISPLAY_INFO_FROM_ID => {
+            args.i64().map_or(Named::First, |id| displays.with_id(id))
+        }
+        GET_DYNAMIC_DISPLAY_INFO_FROM_TOKEN | SET_POWER_MODE | GET_DESIRED_DISPLAY_MODE_SPECS => {
+            displays.at(objects, args.at())
+        }
+        _ => Named::First,
+    }
+}
+
+/// Answers a call that means `other`.
+fn call_other(other: &Other, code: u32, data: &[u8]) -> Result<Parcel, i32> {
+    let (display, mode) = other.now();
+    match code {
+        GET_PHYSICAL_DISPLAY_TOKEN => Parcel::ok(|r| {
+            r.service(Arc::clone(other.token()));
+        }),
+        GET_STATIC_DISPLAY_INFO => present(|p| display.write_static(EXTERNAL, p)),
+        GET_DESIRED_DISPLAY_MODE_SPECS => present(|p| display.write_specs(mode, p)),
+        SET_POWER_MODE => {
+            let on = power_mode(data).ok_or(BAD_VALUE)? != POWER_OFF;
+            other.screen.light(on);
+            Parcel::ok(|_| {})
+        }
+        _ => present(|p| display.write_dynamic(mode, p)),
     }
 }
 
@@ -341,6 +397,17 @@ impl HostService for Compositor {
         objects: &Objects,
         sender: Sender,
     ) -> Result<Parcel, i32> {
+        match named(&self.displays, code, data, objects) {
+            Named::First => {}
+            Named::Other(other) => return call_other(&other, code, data),
+            // Android hears that it went, if it has not yet.
+            Named::Gone if code == GET_PHYSICAL_DISPLAY_TOKEN => {
+                return Parcel::ok(|r| {
+                    r.null_binder();
+                });
+            }
+            Named::Gone => return Err(BAD_VALUE),
+        }
         if let Some(composer) = self.composer.get() {
             if (capture::DISPLAY..=capture::LAYERS).contains(&code) {
                 return composer.capture(code, data, objects, sender);
@@ -384,9 +451,11 @@ impl HostService for Compositor {
             // again until this succeeds, and Android boots no further.
             BOOT_FINISHED => Parcel::ok(|_| {}),
             CREATE_DISPLAY_EVENT_CONNECTION => Parcel::ok(|r| {
+                let connection = Arc::default();
+                self.displays.watch(&connection);
                 r.service(Arc::new(EventConnection {
                     vsync: Arc::clone(&self.vsync),
-                    connection: Arc::default(),
+                    connection,
                 }));
             }),
             CREATE_CONNECTION => Parcel::ok(|r| {
@@ -395,10 +464,15 @@ impl HostService for Compositor {
                 }));
             }),
             GET_PHYSICAL_DISPLAY_IDS => Parcel::ok(|r| {
-                r.i32(1).i64(DISPLAY_ID);
+                let others = self.displays.others();
+                let count = i32::try_from(1 + others.len()).expect("few displays");
+                r.i32(count).i64(DISPLAY_ID);
+                for other in others {
+                    r.i64(other.id);
+                }
             }),
             GET_PHYSICAL_DISPLAY_TOKEN => Parcel::ok(|r| {
-                r.service(Arc::clone(&self.token));
+                r.service(Arc::clone(self.displays.first()));
             }),
             SET_POWER_MODE => {
                 let on = power_mode(data).ok_or(BAD_VALUE)? != POWER_OFF;
@@ -408,11 +482,11 @@ impl HostService for Compositor {
                 Parcel::ok(|_| {})
             }
             GET_DISPLAY_STATS => present(|p| display.write_stats(&self.vsync, p)),
-            GET_STATIC_DISPLAY_INFO => present(|p| display.write_static(p)),
+            GET_STATIC_DISPLAY_INFO => present(|p| display.write_static(INTERNAL, p)),
             GET_DYNAMIC_DISPLAY_INFO_FROM_ID | GET_DYNAMIC_DISPLAY_INFO_FROM_TOKEN => {
-                present(|p| display.write_dynamic(p))
+                present(|p| display.write_dynamic(MODE, p))
             }
-            GET_DESIRED_DISPLAY_MODE_SPECS => present(|p| display.write_specs(p)),
+            GET_DESIRED_DISPLAY_MODE_SPECS => present(|p| display.write_specs(MODE, p)),
             GET_COMPOSITION_PREFERENCE => present(write_composition_preference),
             GET_OVERLAY_SUPPORT => present(write_overlay_properties),
             ADD_REGION_SAMPLING_LISTENER
@@ -558,15 +632,12 @@ impl HostService for Client {
                 let flags = args.i32().ok_or(BAD_VALUE)?;
                 let parent = objects.service(args.at());
                 let (id, handle) = self.layers.add(parent, flags).ok_or(BAD_VALUE)?;
-                // `CreateSurfaceResult`: the layer's handle, its ID, its
-                // name as SurfaceFlinger makes it unique, and no transform
-                // hint.
-                present(|p| {
-                    p.service(handle)
-                        .i32(id)
-                        .string(Some(&format!("{name}#{id}")))
-                        .i32(0);
-                })
+                created(id, handle, &name)
+            }
+            // Android expects a layer, and crashes without.
+            MIRROR_SURFACE | MIRROR_DISPLAY => {
+                let (id, handle) = self.layers.add(None, 0).ok_or(BAD_VALUE)?;
+                created(id, handle, "Mirror")
             }
             _ => unsupported(code, LAST_CLIENT_CALL),
         }
@@ -591,7 +662,7 @@ impl HostService for Publisher {
 /// A token callers name something by, the display or a layer: a node,
 /// which answers nothing.
 #[derive(Debug)]
-struct Token;
+pub(crate) struct Token;
 
 impl HostService for Token {
     fn descriptor(&self) -> &str {
@@ -700,18 +771,6 @@ mod tests {
 
     #[test]
     fn the_screen_is_dark_while_the_display_is_off() {
-        #[derive(Debug, Default)]
-        struct Lit(Mutex<Vec<bool>>);
-        impl Screen for Lit {
-            fn when_turned(&self, _: Box<dyn Fn(Turn) + Send + Sync>) {}
-            fn show(&self, _: Frame, _: Turn) {}
-            fn light(&self, on: bool) {
-                self.0.lock().unwrap().push(on);
-            }
-            fn hertz(&self) -> u16 {
-                60
-            }
-        }
         let compositor = Compositor::new(HEADLESS);
         let set = |mode| {
             let mut data = Parcel::new();
@@ -729,6 +788,92 @@ mod tests {
         }
         assert_eq!(*screen.0.lock().unwrap(), [false, true, true]);
         assert_eq!(call(&compositor, 9), Err(BAD_VALUE), "no mode");
+    }
+
+    /// Keeps whether it is lit.
+    #[derive(Debug, Default)]
+    struct Lit(Mutex<Vec<bool>>);
+    impl Screen for Lit {
+        fn when_turned(&self, _: Box<dyn Fn(Turn) + Send + Sync>) {}
+        fn show(&self, _: Frame, _: (usize, usize), _: Turn) {}
+        fn light(&self, on: bool) {
+            self.0.lock().unwrap().push(on);
+        }
+        fn hertz(&self) -> u16 {
+            60
+        }
+    }
+
+    #[test]
+    fn a_second_display_is_described_as_it_is() {
+        let compositor = Compositor::new(HEADLESS);
+        let screen = Arc::new(Lit::default());
+        let desk = Display {
+            width: 1280,
+            height: 960,
+            dpi: 320,
+            hertz: 60,
+        };
+        let id = compositor.displays().add(desk, screen.clone());
+        assert_eq!(call(&compositor, 6), Ok(words(&[0, 2, 1, 0, 2, 0])));
+        let other = Arc::clone(&compositor.displays().others()[0]);
+        // Calls that give an ID, and those that give a token.
+        let ask = |code, id: i64| {
+            let mut data = Parcel::new();
+            data.interface_token(compositor.descriptor()).i64(id);
+            compositor.call_with_objects(code, data.data(), &Objects::default(), SENDER)
+        };
+        let ask_token = |code| {
+            let mut data = Parcel::new();
+            data.interface_token(compositor.descriptor());
+            let mut objects = Objects::default();
+            let token = Arc::clone(other.token());
+            objects.services.push((data.data().len(), token));
+            data.binder(0, 0).i32(0);
+            let reply = compositor.call_with_objects(code, data.data(), &objects, SENDER);
+            reply.map(Parcel::into_data)
+        };
+        assert_eq!(ask(7, id).unwrap().into_parts().1, [4], "its token");
+        // External, no product info, density 320 / 160, secure, not rotated.
+        assert_eq!(
+            ask(12, id).map(Parcel::into_data),
+            Ok(words(&[0, 1, 4 * 6, 1, 0, f(2.0), 1, 0]))
+        );
+        let first = ask(12, 1).map(Parcel::into_data);
+        assert_eq!(first, call(&compositor, 12), "the first is as it was");
+        // Its one mode has another number at another size.
+        let mode = |data: Result<Vec<u8>, i32>| words_of(&data.unwrap())[6..11].to_vec();
+        let by_id = || mode(ask(13, id).map(Parcel::into_data));
+        assert_eq!(by_id()[..1], [1]);
+        assert_eq!(by_id()[3..5], [1280, 960]);
+        compositor.displays().resize(id, (800, 600));
+        assert_eq!((by_id()[0], &by_id()[3..5]), (2, &[800, 600][..]));
+        assert_eq!(mode(ask_token(14)), by_id());
+        let specs = words_of(&ask_token(47).unwrap());
+        assert_eq!(specs[3], 2, "the mode it is to have");
+        // Its power is its own.
+        assert_eq!(ask_token(9), Ok(words(&[0])));
+        assert_eq!(*screen.0.lock().unwrap(), [false]);
+        // Once it is gone it has no token, and nothing is known of it.
+        compositor.displays().remove(id);
+        assert_eq!(call(&compositor, 6), Ok(words(&[0, 1, 1, 0])));
+        assert_eq!(ask(7, id).unwrap().into_parts().1, [0; 0]);
+        assert_eq!(ask(12, id).map(Parcel::into_data), Err(BAD_VALUE));
+        assert_eq!(ask_token(47), Err(BAD_VALUE));
+    }
+
+    #[test]
+    fn a_copy_is_an_empty_layer() {
+        let layers = Arc::new(Layers::default());
+        let client = Client {
+            layers: Arc::clone(&layers),
+        };
+        for (code, id) in [(4, 1), (5, 2)] {
+            let reply = client.call(code, &[], SENDER).unwrap();
+            assert_eq!(reply.data()[..4], [0; 4]);
+            assert_eq!(reply.into_parts().1, [12], "a handle");
+            assert!(layers.handle(id).is_some());
+        }
     }
 
     #[test]

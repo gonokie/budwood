@@ -10,6 +10,11 @@ then beta.
 
 ### Added
 
+- The compositor can have more displays than the first, for apps to be on alone.
+  They come, go and change size while Android runs, show their own layers and
+  windows, and have a touchscreen each. Nothing in the `budwood` command makes
+  one yet
+  ([#426](https://github.com/gonokie/budwood/issues/426)).
 - The phone around Android's screen turns when Android turns its screen, just as
   far as each frame of Android's own animation says, so that what it shows
   stays level

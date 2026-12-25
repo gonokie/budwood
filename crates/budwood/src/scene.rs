@@ -18,6 +18,7 @@ use std::sync::Arc;
 use lx::fs::Description;
 use lx::shared::HostMapping;
 
+use crate::displays::FIRST_STACK;
 use crate::priority;
 use crate::turn::Turn;
 use crate::windows::{Site, WindowInfo};
@@ -65,9 +66,9 @@ const MAX_DEPTH: u32 = 50;
 
 /// Something that shows what is on the display.
 pub trait Screen: std::fmt::Debug + Send + Sync {
-    /// Shows `frame` from now on, which Android drew for a display turned by
-    /// `turn`. The memory it is in is the programs' again once this returns.
-    fn show(&self, frame: Frame, turn: Turn);
+    /// Shows `frame` from now on, which Android drew for a display of `size`,
+    /// as it is upright, turned by `turn`. The memory it is in is the programs' again once this returns.
+    fn show(&self, frame: Frame, size: (usize, usize), turn: Turn);
 
     /// Has `ask` called when the user wants the display turned.
     fn when_turned(&self, ask: Box<dyn Fn(Turn) + Send + Sync>);
@@ -687,28 +688,29 @@ impl Scene {
         }
     }
 
-    /// What is to be seen on a display of `width` by `height`, from the back
-    /// to the front.
-    pub(crate) fn flatten(&self, width: f32, height: f32) -> Vec<Item> {
-        let mut flat = self.flat(width, height);
+    /// What is to be seen on a display of `width` by `height` that shows the
+    /// layers of `stack`, from the back to the front.
+    pub(crate) fn flatten(&self, stack: i32, width: f32, height: f32) -> Vec<Item> {
+        let mut flat = self.flat(stack, width, height);
         for &(_, id) in &flat.children.get(&None).cloned().unwrap_or_default() {
             flat.visit(id, false, 0);
         }
         flat.items
     }
 
-    /// The windows among the layers, which `infos` describes, as they are on a
-    /// panel of `size` with the display turned by `turn`: from the front to
+    /// The windows among the layers of `stack`, which `infos` describes, as
+    /// they are on a panel of `size` with the display turned by `turn`: from the front to
     /// the back, and those that are hidden too.
     pub(crate) fn windows(
         &self,
+        stack: i32,
         size: (f32, f32),
         turn: Turn,
         infos: &BTreeMap<i32, WindowInfo>,
     ) -> Vec<WindowInfo> {
         let panel = turn.to_panel(size);
         let (width, height) = turn.size(size);
-        let mut flat = self.flat(width, height);
+        let mut flat = self.flat(stack, width, height);
         let mut order = Vec::new();
         for &(_, id) in &flat.children.get(&None).cloned().unwrap_or_default() {
             flat.order(id, false, 0, &mut order);
@@ -717,7 +719,7 @@ impl Scene {
         front_first
             .filter_map(|&(id, hidden)| {
                 let info = infos.get(&id).filter(|info| info.takes_input())?;
-                Some(info.placed(id, &flat.site(id, hidden, info)?.seen_by(panel)))
+                Some(info.placed(id, stack, &flat.site(id, hidden, info)?.seen_by(panel)))
             })
             .collect()
     }
@@ -740,7 +742,7 @@ impl Scene {
         /// Farther than anything is: a layer need not be on the display.
         const FAR: f32 = 1e6;
         let far = Rect::new(-FAR, -FAR, FAR, FAR);
-        let mut flat = self.flat(FAR, FAR);
+        let mut flat = self.flat(FIRST_STACK, FAR, FAR);
         flat.picture = Some(view);
         flat.display = far;
         let mut from = Map::IDENTITY;
@@ -801,13 +803,13 @@ impl Scene {
         (seen.collect(), secure)
     }
 
-    fn flat<'a>(&'a self, width: f32, height: f32) -> Flat<'a> {
+    fn flat<'a>(&'a self, stack: i32, width: f32, height: f32) -> Flat<'a> {
         // Those in each layer, or above or below it, in order.
         let mut children: BTreeMap<Option<i32>, Vec<(i32, i32)>> = BTreeMap::new();
         for (&id, layer) in &self.layers {
             let place = &layer.place;
             let of = match place.relative.or(place.parent) {
-                None if !layer.root || place.stack != 0 => continue,
+                None if !layer.root || place.stack != stack => continue,
                 of => of,
             };
             children.entry(of).or_default().push((place.z, id));
@@ -1332,7 +1334,7 @@ mod tests {
 
     #[expect(clippy::cast_precision_loss, reason = "small")]
     fn draw(scene: &Scene, width: usize, height: usize) -> Vec<u32> {
-        let items = scene.flatten(width as f32, height as f32);
+        let items = scene.flatten(0, width as f32, height as f32);
         // Rows longer than they need to be, as a surface has them.
         let row = width + 3;
         let mut pixels = vec![7; row * height];
@@ -1789,7 +1791,7 @@ mod tests {
         let mut scene = scene();
         let red = [1.0, 0.0, 0.0];
         color(&mut scene, 2, 1, red, 0, Rect::new(0.0, 0.0, 1.0, 1.0));
-        let count = |scene: &Scene| scene.flatten(2.0, 2.0).len();
+        let count = |scene: &Scene| scene.flatten(0, 2.0, 2.0).len();
         assert_eq!(count(&scene), 1);
         // Off the display, clear, and with nothing left of it.
         set(
@@ -1826,6 +1828,28 @@ mod tests {
             },
         );
         assert_eq!(count(&scene), 0);
+    }
+
+    #[test]
+    fn each_display_shows_the_layers_of_its_stack() {
+        let mut scene = Scene::default();
+        for (id, stack, color) in [(1, 0, RED), (2, 5, BLUE)] {
+            scene.add(id, None, false, false);
+            let place = Place {
+                stack,
+                ..Place::default()
+            };
+            set(&mut scene, id, change::LAYER_STACK, place);
+            scene.show(id, Some(Arc::new(Picture::test(1, 1, &[color]))));
+        }
+        let shown = |stack| {
+            let mut pixels = [0];
+            let frame = Frame(scene.flatten(stack, 1.0, 1.0));
+            frame.draw(1, &mut pixels, 1, &Rows::all(1));
+            pixels[0]
+        };
+        assert_eq!((shown(0), shown(5)), (RED, BLUE));
+        assert_eq!(scene.flatten(7, 1.0, 1.0), []);
     }
 
     #[test]
@@ -2098,7 +2122,7 @@ mod tests {
             ..Place::default()
         };
         set(&mut scene, 5, change::POSITION, at);
-        let frame = |scene: &Scene| Frame(scene.flatten(4.0, 40.0));
+        let frame = |scene: &Scene| Frame(scene.flatten(0, 4.0, 40.0));
         let mut last = frame(&scene);
         let mut changed = |scene: &Scene, expected: &[(usize, usize)]| {
             let new = frame(scene);
@@ -2147,7 +2171,7 @@ mod tests {
     fn rows_that_did_not_change_are_left_alone() {
         let mut scene = scene();
         color(&mut scene, 2, 1, [1.0, 0.0, 0.0], 0, Rect::default());
-        let frame = Frame(scene.flatten(2.0, 4.0));
+        let frame = Frame(scene.flatten(0, 2.0, 4.0));
         let mut pixels = vec![7; 12];
         frame.draw(2, &mut pixels, 3, &rows(4, &[(1, 2), (3, 4)]));
         assert_eq!(pixels, [7, 7, 7, RED, RED, 7, 7, 7, 7, RED, RED, 7]);
@@ -2170,7 +2194,7 @@ mod tests {
     fn what_is_covered_is_not_drawn() {
         let mut scene = scene();
         let covers = |scene: &Scene| {
-            let items = scene.flatten(4.0, 2.0);
+            let items = scene.flatten(0, 4.0, 2.0);
             items
                 .last()
                 .unwrap()
@@ -2189,7 +2213,7 @@ mod tests {
         let row = |scene: &Scene| draw(scene, 4, 2);
         assert_eq!(row(&scene)[..5], [RED, RED, RED, RED, BLACK]);
         assert_eq!(
-            scene.flatten(4.0, 2.0)[0].covered(4),
+            scene.flatten(0, 4.0, 2.0)[0].covered(4),
             Some(0..1),
             "not below it"
         );
@@ -2234,7 +2258,7 @@ mod tests {
     fn site(scene: &Scene, id: i32, inset: i32, crop: Option<i32>) -> Option<Site> {
         let mut info = WindowInfo::with_token(1);
         (info.inset, info.crop) = (inset, crop);
-        scene.flat(100.0, 100.0).site(id, false, &info)
+        scene.flat(0, 100.0, 100.0).site(id, false, &info)
     }
 
     #[test]
@@ -2382,7 +2406,7 @@ mod tests {
         }
         infos.insert(6, WindowInfo::default());
         let list = |scene: &Scene| {
-            let windows = scene.windows((100.0, 100.0), Turn::default(), &infos);
+            let windows = scene.windows(0, (100.0, 100.0), Turn::default(), &infos);
             let seen = |window: &WindowInfo| (window.id, window.is_visible());
             windows.iter().map(seen).collect::<Vec<_>>()
         };
@@ -2397,7 +2421,7 @@ mod tests {
             scene.add(id, Some(parent), false, false);
         }
         let deep: BTreeMap<i32, WindowInfo> = [(120, window.clone()), (159, window)].into();
-        let windows = scene.windows((100.0, 100.0), Turn::default(), &deep);
+        let windows = scene.windows(0, (100.0, 100.0), Turn::default(), &deep);
         assert_eq!(windows.iter().map(|w| w.id).collect::<Vec<_>>(), [120]);
     }
 
@@ -2409,7 +2433,7 @@ mod tests {
             let mut scene = scene();
             color(&mut scene, 2, 1, behind, 0, back);
             color(&mut scene, 3, 1, [0.0; 3], 1, front);
-            Frame(scene.flatten(4.0, 40.0))
+            Frame(scene.flatten(0, 4.0, 40.0))
         };
         let app = Rect::new(0.0, 10.0, 4.0, 30.0);
         let changes = |back, front| {

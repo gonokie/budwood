@@ -31,6 +31,7 @@ use lx::fs::{Description, SocketType};
 
 use crate::capture::{self, Asked, May, Planned};
 use crate::compositor::Layers;
+use crate::displays::{Displays, FIRST_STACK, Named, Other, Placed};
 use crate::expected;
 use crate::scene::{Frame, Picture, Place, Rect, Scene, Screen};
 use crate::turn::Turn;
@@ -48,6 +49,8 @@ const ON_RELEASE_BUFFER: u32 = 2;
 const FLAGS_CHANGED: i64 = 0x40;
 const BUFFER_CHANGED: i64 = 0x20_0000;
 const INPUT_INFO_CHANGED: i64 = 0x4000_0000;
+/// `DisplayState::eLayerStackChanged`: which layers a display shows.
+const STACK_CHANGED: i32 = 2;
 /// `DisplayState::eDisplayProjectionChanged`: how a display is turned, and
 /// where layers go on it.
 const PROJECTION_CHANGED: i32 = 4;
@@ -108,14 +111,25 @@ struct Change {
     channel: Option<Arc<Description>>,
 }
 
+/// What a transaction changes of a display that is not the first.
+#[derive(Debug)]
+struct Aimed {
+    display: Arc<Other>,
+    /// The stack it shows, or `None` in it if that is none of its own.
+    stack: Option<Option<i32>>,
+    turn: Option<Turn>,
+}
+
 /// A transaction, as far as budwood uses it.
 #[derive(Debug, Default)]
 struct Transaction {
     /// Transactions with the same token are applied in order.
     token: Option<u32>,
     changes: Vec<Change>,
-    /// How far to turn the display, if it changes.
+    /// How far to turn the first display, if it changes.
     turn: Option<Turn>,
+    /// What is to change of the others.
+    others: Vec<Aimed>,
     /// The windows to give the keyboard.
     focus: Vec<Focus>,
     /// Whom to tell once the windows are as it says.
@@ -131,6 +145,7 @@ struct Reading<'a> {
     data: Reader<'a>,
     objects: &'a Objects,
     layers: &'a Layers,
+    displays: &'a Displays,
 }
 
 impl Reading<'_> {
@@ -392,17 +407,29 @@ impl Reading<'_> {
         self.skip_parcelable()?;
         let token = self.binder()?;
         self.skip(8)?;
-        // Displays, of which there is one: a token and a surface, what
-        // changes, flags, the layers it shows, and how it is turned; then
-        // where they go on it, and its size.
+        // Displays: a token and a surface, what changes, flags, the layers it
+        // shows, and how it is turned; then where they go on it, and its size.
         let mut turn = None;
+        let mut others = Vec::new();
         for _ in 0..self.count()? {
+            let display = self.displays.at(self.objects, self.data.at());
             self.skip(2 * BINDER_SIZE)?;
             let what = self.i32()?;
-            self.skip(8)?;
+            self.skip(4)?;
+            let stack = self.i32()?;
             let rotation = self.i32()?;
-            if what & PROJECTION_CHANGED != 0 {
-                turn = Turn::from_rotation(rotation).or(turn);
+            let turned = (what & PROJECTION_CHANGED != 0)
+                .then(|| Turn::from_rotation(rotation))
+                .flatten();
+            match display {
+                Named::First => turn = turned.or(turn),
+                Named::Other(display) => others.push(Aimed {
+                    display,
+                    stack: (what & STACK_CHANGED != 0)
+                        .then_some(Some(stack).filter(|&stack| stack > FIRST_STACK)),
+                    turn: turned,
+                }),
+                Named::Gone => {}
             }
             self.skip(40)?;
         }
@@ -435,6 +462,7 @@ impl Reading<'_> {
             token,
             changes,
             turn,
+            others,
             focus,
             reported,
             forgotten,
@@ -591,9 +619,9 @@ struct State {
     due: bool,
     /// The layers that are windows.
     windows: BTreeMap<i32, WindowInfo>,
-    /// What those who are told of windows were told last, and how many there
-    /// were of them.
-    told: (Vec<WindowInfo>, i64, Turn),
+    /// What those who are told of windows were told last, how many there were
+    /// of them, and the displays.
+    told: (Vec<WindowInfo>, i64, Vec<Placed>),
     /// Android's input service, once it is there, and the window last asked to
     /// have the keyboard before it was.
     input: Option<u32>,
@@ -609,21 +637,36 @@ struct State {
 }
 
 impl State {
-    /// Tells those who want to know where the windows are now, on a panel of
-    /// `size`, if that is not what they know; and then has the window that is
-    /// to have the keyboard get it.
+    /// The displays that show layers of their own: the first, of `size`, and
+    /// those of `others`.
+    fn displays(&self, size: (i32, i32), others: &[Arc<Other>]) -> Vec<Placed> {
+        let first = Placed {
+            stack: FIRST_STACK,
+            size,
+            turn: self.turn,
+        };
+        let others = others.iter().filter_map(|other| other.placed());
+        std::iter::once(first).chain(others).collect()
+    }
+
+    /// Tells those who want to know where the windows are now, on `displays`,
+    /// if that is not what they know; and then has the window that is to have
+    /// the keyboard get it.
     #[expect(clippy::cast_precision_loss, reason = "sides are small")]
-    fn tell_windows(&mut self, news: &mut News, layers: &Layers, size: (i32, i32), time: i64) {
-        let panel = (size.0 as f32, size.1 as f32);
-        let windows = self.scene.windows(panel, self.turn, &self.windows);
+    fn tell_windows(&mut self, news: &mut News, layers: &Layers, displays: Vec<Placed>, time: i64) {
+        let mut windows = Vec::new();
+        for &Placed { stack, size, turn } in &displays {
+            let panel = (size.0 as f32, size.1 as f32);
+            windows.extend(self.scene.windows(stack, panel, turn, &self.windows));
+        }
         let (listeners, count) = layers.listeners();
-        if (&windows, count, self.turn) != (&self.told.0, self.told.1, self.told.2) {
+        if (&windows, count, &displays) != (&self.told.0, self.told.1, &self.told.2) {
             for listener in listeners {
-                let call = windows::changed(&windows, size, self.turn, time);
+                let call = windows::changed(&windows, &displays, time);
                 let code = windows::ON_WINDOW_INFOS_CHANGED;
                 news.calls.push((listener, code, call));
             }
-            self.told = (windows, count, self.turn);
+            self.told = (windows, count, displays);
         }
         for listener in news.reported.drain(..) {
             let mut call = Parcel::new();
@@ -714,6 +757,12 @@ impl State {
     ) {
         news.done.extend(transaction.token);
         self.turn = transaction.turn.unwrap_or(self.turn);
+        for aimed in transaction.others {
+            aimed.display.have(|shows| {
+                shows.stack = aimed.stack.unwrap_or(shows.stack);
+                shows.turn = aimed.turn.unwrap_or(shows.turn);
+            });
+        }
         // What each listener is told of this transaction, one entry for the
         // same callbacks.
         let mut entries: Vec<(Listener, Vec<Surface>)> = Vec::new();
@@ -825,10 +874,11 @@ pub(crate) struct Composer {
     layers: Arc<Layers>,
     vsync: Arc<Vsync>,
     callbacks: Mutex<Callbacks>,
-    /// Where the display is shown.
+    /// Where the first display is shown.
     screen: Option<Arc<dyn Screen>>,
-    /// The display's size.
+    /// Its size.
     size: (i32, i32),
+    displays: Arc<Displays>,
     /// Whether the input service was asked for.
     asked: AtomicBool,
 }
@@ -853,7 +903,7 @@ impl Composer {
         }
     }
 
-    /// Where the display is shown, if it is.
+    /// Where the first display is shown, if it is.
     pub(crate) fn screen(&self) -> Option<&Arc<dyn Screen>> {
         self.screen.as_ref()
     }
@@ -949,26 +999,42 @@ impl Composer {
         self.vsync.then(move |time| this.refresh(time));
     }
 
-    /// The display refreshes at `time`.
+    /// The displays refresh at `time`.
     #[expect(clippy::cast_precision_loss, reason = "sides are small")]
     fn refresh(self: &Arc<Self>, time: u64) {
         let period = self.vsync.period().cast_signed();
-        let (mut news, frame, pictures) = {
+        let others = self.displays.others();
+        let (mut news, frames, pictures) = {
             let mut state = lock(&self.state);
             let mut news = state.refresh(time.cast_signed(), period, &self.layers);
-            state.tell_windows(&mut news, &self.layers, self.size, time.cast_signed());
+            let displays = state.displays(self.size, &others);
+            state.tell_windows(&mut news, &self.layers, displays, time.cast_signed());
             state.due = !state.waiting.is_empty();
             if state.due {
                 self.wait();
             }
-            let turn = state.turn;
-            let (width, height) = turn.size((self.size.0 as f32, self.size.1 as f32));
-            let frame = self.screen.as_ref().map(|screen| {
-                let frame = Frame(state.scene.flatten(width, height));
-                (screen, frame, turn)
+            let frame = |placed: Placed| {
+                let Placed { stack, size, turn } = placed;
+                let (width, height) = turn.size((size.0 as f32, size.1 as f32));
+                (Frame(state.scene.flatten(stack, width, height)), size, turn)
+            };
+            let first = self.screen.iter().map(|screen| {
+                let first = state.displays(self.size, &[])[0];
+                (screen, frame(first))
             });
+            // One with nothing of its own is empty.
+            let nothing = |other: &Other| {
+                let (display, _) = other.now();
+                let size = (display.width, display.height);
+                (Frame::default(), size, Turn::default())
+            };
+            let others = others.iter().map(|other| {
+                let shown = other.placed().map_or_else(|| nothing(other), frame);
+                (&other.screen, shown)
+            });
+            let frames: Vec<_> = first.chain(others).collect();
             let pictures = state.pictures_due(self.size);
-            (news, frame, pictures)
+            (news, frames, pictures)
         };
         for (listener, planned) in pictures {
             let taken = planned.and_then(|planned| planned.take());
@@ -1008,8 +1074,9 @@ impl Composer {
         self.ask_permissions(&callbacks);
         callbacks.send(news.calls, &news.done);
         // Before the next refresh, so before a buffer in it is given back.
-        if let Some((screen, frame, turn)) = frame {
-            screen.show(frame, turn);
+        for (screen, (frame, size, turn)) in frames {
+            let side = |side: i32| usize::try_from(side).unwrap_or(0);
+            screen.show(frame, (side(size.0), side(size.1)), turn);
         }
     }
 
@@ -1050,9 +1117,10 @@ impl Transactions {
     }
 
     /// Takes transactions for `layers`, and applies them at `vsync`'s
-    /// refreshes.
+    /// refreshes. The first display, of `size`, is shown on `screen`.
     pub(crate) fn new(
         layers: Arc<Layers>,
+        displays: Arc<Displays>,
         vsync: Arc<Vsync>,
         screen: Option<Arc<dyn Screen>>,
         size: (i32, i32),
@@ -1064,6 +1132,7 @@ impl Transactions {
             callbacks: Mutex::default(),
             screen,
             size,
+            displays,
             asked: AtomicBool::new(false),
         });
         if let Some(screen) = &composer.screen {
@@ -1104,6 +1173,7 @@ impl HostService for Transactions {
             data: Reader::new(data),
             objects,
             layers: &self.composer.layers,
+            displays: &self.composer.displays,
         };
         let Some(transaction) = reading.transaction() else {
             if !self.warned.swap(true, Ordering::Relaxed) {
@@ -1131,6 +1201,7 @@ mod tests {
     use lx::fs::{Ucred, UnixSocket};
 
     use super::*;
+    use crate::compositor::{Display, HEADLESS};
 
     const SENDER: Sender = Sender {
         tid: 1,
@@ -1148,6 +1219,7 @@ mod tests {
         p: Parcel,
         objects: Objects,
         layers: Layers,
+        displays: Displays,
     }
 
     impl Sent {
@@ -1390,6 +1462,7 @@ mod tests {
                 data: Reader::new(self.p.data()),
                 objects: &self.objects,
                 layers: &self.layers,
+                displays: &self.displays,
             };
             let read = reading.transaction()?;
             assert_eq!(reading.data.at(), self.p.data().len(), "all of it");
@@ -1553,6 +1626,7 @@ mod tests {
                     data: Reader::new(&data[..len]),
                     objects: &parcel.objects,
                     layers: &parcel.layers,
+                    displays: &parcel.displays,
                 };
                 assert!(reading.transaction().is_none(), "{len}");
             }
@@ -1753,6 +1827,7 @@ mod tests {
         let screen = Arc::new(Seen::default());
         let service = Transactions::new(
             layers,
+            Arc::default(),
             Vsync::new(1, 5_000_000),
             Some(screen.clone()),
             (4, 1),
@@ -1803,7 +1878,7 @@ mod tests {
     impl Screen for Seen {
         fn when_turned(&self, _: Box<dyn Fn(Turn) + Send + Sync>) {}
 
-        fn show(&self, _: Frame, _: Turn) {
+        fn show(&self, _: Frame, _: (usize, usize), _: Turn) {
             *lock(&self.0) += 1;
         }
 
@@ -1825,7 +1900,7 @@ mod tests {
                 ..with(vec![shows(buffer)])
             });
             state.refresh(TIME, PERIOD, &layers);
-            state.scene.flatten(9.0, 9.0).len()
+            state.scene.flatten(0, 9.0, 9.0).len()
         };
         let picture = Arc::new(Picture::test(2, 2, &[u32::MAX; 4]));
         let whole = Buffer {
@@ -1878,7 +1953,8 @@ mod tests {
                 ..with(vec![])
             });
             let mut news = state.refresh(TIME, PERIOD, &layers);
-            state.tell_windows(&mut news, &layers, (100, 200), TIME);
+            let displays = state.displays((100, 200), &[]);
+            state.tell_windows(&mut news, &layers, displays, TIME);
             (state.turn.rotation(), news.calls.len())
         };
         // Who listens to windows is told of each turn.
@@ -1886,6 +1962,97 @@ mod tests {
         assert_eq!(refresh(Some(1)), (1, 1));
         assert_eq!(refresh(None), (1, 0));
         assert_eq!(refresh(Some(3)), (3, 1));
+    }
+
+    /// The display's part of a transaction: the token of `display`, what
+    /// changes, the stack and the rotation.
+    fn of_display(token: &Arc<dyn HostService>, what: i32, stack: i32, turn: i32) -> Sent {
+        let mut sent = Sent::default();
+        sent.p.interface_token("android.ui.ISurfaceComposer");
+        sent.words(6).parcelable(10).binder(None).words(2).i32(1);
+        let at = sent.p.data().len();
+        sent.objects.services.push((at, Arc::clone(token)));
+        sent.binder(None).binder(None).i32(what).words(1).i32(stack);
+        sent.i32(turn).words(10);
+        // No layers, focus, listeners, buffers, merged ones and callbacks.
+        sent.i32(0).i32(0).i32(0).i32(0).i32(0).i32(1).i32(0);
+        sent
+    }
+
+    #[test]
+    fn a_second_display_is_shown_with_its_own_layers() {
+        let layers = Arc::new(Layers::default());
+        let displays = Arc::new(Displays::default());
+        let screen = Arc::new(Last::default());
+        let desk = Display {
+            width: 30,
+            height: 20,
+            ..HEADLESS
+        };
+        displays.add(desk, screen.clone());
+        let other = Arc::clone(&displays.others()[0]);
+        let service = Transactions::new(
+            layers,
+            Arc::clone(&displays),
+            Vsync::new(1, 5_000_000),
+            None,
+            (4, 1),
+        );
+        let composer = &service.composer;
+        let send = |token: &Arc<dyn HostService>, what, stack, turn| {
+            let sent = of_display(token, what, stack, turn);
+            let reply = service.call_with_objects(8, sent.p.data(), &sent.objects, SENDER);
+            assert!(reply.is_ok());
+            // Now, not at the refresh the thread waits for.
+            composer.refresh(1);
+        };
+        let first = Arc::clone(displays.first());
+        let placed = || {
+            other
+                .placed()
+                .map(|placed| (placed.stack, placed.turn.rotation()))
+        };
+        send(other.token(), STACK_CHANGED | PROJECTION_CHANGED, 5, 1);
+        assert_eq!(placed(), Some((5, 1)));
+        assert_eq!(*lock(&screen.0), Some(((30, 20), 1)));
+        assert_eq!(lock(&composer.state).turn, Turn::default(), "the first's");
+        // Only what changes does.
+        send(other.token(), 8, 9, 3);
+        assert_eq!(placed(), Some((5, 1)));
+        send(&first, STACK_CHANGED | PROJECTION_CHANGED, 0, 3);
+        assert_eq!(
+            (placed(), lock(&composer.state).turn.rotation()),
+            (Some((5, 1)), 3)
+        );
+        // Both are what windows are on.
+        let on = lock(&composer.state).displays((4, 1), &displays.others());
+        assert_eq!(on.iter().map(|on| on.stack).collect::<Vec<_>>(), [0, 5]);
+        // One that is to show what the first does shows nothing.
+        send(other.token(), STACK_CHANGED, 0, 0);
+        assert_eq!(placed(), None);
+        assert_eq!(*lock(&screen.0), Some(((30, 20), 0)));
+        // What one that is gone was to change is not the first's.
+        displays.remove(other.id);
+        send(other.token(), STACK_CHANGED | PROJECTION_CHANGED, 5, 1);
+        assert_eq!((placed(), lock(&composer.state).turn.rotation()), (None, 3));
+    }
+
+    /// Keeps the size and the turn of the frame it was shown last.
+    #[derive(Debug, Default)]
+    struct Last(Mutex<Option<((usize, usize), i32)>>);
+
+    impl Screen for Last {
+        fn when_turned(&self, _: Box<dyn Fn(Turn) + Send + Sync>) {}
+
+        fn show(&self, _: Frame, size: (usize, usize), turn: Turn) {
+            *lock(&self.0) = Some((size, turn.rotation()));
+        }
+
+        fn light(&self, _: bool) {}
+
+        fn hertz(&self) -> u16 {
+            60
+        }
     }
 
     #[test]
@@ -1900,7 +2067,8 @@ mod tests {
         let refresh = |state: &mut State, transaction| {
             state.waiting.push_back(transaction);
             let mut news = state.refresh(TIME, PERIOD, &layers);
-            state.tell_windows(&mut news, &layers, (4, 4), TIME);
+            let displays = state.displays((4, 4), &[]);
+            state.tell_windows(&mut news, &layers, displays, TIME);
             let calls: Vec<_> = news.calls.iter().map(|&(to, code, _)| (to, code)).collect();
             (calls, news.done)
         };
@@ -1938,7 +2106,13 @@ mod tests {
     #[test]
     fn the_window_to_have_the_keyboard_waits_for_the_input_service() {
         let layers = Arc::new(Layers::default());
-        let service = Transactions::new(layers, Vsync::new(1, 5_000_000), None, (4, 1));
+        let service = Transactions::new(
+            layers,
+            Arc::default(),
+            Vsync::new(1, 5_000_000),
+            None,
+            (4, 1),
+        );
         let composer = &service.composer;
         let focus = |token: u32| {
             let mut sent = Sent::default();
@@ -1958,7 +2132,8 @@ mod tests {
                 let mut told = BTreeMap::new();
                 state.apply(transaction, &composer.layers, &mut news, &mut told);
             }
-            state.tell_windows(&mut news, &composer.layers, (4, 1), TIME);
+            let displays = state.displays((4, 1), &[]);
+            state.tell_windows(&mut news, &composer.layers, displays, TIME);
             let calls: Vec<_> = news.calls.iter().map(|&(to, code, _)| (to, code)).collect();
             (calls, news.done)
         };

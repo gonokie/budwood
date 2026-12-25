@@ -13,14 +13,14 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use lx::clock;
 
 use crate::gestures::{Act, Gestures, Phase};
-use crate::input::Inputs;
+use crate::input::{Button, Inputs};
 use crate::priority;
 use crate::scene::{Frame, Rows, Screen};
 use crate::turn::Turn;
@@ -444,6 +444,7 @@ impl Screen for Window {
     fn light(&self, on: bool) {
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
         shown.lit = on;
+        LIT.store(on, Ordering::Relaxed);
         pooled(|| {
             // What is behind it is black.
             send!(self.stage.layer, c"setHidden:", !on => bool; ());
@@ -685,6 +686,9 @@ fn hear(face: Face, event: Id, inputs: &Inputs, gestures: &mut Gestures) -> bool
             let at = frame::place(view, event);
             let bounds = send!(view, c"bounds"; Rect);
             let inside = is_inside(view, event, at, bounds);
+            if kind == event::MOUSE_DOWN && inside && wake(inputs) {
+                return false;
+            }
             if kind == event::MOUSE_DOWN {
                 // The mouse has the finger now.
                 act(gestures.end(now()), gestures, face, inputs);
@@ -707,7 +711,12 @@ fn hear(face: Face, event: Id, inputs: &Inputs, gestures: &mut Gestures) -> bool
         event::KEY_DOWN if flags & COMMAND != 0 => false,
         event::KEY_DOWN | event::KEY_UP => {
             let code = send!(event, c"keyCode"; u16);
-            inputs.key(code, kind == event::KEY_DOWN);
+            let down = kind == event::KEY_DOWN;
+            // Nor does the key that woke Android do more while it is held.
+            let held = down && !inputs.is_down(code) && send!(event, c"isARepeat"; bool);
+            if !(held || down && wake(inputs)) {
+                inputs.key(code, down);
+            }
             // AppKit would beep, as nothing in the window takes keys.
             true
         }
@@ -731,6 +740,19 @@ fn hear(face: Face, event: Id, inputs: &Inputs, gestures: &mut Gestures) -> bool
         }
         _ => false,
     }
+}
+
+/// Whether Android has its display on.
+static LIT: AtomicBool = AtomicBool::new(true);
+
+/// Has Android turn its display on if it is off. Whether it was.
+fn wake(inputs: &Inputs) -> bool {
+    let off = !LIT.load(Ordering::Relaxed);
+    if off {
+        inputs.button(Button::Wake, true);
+        inputs.button(Button::Wake, false);
+    }
+    off
 }
 
 /// How many points a line is, which a mouse's wheel counts in.

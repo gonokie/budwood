@@ -185,10 +185,12 @@ pub enum Button {
     VolumeDown,
     /// Makes no sound, or sound again.
     Mute,
+    /// Turns the display on, if it is off. No phone has it, but Android does.
+    Wake,
 }
 
 impl Button {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Home,
         Self::Back,
         Self::Recents,
@@ -196,6 +198,7 @@ impl Button {
         Self::VolumeUp,
         Self::VolumeDown,
         Self::Mute,
+        Self::Wake,
     ];
 
     /// Linux's key for it, which Android's `Generic.kl` gives that meaning.
@@ -208,6 +211,7 @@ impl Button {
             Self::VolumeUp => 115,
             Self::VolumeDown => 114,
             Self::Mute => 113,
+            Self::Wake => 143,
         }
     }
 }
@@ -645,7 +649,7 @@ mod tests {
             inputs.button(button, true);
             inputs.button(button, false);
         }
-        let keys = [172, 158, 580, 116, 115, 114, 113];
+        let keys = [172, 158, 580, 116, 115, 114, 113, 143];
         let pressed = keys.into_iter().flat_map(|key| [(1, key, 1), (1, key, 0)]);
         assert_eq!(read(&buttons), pressed.collect::<Vec<_>>());
     }

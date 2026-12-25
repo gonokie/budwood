@@ -10,6 +10,10 @@ then beta.
 
 ### Added
 
+- Android's screen stays on while budwood runs, instead of going black after a
+  minute without a touch. The Power button still turns it off, and then a click
+  or a key in any of budwood's windows turns it on again
+  ([#431](https://github.com/gonokie/budwood/issues/431)).
 - An app can have a macOS window to itself: Open App in New Window, in the File
   menu, takes the app in front off the phone, and up to eight can be out at
   once. The app is laid out again while the window is resized, the keyboard

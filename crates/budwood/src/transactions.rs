@@ -30,6 +30,7 @@ use lx::binder::parcel::{Parcel, Reader};
 use lx::fs::{Description, SocketType};
 
 use crate::apps;
+use crate::awake;
 use crate::capture::{self, Asked, May, Planned};
 use crate::compositor::Layers;
 use crate::displays::{Displays, FIRST_STACK, Named, Other, Placed};
@@ -616,6 +617,8 @@ struct State {
     /// there.
     manager: Option<u32>,
     tasks: Option<u32>,
+    /// Its service for power, until that is told to keep the screen on.
+    power: Option<u32>,
     /// What is in the buffers sent so far, by their IDs.
     pictures: HashMap<i64, Arc<Picture>>,
     /// Whether the next refresh will apply what waits.
@@ -1016,6 +1019,7 @@ impl Composer {
                     ready.flat_map(|(stack, task)| apps::settle(manager, tasks, stack, task));
                 news.calls.extend(calls);
             }
+            news.calls.extend(state.power.take().map(awake::keep));
             let displays = state.displays(self.size, &others);
             state.tell_windows(&mut news, &self.layers, displays, time.cast_signed());
             state.due = !state.waiting.is_empty();
@@ -1077,6 +1081,15 @@ impl Composer {
                 }
             };
             expected::expect(&callbacks, apps::TASKS, Box::new(on_tasks));
+            let composer = Arc::downgrade(self);
+            let on_power = move |service| {
+                if let Some(composer) = composer.upgrade() {
+                    let mut state = lock(&composer.state);
+                    state.power = Some(service);
+                    composer.wake(&mut state);
+                }
+            };
+            expected::expect(&callbacks, awake::POWER, Box::new(on_power));
             let composer = Arc::downgrade(self);
             let on_permissions = move |service| {
                 if let Some(composer) = composer.upgrade() {

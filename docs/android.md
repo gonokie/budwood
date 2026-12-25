@@ -60,7 +60,8 @@ have all of these:
 | Save Screen, on the desktop | Command-S |
 | Show Frame: the phone, or the screen alone | Command-B |
 
-Power turns the display off, and the window dark. Press it again to turn it on.
+Android's display stays on until Power turns it off, and the windows dark. Press
+it again, click in a window or type to turn it on.
 
 Android keeps its data in the root, so use a copy of it to try something out.
 Apps act with your Mac user's permissions, and budwood is

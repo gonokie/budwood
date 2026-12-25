@@ -161,13 +161,14 @@ pub(super) fn prepare(phone: Id, main: &Inputs) {
 
 /// Has the observer's `method` called when `window` says `what`.
 fn observe(window: Id, method: &std::ffi::CStr, what: &std::ffi::CStr) {
+    let method = selector(method);
     let center = send!(class(c"NSNotificationCenter"), c"defaultCenter"; Id);
     let observer: Id = std::ptr::with_exposed_provenance_mut(OBSERVER.load(Ordering::Relaxed));
     send!(
         center,
         c"addObserver:selector:name:object:",
         observer => Id,
-        selector(method) => Id,
+        method => Id,
         string(what) => Id,
         window => Id;
         ()

@@ -321,6 +321,8 @@ impl Process {
             nr::SCHED_GET_PRIORITY_MIN => Self::sys_sched_get_priority(a0, false),
             nr::SCHED_GET_PRIORITY_MAX => Self::sys_sched_get_priority(a0, true),
             nr::GETCPU => self.sys_getcpu(a0, a1),
+            nr::SCHED_SETSCHEDULER => self.sys_sched_setscheduler(a0, Some(a1), a2),
+            nr::SCHED_SETPARAM => self.sys_sched_setscheduler(a0, None, a1),
             nr::SCHED_GETPARAM => self.sys_sched_getparam(a0, a1),
             nr::SCHED_GETAFFINITY => self.sys_sched_getaffinity(a0, a1, a2),
             // Each guest thread has a host thread of its own, so yielding
@@ -392,6 +394,7 @@ impl Process {
             nr::MREMAP => self.sys_mremap(a0, a1, a2, a3, a4),
             nr::FUTEX => return outcome(self.sys_futex(a0, a1, a2, a3, a4, a5)),
             nr::MLOCK => self.sys_mlock(a0, a1),
+            nr::MINCORE => self.sys_mincore(a0, a1, a2),
             nr::MUNLOCK => self.sys_munlock(a0, a1),
             nr::MADVISE => self.sys_madvise(a0, a1, a2),
             nr::MEMBARRIER => return outcome(self.sys_membarrier(a0, a1)),

@@ -512,6 +512,11 @@ impl Process {
         let vsize = self.mm.mapped_bytes();
         let rss = self.mm.resident_bytes() / PAGE_SIZE;
         let nice = thread.nice;
+        let scheduling = thread.scheduling;
+        let priority = match i64::from(scheduling.priority) {
+            0 => i64::from(20 + nice),
+            real_time => -1 - real_time,
+        };
         let signals = &self.signals;
         let shared = if task.is_some() {
             0
@@ -535,7 +540,7 @@ impl Process {
             "0".into(),
             "0".into(),
             "0".into(),                      // 14-17 CPU times
-            (20 + nice).to_string(),         // 18 priority
+            priority.to_string(),            // 18 priority
             nice.to_string(),                // 19 nice
             self.thread_count().to_string(), // 20 num_threads
             "0".into(),                      // 21 itrealvalue
@@ -557,8 +562,8 @@ impl Process {
             "0".into(),  // 35-37 wchan, nswap, cnswap
             "17".into(), // 38 exit_signal: SIGCHLD
             "0".into(),
-            "0".into(),
-            "0".into(), // 39-41 processor, rt_priority, policy
+            scheduling.priority.to_string(),
+            scheduling.policy.to_string(), // 39-41 processor, rt_priority, policy
             "0".into(),
             "0".into(),
             "0".into(), // 42-44 I/O delay, guest times
@@ -661,6 +666,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::process::Scheduling;
     use crate::vma::{FileContents, Prot};
 
     #[derive(Debug)]
@@ -824,6 +830,15 @@ mod tests {
             ("25", "5"),
             "the main thread's"
         );
+        assert_eq!((fields[40 - 3], fields[41 - 3]), ("0", "0"));
+        p.thread_by_tid_mut(4242).scheduling = Scheduling {
+            policy: 2,
+            priority: 30,
+            reset_on_fork: false,
+        };
+        let fields = stat_fields(&p.generated_file(b"/proc/self/stat").unwrap());
+        assert_eq!((&*fields[18 - 3], &*fields[19 - 3]), ("-31", "5"));
+        assert_eq!((&*fields[40 - 3], &*fields[41 - 3]), ("30", "2"));
         assert_eq!(p.generated_file(b"/etc/hosts"), None);
     }
 

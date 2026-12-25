@@ -78,6 +78,9 @@ const MEMBARRIER_SUPPORTED: u64 = MEMBARRIER_CMD_GLOBAL
     | MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE
     | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE;
 
+/// How much memory `mincore` answers for at a time: 4096 pages.
+const PART: u64 = 16 << 20;
+
 const PROT_GROWSDOWN: u64 = 0x0100_0000;
 const PROT_GROWSUP: u64 = 0x0200_0000;
 
@@ -230,6 +233,25 @@ impl Process {
         Ok(0)
     }
 
+    /// `mincore(addr, len, vec)`: a byte for each page, 1 if it is in memory.
+    pub(super) fn sys_mincore(&mut self, addr: u64, len: u64, vec: u64) -> SysResult {
+        if !addr.is_multiple_of(PAGE_SIZE) {
+            return Err(Errno::EINVAL.into());
+        }
+        let (mut page, mut out) = (addr, vec);
+        let mut left = align_up(len, PAGE_SIZE).ok_or(Errno::ENOMEM)?;
+        // As Linux, in parts, which stay written if a later page is missing.
+        while left > 0 {
+            let part = self.mm.in_memory(page, left.min(PART))?;
+            self.mm.write_user(out, &part)?;
+            let told = part.len() as u64;
+            page += told * PAGE_SIZE;
+            left -= told * PAGE_SIZE;
+            out += told;
+        }
+        Ok(0)
+    }
+
     /// `munlock(addr, len)`, for the pages the range touches.
     pub(super) fn sys_munlock(&mut self, addr: u64, len: u64) -> SysResult {
         let (start, len) = touched_pages(addr, len)?;
@@ -344,6 +366,63 @@ mod tests {
                 )))
             );
         }
+    }
+
+    #[test]
+    fn mincore_tells_which_pages_are_in_memory() {
+        let (mut p, _) = process();
+        let page = PAGE_SIZE;
+        let part = PART / page;
+        let pages = part + 2;
+        let addr = mapped(p.syscall(
+            nr::MMAP,
+            [0, (pages + 1) * page, RW, ANON_PRIVATE, u64::MAX, 0],
+        ));
+        let vec = mapped(p.syscall(nr::MMAP, [0, 2 * page, RW, ANON_PRIVATE, u64::MAX, 0]));
+        assert_eq!(
+            p.syscall(nr::MUNMAP, [addr + pages * page, page, 0, 0, 0, 0]),
+            ret(0)
+        );
+        for used in [1, part - 1, part + 1] {
+            p.mm.write_user(addr + used * page, &[7]).unwrap();
+        }
+        let mincore =
+            |p: &mut Process, at, len, vec| p.syscall(nr::MINCORE, [at, len, vec, 0, 0, 0]);
+        let told = |p: &mut Process, at: u64, len: usize| {
+            let mut told = vec![0; len];
+            p.mm.read_user(vec + at, &mut told).unwrap();
+            told
+        };
+        // One byte into a page asks of all of it, and nothing after it.
+        p.mm.write_user(vec, &[9; 4]).unwrap();
+        assert_eq!(mincore(&mut p, addr, page + 1, vec), ret(0));
+        assert_eq!(told(&mut p, 0, 4), [0, 1, 9, 9]);
+        assert_eq!(mincore(&mut p, addr + page, page, vec), ret(0));
+        assert_eq!(told(&mut p, 0, 4), [1, 1, 9, 9]);
+        // More than one part, and what is told before a hole.
+        assert_eq!(mincore(&mut p, addr, pages * page, vec), ret(0));
+        assert_eq!(told(&mut p, part - 1, 3), [1, 0, 1]);
+        p.mm.write_user(vec, &[9; 4]).unwrap();
+        assert_eq!(
+            mincore(&mut p, addr, (pages + 1) * page, vec),
+            err(Errno::ENOMEM)
+        );
+        assert_eq!(told(&mut p, 0, 4), [0, 1, 0, 0]);
+
+        assert_eq!(mincore(&mut p, addr, 0, vec), ret(0));
+        assert_eq!(mincore(&mut p, addr + 1, page, vec), err(Errno::EINVAL));
+        assert_eq!(mincore(&mut p, addr, u64::MAX, vec), err(Errno::ENOMEM));
+        assert_eq!(mincore(&mut p, 1 << 60, page, vec), err(Errno::ENOMEM));
+        assert_eq!(mincore(&mut p, addr, page, 0x10), err(Errno::EFAULT));
+
+        // A file's page is there before it is used.
+        let (mut p, _, fd, _dir) = process_with_file(&[1; 10]);
+        let file = mapped(p.syscall(nr::MMAP, [0, page, 1, 2, fd, 0]));
+        let vec = mapped(p.syscall(nr::MMAP, [0, page, RW, ANON_PRIVATE, u64::MAX, 0]));
+        assert_eq!(mincore(&mut p, file, page, vec), ret(0));
+        let mut told = [0];
+        p.mm.read_user(vec, &mut told).unwrap();
+        assert_eq!(told, [1]);
     }
 
     #[test]

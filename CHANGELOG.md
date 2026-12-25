@@ -54,6 +54,11 @@ then beta.
   `sched_get_priority_max`; `madvise`'s `MADV_REMOVE`; `fcntl`'s
   `F_SETPIPE_SZ` and `F_GETPIPE_SZ`; and `seccomp` filters for every thread
   at once.
+- `sched_setscheduler`, `sched_setparam` and `mincore`; and Binder's freezing
+  of a process, with which Android refuses calls to an app it is about to
+  stop. What programs ask of Wi-Fi interfaces and of files' project quotas is
+  refused, as there are none
+  ([#400](https://github.com/gonokie/budwood/issues/400)).
 - `sendmmsg` and `recvmmsg`, and the socket options Android's browser and
   large apps ask for: `TCP_INFO`, `IP_MTU_DISCOVER`, `IP_MULTICAST_ALL`, and
   `SO_LINGER` on Unix sockets

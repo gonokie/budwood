@@ -48,6 +48,9 @@ const FD_CLOEXEC: u64 = 1;
 /// The requests of fs-verity, which seals a file with a hash of it.
 const FS_IOC_ENABLE_VERITY: u64 = 0x4080_6685;
 const FS_IOC_MEASURE_VERITY: u64 = 0xc004_6686;
+/// A file's flags and the project it counts towards, of which none are kept.
+const FS_IOC_FSGETXATTR: u64 = 0x801c_581f;
+const FS_IOC_FSSETXATTR: u64 = 0x401c_5820;
 
 /// Size of the arm64 `struct statfs`.
 const STATFS_SIZE: usize = 120;
@@ -1237,7 +1240,10 @@ impl Process {
             // Terminals are not emulated yet: report "not a terminal", which
             // every program must handle.
             // And no file system here is F2FS.
-            TCGETS | TIOCGWINSZ | F2FS_IOC_GET_FEATURES => Err(Errno::ENOTTY.into()),
+            // Nor does one keep flags or quotas.
+            TCGETS | TIOCGWINSZ | F2FS_IOC_GET_FEATURES | FS_IOC_FSGETXATTR | FS_IOC_FSSETXATTR => {
+                Err(Errno::ENOTTY.into())
+            }
             // As an ext4 made without fs-verity.
             FS_IOC_ENABLE_VERITY | FS_IOC_MEASURE_VERITY if file.host().is_some() => {
                 Err(Errno::EOPNOTSUPP.into())
@@ -2833,10 +2839,10 @@ mod tests {
             g.call(nr::IOCTL, [fd, TCGETS, 0, 0, 0, 0]),
             err(Errno::ENOTTY)
         );
-        assert_eq!(
-            g.call(nr::IOCTL, [fd, F2FS_IOC_GET_FEATURES, 0, 0, 0, 0]),
-            err(Errno::ENOTTY)
-        );
+        for request in [F2FS_IOC_GET_FEATURES, FS_IOC_FSGETXATTR, FS_IOC_FSSETXATTR] {
+            let asked = g.call(nr::IOCTL, [fd, request, 0, 0, 0, 0]);
+            assert_eq!(asked, err(Errno::ENOTTY), "{request:#x}");
+        }
         assert_eq!(g.call(nr::IOCTL, [fd, FIOCLEX, 0, 0, 0, 0]), ret(0));
         assert_eq!(
             g.call(nr::FCNTL, [fd, F_GETFD, 0, 0, 0, 0]),

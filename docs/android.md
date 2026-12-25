@@ -56,6 +56,7 @@ have all of these:
 | Power | Command-L |
 | Volume Up, Volume Down | Command-Up, Command-Down |
 | Rotate Left, Rotate Right | Command-Left, Command-Right |
+| Open App in New Window: the app in front, by itself | Command-N |
 | Save Screen, on the desktop | Command-S |
 | Show Frame: the phone, or the screen alone | Command-B |
 

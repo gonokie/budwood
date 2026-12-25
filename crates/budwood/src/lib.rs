@@ -6,6 +6,7 @@
 
 pub mod android;
 pub mod apexservice;
+pub mod apps;
 pub mod audio;
 pub mod audio_hal;
 pub mod bpfloader;

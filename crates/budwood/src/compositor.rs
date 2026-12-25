@@ -48,6 +48,7 @@ use lx::binder::host::{BAD_VALUE, HostService, Objects, UNKNOWN_TRANSACTION};
 use lx::binder::parcel::{EX_UNSUPPORTED_OPERATION, Parcel, Reader};
 use lx::fs::{Description, SocketType, Ucred, UnixSocket};
 
+use crate::apps::Apps;
 use crate::capture;
 use crate::displays::{Displays, Named, Other};
 use crate::scene::Screen;
@@ -331,6 +332,13 @@ impl Compositor {
     /// The displays besides the first.
     pub fn displays(&self) -> &Arc<Displays> {
         &self.displays
+    }
+
+    /// What puts apps on displays of their own, once there is what
+    /// [`Compositor::transactions`] makes.
+    pub fn apps(&self) -> Option<Apps> {
+        let composer = self.composer.get()?;
+        Some(Apps::new(composer, Arc::clone(&self.displays)))
     }
 
     /// Its older interface, for the same layers and displays. What is on the

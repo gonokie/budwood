@@ -33,6 +33,11 @@ pub(crate) struct Other {
     now: Mutex<(Display, i32)>,
     /// The layers it shows, and how it is turned.
     shows: Mutex<Shows>,
+    /// Android's own number for it, which its stack has: it has none while
+    /// Android sleeps.
+    number: Mutex<Option<i32>>,
+    /// The task to move there, once it has a stack.
+    task: Mutex<Option<i32>>,
 }
 
 /// What Android has a display show.
@@ -98,7 +103,23 @@ impl Other {
 
     /// Has it show what `change` makes of what it shows.
     pub(crate) fn have(&self, change: impl FnOnce(&mut Shows)) {
-        change(&mut lock(&self.shows));
+        let mut shows = lock(&self.shows);
+        change(&mut shows);
+        if shows.stack.is_some() {
+            *lock(&self.number) = shows.stack;
+        }
+    }
+
+    /// Android's own number for it, once it is known.
+    pub(crate) fn number(&self) -> Option<i32> {
+        *lock(&self.number)
+    }
+
+    /// The stack and the task to move there, once there are both. Each task is
+    /// given once.
+    pub(crate) fn take_task(&self) -> Option<(i32, i32)> {
+        let stack = self.placed()?.stack;
+        lock(&self.task).take().map(|task| (stack, task))
     }
 
     /// Where its layers are, if it has any of its own.
@@ -117,6 +138,16 @@ impl Displays {
     /// Adds `display`, shown on `screen`, and gives its ID: the lowest that is
     /// free.
     pub fn add(&self, display: Display, screen: Arc<dyn Screen>) -> i64 {
+        self.add_for(display, screen, None)
+    }
+
+    /// Adds `display` as [`Displays::add`] does, for `task` to be moved to.
+    pub(crate) fn add_for(
+        &self,
+        display: Display,
+        screen: Arc<dyn Screen>,
+        task: Option<i32>,
+    ) -> i64 {
         let id = {
             let mut others = lock(&self.others);
             let is_free = |id: &i64| others.iter().all(|other| other.id != *id);
@@ -127,6 +158,8 @@ impl Displays {
                 screen,
                 now: Mutex::new((display, 1)),
                 shows: Mutex::default(),
+                number: Mutex::default(),
+                task: Mutex::new(task),
             }));
             id
         };
@@ -319,9 +352,9 @@ mod tests {
     #[test]
     fn a_display_has_a_place_once_it_has_a_stack() {
         let displays = Displays::default();
-        displays.add(HEADLESS, Arc::new(Nothing));
+        displays.add_for(HEADLESS, Arc::new(Nothing), Some(9));
         let other = &displays.others()[0];
-        assert_eq!(other.placed(), None);
+        assert_eq!((other.placed(), other.take_task()), (None, None));
         let turn = Turn::from_rotation(1).unwrap();
         other.have(|shows| shows.turn = turn);
         assert_eq!(other.placed(), None);
@@ -329,5 +362,11 @@ mod tests {
         let size = (1080, 2400);
         let stack = 5;
         assert_eq!(other.placed(), Some(Placed { stack, size, turn }));
+        assert_eq!(other.take_task(), Some((5, 9)));
+        assert_eq!(other.take_task(), None, "once");
+        // While Android sleeps.
+        other.have(|shows| shows.stack = None);
+        assert_eq!((other.placed(), other.number()), (None, Some(5)));
+        other.have(|shows| shows.stack = Some(5));
     }
 }

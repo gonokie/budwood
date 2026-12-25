@@ -359,7 +359,14 @@ fn run(
             let (screen, inputs) = window.unzip();
             if let Some(inputs) = inputs {
                 input_devices = inputs.devices().to_vec();
-                match Inputs::directory([]) {
+                // Those of the windows apps may have.
+                let ids = budwood::window::app::ids;
+                input_devices.extend(budwood::window::app::touchscreens());
+                provided.push((
+                    input::PORTS_PATH.as_bytes().to_vec(),
+                    Arc::from(input::ports(ids()).into_bytes()),
+                ));
+                match Inputs::directory(ids()) {
                     Ok(dir) => tmpfs.push((input::DIRECTORY.as_bytes().to_vec(), dir)),
                     Err(e) => return fail(format!("cannot make the input devices: {e}")),
                 }
@@ -373,6 +380,9 @@ fn run(
                 compositor::TRANSACTIONS_NAME.to_owned(),
                 Arc::new(compositor.transactions(screen)),
             ));
+            if let Some(apps) = compositor.apps() {
+                budwood::window::app::serve(apps);
+            }
             binder_services.push((compositor::NAME.to_owned(), Arc::new(compositor)));
         }
     }

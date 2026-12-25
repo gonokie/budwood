@@ -1,0 +1,564 @@
+//! The windows that apps have to themselves.
+//!
+//! Each shows a display Android has for one app ([`crate::apps`]), as large as
+//! the window: the app is laid out again as that is resized. Closing it ends
+//! the app, and once the app is over the window closes.
+
+use std::ffi::{CString, c_char, c_void};
+use std::ptr::{null_mut, without_provenance_mut};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use lx::input::Device;
+
+use super::controls::beep;
+use super::{
+    Ask, BUFFERED, Face, Frames, Id, Point, Rect, STYLE, after, class, hear, kCAGravityTopLeft,
+    now, objc_msgSend, pooled, rate, sel_registerName, selector, soon, string,
+};
+use crate::apps::{Apps, Task};
+use crate::compositor::Display;
+use crate::gestures::Gestures;
+use crate::input::Inputs;
+use crate::scene::{Frame, Screen};
+use crate::turn::Turn;
+
+#[link(name = "objc")]
+unsafe extern "C" {
+    fn objc_allocateClassPair(parent: Id, name: *const c_char, extra: usize) -> Id;
+    fn objc_registerClassPair(class: Id);
+    fn class_addMethod(
+        class: Id,
+        selector: Id,
+        method: unsafe extern "C" fn(Id, Id, Id),
+        types: *const c_char,
+    ) -> bool;
+}
+
+/// How many there may be: Android finds their touchscreens as it starts.
+const MOST: usize = 8;
+/// The first display's ID, and that of the first of these.
+const PHONE: i64 = 1;
+const FIRST: i64 = PHONE + 1;
+/// `NSWindowStyleMaskResizable`.
+const RESIZABLE: u64 = 8;
+/// A new window's size, and the smallest one may have, in points: about a
+/// phone's, which every app has a layout for.
+const SIZE: (f64, f64) = (420.0, 760.0);
+const SMALLEST: (f64, f64) = (240.0, 240.0);
+/// Pixels to an inch where a point has one: Android's `DENSITY_MEDIUM`.
+const POINTS: f64 = 160.0;
+/// How long until Android hears of another size: it lays the app out anew for
+/// each.
+const PACE: f64 = 0.1;
+/// How long an app may take to show something, and to go from one of its
+/// screens to the next.
+const STARTS: f64 = 5.0;
+const PAUSES: f64 = 2.0;
+
+/// How long the phone has the keyboard before a new window does: Android's
+/// input service has to have heard of the one before the other.
+const AGAIN: f64 = 0.2;
+
+/// An app's window.
+#[derive(Debug)]
+struct App {
+    window: Id,
+    view: Id,
+    layer: Id,
+    /// Pixels to a point.
+    scale: f64,
+    hertz: u16,
+    id: OnceLock<i64>,
+    frames: Mutex<Frames>,
+    /// How far Android turned the display.
+    turn: AtomicI32,
+    /// Whether Android is to hear of a new size soon.
+    resizing: AtomicBool,
+    /// Whether it shows anything, and how often that changed.
+    filled: AtomicBool,
+    changes: AtomicU32,
+    /// The gestures on the trackpad there.
+    gestures: Mutex<Gestures>,
+}
+
+// SAFETY: the view and the window are used on the main thread only; a
+// `CALayer` may be changed from any within a transaction.
+unsafe impl Send for App {}
+// SAFETY: as above.
+unsafe impl Sync for App {}
+
+/// What each display's window is touched with, by its place.
+static INPUTS: OnceLock<Vec<Inputs>> = OnceLock::new();
+/// The windows there are.
+static OPEN: Mutex<Vec<Arc<App>>> = Mutex::new(Vec::new());
+/// What puts apps on their displays, once Android runs.
+static APPS: OnceLock<Apps> = OnceLock::new();
+/// What hears of the windows, an Objective-C object by its address.
+static OBSERVER: AtomicUsize = AtomicUsize::new(0);
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    // Every update leaves the state consistent.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The IDs of the displays there may be for apps.
+pub fn ids() -> impl Iterator<Item = i64> {
+    (FIRST..).take(INPUTS.get().map_or(0, Vec::len))
+}
+
+/// Their touchscreens.
+pub fn touchscreens() -> Vec<Arc<Device>> {
+    let inputs = INPUTS.get().into_iter().flatten();
+    inputs
+        .map(|inputs| Arc::clone(inputs.touchscreen()))
+        .collect()
+}
+
+/// Has the windows be `apps`'s.
+pub fn serve(apps: Apps) {
+    // There is one compositor, which says so once.
+    let _ = APPS.set(apps);
+}
+
+fn inputs(id: i64) -> Option<&'static Inputs> {
+    let place = usize::try_from(id - FIRST).ok()?;
+    INPUTS.get()?.get(place)
+}
+
+fn open_ones() -> Vec<Arc<App>> {
+    lock(&OPEN).clone()
+}
+
+/// The app with `window`.
+fn of(window: Id) -> Option<Arc<App>> {
+    open_ones().into_iter().find(|app| app.window == window)
+}
+
+/// Prepares for windows beside `phone`, which `main` is touched and typed in.
+pub(super) fn prepare(phone: Id, main: &Inputs) {
+    // Their sizes are set once they are there.
+    let beside = |id| main.beside(id, (1, 1));
+    let _ = INPUTS.set((FIRST..).take(MOST).map(beside).collect());
+    // SAFETY: a new class of a name of budwood's own, made once.
+    let made = unsafe { objc_allocateClassPair(class(c"NSObject"), c"BudwoodApps".as_ptr(), 0) };
+    let hears: [(_, unsafe extern "C" fn(Id, Id, Id)); 3] = [
+        (c"resized:", resized),
+        (c"used:", used),
+        (c"closes:", closes),
+    ];
+    for (name, method) in hears {
+        // SAFETY: the class is not registered yet, and the method takes one
+        // object and returns nothing, as its type says.
+        unsafe { class_addMethod(made, selector(name), method, c"v@:@".as_ptr()) };
+    }
+    // SAFETY: made above.
+    unsafe { objc_registerClassPair(made) };
+    let observer = send!(made, c"new"; Id);
+    OBSERVER.store(observer.expose_provenance(), Ordering::Relaxed);
+    observe(phone, c"used:", c"NSWindowDidBecomeKeyNotification");
+}
+
+/// Has the observer's `method` called when `window` says `what`.
+fn observe(window: Id, method: &std::ffi::CStr, what: &std::ffi::CStr) {
+    let center = send!(class(c"NSNotificationCenter"), c"defaultCenter"; Id);
+    let observer: Id = std::ptr::with_exposed_provenance_mut(OBSERVER.load(Ordering::Relaxed));
+    send!(
+        center,
+        c"addObserver:selector:name:object:",
+        observer => Id,
+        selector(method) => Id,
+        string(what) => Id,
+        window => Id;
+        ()
+    );
+}
+
+/// The app whose window `notification` is of.
+fn said_by(notification: Id) -> Option<Arc<App>> {
+    of(send!(notification, c"object"; Id))
+}
+
+unsafe extern "C" fn resized(_: Id, _: Id, notification: Id) {
+    if let Some(app) = said_by(notification)
+        && let Some(&id) = app.id.get()
+        && !app.resizing.swap(true, Ordering::Relaxed)
+    {
+        after(PACE, resize, without_provenance_mut(number(id)));
+    }
+}
+
+unsafe extern "C" fn used(_: Id, _: Id, notification: Id) {
+    let app = said_by(notification);
+    let id = app.map_or(Some(PHONE), |app| app.id.get().copied());
+    if let Some((apps, id)) = APPS.get().zip(id) {
+        apps.focus(id);
+    }
+}
+
+unsafe extern "C" fn closes(_: Id, _: Id, notification: Id) {
+    if let Some(app) = said_by(notification) {
+        app.end();
+    }
+}
+
+fn number(id: i64) -> usize {
+    usize::try_from(id).expect("few displays")
+}
+
+/// The app on the display with the ID that is `context`.
+fn on(context: *mut c_void) -> Option<Arc<App>> {
+    let id = i64::try_from(context.addr()).ok()?;
+    open_ones()
+        .into_iter()
+        .find(|app| app.id.get() == Some(&id))
+}
+
+unsafe extern "C" fn resize(id: *mut c_void) {
+    if let Some(app) = on(id) {
+        app.resizing.store(false, Ordering::Relaxed);
+        pooled(|| app.fit());
+    }
+}
+
+unsafe extern "C" fn appear(id: *mut c_void) {
+    if let Some(app) = on(id) {
+        pooled(|| send!(app.window, c"makeKeyAndOrderFront:", null_mut() => Id; ()));
+        // The app may have heard that it lost the keyboard on the display it
+        // left after it got it on this one. So it gets it again.
+        if let Some(apps) = APPS.get() {
+            apps.focus(PHONE);
+            after(AGAIN, refocus, id);
+        }
+    }
+}
+
+unsafe extern "C" fn refocus(id: *mut c_void) {
+    let Some((app, apps)) = on(id).zip(APPS.get()) else {
+        return;
+    };
+    let used = pooled(|| {
+        let mac = send!(class(c"NSApplication"), c"sharedApplication"; Id);
+        send!(mac, c"keyWindow"; Id)
+    });
+    // Unless another is used by now, which has the keyboard.
+    if (used.is_null() || used == app.window)
+        && let Some(&id) = app.id.get()
+    {
+        apps.focus(id);
+    }
+}
+
+/// An empty window: its address, and how often what it shows had changed.
+#[derive(Clone, Copy)]
+struct Empty {
+    window: usize,
+    changes: u32,
+}
+
+impl Empty {
+    /// The app, if it has shown nothing since.
+    fn still(self) -> Option<Arc<App>> {
+        let app = open_ones()
+            .into_iter()
+            .find(|app| app.window.addr() == self.window)?;
+        let same = app.changes.load(Ordering::Relaxed) == self.changes;
+        (same && !app.filled.load(Ordering::Relaxed)).then_some(app)
+    }
+}
+
+/// Asks Android whether the app of an [`Empty`] is over.
+unsafe extern "C" fn over(empty: *mut c_void) {
+    // SAFETY: from `App::watch`, which made it for this.
+    let empty = *unsafe { Box::from_raw(empty.cast::<Empty>()) };
+    let app = empty.still();
+    let id = app.and_then(|app| app.id.get().copied());
+    if let Some((apps, id)) = APPS.get().zip(id) {
+        let on_use = move |used| {
+            // On the main thread, with Binder free.
+            let known = Box::into_raw(Box::new((empty, used)));
+            soon(leave, known.cast());
+        };
+        apps.is_used(id, Box::new(on_use));
+    }
+}
+
+/// Closes the window of an [`Empty`] if Android knows of no app there.
+unsafe extern "C" fn leave(known: *mut c_void) {
+    // SAFETY: from `over`, which made it for this.
+    let (empty, used) = *unsafe { Box::from_raw(known.cast::<(Empty, Option<bool>)>()) };
+    let Some(app) = empty.still() else {
+        return;
+    };
+    if used != Some(false) {
+        // It may end without being seen again.
+        app.watch(PAUSES);
+        return;
+    }
+    if empty.changes == 0 {
+        // Nothing came, as of the home screen, which cannot be moved.
+        beep();
+    }
+    pooled(|| send!(app.window, c"close"; ()));
+}
+
+/// Opens a window for the app in front, if one is.
+pub(super) fn open_front() {
+    let Some(apps) = APPS.get() else {
+        return beep();
+    };
+    apps.front(Box::new(|task| {
+        // On the main thread, where AppKit is, and with Binder free.
+        let task = Box::into_raw(Box::new(task));
+        soon(open, task.cast());
+    }));
+}
+
+unsafe extern "C" fn open(task: *mut c_void) {
+    // SAFETY: from `open_front`, which made it for this.
+    let task = *unsafe { Box::from_raw(task.cast::<Option<Task>>()) };
+    let opened = pooled(|| Some(App::open(APPS.get()?, &task?)));
+    if opened.flatten().is_none() {
+        beep();
+    }
+}
+
+/// Tells the app whose window `event` is in of it. Whether it is in any, and
+/// if so whether AppKit is not to have it too.
+pub(super) fn heard(event: Id) -> Option<bool> {
+    let app = of(send!(event, c"window"; Id))?;
+    let inputs = inputs(*app.id.get()?)?;
+    let mut gestures = lock(&app.gestures);
+    Some(hear(app.face(), event, inputs, &mut gestures))
+}
+
+/// Has the gestures that are over by now end, and gives when the next may be.
+pub(super) fn rest() -> Option<std::time::Duration> {
+    let mut next = None;
+    for app in open_ones() {
+        let mut gestures = lock(&app.gestures);
+        if let Some(inputs) = app.id.get().and_then(|&id| inputs(id)) {
+            super::act(gestures.rest(now()), &gestures, app.face(), inputs);
+        }
+        next = match (next, gestures.until()) {
+            (Some(a), Some(b)) => Some(std::cmp::min(a, b)),
+            (a, b) => a.or(b),
+        };
+    }
+    next
+}
+
+/// Lets go of everything, as when another Mac app is used.
+pub(super) fn release() {
+    for app in open_ones() {
+        lock(&app.gestures).end(now());
+        if let Some(inputs) = app.id.get().and_then(|&id| inputs(id)) {
+            inputs.release();
+        }
+    }
+}
+
+impl App {
+    /// Makes a window for `task`, which `apps` has shown there. None if there
+    /// are as many as there may be.
+    fn open(apps: &Apps, task: &Task) -> Option<()> {
+        if lock(&OPEN).len() >= MOST {
+            return None;
+        }
+        let screen = send!(class(c"NSScreen"), c"mainScreen"; Id);
+        let area = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: SIZE.0,
+            height: SIZE.1,
+        };
+        let window = send!(class(c"NSWindow"), c"alloc"; Id);
+        let window = send!(
+            window,
+            c"initWithContentRect:styleMask:backing:defer:",
+            area => Rect,
+            STYLE | RESIZABLE => u64,
+            BUFFERED => u64,
+            false => bool;
+            Id
+        );
+        if window.is_null() {
+            return None;
+        }
+        // It is let go of with the app.
+        send!(window, c"setReleasedWhenClosed:", false => bool; ());
+        let smallest = Point {
+            x: SMALLEST.0,
+            y: SMALLEST.1,
+        };
+        // An `NSSize` is as an `NSPoint`.
+        send!(window, c"setContentMinSize:", smallest => Point; ());
+        let title = CString::new(task.package.as_str()).unwrap_or_default();
+        send!(window, c"setTitle:", string(&title) => Id; ());
+        send!(window, c"center"; ());
+        let view = send!(window, c"contentView"; Id);
+        send!(view, c"setWantsLayer:", true => bool; ());
+        let scale = send!(screen, c"backingScaleFactor"; f64);
+        let layer = send!(class(c"CALayer"), c"new"; Id);
+        // SAFETY: a constant of the framework's, set when it is loaded.
+        let gravity = unsafe { kCAGravityTopLeft };
+        // Not stretched while it is of another size than the window.
+        send!(layer, c"setContentsGravity:", gravity => Id; ());
+        send!(layer, c"setContentsScale:", scale => f64; ());
+        send!(layer, c"setMasksToBounds:", true => bool; ());
+        let bounds = send!(view, c"bounds"; Rect);
+        send!(layer, c"setFrame:", bounds => Rect; ());
+        // `kCALayerWidthSizable` and `kCALayerHeightSizable`.
+        send!(layer, c"setAutoresizingMask:", 2 | 16 => u32; ());
+        send!(send!(view, c"layer"; Id), c"addSublayer:", layer => Id; ());
+        let app = Arc::new(Self {
+            window,
+            view,
+            layer,
+            scale,
+            hertz: rate(send!(screen, c"maximumFramesPerSecond"; i64)),
+            id: OnceLock::new(),
+            frames: Mutex::default(),
+            turn: AtomicI32::new(0),
+            resizing: AtomicBool::new(false),
+            filled: AtomicBool::new(false),
+            changes: AtomicU32::new(0),
+            gestures: Mutex::default(),
+        });
+        for (method, what) in [
+            (c"resized:", c"NSWindowDidResizeNotification"),
+            (c"used:", c"NSWindowDidBecomeKeyNotification"),
+            (c"closes:", c"NSWindowWillCloseNotification"),
+        ] {
+            observe(window, method, what);
+        }
+        lock(&OPEN).push(Arc::clone(&app));
+        let (width, height) = app.size();
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a few pixels to a point"
+        )]
+        let display = Display {
+            width,
+            height,
+            dpi: (POINTS * scale) as u16,
+            hertz: app.hertz,
+        };
+        let id = apps.open(display, app.clone(), task);
+        // It is not shown anything before Android heard of it.
+        let _ = app.id.set(id);
+        if let Some(inputs) = inputs(id) {
+            inputs.resize((width, height));
+        }
+        app.watch(STARTS);
+        Some(())
+    }
+
+    /// Its size in pixels.
+    #[expect(clippy::cast_possible_truncation, reason = "sides are small")]
+    fn size(&self) -> (i32, i32) {
+        let bounds = send!(self.view, c"bounds"; Rect);
+        let side = |points: f64| (points * self.scale).round().max(1.0) as i32;
+        (side(bounds.width), side(bounds.height))
+    }
+
+    /// How it is touched now.
+    fn face(&self) -> Face {
+        let (width, height) = self.size();
+        let side = |side: i32| u16::try_from(side).unwrap_or(u16::MAX);
+        let turn = Turn::from_rotation(self.turn.load(Ordering::Relaxed)).unwrap_or_default();
+        Face {
+            view: self.view,
+            // As the panel is, which Android turned.
+            size: turn.size((side(width), side(height))),
+            turn,
+            still: true,
+        }
+    }
+
+    /// Has the display be as large as the window is.
+    fn fit(&self) {
+        let size = self.size();
+        let Some((apps, &id)) = APPS.get().zip(self.id.get()) else {
+            return;
+        };
+        if let Some(inputs) = inputs(id) {
+            inputs.resize(size);
+        }
+        apps.resize(id, size);
+    }
+
+    /// Has it close if it shows nothing for `seconds` from now on, and the app
+    /// is over.
+    fn watch(&self, seconds: f64) {
+        let empty = Empty {
+            window: self.window.addr(),
+            changes: self.changes.load(Ordering::Relaxed),
+        };
+        after(seconds, over, Box::into_raw(Box::new(empty)).cast());
+    }
+
+    /// Its window closes: so does what is on it.
+    fn end(self: &Arc<Self>) {
+        let center = send!(class(c"NSNotificationCenter"), c"defaultCenter"; Id);
+        let observer: Id = std::ptr::with_exposed_provenance_mut(OBSERVER.load(Ordering::Relaxed));
+        let any: Id = null_mut();
+        send!(
+            center,
+            c"removeObserver:name:object:",
+            observer => Id,
+            any => Id,
+            self.window => Id;
+            ()
+        );
+        if let Some((apps, &id)) = APPS.get().zip(self.id.get()) {
+            if let Some(inputs) = inputs(id) {
+                inputs.release();
+            }
+            apps.close(id);
+        }
+        lock(&OPEN).retain(|app| !Arc::ptr_eq(app, self));
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // The compositor's thread may be the last to let go of it.
+        soon(let_go, self.layer);
+        soon(let_go, self.window);
+    }
+}
+
+unsafe extern "C" fn let_go(object: *mut c_void) {
+    pooled(|| send!(object, c"release"; ()));
+}
+
+impl Screen for App {
+    fn show(&self, frame: Frame, size: (usize, usize), turn: Turn) {
+        let fills = !frame.is_empty();
+        self.turn.store(turn.rotation(), Ordering::Relaxed);
+        let mut frames = lock(&self.frames);
+        frames.show(frame, turn.size(size), self.layer);
+        drop(frames);
+        if self.filled.swap(fills, Ordering::Relaxed) == fills {
+            return;
+        }
+        let changes = self.changes.fetch_add(1, Ordering::Relaxed);
+        if !fills {
+            self.watch(PAUSES);
+        } else if changes == 0
+            && let Some(&id) = self.id.get()
+        {
+            soon(appear, without_provenance_mut(number(id)));
+        }
+    }
+
+    fn when_turned(&self, _: Ask) {}
+
+    fn light(&self, _: bool) {}
+
+    fn hertz(&self) -> u16 {
+        self.hertz
+    }
+}

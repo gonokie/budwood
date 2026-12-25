@@ -56,6 +56,9 @@ unsafe extern "C" {
 unsafe extern "C" {
     /// The main thread's queue, which its event loop runs.
     static _dispatch_main_q: c_void;
+    fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: Work);
+    fn dispatch_after_f(when: u64, queue: *const c_void, context: *mut c_void, work: Work);
+    fn dispatch_time(from: u64, nanoseconds: i64) -> u64;
     fn dispatch_sync_f(
         queue: *const c_void,
         context: *mut c_void,
@@ -74,6 +77,7 @@ unsafe extern "C" {
 #[link(name = "QuartzCore", kind = "framework")]
 unsafe extern "C" {
     static kCAGravityResizeAspect: Id;
+    static kCAGravityTopLeft: Id;
 }
 
 #[link(name = "IOSurface", kind = "framework")]
@@ -141,6 +145,7 @@ macro_rules! send {
     }};
 }
 
+pub mod app;
 mod controls;
 mod frame;
 mod spin;
@@ -233,22 +238,96 @@ impl Surface {
     }
 }
 
-/// The window's layer, and the frames it shows in turn.
+/// What the phone shows.
 #[derive(Debug)]
 struct Shown {
-    /// How far the display is turned in them.
+    /// How far the display is turned.
     turn: Turn,
-    frames: Vec<Buffer>,
-    next: usize,
-    /// The frame shown last.
-    last: Frame,
+    frames: Frames,
     /// Whether the display is on.
     lit: bool,
 }
 
+/// The frames a layer shows in turn.
+#[derive(Debug, Default)]
+struct Frames {
+    size: (usize, usize),
+    buffers: Vec<Buffer>,
+    next: usize,
+    /// The frame shown last.
+    last: Frame,
+}
+
+impl Frames {
+    /// Those of a display of `size`.
+    fn new(size: (usize, usize)) -> Option<Self> {
+        let buffers = (0..FRAMES).map(|_| pooled(|| Buffer::new(size)));
+        Some(Self {
+            size,
+            buffers: buffers.collect::<Option<_>>()?,
+            ..Self::default()
+        })
+    }
+
+    /// Draws `frame` for a display of `size`, and gives the picture to show.
+    /// None if it looks as the last one does, unless it is wanted `anyway`, or
+    /// if it cannot.
+    fn draw(&mut self, frame: Frame, size: (usize, usize), anyway: bool) -> Option<Id> {
+        if size != self.size {
+            *self = Self::new(size)?;
+        }
+        let changes = frame.changes(&self.last, size);
+        if changes.is_empty() && !anyway {
+            return None;
+        }
+        for buffer in &mut self.buffers {
+            buffer.stale.join(&changes);
+        }
+        self.last = frame;
+        let count = self.buffers.len();
+        let free = (0..count)
+            .map(|i| (self.next + i) % count)
+            .find(|&i| !self.buffers[i].surface.is_in_use());
+        // One on the display is left alone while another can be had.
+        if free.is_none()
+            && count < MOST_FRAMES
+            && let Some(new) = pooled(|| Buffer::new(size))
+        {
+            self.buffers.insert(self.next, new);
+        }
+        let i = free.unwrap_or(self.next);
+        let buffer = &mut self.buffers[i];
+        if !buffer.surface.draw(&self.last, size, &buffer.stale) {
+            return None;
+        }
+        buffer.stale = Rows::none(size.1);
+        let picture = buffer.surface.0;
+        self.next = (i + 1) % self.buffers.len();
+        Some(picture)
+    }
+
+    /// Shows `frame` of a display of `size` on `layer`.
+    fn show(&mut self, frame: Frame, size: (usize, usize), layer: Id) {
+        let Some(picture) = self.draw(frame, size, false) else {
+            return;
+        };
+        pooled(|| {
+            at_once(|| send!(layer, c"setContents:", picture => Id; ()));
+            // No event loop runs on this thread to do it.
+            send!(class(c"CATransaction"), c"flush"; ());
+        });
+    }
+
+    /// The surface shown last.
+    fn shown(&self) -> Id {
+        let count = self.buffers.len();
+        self.buffers[(self.next + count - 1) % count].surface.0
+    }
+}
+
 // SAFETY: a `CALayer` may be changed from any thread within a transaction,
 // and an `IOSurface` used from any.
-unsafe impl Send for Shown {}
+unsafe impl Send for Frames {}
 
 /// How far the display is turned in the window's shape as it is now, which
 /// where the mouse is counts from. There is one window.
@@ -257,6 +336,37 @@ static TURNED: AtomicI32 = AtomicI32::new(0);
 /// What asks Android to turn the display.
 type Ask = Box<dyn Fn(Turn) + Send + Sync>;
 static ASK: OnceLock<Ask> = OnceLock::new();
+
+/// What the main thread is asked to do, with a context.
+type Work = unsafe extern "C" fn(*mut c_void);
+
+/// Has the main thread do `work` with `context`, which it takes, soon.
+fn soon(work: Work, context: *mut c_void) {
+    // SAFETY: the queue is there from the start.
+    unsafe { dispatch_async_f(&raw const _dispatch_main_q, context, work) };
+}
+
+/// Has the main thread do `work` with `context`, which it takes, after
+/// `seconds`.
+fn after(seconds: f64, work: Work, context: *mut c_void) {
+    let after = i64::try_from(Duration::from_secs_f64(seconds).as_nanos()).expect("a moment");
+    // SAFETY: a time from now (0).
+    let when = unsafe { dispatch_time(0, after) };
+    // SAFETY: the queue is there from the start.
+    unsafe { dispatch_after_f(when, &raw const _dispatch_main_q, context, work) };
+}
+
+/// A view that shows a display, as it is touched.
+#[derive(Debug, Clone, Copy)]
+struct Face {
+    view: Id,
+    /// The panel's size.
+    size: (u16, u16),
+    /// How far what it shows is turned on that.
+    turn: Turn,
+    /// Whether things are where they are seen: not while the phone turns.
+    still: bool,
+}
 
 fn turned() -> Turn {
     Turn::from_rotation(TURNED.load(Ordering::Relaxed)).unwrap_or_default()
@@ -290,12 +400,11 @@ impl Window {
         /// `kIOSurfaceLockReadOnly`.
         const TO_READ: u32 = 1;
         let shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
-        if !shown.lit || shown.last == Frame::default() {
+        if !shown.lit || shown.frames.last.is_empty() {
             return None;
         }
         let (width, height) = shown.turn.size(self.size);
-        let count = shown.frames.len();
-        let surface = shown.frames[(shown.next + count - 1) % count].surface.0;
+        let surface = shown.frames.shown();
         // SAFETY: a surface; nothing draws in it while `shown` is locked.
         if unsafe { IOSurfaceLock(surface, TO_READ, null_mut()) } != 0 {
             return None;
@@ -351,65 +460,31 @@ impl Screen for Window {
     fn show(&self, frame: Frame, _: (usize, usize), turn: Turn) {
         // Every update leaves the frames consistent.
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
-        let size = turn.size(self.size);
         // Until the window has its shape, should it fail once.
         let turns = turn != turned();
-        if size != shown.turn.size(self.size) {
-            let frames = (0..FRAMES).map(|_| pooled(|| Buffer::new(size)));
-            let Some(frames) = frames.collect() else {
-                return;
-            };
-            shown.frames = frames;
-            shown.next = 0;
-            shown.last = Frame::default();
-        }
         shown.turn = turn;
-        let changes = frame.changes(&shown.last, size);
-        if changes.is_empty() && !turns {
+        let picture = shown.frames.draw(frame, turn.size(self.size), turns);
+        let Some(picture) = picture else {
             return;
-        }
-        for buffer in &mut shown.frames {
-            buffer.stale.join(&changes);
-        }
-        shown.last = frame;
-        let shown = &mut *shown;
+        };
+        let angle = shown.frames.last.angle();
         pooled(|| {
-            let count = shown.frames.len();
-            let free = (0..count)
-                .map(|i| (shown.next + i) % count)
-                .find(|&i| !shown.frames[i].surface.is_in_use());
-            // One on the display is left alone while another can be had.
-            if free.is_none()
-                && count < MOST_FRAMES
-                && let Some(new) = Buffer::new(size)
-            {
-                shown.frames.insert(shown.next, new);
-            }
-            let count = shown.frames.len();
-            let i = free.unwrap_or(shown.next);
-            let buffer = &mut shown.frames[i];
-            if !buffer.surface.draw(&shown.last, size, &buffer.stale) {
-                return;
-            }
-            buffer.stale = Rows::none(size.1);
-            let picture = buffer.surface.0;
             if turns {
                 Reshape {
                     stage: self.stage,
                     picture,
                     turn,
-                    angle: shown.last.angle(),
+                    angle,
                 }
                 .wait();
             } else {
                 at_once(|| {
                     send!(self.stage.layer, c"setContents:", picture => Id; ());
-                    self.stage.follow(shown.last.angle());
+                    self.stage.follow(angle);
                 });
                 // No event loop runs on this thread to do it.
                 send!(class(c"CATransaction"), c"flush"; ());
             }
-            shown.next = (i + 1) % count;
         });
     }
 }
@@ -510,6 +585,7 @@ pub fn run(
     let window = Arc::new(window);
     let inputs = Arc::new(Inputs::new(width, height));
     controls::act_on(Arc::clone(&window), Arc::clone(&inputs));
+    pooled(|| app::prepare(stage.window, &inputs));
     let heard = Arc::clone(&inputs);
     let spawned = std::thread::Builder::new()
         .name("budwood-guest".into())
@@ -531,7 +607,8 @@ pub fn run(
     loop {
         pooled(|| {
             let date = class(c"NSDate");
-            let until = match gestures.until() {
+            let rests = app::rest();
+            let until = match gestures.until().into_iter().chain(rests).min() {
                 Some(until) => {
                     let wait = until.saturating_sub(now()).as_secs_f64();
                     send!(date, c"dateWithTimeIntervalSinceNow:", wait => f64; Id)
@@ -547,12 +624,21 @@ pub fn run(
                 true => bool;
                 Id
             );
-            act(gestures.rest(now()), &gestures, (width, height), &heard);
+            let face = Face {
+                view: stage.screen,
+                size: (width, height),
+                turn: turned(),
+                still: !spin::goes_on(),
+            };
+            act(gestures.rest(now()), &gestures, face, &heard);
             if event.is_null() {
                 return;
             }
-            stage.hear(event, &heard, &mut held);
-            if !hear(stage.screen, (width, height), event, &heard, &mut gestures) {
+            let taken = app::heard(event).unwrap_or_else(|| {
+                stage.hear(event, &heard, &mut held);
+                hear(face, event, &heard, &mut gestures)
+            });
+            if !taken {
                 send!(app, c"sendEvent:", event => Id; ());
             }
         });
@@ -588,9 +674,10 @@ const FLAG_KEYS: [(u16, u64); 7] = [
     (61, 1 << 19),
 ];
 
-/// Tells `inputs` of `event`, if it happened to `view`, which shows a display
-/// of `size`. Whether AppKit is not to have it too.
-fn hear(view: Id, size: (u16, u16), event: Id, inputs: &Inputs, gestures: &mut Gestures) -> bool {
+/// Tells `inputs` of `event`, if it happened to `face`. Whether AppKit is not to
+/// have it too.
+fn hear(face: Face, event: Id, inputs: &Inputs, gestures: &mut Gestures) -> bool {
+    let view = face.view;
     let kind = send!(event, c"type"; u64);
     let flags = send!(event, c"modifierFlags"; u64);
     match kind {
@@ -600,13 +687,12 @@ fn hear(view: Id, size: (u16, u16), event: Id, inputs: &Inputs, gestures: &mut G
             let inside = is_inside(view, event, at, bounds);
             if kind == event::MOUSE_DOWN {
                 // The mouse has the finger now.
-                act(gestures.end(now()), gestures, size, inputs);
+                act(gestures.end(now()), gestures, face, inputs);
             }
             // One that starts inside is followed outside, along the edge.
-            // Nothing is where it is seen while the phone turns.
-            let inside = inside && !spin::goes_on();
+            let inside = inside && face.still;
             if kind == event::MOUSE_DOWN && inside || kind == event::MOUSE_DRAGGED {
-                let (x, y) = on_panel(at, bounds, size, turned());
+                let (x, y) = on_panel(at, bounds, face.size, face.turn);
                 if kind == event::MOUSE_DOWN || inputs.is_touched() {
                     inputs.touch(x, y);
                 }
@@ -634,12 +720,13 @@ fn hear(view: Id, size: (u16, u16), event: Id, inputs: &Inputs, gestures: &mut G
             false
         }
         event::SCROLL_WHEEL | event::MAGNIFY | event::SMART_MAGNIFY => {
-            gesture(view, size, event, inputs, gestures);
+            gesture(face, event, inputs, gestures);
             false
         }
         event::APP_KIT if send!(event, c"subtype"; i16) == DEACTIVATED => {
             gestures.end(now());
             inputs.release();
+            app::release();
             false
         }
         _ => false,
@@ -654,8 +741,9 @@ fn now() -> Duration {
 }
 
 /// Takes `event`, a gesture on the trackpad or a turn of a mouse's wheel, for
-/// `view`, which shows a display of `size`.
-fn gesture(view: Id, size: (u16, u16), event: Id, inputs: &Inputs, gestures: &mut Gestures) {
+/// `face`.
+fn gesture(face: Face, event: Id, inputs: &Inputs, gestures: &mut Gestures) {
+    let view = face.view;
     let at = frame::place(view, event);
     let bounds = send!(view, c"bounds"; Rect);
     let inside = is_inside(view, event, at, bounds);
@@ -664,13 +752,13 @@ fn gesture(view: Id, size: (u16, u16), event: Id, inputs: &Inputs, gestures: &mu
     if !goes_on && (!inside || inputs.is_touched()) {
         return;
     }
-    let shown = turned().size(size);
+    let shown = face.turn.size(face.size);
     let (x, y) = on_display(at, bounds, shown);
     let at = (f64::from(x), f64::from(y));
     let kind = send!(event, c"type"; u64);
     if kind == event::SMART_MAGNIFY {
         // It has no phase, which AppKit would throw an exception for.
-        act(gestures.double_tap(at, now()), gestures, size, inputs);
+        act(gestures.double_tap(at, now()), gestures, face, inputs);
         return;
     }
     let phase = Phase::of(send!(event, c"phase"; u64));
@@ -693,15 +781,16 @@ fn gesture(view: Id, size: (u16, u16), event: Id, inputs: &Inputs, gestures: &mu
         );
         gestures.scroll(phase, at, (x * pixels, y * pixels), now())
     };
-    act(done, gestures, size, inputs);
+    act(done, gestures, face, inputs);
 }
 
-/// Has the touchscreen, as large as a panel of `size`, do what `gestures`
-/// did.
-fn act(done: Option<Act>, gestures: &Gestures, size: (u16, u16), inputs: &Inputs) {
+/// Has the touchscreen of `face` do what `gestures` did.
+fn act(done: Option<Act>, gestures: &Gestures, face: Face, inputs: &Inputs) {
     #[expect(clippy::cast_possible_truncation, reason = "near the display")]
-    let on_panel =
-        |at: (f64, f64)| turned().pixel((at.0.round() as i32, at.1.round() as i32), size);
+    let on_panel = |at: (f64, f64)| {
+        let at = (at.0.round() as i32, at.1.round() as i32);
+        face.turn.pixel(at, face.size)
+    };
     match done {
         Some(Act::Touch(fingers)) => {
             if fingers != [None; 2]
@@ -756,7 +845,7 @@ fn on_display(at: Point, bounds: Rect, size: (u16, u16)) -> (i32, i32) {
 fn open(app: Id, width: u16, height: u16) -> Option<Window> {
     send!(app, c"setActivationPolicy:", REGULAR => i64; bool);
     let size = (usize::from(width), usize::from(height));
-    let frames: Option<Vec<_>> = (0..FRAMES).map(|_| Buffer::new(size)).collect();
+    let frames = Frames::new(size);
     let screen = send!(class(c"NSScreen"), c"mainScreen"; Id);
     let scale = send!(screen, c"backingScaleFactor"; f64);
     let visible = send!(screen, c"visibleFrame"; Rect);
@@ -800,8 +889,6 @@ fn open(app: Id, width: u16, height: u16) -> Option<Window> {
         shown: Mutex::new(Shown {
             turn: Turn::default(),
             frames: frames?,
-            next: 0,
-            last: Frame::default(),
             lit: true,
         }),
     })

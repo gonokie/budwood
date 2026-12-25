@@ -16,25 +16,10 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use super::frame::{Stage, bar_height};
 use super::{
-    _dispatch_main_q, BUFFERED, Id, Point, Rect, TURNED, at_once, class, objc_msgSend, pooled,
-    sel_registerName, string, turned,
+    BUFFERED, Id, Point, Rect, TURNED, Work, after, at_once, class, objc_msgSend, pooled,
+    sel_registerName, soon, string, turned,
 };
 use crate::turn::Turn;
-
-unsafe extern "C" {
-    fn dispatch_async_f(
-        queue: *const c_void,
-        context: *mut c_void,
-        work: unsafe extern "C" fn(*mut c_void),
-    );
-    fn dispatch_after_f(
-        when: u64,
-        queue: *const c_void,
-        context: *mut c_void,
-        work: unsafe extern "C" fn(*mut c_void),
-    );
-    fn dispatch_time(from: u64, nanoseconds: i64) -> u64;
-}
 
 /// How long Android takes for a quarter, and how it moves meanwhile: its
 /// `config_screen_rotation_total_90` and `screen_rotation`.
@@ -116,14 +101,8 @@ fn position(spin: &Spin, angle: f64) -> Point {
 }
 
 /// Has the main thread do `work` with `number` after `seconds`.
-fn later(seconds: f64, work: unsafe extern "C" fn(*mut c_void), number: usize) {
-    let after = std::time::Duration::from_secs_f64(seconds).as_nanos();
-    let after = i64::try_from(after).expect("a moment");
-    // SAFETY: a time from now (0).
-    let when = unsafe { dispatch_time(0, after) };
-    let number = without_provenance_mut(number);
-    // SAFETY: the queue is there from the start; `work` takes a number.
-    unsafe { dispatch_after_f(when, &raw const _dispatch_main_q, number, work) };
+fn later(seconds: f64, work: Work, number: usize) {
+    after(seconds, work, without_provenance_mut(number));
 }
 
 unsafe extern "C" fn end(number: *mut c_void) {
@@ -277,10 +256,7 @@ impl Stage {
             self.animate(before.at);
             later(SECONDS, end, now.number);
         } else if angle.is_none() {
-            let number = without_provenance_mut(now.number);
-            // SAFETY: the queue is there from the start; `end` takes a
-            // number.
-            unsafe { dispatch_async_f(&raw const _dispatch_main_q, number, end) };
+            soon(end, without_provenance_mut(now.number));
         }
     }
 

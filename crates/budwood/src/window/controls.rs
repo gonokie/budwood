@@ -10,8 +10,8 @@ use std::ptr::null;
 use std::sync::{Arc, OnceLock};
 
 use super::{
-    ASK, Id, Rect, TITLE, Window, class, frame, objc_msgSend, pooled, sel_registerName, selector,
-    string, turned,
+    ASK, Id, Rect, TITLE, Window, app, class, frame, objc_msgSend, pooled, sel_registerName,
+    selector, string, turned,
 };
 use crate::input::{Button, Inputs};
 
@@ -74,6 +74,7 @@ enum Command {
     TurnRight,
     SaveScreen,
     ShowFrame,
+    OpenFront,
 }
 
 /// The keys that go with Command: `NSEventModifierFlagShift` and
@@ -101,8 +102,9 @@ const fn control(does: Command, name: &'static CStr, key: &'static CStr, with: u
 
 /// The menus' controls. The arrow keys are `NSUpArrowFunctionKey` and those
 /// after it. Those the Simulator has too have its keys.
-const CONTROLS: [Control; 12] = [
+const CONTROLS: [Control; 13] = [
     control(Command::Quit, c"Quit", c"q", 0),
+    control(Command::OpenFront, c"Open App in New Window", c"n", 0),
     control(Command::SaveScreen, c"Save Screen", c"s", 0),
     control(Command::TurnLeft, c"Rotate Left", c"\u{f702}", 0),
     control(Command::TurnRight, c"Rotate Right", c"\u{f703}", 0),
@@ -134,7 +136,7 @@ const CONTROLS: [Control; 12] = [
 /// the first the app's name.
 const MENUS: [(&CStr, usize); 4] = [
     (TITLE, 1),
-    (c"File", 2),
+    (c"File", 3),
     (c"Device", CONTROLS.len() - 1),
     (c"View", CONTROLS.len()),
 ];
@@ -184,6 +186,7 @@ fn act(command: Command, sender: Id) {
             inputs.button(button, false);
         }
         Command::ShowFrame => tick(sender, window.stage.toggle()),
+        Command::OpenFront => app::open_front(),
         Command::TurnLeft => turn(true),
         Command::TurnRight => turn(false),
         Command::SaveScreen => {
@@ -313,9 +316,14 @@ fn save_screen(window: &Window) {
         window.blink();
     } else {
         eprintln!("budwood: warning: cannot save the screen on the desktop");
-        // SAFETY: it takes nothing.
-        unsafe { NSBeep() };
+        beep();
     }
+}
+
+/// Says that something cannot be done.
+pub(super) fn beep() {
+    // SAFETY: it takes nothing.
+    unsafe { NSBeep() };
 }
 
 /// A name for a picture taken at `time` that nothing in `directory` has.

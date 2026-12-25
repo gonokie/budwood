@@ -25,10 +25,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lx::binder::Sender;
-use lx::binder::host::{BAD_VALUE, Callbacks, HostService, Objects, UNKNOWN_TRANSACTION};
+use lx::binder::host::{BAD_VALUE, Callbacks, HostService, Objects, OnReply, UNKNOWN_TRANSACTION};
 use lx::binder::parcel::{Parcel, Reader};
 use lx::fs::{Description, SocketType};
 
+use crate::apps;
 use crate::capture::{self, Asked, May, Planned};
 use crate::compositor::Layers;
 use crate::displays::{Displays, FIRST_STACK, Named, Other, Placed};
@@ -611,8 +612,10 @@ struct State {
     scene: Scene,
     /// How far the display is turned.
     turn: Turn,
-    /// Android's window manager, once it is there.
+    /// Android's window manager, and its service for tasks, once they are
+    /// there.
     manager: Option<u32>,
+    tasks: Option<u32>,
     /// What is in the buffers sent so far, by their IDs.
     pictures: HashMap<i64, Arc<Picture>>,
     /// Whether the next refresh will apply what waits.
@@ -1007,6 +1010,12 @@ impl Composer {
         let (mut news, frames, pictures) = {
             let mut state = lock(&self.state);
             let mut news = state.refresh(time.cast_signed(), period, &self.layers);
+            if let Some((manager, tasks)) = state.manager.zip(state.tasks) {
+                let ready = others.iter().filter_map(|other| other.take_task());
+                let calls =
+                    ready.flat_map(|(stack, task)| apps::settle(manager, tasks, stack, task));
+                news.calls.extend(calls);
+            }
             let displays = state.displays(self.size, &others);
             state.tell_windows(&mut news, &self.layers, displays, time.cast_signed());
             state.due = !state.waiting.is_empty();
@@ -1062,6 +1071,13 @@ impl Composer {
             };
             expected::expect(&callbacks, windows::WINDOW_MANAGER, Box::new(on_manager));
             let composer = Arc::downgrade(self);
+            let on_tasks = move |service| {
+                if let Some(composer) = composer.upgrade() {
+                    lock(&composer.state).tasks = Some(service);
+                }
+            };
+            expected::expect(&callbacks, apps::TASKS, Box::new(on_tasks));
+            let composer = Arc::downgrade(self);
             let on_permissions = move |service| {
                 if let Some(composer) = composer.upgrade() {
                     let mut state = lock(&composer.state);
@@ -1092,6 +1108,25 @@ impl Composer {
         );
         let callbacks = lock(&self.callbacks).clone();
         callbacks.send(vec![call], &[]);
+    }
+
+    /// Makes call `code` to Android's service for tasks, and gives `on_reply`
+    /// the reply, or nothing if the service is not there.
+    pub(crate) fn ask_tasks(&self, code: u32, call: Parcel, on_reply: OnReply) {
+        let Some(tasks) = lock(&self.state).tasks else {
+            on_reply(None);
+            return;
+        };
+        let callbacks = lock(&self.callbacks).clone();
+        callbacks.ask(tasks, code, call, on_reply);
+    }
+
+    /// Makes call `code` to it, if it is there, and waits for no reply.
+    pub(crate) fn tell_tasks(&self, code: u32, call: Parcel) {
+        if let Some(tasks) = lock(&self.state).tasks {
+            let callbacks = lock(&self.callbacks).clone();
+            callbacks.send(vec![(tasks, code, call)], &[]);
+        }
     }
 
     /// Android's input service is there, as `service`.

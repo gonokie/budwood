@@ -58,7 +58,7 @@ Processes, threads, signals and job control, starting in milliseconds
 > budwood is **alpha**: for trying out and contributing, not yet for everyday use.
 
 **Not yet:** a Mac window for each app, an easy way to install an APK, Google
-Play services, sound, a camera and Wi-Fi. Most third-party apps are untested.
+Play services, a microphone, a camera and Wi-Fi. Most third-party apps are untested.
 [The full list](docs/status.md).
 
 ## Get started

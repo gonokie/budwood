@@ -26,8 +26,8 @@ What it gives up:
 - **Every system call is written by hand.** Programs that need a call
   budwood lacks stop until it is added; compatibility grows issue by issue.
 - **What a kernel brings for free has to be built:** Binder
-  ([#8](https://github.com/gonokie/budwood/issues/8)), Android's compositor, a Vulkan driver, input and
-  networking have been; sound and Wi-Fi ([#285](https://github.com/gonokie/budwood/issues/285)) are still to come. See the
+  ([#8](https://github.com/gonokie/budwood/issues/8)), Android's compositor, a Vulkan driver, input,
+  networking and sound have been; Wi-Fi ([#285](https://github.com/gonokie/budwood/issues/285)) is still to come. See the
   [roadmap](roadmap.md).
 - **It is not a sandbox.** Programs act with your permissions; see
   [SECURITY.md](../SECURITY.md).

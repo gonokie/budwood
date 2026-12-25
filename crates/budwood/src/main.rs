@@ -312,7 +312,7 @@ fn run(
             // And no sound but the Mac's: audioserver mixes it if it runs, for
             // a speaker of budwood's.
             if hears {
-                let module = Arc::new(audio_hal::Module::default());
+                let module = Arc::new(audio_hal::Module::new(window.is_some()));
                 binder_services.extend(audio_hal::services(&module));
                 audio_module = Some(module);
             } else {

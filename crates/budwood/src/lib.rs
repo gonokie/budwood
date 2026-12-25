@@ -12,6 +12,7 @@ pub mod bpfloader;
 pub mod cli;
 pub mod compositor;
 pub mod connectivity;
+pub mod core_audio;
 pub mod data;
 mod dns;
 pub mod dnsresolver;

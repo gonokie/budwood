@@ -505,11 +505,21 @@ impl Setup {
 #[derive(Debug, Default)]
 pub struct Module {
     setup: Mutex<Setup>,
+    /// Whether the Mac plays its sound.
+    heard: bool,
     /// What audioserver runs in, whose memory a stream shares.
     kernel: OnceLock<Weak<Kernel>>,
 }
 
 impl Module {
+    /// A module whose sound the Mac plays if it is to be `heard`.
+    pub fn new(heard: bool) -> Self {
+        Self {
+            heard,
+            ..Self::default()
+        }
+    }
+
     /// Has streams wait and wake through `kernel`, where audioserver runs.
     pub fn attach(&self, kernel: &Arc<Kernel>) {
         let _ = self.kernel.set(Arc::downgrade(kernel));
@@ -541,7 +551,7 @@ impl Module {
         let Some(kernel) = self.kernel.get().and_then(Weak::upgrade) else {
             return Some(illegal_state("nothing runs"));
         };
-        let opened = Stream::new(frames).map(Arc::new).ok();
+        let opened = Stream::new(frames, self.heard).map(Arc::new).ok();
         let Some(stream) = opened.filter(|s| Arc::clone(s).serve(Arc::clone(&kernel)).is_ok())
         else {
             return Some(illegal_state("no memory or thread for a stream"));

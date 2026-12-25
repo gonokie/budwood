@@ -54,9 +54,10 @@ Options:
       --window         Show Android's display in a macOS window. Needs an
                        Android root. The mouse is a finger on it
       --app <PACKAGE>  Open the installed app PACKAGE, such as
-                       com.android.settings, in a macOS window of its own once
-                       Android has started, and show no phone. Closing its last
-                       window ends budwood. Needs what --window does
+                       com.android.settings, in a macOS window of its own, and
+                       show no phone. Apps of one root opened so share one
+                       Android, which starts with the first and ends a while
+                       after the last. Needs what --window does
       --network        Let programs use the Mac's network: TCP and UDP. They
                        reach each other on 127.0.0.1, but not the Mac itself,
                        and nothing outside can connect to them. The default
@@ -89,6 +90,9 @@ pub enum Command {
         window: bool,
         /// The app to show alone in windows, if one is.
         app: Option<String>,
+        /// The rate of the Mac's screen, if this is to run Android for the apps
+        /// that join it.
+        serves: Option<u16>,
         /// Whether the network was turned off, and so stays off for Android.
         offline: bool,
         /// Whether no program was given, and so Android starts.
@@ -132,6 +136,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
     let mut window = false;
     let mut app = None;
     let mut offline = false;
+    let mut serves = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(Command::Help),
@@ -141,6 +146,12 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
             Some("--app") => {
                 app = Some(parse_app(&args.next().ok_or("--app needs a value")?)?);
                 window = true;
+            }
+            // For budwood's own use, before the arguments of an app.
+            Some("--serve") => {
+                let value = args.next().ok_or("--serve needs a value")?;
+                let rate = value.to_str().and_then(|rate| rate.parse().ok());
+                serves = Some(rate.ok_or("invalid --serve value")?);
             }
             Some("--permissive") => config.permissive = true,
             Some("--memory") => {
@@ -181,14 +192,14 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
             }
             Some("--") => {
                 let program = args.next().ok_or("missing program")?;
-                let options = (root, sockets, vulkan, window, app, offline);
+                let options = (root, sockets, vulkan, window, app, offline, serves);
                 return Ok(run(config, options, program, args));
             }
             Some(option) if option.starts_with('-') => {
                 return Err(format!("unknown option {option}"));
             }
             _ => {
-                let options = (root, sockets, vulkan, window, app, offline);
+                let options = (root, sockets, vulkan, window, app, offline, serves);
                 return Ok(run(config, options, arg, args));
             }
         }
@@ -205,7 +216,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
             sockets.push(socket);
         }
     }
-    let options = (root, sockets, vulkan, window, app, offline);
+    let options = (root, sockets, vulkan, window, app, offline, serves);
     let zygote = ZYGOTE.iter().map(OsString::from);
     let mut command = run(config, options, "/system/bin/app_process64".into(), zygote);
     if let Command::Run { boots, .. } = &mut command {
@@ -231,11 +242,12 @@ type Options = (
     bool,
     Option<String>,
     bool,
+    Option<u16>,
 );
 
 fn run(
     config: Config,
-    (root, sockets, vulkan, window, app, offline): Options,
+    (root, sockets, vulkan, window, app, offline, serves): Options,
     program: OsString,
     rest: impl Iterator<Item = OsString>,
 ) -> Command {
@@ -248,6 +260,7 @@ fn run(
         window,
         app,
         offline,
+        serves,
         boots: false,
         program,
         args,
@@ -340,6 +353,20 @@ mod tests {
     }
 
     #[test]
+    fn android_may_run_for_apps_that_join() {
+        let serves = |args: &[&str]| match parse_strs(args) {
+            Ok(Command::Run { serves, .. }) => Ok(serves),
+            Ok(_) => unreachable!(),
+            Err(why) => Err(why),
+        };
+        let app = ["--serve", "120", "--root", "/r", "--app", "a.b"];
+        assert_eq!(serves(&app), Ok(Some(120)));
+        assert_eq!(serves(&app[2..]), Ok(None));
+        assert!(serves(&["--serve", "x", "p"]).is_err());
+        assert!(serves(&["--serve"]).is_err());
+    }
+
+    #[test]
     fn an_app_may_be_shown_alone() {
         let parsed = |args: &[&str]| match parse_strs(args) {
             Ok(Command::Run { window, app, .. }) => Ok((window, app)),
@@ -411,6 +438,7 @@ mod tests {
             window,
             app,
             offline,
+            serves: None,
             boots,
             program,
             args,

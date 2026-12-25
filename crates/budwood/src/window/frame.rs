@@ -12,7 +12,7 @@ use super::{
     DEACTIVATED, Id, Point, Rect, STYLE, TURNED, around, at_once, class, event, fit, objc_msgSend,
     sel_registerName, spin, string, turned,
 };
-use crate::input::{Button, Inputs};
+use crate::input::{Button, Input};
 use crate::turn::Turn;
 
 /// How far the body goes around the screen, and the buttons around that, in
@@ -399,7 +399,7 @@ impl Stage {
     /// Takes `event` if it is the mouse on the phone around the screen:
     /// presses its buttons, of which `held` is the one that is down, and
     /// moves the window by its body.
-    pub(super) fn hear(&self, event: Id, inputs: &Inputs, held: &mut Option<usize>) {
+    pub(super) fn hear(&self, event: Id, inputs: &dyn Input, held: &mut Option<usize>) {
         let release = |held: &mut Option<usize>| {
             if let Some(i) = held.take() {
                 inputs.button(BUTTONS[i].0, false);

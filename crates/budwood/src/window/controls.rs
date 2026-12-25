@@ -14,7 +14,7 @@ use super::{
     selector, string, turned,
 };
 use crate::bundle;
-use crate::input::{Button, Inputs};
+use crate::input::{Button, Input};
 
 #[link(name = "objc")]
 unsafe extern "C" {
@@ -62,9 +62,7 @@ unsafe extern "C" {
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFRelease(object: Id);
-}
+unsafe extern "C" {}
 
 /// What a control does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,10 +162,10 @@ const BUTTONS: [(Command, &CStr, &CStr); 3] = [
 ];
 
 /// What the controls act on. There is one window.
-static ACTS_ON: OnceLock<(Arc<Window>, Arc<Inputs>)> = OnceLock::new();
+static ACTS_ON: OnceLock<(Arc<Window>, Arc<dyn Input>)> = OnceLock::new();
 
 /// Has the controls act on `window` and `inputs`, from now on.
-pub(super) fn act_on(window: Arc<Window>, inputs: Arc<Inputs>) {
+pub(super) fn act_on(window: Arc<Window>, inputs: Arc<dyn Input>) {
     // Once: `window::run` does not return if there is a window.
     let _ = ACTS_ON.set((window, inputs));
 }
@@ -411,7 +409,7 @@ fn write_png(mut pixels: Vec<u32>, (width, height): (usize, usize), path: &Path)
     for object in [file, image, context, space] {
         if !object.is_null() {
             // SAFETY: made above, and not used again.
-            unsafe { CFRelease(object) };
+            unsafe { super::CFRelease(object) };
         }
     }
     written

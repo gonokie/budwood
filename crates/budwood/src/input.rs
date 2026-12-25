@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use lx::fs::Tmpfs;
 use lx::input::{ABS_MT_SLOT, Axis, Description, Device, Event, kind};
@@ -190,7 +190,7 @@ pub enum Button {
 }
 
 impl Button {
-    const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Home,
         Self::Back,
         Self::Recents,
@@ -214,6 +214,76 @@ impl Button {
             Self::Wake => 143,
         }
     }
+}
+
+/// What a window's mouse, trackpad and keys do things to.
+pub trait Input: std::fmt::Debug + Send + Sync {
+    /// `button` is pressed (`down`) or let go.
+    fn button(&self, button: Button, down: bool);
+
+    /// These fingers touch, or move there, and those that are none lift.
+    fn fingers(&self, fingers: [Option<(i32, i32)>; 2]);
+
+    /// Whether a finger touches.
+    fn is_touched(&self) -> bool;
+
+    /// The fingers lift, and Android takes back what they did.
+    fn take_back(&self);
+
+    /// The Mac's key `code` is pressed (`down`) or let go. A key it has no
+    /// Linux key for does nothing, nor one that already is as it says.
+    fn key(&self, code: u16, down: bool);
+
+    /// Whether the Mac's key `code` is down.
+    fn is_down(&self, code: u16) -> bool;
+
+    /// Lets go of everything, as when the window is no longer the one used.
+    fn release(&self);
+
+    /// The finger touches `x`, `y`, or moves there, and no other does.
+    fn touch(&self, x: i32, y: i32) {
+        self.fingers([Some((x, y)), None]);
+    }
+
+    /// The fingers lift, if any touch.
+    fn lift(&self) {
+        self.fingers([None; 2]);
+    }
+}
+
+/// How many displays there may be besides the first: Android finds their
+/// touchscreens as it starts.
+pub(crate) const MOST: usize = 8;
+/// The ID of the first of them.
+pub(crate) const FIRST: i64 = 2;
+/// What each of them is touched with, by its place.
+static BESIDE: OnceLock<Vec<Inputs>> = OnceLock::new();
+
+/// Makes what displays beside the first, which `main` is for, are touched with.
+pub fn prepare(main: &Inputs) {
+    // Their sizes are set once they are there.
+    let beside = |id| main.beside(id, (1, 1));
+    // There is one Android.
+    let _ = BESIDE.set((FIRST..).take(MOST).map(beside).collect());
+}
+
+/// The IDs of those displays.
+pub fn ids() -> impl Iterator<Item = i64> {
+    (FIRST..).take(BESIDE.get().map_or(0, Vec::len))
+}
+
+/// Their touchscreens.
+pub fn touchscreens() -> Vec<Arc<Device>> {
+    let inputs = BESIDE.get().into_iter().flatten();
+    inputs
+        .map(|inputs| Arc::clone(inputs.touchscreen()))
+        .collect()
+}
+
+/// What display `id` is touched with.
+pub(crate) fn beside(id: i64) -> Option<&'static Inputs> {
+    let place = usize::try_from(id - FIRST).ok()?;
+    BESIDE.get()?.get(place)
 }
 
 /// The fingers on the touchscreen.
@@ -364,11 +434,6 @@ impl Inputs {
         [&self.touchscreen, &self.keyboard, &self.buttons].map(Arc::clone)
     }
 
-    /// `button` is pressed (`down`) or let go.
-    pub fn button(&self, button: Button, down: bool) {
-        self.buttons.send(&[(kind::KEY, button.key(), down.into())]);
-    }
-
     /// A file system for [`DIRECTORY`], with the devices' names in it for
     /// programs to find, and those of the touchscreens of the displays `ids`.
     pub fn directory(ids: impl IntoIterator<Item = i64>) -> io::Result<Arc<Tmpfs>> {
@@ -380,14 +445,14 @@ impl Inputs {
         }
         Ok(tmpfs)
     }
+}
 
-    /// The finger touches `x`, `y`, or moves there, and no other does.
-    pub fn touch(&self, x: i32, y: i32) {
-        self.fingers([Some((x, y)), None]);
+impl Input for Inputs {
+    fn button(&self, button: Button, down: bool) {
+        self.buttons.send(&[(kind::KEY, button.key(), down.into())]);
     }
 
-    /// These fingers touch, or move there, and those that are none lift.
-    pub fn fingers(&self, fingers: [Option<(i32, i32)>; 2]) {
+    fn fingers(&self, fingers: [Option<(i32, i32)>; 2]) {
         let fingers = fingers.map(|finger| finger.map(|at| self.on_device(at)));
         // Every update leaves it consistent.
         let mut touch = self.touch.lock().unwrap_or_else(PoisonError::into_inner);
@@ -420,19 +485,12 @@ impl Inputs {
         self.touchscreen.send(&happened);
     }
 
-    /// Whether a finger touches.
-    pub fn is_touched(&self) -> bool {
+    fn is_touched(&self) -> bool {
         let touch = self.touch.lock().unwrap_or_else(PoisonError::into_inner);
         touch.fingers != [None; 2]
     }
 
-    /// The fingers lift, if any touch.
-    pub fn lift(&self) {
-        self.fingers([None; 2]);
-    }
-
-    /// The fingers lift, and Android takes back what they did.
-    pub fn take_back(&self) {
+    fn take_back(&self) {
         let of_each = |tool: i32, of: [bool; 2]| {
             let mut touch = self.touch.lock().unwrap_or_else(PoisonError::into_inner);
             let mut happened: Vec<Event> = Vec::new();
@@ -453,9 +511,7 @@ impl Inputs {
         of_each(FINGER, touching);
     }
 
-    /// The Mac's key `code` is pressed (`down`) or let go. A key it has no
-    /// Linux key for does nothing, nor one that already is as it says.
-    pub fn key(&self, code: u16, down: bool) {
+    fn key(&self, code: u16, down: bool) {
         let Some(&(_, key)) = KEYS.iter().find(|&&(mac, _)| mac == code) else {
             return;
         };
@@ -470,15 +526,13 @@ impl Inputs {
         }
     }
 
-    /// Whether the Mac's key `code` is down.
-    pub fn is_down(&self, code: u16) -> bool {
+    fn is_down(&self, code: u16) -> bool {
         let keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         KEYS.iter()
             .any(|&(mac, key)| mac == code && keys.contains(&key))
     }
 
-    /// Lets go of everything, as when the window is no longer the one used.
-    pub fn release(&self) {
+    fn release(&self) {
         self.lift();
         let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         let up: Vec<Event> = keys.iter().map(|&key| (kind::KEY, key, 0)).collect();

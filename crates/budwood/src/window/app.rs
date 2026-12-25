@@ -6,24 +6,23 @@
 //!
 //! An app may be all there is to see (`--app`): its window is there from the
 //! start, the phone's is never shown, and budwood ends with the last window.
+//! Another budwood runs Android then (`far.rs`).
 
 use std::ffi::{CString, c_char, c_void};
 use std::ptr::{null_mut, without_provenance_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use lx::input::Device;
-
 use super::controls::beep;
 use super::{
-    Ask, BUFFERED, Face, Frames, Id, Point, Rect, STYLE, after, class, hear, kCAGravityTopLeft,
-    now, objc_msgSend, pooled, rate, sel_registerName, selector, soon, string,
+    Ask, BUFFERED, Face, Frames, Id, Point, Rect, STYLE, Surface, after, class, hear,
+    kCAGravityTopLeft, now, objc_msgSend, pooled, rate, sel_registerName, selector, soon, string,
 };
-use crate::apps::{Apps, Launcher, Task};
+use crate::apps::{Launcher, Manage, Task};
 use crate::bundle::{self, Setup};
-use crate::compositor::Display;
+use crate::compositor::{Display, HEADLESS};
 use crate::gestures::Gestures;
-use crate::input::Inputs;
+use crate::input::{self, FIRST, Input, MOST};
 use crate::labels::{self, Label};
 use crate::scene::{Frame, Screen};
 use crate::turn::Turn;
@@ -40,11 +39,8 @@ unsafe extern "C" {
     ) -> bool;
 }
 
-/// How many there may be: Android finds their touchscreens as it starts.
-const MOST: usize = 8;
-/// The first display's ID, and that of the first of these.
-const PHONE: i64 = 1;
-const FIRST: i64 = PHONE + 1;
+/// The first display's ID.
+const PHONE: i64 = FIRST - 1;
 /// `NSWindowStyleMaskResizable`.
 const RESIZABLE: u64 = 8;
 /// A new window's size, and the smallest one may have, in points: about a
@@ -103,12 +99,10 @@ unsafe impl Send for App {}
 // SAFETY: as above.
 unsafe impl Sync for App {}
 
-/// What each display's window is touched with, by its place.
-static INPUTS: OnceLock<Vec<Inputs>> = OnceLock::new();
 /// The windows there are.
 static OPEN: Mutex<Vec<Arc<App>>> = Mutex::new(Vec::new());
 /// What puts apps on their displays, once Android runs.
-static APPS: OnceLock<Apps> = OnceLock::new();
+static APPS: OnceLock<Box<dyn Manage>> = OnceLock::new();
 /// The app that is all there is to see, if one is.
 static ALONE: OnceLock<String> = OnceLock::new();
 /// What budwood was started with, as Android's root, where apps' names are.
@@ -121,23 +115,10 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The IDs of the displays there may be for apps.
-pub fn ids() -> impl Iterator<Item = i64> {
-    (FIRST..).take(INPUTS.get().map_or(0, Vec::len))
-}
-
-/// Their touchscreens.
-pub fn touchscreens() -> Vec<Arc<Device>> {
-    let inputs = INPUTS.get().into_iter().flatten();
-    inputs
-        .map(|inputs| Arc::clone(inputs.touchscreen()))
-        .collect()
-}
-
 /// Has the windows be `apps`'s.
-pub fn serve(apps: Apps) {
+pub fn serve(apps: impl Manage + 'static) {
     // There is one compositor, which says so once.
-    let _ = APPS.set(apps);
+    let _ = APPS.set(Box::new(apps));
 }
 
 /// Shows only the app `package`, if there is one, of those `setup` has.
@@ -227,7 +208,7 @@ unsafe extern "C" fn found(answer: *mut c_void) {
     let waits = is_alone() && app.id.get().is_none();
     let launcher = match answer.what {
         Some(Some(launcher)) => launcher,
-        Some(None) if waits => fail(&app.package, "Android has no such app that opens"),
+        Some(None) if waits => cannot_open(&app.package, "Android has no such app that opens"),
         Some(None) => return,
         None => return app.ask_later(answer.tries, waits),
     };
@@ -240,7 +221,7 @@ unsafe extern "C" fn found(answer: *mut c_void) {
         None => app.ask_later(answer.tries, false),
     }
     if waits && let Some(apps) = APPS.get() {
-        pooled(|| app.plug(apps, None));
+        pooled(|| app.plug(apps.as_ref(), None));
         app.start(&launcher, 0);
     }
 }
@@ -265,7 +246,7 @@ unsafe extern "C" fn started(answer: *mut c_void) {
     } = answer;
     match what {
         None => app.watch(STARTS),
-        Some(_) if tries >= TRIES => fail(&app.package, "Android does not start it"),
+        Some(_) if tries >= TRIES => cannot_open(&app.package, "Android does not start it"),
         Some(what) => {
             let tries = tries + 1;
             let again = Answer {
@@ -278,19 +259,42 @@ unsafe extern "C" fn started(answer: *mut c_void) {
     }
 }
 
+/// The refresh rate of the Mac's screen that the app alone is on.
+pub(super) fn hertz() -> u16 {
+    open_ones().first().map_or(HEADLESS.hertz, |app| app.hertz)
+}
+
+/// Shows `picture`, if it is another one, in the window of the app that is
+/// alone: turned by `turn`, and of anything if it is `filled`.
+pub(super) fn present(picture: Option<&Surface>, turn: Turn, filled: bool) {
+    if let Some(app) = open_ones().first() {
+        if let Some(picture) = picture {
+            picture.show(app.layer);
+        }
+        app.showed(turn, filled);
+    }
+}
+
 /// Ends budwood, as the app that is all there is to see cannot be shown.
-fn fail(package: &str, why: &str) -> ! {
-    let why = format!("cannot open {package}: {why}");
+fn cannot_open(package: &str, why: &str) -> ! {
+    fail(&format!("cannot open {package}: {why}"))
+}
+
+/// Ends budwood, saying `why`.
+pub(super) fn fail(why: &str) -> ! {
     eprintln!("budwood: {why}");
     if bundle::is_own() {
-        super::alert(&why);
+        super::alert(why);
     }
     std::process::exit(super::FAILED);
 }
 
-fn inputs(id: i64) -> Option<&'static Inputs> {
-    let place = usize::try_from(id - FIRST).ok()?;
-    INPUTS.get()?.get(place)
+/// What display `id` is touched with.
+fn inputs(id: i64) -> Option<&'static dyn Input> {
+    if is_alone() {
+        return Some(&**super::far::far());
+    }
+    input::beside(id).map(|inputs| inputs as &dyn Input)
 }
 
 fn open_ones() -> Vec<Arc<App>> {
@@ -302,11 +306,8 @@ fn of(window: Id) -> Option<Arc<App>> {
     open_ones().into_iter().find(|app| app.window == window)
 }
 
-/// Prepares for windows beside `phone`, which `main` is touched and typed in.
-pub(super) fn prepare(phone: Id, main: &Inputs) {
-    // Their sizes are set once they are there.
-    let beside = |id| main.beside(id, (1, 1));
-    let _ = INPUTS.set((FIRST..).take(MOST).map(beside).collect());
+/// Prepares for windows beside `phone`.
+pub(super) fn prepare(phone: Id) {
     // SAFETY: a new class of a name of budwood's own, made once.
     let made = unsafe { objc_allocateClassPair(class(c"NSObject"), c"BudwoodApps".as_ptr(), 0) };
     let hears: [(_, unsafe extern "C" fn(Id, Id, Id)); 3] = [
@@ -398,6 +399,15 @@ unsafe extern "C" fn appear(id: *mut c_void) {
                 send!(app.window, c"makeKeyAndOrderFront:", null_mut() => Id; ());
             }
         });
+        // Another Mac app, which may show an app of the same Android, keeps
+        // the keyboard. This one gets it once it is used.
+        let is_used = pooled(|| {
+            let mac = send!(class(c"NSApplication"), c"sharedApplication"; Id);
+            send!(mac, c"isActive"; bool)
+        });
+        if is_alone() && !is_used {
+            return;
+        }
         // The app may have heard that it lost the keyboard on the display it
         // left after it got it on this one. So it gets it again.
         if let Some(apps) = APPS.get() {
@@ -494,7 +504,7 @@ unsafe extern "C" fn open(task: *mut c_void) {
     let opened = pooled(|| {
         let (apps, task) = (APPS.get()?, task?);
         let app = App::make(&task.package)?;
-        app.plug(apps, Some(&task));
+        app.plug(apps.as_ref(), Some(&task));
         app.watch(STARTS);
         app.ask(0);
         Some(())
@@ -733,7 +743,7 @@ impl App {
             };
             again.send(Some(RETRY), ask_again);
         } else if waits {
-            fail(&self.package, "Android does not say what opens it");
+            cannot_open(&self.package, "Android does not say what opens it");
         }
     }
 
@@ -756,7 +766,7 @@ impl App {
     }
 
     /// Has `apps` show it on a display, with `task` if there is one yet.
-    fn plug(self: &Arc<Self>, apps: &Apps, task: Option<&Task>) {
+    fn plug(self: &Arc<Self>, apps: &dyn Manage, task: Option<&Task>) {
         let (width, height) = self.size();
         #[expect(
             clippy::cast_possible_truncation,
@@ -772,7 +782,7 @@ impl App {
         let id = apps.open(display, self.clone(), task);
         // It is not shown anything before Android heard of it.
         let _ = self.id.set(id);
-        if let Some(inputs) = inputs(id) {
+        if let Some(inputs) = input::beside(id) {
             inputs.resize((width, height));
         }
     }
@@ -805,7 +815,7 @@ impl App {
         let Some((apps, &id)) = APPS.get().zip(self.id.get()) else {
             return;
         };
-        if let Some(inputs) = inputs(id) {
+        if let Some(inputs) = input::beside(id) {
             inputs.resize(size);
         }
         apps.resize(id, size);
@@ -894,10 +904,23 @@ unsafe extern "C" fn let_go(object: *mut c_void) {
 impl Screen for App {
     fn show(&self, frame: Frame, size: (usize, usize), turn: Turn) {
         let fills = !frame.is_empty();
+        lock(&self.frames).show(frame, turn.size(size), self.layer);
+        self.showed(turn, fills);
+    }
+
+    fn when_turned(&self, _: Ask) {}
+
+    fn light(&self, _: bool) {}
+
+    fn hertz(&self) -> u16 {
+        self.hertz
+    }
+}
+
+impl App {
+    /// It shows something else, turned by `turn`: anything, if it `fills`.
+    fn showed(&self, turn: Turn, fills: bool) {
         self.turn.store(turn.rotation(), Ordering::Relaxed);
-        let mut frames = lock(&self.frames);
-        frames.show(frame, turn.size(size), self.layer);
-        drop(frames);
         if self.filled.swap(fills, Ordering::Relaxed) == fills {
             return;
         }
@@ -909,13 +932,5 @@ impl Screen for App {
         {
             soon(appear, without_provenance_mut(number(id)));
         }
-    }
-
-    fn when_turned(&self, _: Ask) {}
-
-    fn light(&self, _: bool) {}
-
-    fn hertz(&self) -> u16 {
-        self.hertz
     }
 }

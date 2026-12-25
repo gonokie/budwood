@@ -10,6 +10,12 @@ then beta.
 
 ### Added
 
+- Mac apps made of Android apps, and apps opened with `--app`, share one Android
+  for each root, so several can be open at once. The first starts it, and it
+  ends 30 seconds after the last has closed. Each app is a process of its own,
+  with its own place in the Dock. Android's messages go to a file in
+  `~/Library/Logs/budwood`. Mac apps made before this have to be made again
+  ([#438](https://github.com/gonokie/budwood/issues/438)).
 - Make Mac App, in the File menu, makes a Mac app of the Android app whose
   window is in front, in the user's Applications folder. It has the app's name
   and icon and opens with a double-click. `--root DIR` with `--app PACKAGE` or
@@ -585,6 +591,8 @@ then beta.
 
 ### Fixed
 
+- Resizing an app's window no longer keeps the memory of its old pictures, about
+  15 MB each time ([#438](https://github.com/gonokie/budwood/issues/438)).
 - Android froze now and then when another of budwood's windows was used
   ([#433](https://github.com/gonokie/budwood/issues/433)).
 - Android no longer waits 4 seconds for a picture of its screen when it turns

@@ -53,7 +53,7 @@ verifiable program or workload you can run.
 
 - **Android's framework:** Zygote and `system_server` ([#68](https://github.com/gonokie/budwood/issues/68)), with budwood answering for the daemons and hardware a phone would have, and the guest's own users, permissions, capabilities, mounts, control groups and `seccomp` filters.
 - **Screen:** a compositor that draws every program's layers in a macOS window at 60 frames a second ([#300](https://github.com/gonokie/budwood/issues/300), [#312](https://github.com/gonokie/budwood/issues/312)), and a Vulkan driver for Android on the Mac's GPU ([#286](https://github.com/gonokie/budwood/issues/286)).
-- **Apps as Mac apps:** a window for each app ([#427](https://github.com/gonokie/budwood/issues/427)), with no phone around it ([#428](https://github.com/gonokie/budwood/issues/428)), and Mac apps made of them ([#436](https://github.com/gonokie/budwood/issues/436)).
+- **Apps as Mac apps:** a window for each app ([#427](https://github.com/gonokie/budwood/issues/427)), with no phone around it ([#428](https://github.com/gonokie/budwood/issues/428)), and Mac apps made of them ([#436](https://github.com/gonokie/budwood/issues/436)) that share one Android ([#438](https://github.com/gonokie/budwood/issues/438)).
 - **Input:** the Mac's mouse and keyboard ([#304](https://github.com/gonokie/budwood/issues/304)).
 - **Shared storage:** photos and files, with Android's media service deciding who may open what ([#336](https://github.com/gonokie/budwood/issues/336)).
 - **Networking:** sockets, a loopback of the guests' own, name lookups and Android's view of the network ([#376](https://github.com/gonokie/budwood/issues/376), [#377](https://github.com/gonokie/budwood/issues/377), [#378](https://github.com/gonokie/budwood/issues/378), [#379](https://github.com/gonokie/budwood/issues/379)); see [design record 3](design/0003-networking.md).
@@ -62,7 +62,7 @@ verifiable program or workload you can run.
 
 ## Up next
 
-- **M2d:** one Android shared by all the apps that are open, copy and paste with the Mac, and close to no work while nothing moves ([#107](https://github.com/gonokie/budwood/issues/107)).
+- **M2d:** a budwood app to open and install Android apps ([#439](https://github.com/gonokie/budwood/issues/439)), copy and paste with the Mac, and close to no work while nothing moves ([#107](https://github.com/gonokie/budwood/issues/107)).
 - **M2c's follow-ups:** a test that builds an APK and runs it ([#69](https://github.com/gonokie/budwood/issues/69)), and starting apps from a saved Zygote, so that one opens in well under a second ([#158](https://github.com/gonokie/budwood/issues/158)).
 - **Later:** Wi-Fi ([#285](https://github.com/gonokie/budwood/issues/285)) and apps that need Google's services ([#340](https://github.com/gonokie/budwood/issues/340)).
 

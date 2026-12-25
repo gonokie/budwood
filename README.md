@@ -57,7 +57,7 @@ Processes, threads, signals and job control, starting in milliseconds
 > [!NOTE]
 > budwood is **alpha**: for trying out and contributing, not yet for everyday use.
 
-**Not yet:** several Mac apps on one Android, an easy way to install an APK, Google
+**Not yet:** an easy way to install an APK, Google
 Play services, a microphone, a camera and Wi-Fi. Most third-party apps are untested.
 [The full list](docs/status.md).
 

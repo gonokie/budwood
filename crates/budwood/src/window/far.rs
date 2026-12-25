@@ -1,0 +1,371 @@
+//! The Android that another budwood runs, for the app that is all there is to
+//! see here.
+//!
+//! What the window does is said to that one, and what it says is done to the
+//! window ([`crate::link`]). It is started if there is none yet.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::ffi::OsString;
+use std::fs::File;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use super::{LIT, Surface, app};
+use crate::apps::{Launcher, Manage, OnLauncher, OnStart, OnTask, OnUse, Task};
+use crate::bundle::Setup;
+use crate::compositor::Display;
+use crate::input::{Button, FIRST, Input};
+use crate::link::{Link, Message, PROTOCOL, talk};
+use crate::port::Named;
+use crate::scene::Screen;
+use crate::serving;
+use crate::turn::Turn;
+
+/// How long a budwood that was started may take to listen, and how long to
+/// wait before looking again.
+const STARTS: Duration = Duration::from_secs(10);
+const LOOKS: Duration = Duration::from_millis(20);
+/// How long to look on for one that another app started, once this one's has
+/// ended.
+const ENDED: Duration = Duration::from_secs(1);
+/// How often to start anew if the one there was about to end.
+const TRIES: usize = 3;
+/// How many pictures are kept: the one shown, and the one before, which the
+/// window server may still read.
+const KEPT: usize = 2;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Every update leaves the state consistent.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What waits for an answer.
+enum Waits {
+    Opens(OnLauncher),
+    Started(OnStart),
+    Used(OnUse),
+}
+
+impl std::fmt::Debug for Waits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Opens(_) => "Opens",
+            Self::Started(_) => "Started",
+            Self::Used(_) => "Used",
+        })
+    }
+}
+
+/// That Android.
+#[derive(Debug, Default)]
+pub(super) struct Far {
+    link: OnceLock<Link>,
+    asked: AtomicU32,
+    waits: Mutex<HashMap<u32, Waits>>,
+    /// What is pressed on this window.
+    touched: AtomicBool,
+    keys: Mutex<BTreeSet<u16>>,
+}
+
+/// The one there is.
+pub(super) fn far() -> &'static Arc<Far> {
+    static FAR: OnceLock<Arc<Far>> = OnceLock::new();
+    FAR.get_or_init(Arc::default)
+}
+
+impl Far {
+    fn say(&self, message: Message) {
+        // Nothing is to be done before it is there.
+        if let Some(link) = self.link.get() {
+            link.say(message);
+        }
+    }
+
+    /// Asks what `message` makes of a number for it, for `waits`.
+    fn ask(&self, waits: Waits, message: impl FnOnce(u32) -> Message) {
+        let asked = self.asked.fetch_add(1, Ordering::Relaxed);
+        lock(&self.waits).insert(asked, waits);
+        self.say(message(asked));
+    }
+
+    fn answered(&self, asked: u32) -> Option<Waits> {
+        lock(&self.waits).remove(&asked)
+    }
+}
+
+impl Manage for Arc<Far> {
+    fn front(&self, on_task: OnTask) {
+        // The app here is all there is to see.
+        on_task(None);
+    }
+
+    fn open(&self, display: Display, _: Arc<dyn Screen>, _: Option<&Task>) -> i64 {
+        self.say(Message::Open {
+            width: display.width,
+            height: display.height,
+            dpi: display.dpi,
+            hertz: display.hertz,
+        });
+        // It has one, whichever ID Android knows it by.
+        FIRST
+    }
+
+    fn launcher(&self, package: &str, on_launcher: OnLauncher) {
+        self.ask(Waits::Opens(on_launcher), |asked| Message::WhatOpens {
+            asked,
+            package: package.to_owned(),
+        });
+    }
+
+    fn start(&self, _: i64, launcher: &Launcher, on_start: OnStart) {
+        self.ask(Waits::Started(on_start), |asked| Message::Start {
+            asked,
+            package: launcher.package.clone(),
+            class: launcher.class.clone(),
+        });
+    }
+
+    fn resize(&self, _: i64, (width, height): (i32, i32)) {
+        self.say(Message::Resize { width, height });
+    }
+
+    fn close(&self, _: i64) {
+        // This process ends with its window, and the other hears of that.
+    }
+
+    fn is_used(&self, _: i64, on_use: OnUse) {
+        self.ask(Waits::Used(on_use), |asked| Message::IsUsed { asked });
+    }
+
+    fn focus(&self, id: i64) {
+        self.say(Message::Focus { here: id == FIRST });
+    }
+}
+
+impl Input for Far {
+    fn button(&self, button: Button, down: bool) {
+        let which = Button::ALL.iter().position(|&other| other == button);
+        let which = which.and_then(|which| u8::try_from(which).ok());
+        self.say(Message::Button {
+            which: which.expect("one of few"),
+            down,
+        });
+    }
+
+    fn fingers(&self, fingers: [Option<(i32, i32)>; 2]) {
+        let touches = fingers != [None; 2];
+        if self.touched.swap(touches, Ordering::Relaxed) || touches {
+            let [first, second] = fingers;
+            self.say(Message::Fingers { first, second });
+        }
+    }
+
+    fn is_touched(&self) -> bool {
+        self.touched.load(Ordering::Relaxed)
+    }
+
+    fn take_back(&self) {
+        if self.touched.swap(false, Ordering::Relaxed) {
+            self.say(Message::TakeBack {});
+        }
+    }
+
+    fn key(&self, code: u16, down: bool) {
+        let mut keys = lock(&self.keys);
+        let changed = if down {
+            keys.insert(code)
+        } else {
+            keys.remove(&code)
+        };
+        if changed {
+            self.say(Message::Key { code, down });
+        }
+    }
+
+    fn is_down(&self, code: u16) -> bool {
+        lock(&self.keys).contains(&code)
+    }
+
+    fn release(&self) {
+        let touched = self.touched.swap(false, Ordering::Relaxed);
+        let keys = std::mem::take(&mut *lock(&self.keys));
+        // Others may have keys down, which these are shared with.
+        if touched || !keys.is_empty() {
+            self.say(Message::Release {});
+        }
+    }
+}
+
+/// Joins the Android of `setup`, or starts one with `arguments`, and does what
+/// it says for as long as it runs. Gives why it cannot go on.
+pub(super) fn join(setup: &Setup, arguments: &[OsString]) -> String {
+    for _ in 0..TRIES {
+        let port = format!("io.github.gonokie.budwood.app.{}", std::process::id());
+        let Some(pictures) = Named::new(&port) else {
+            return "macOS does not let budwood share pictures".into();
+        };
+        let (link, mut heard) = match connect(setup, arguments).map(talk) {
+            Ok(Ok(both)) => both,
+            Ok(Err(e)) => return format!("cannot reach Android: {e}"),
+            Err(why) => return why,
+        };
+        link.say(Message::Hello {
+            protocol: PROTOCOL,
+            network: serving::network(setup),
+            port,
+        });
+        match heard.next() {
+            Some(Message::Welcome { up, lit }) => {
+                let far = far();
+                // It is welcome once.
+                let _ = far.link.set(link);
+                LIT.store(lit, Ordering::Relaxed);
+                app::serve(Arc::clone(far));
+                if up {
+                    app::android_is_up();
+                }
+                let mut shows = Shows {
+                    pictures,
+                    has: HashMap::new(),
+                    kept: VecDeque::new(),
+                };
+                while let Some(message) = heard.next() {
+                    if let Err(why) = shows.take(message, far) {
+                        return why;
+                    }
+                }
+                return "Android has ended".into();
+            }
+            Some(Message::Refused { why }) => return why,
+            // It was about to end.
+            _ => {}
+        }
+    }
+    "Android ends as soon as it starts".into()
+}
+
+/// The pictures the window shows.
+struct Shows {
+    pictures: Named,
+    has: HashMap<u32, Surface>,
+    /// Those that may be on the screen, the latest last.
+    kept: VecDeque<u32>,
+}
+
+impl Shows {
+    /// Does what `message` says, or gives why it cannot.
+    fn take(&mut self, message: Message, far: &Far) -> Result<(), String> {
+        match message {
+            Message::Refused { why } => return Err(why),
+            Message::Up {} => app::android_is_up(),
+            Message::Lit { on } => LIT.store(on, Ordering::Relaxed),
+            Message::Opens { asked, known } => {
+                if let Some(Waits::Opens(on_launcher)) = far.answered(asked) {
+                    let launcher = |(package, class)| Launcher { package, class };
+                    on_launcher(known.map(|names| names.map(launcher)));
+                }
+            }
+            Message::Started { asked, has } => {
+                if let Some(Waits::Started(on_start)) = far.answered(asked) {
+                    on_start(has);
+                }
+            }
+            Message::Used { asked, known } => {
+                if let Some(Waits::Used(on_use)) = far.answered(asked) {
+                    on_use(known);
+                }
+            }
+            Message::Lent { number, first } => {
+                if first {
+                    // The layer keeps the one it shows.
+                    self.has.clear();
+                    self.kept.clear();
+                }
+                let right = self.pictures.receive();
+                let surface = right.and_then(|right| Surface::from_right(&right));
+                let surface = surface.ok_or("Android's pictures do not arrive")?;
+                self.has.insert(number, surface);
+            }
+            Message::Shows {
+                number,
+                turn,
+                filled,
+            } => {
+                let picture = number.and_then(|number| self.has.get(&number));
+                let turn = Turn::from_rotation(turn).unwrap_or_default();
+                app::present(picture, turn, filled);
+                if let Some(number) = number {
+                    self.kept.retain(|&other| other != number);
+                    self.kept.push_back(number);
+                }
+                while self.kept.len() > KEPT {
+                    let number = self.kept.pop_front().expect("more than none");
+                    far.say(Message::Returned { number });
+                }
+            }
+            // What only an app says.
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Reaches the budwood that runs the Android of `setup`, or one started with
+/// `arguments`.
+fn connect(setup: &Setup, arguments: &[OsString]) -> Result<UnixStream, String> {
+    let path = serving::socket(&setup.root)
+        .ok_or_else(|| format!("root {} is not a directory", setup.root.display()))?;
+    let start = Instant::now();
+    let (mut started, mut ended) = (None, None);
+    loop {
+        if let Ok(stream) = UnixStream::connect(&path) {
+            return Ok(stream);
+        }
+        let (child, log) = match &mut started {
+            Some(started) => started,
+            None => started.insert(launch(&setup.root, arguments)?),
+        };
+        // Another app may have started one at the same time, which this one's
+        // has made way for.
+        if !matches!(child.try_wait(), Ok(None)) {
+            ended.get_or_insert_with(Instant::now);
+        }
+        let has_ended = ended.is_some_and(|ended: Instant| ended.elapsed() > ENDED);
+        if has_ended || start.elapsed() > STARTS {
+            // Most likely a phone's window has it.
+            serving::claim(&setup.root)?;
+            return Err(format!("Android did not start. {} says why", log.display()));
+        }
+        std::thread::sleep(LOOKS);
+    }
+}
+
+/// Starts a budwood that runs Android, and gives where it writes what happens.
+fn launch(root: &Path, arguments: &[OsString]) -> Result<(Child, PathBuf), String> {
+    let home = std::env::home_dir().ok_or("there is no home folder")?;
+    let logs = home.join("Library/Logs/budwood");
+    let name = serving::name(root).unwrap_or_default();
+    let log = logs.join(format!("android-{name}.log"));
+    let failed = |e| format!("cannot write {}: {e}", log.display());
+    std::fs::create_dir_all(&logs).map_err(failed)?;
+    let file = File::create(&log).map_err(failed)?;
+    let again = file.try_clone().map_err(failed)?;
+    let program = std::env::current_exe().map_err(|e| format!("cannot find budwood: {e}"))?;
+    let child = Command::new(program)
+        .arg("--serve")
+        .arg(app::hertz().to_string())
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(file)
+        .stderr(again)
+        // Control-C in a Terminal is for the app alone.
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("cannot start Android: {e}"))?;
+    Ok((child, log))
+}

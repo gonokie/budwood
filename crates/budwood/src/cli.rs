@@ -23,8 +23,11 @@ pub const USAGE: &str = "\
 Run an AArch64 Linux program on macOS.
 
 Usage: budwood [OPTIONS] <PROGRAM> [ARGS...]
+       budwood --root <DIR> --app <PACKAGE> [OPTIONS]
+       budwood --root <DIR> --window [OPTIONS]
 
-PROGRAM is a path in the guest's file system: under --root if given.
+PROGRAM is a path in the guest's file system: under --root if given. Without
+one, --app and --window start Android, as its init would start Zygote.
 
 Options:
       --root <DIR>     Use DIR as the guest's root directory [default: /]
@@ -88,6 +91,8 @@ pub enum Command {
         app: Option<String>,
         /// Whether the network was turned off, and so stays off for Android.
         offline: bool,
+        /// Whether no program was given, and so Android starts.
+        boots: bool,
         /// The program's guest path.
         program: OsString,
         /// Its arguments, including `argv[0]`.
@@ -188,8 +193,35 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
             }
         }
     }
-    Err("missing program".into())
+    if !window || root.is_none() {
+        return Err("missing program".into());
+    }
+    // As init starts Zygote.
+    config.permissive = true;
+    config.null_stdio = true;
+    for name in ["zygote", "usap_pool_primary:seqpacket"] {
+        let socket = parse_socket(&name.into())?;
+        if !sockets.iter().any(|other| other.name == socket.name) {
+            sockets.push(socket);
+        }
+    }
+    let options = (root, sockets, vulkan, window, app, offline);
+    let zygote = ZYGOTE.iter().map(OsString::from);
+    let mut command = run(config, options, "/system/bin/app_process64".into(), zygote);
+    if let Command::Run { boots, .. } = &mut command {
+        *boots = true;
+    }
+    Ok(command)
 }
+
+/// Zygote's arguments, as its `.rc` file has them.
+const ZYGOTE: [&str; 5] = [
+    "-Xzygote",
+    "/system/bin",
+    "--zygote",
+    "--start-system-server",
+    "--socket-name=zygote",
+];
 
 /// The options besides [`Config`]'s, in [`Command::Run`]'s order.
 type Options = (
@@ -216,6 +248,7 @@ fn run(
         window,
         app,
         offline,
+        boots: false,
         program,
         args,
     }
@@ -280,6 +313,30 @@ mod tests {
 
     fn parse_strs(args: &[&str]) -> Result<Command, String> {
         parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn android_starts_without_a_program() {
+        let args = ["--root", "/r", "--app", "a.b"];
+        let Ok(Command::Run {
+            config,
+            sockets,
+            boots,
+            program,
+            args,
+            ..
+        }) = parse_strs(&args)
+        else {
+            panic!("expected Run");
+        };
+        assert!(boots && config.permissive && config.null_stdio);
+        let names: Vec<_> = sockets.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["zygote", "usap_pool_primary"]);
+        assert_eq!(program, "/system/bin/app_process64");
+        assert_eq!((args.len(), &args[0]), (6, &program));
+        for few in [&["--root", "/r"][..], &["--app", "a.b"], &["--window"]] {
+            assert_eq!(parse_strs(few), Err("missing program".into()), "{few:?}");
+        }
     }
 
     #[test]
@@ -354,6 +411,7 @@ mod tests {
             window,
             app,
             offline,
+            boots,
             program,
             args,
         } = parse_strs(&["--trace", "./hello", "--trace", "x"]).unwrap()
@@ -362,7 +420,14 @@ mod tests {
         };
         assert!(config.trace && !config.permissive);
         assert_eq!(root, None);
-        assert!(sockets.is_empty() && vulkan.is_none() && !window && app.is_none() && !offline);
+        assert!(
+            sockets.is_empty()
+                && vulkan.is_none()
+                && !window
+                && app.is_none()
+                && !offline
+                && !boots
+        );
         assert_eq!(program, "./hello");
         assert_eq!(
             args,

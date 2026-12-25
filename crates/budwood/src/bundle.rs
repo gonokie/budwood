@@ -1,0 +1,324 @@
+//! Mac apps made of Android's.
+//!
+//! Such an app is budwood itself, with an Android app's name and icon and the
+//! arguments that open it, in a bundle as macOS has apps: so Finder, the Dock
+//! and the menu bar take it for what it shows. It uses the Android root it was
+//! made from.
+
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use crate::labels::Label;
+
+/// What budwood needs of macOS to run programs.
+const ENTITLEMENTS: &str = include_str!("../../../entitlements.plist");
+/// What starts the identifiers of the apps made here.
+const IDENTIFIER: &str = "io.github.gonokie.budwood.";
+/// In the bundle: budwood, its arguments with a NUL after each, the app's name,
+/// and the Vulkan library.
+const PROGRAM: &str = "Contents/MacOS/budwood";
+const ARGUMENTS: &str = "Contents/Resources/arguments";
+const NAME: &str = "Contents/Resources/name";
+const VULKAN: &str = "Contents/Frameworks/libMoltenVK.dylib";
+/// Where Homebrew has that library.
+const HOMEBREW: [&str; 2] = [
+    "/opt/homebrew/lib/libMoltenVK.dylib",
+    "/usr/local/lib/libMoltenVK.dylib",
+];
+
+/// What an app needs to start as this budwood did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Setup {
+    /// Android's root.
+    pub root: PathBuf,
+    /// The Vulkan library.
+    pub vulkan: Option<PathBuf>,
+    /// The options for the network, if there were any.
+    pub network: Vec<OsString>,
+}
+
+/// The bundle this budwood is in, if it is in one made here.
+fn own() -> Option<PathBuf> {
+    let program = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let bundle = program.ancestors().nth(3)?;
+    (program == bundle.join(PROGRAM) && bundle.join(ARGUMENTS).is_file())
+        .then(|| bundle.to_path_buf())
+}
+
+/// Whether this budwood is such an app.
+pub fn is_own() -> bool {
+    own().is_some()
+}
+
+/// Its arguments, if it is.
+pub fn arguments() -> Option<Vec<OsString>> {
+    let arguments = fs::read(own()?.join(ARGUMENTS)).ok()?;
+    Some(split(&arguments))
+}
+
+/// Its name, if it is.
+pub(crate) fn name() -> Option<String> {
+    fs::read_to_string(own()?.join(NAME)).ok()
+}
+
+/// The Vulkan library to use if none is given: the app's own, or Homebrew's.
+pub fn vulkan() -> Option<PathBuf> {
+    let own = own().map(|bundle| bundle.join(VULKAN));
+    let others = HOMEBREW.iter().map(PathBuf::from);
+    own.into_iter().chain(others).find(|path| path.is_file())
+}
+
+fn split(arguments: &[u8]) -> Vec<OsString> {
+    let mut parts: Vec<_> = arguments.split(|&byte| byte == 0).collect();
+    // After the last NUL.
+    parts.pop();
+    let owned = |part: &[u8]| OsString::from_vec(part.to_vec());
+    parts.into_iter().map(owned).collect()
+}
+
+/// The arguments that open `package` as `setup` says.
+fn join(setup: &Setup, package: &str) -> Vec<u8> {
+    let root = [OsStr::new("--root"), setup.root.as_os_str()];
+    let app = [OsStr::new("--app"), OsStr::new(package)];
+    let network = setup.network.iter().map(OsString::as_os_str);
+    let all = root.into_iter().chain(app).chain(network);
+    all.flat_map(|part| [part.as_bytes(), b"\0"].concat())
+        .collect()
+}
+
+/// `text` as XML has it.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn identifier(package: &str) -> String {
+    // One has no underscores.
+    format!("{IDENTIFIER}{}", package.replace('_', "-"))
+}
+
+fn info(name: &str, package: &str, has_icon: bool) -> String {
+    let name = escape(name);
+    let identifier = identifier(package);
+    let version = env!("CARGO_PKG_VERSION");
+    // Numbers only, as macOS has it.
+    let number = version.split('-').next().unwrap_or(version);
+    let icon = if has_icon {
+        "\n    <key>CFBundleIconFile</key>\n    <string>app.icns</string>"
+    } else {
+        ""
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>budwood</string>
+    <key>CFBundleIdentifier</key>
+    <string>{identifier}</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>{name}</string>
+    <key>CFBundleDisplayName</key>
+    <string>{name}</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>{number}</string>
+    <key>CFBundleVersion</key>
+    <string>{number}</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>{icon}
+</dict>
+</plist>
+"#
+    )
+}
+
+/// A name for a file that is `name` as far as one can be.
+fn file_name(name: &str, package: &str) -> String {
+    let legal = |c: char| if c == '/' || c == ':' { '-' } else { c };
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    let name: String = name
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .map(legal)
+        .collect();
+    // 255 bytes is the most, and there is more to come.
+    if name.is_empty() || name.len() > 200 {
+        package.to_owned()
+    } else {
+        name
+    }
+}
+
+/// Where in `directory` the app goes: nothing else is there, or an app made
+/// here of the same package.
+fn place(directory: &Path, name: &str, package: &str) -> Option<PathBuf> {
+    let same = format!("<string>{}</string>", identifier(package));
+    let names = [format!("{name}.app"), format!("{name} (Android).app")];
+    names.into_iter().find_map(|name| {
+        let path = directory.join(name);
+        let free = path.symlink_metadata().is_err();
+        let is_same = || {
+            let info = fs::read_to_string(path.join("Contents/Info.plist"));
+            path.join(ARGUMENTS).is_file() && info.is_ok_and(|info| info.contains(&same))
+        };
+        (free || is_same()).then_some(path)
+    })
+}
+
+/// Runs one of macOS's own programs.
+fn run(program: &str, arguments: &[&OsStr]) -> Result<(), String> {
+    let output = Command::new(program)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run {program}: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let why = String::from_utf8_lossy(&output.stderr);
+        Err(format!("{program} failed: {}", why.trim()))
+    }
+}
+
+/// Makes a Mac app of `package`'s app, shown as `label` says, in `directory`,
+/// from the budwood at `program`. An older one of the same app is replaced.
+pub(crate) fn make(
+    directory: &Path,
+    program: &Path,
+    setup: &Setup,
+    package: &str,
+    label: &Label,
+) -> Result<PathBuf, String> {
+    let name = file_name(&label.name, package);
+    let place = place(directory, &name, package)
+        .ok_or_else(|| format!("{} has another {name}", directory.display()))?;
+    // Made beside it, so that it is there whole or not at all.
+    let new = directory.join(format!(".budwood-{}-{package}", std::process::id()));
+    let made = fill(&new, program, setup, package, label).and_then(|()| {
+        let failed = |e| format!("cannot write {}: {e}", place.display());
+        if place.exists() {
+            fs::remove_dir_all(&place).map_err(failed)?;
+        }
+        fs::rename(&new, &place).map_err(failed)
+    });
+    if made.is_err() {
+        // Its own directory, made above.
+        let _ = fs::remove_dir_all(&new);
+    }
+    made.map(|()| place)
+}
+
+fn fill(
+    bundle: &Path,
+    program: &Path,
+    setup: &Setup,
+    package: &str,
+    label: &Label,
+) -> Result<(), String> {
+    let failed = |e| format!("cannot write {}: {e}", bundle.display());
+    for part in [PROGRAM, ARGUMENTS, VULKAN] {
+        let directory = bundle.join(part);
+        fs::create_dir_all(directory.parent().expect("in a directory")).map_err(failed)?;
+    }
+    fs::copy(program, bundle.join(PROGRAM)).map_err(failed)?;
+    if let Some(vulkan) = &setup.vulkan {
+        fs::copy(vulkan, bundle.join(VULKAN)).map_err(failed)?;
+        // Signed again, as what is in a bundle has to be.
+        let library = bundle.join(VULKAN);
+        let sign = ["--force", "--sign", "-"].map(OsStr::new);
+        run(
+            "/usr/bin/codesign",
+            &[&sign[..], &[library.as_os_str()]].concat(),
+        )?;
+    }
+    fs::write(bundle.join(ARGUMENTS), join(setup, package)).map_err(failed)?;
+    fs::write(bundle.join(NAME), &label.name).map_err(failed)?;
+    let resources = bundle.join("Contents/Resources");
+    let has_icon = !label.icon.is_empty() && {
+        let picture = resources.join("icon.png");
+        fs::write(&picture, &label.icon).map_err(failed)?;
+        let icon = resources.join("app.icns");
+        let convert = ["-s", "format", "icns", "-z", "256", "256"].map(OsStr::new);
+        let files = [picture.as_os_str(), OsStr::new("--out"), icon.as_os_str()];
+        // An app with no icon is as good.
+        let converted = run("/usr/bin/sips", &[&convert[..], &files].concat());
+        fs::remove_file(&picture).map_err(failed)?;
+        converted.is_ok() && icon.is_file()
+    };
+    let info = info(&label.name, package, has_icon);
+    fs::write(bundle.join("Contents/Info.plist"), info).map_err(failed)?;
+    // Not in the bundle, whose contents are signed.
+    let entitlements = std::env::temp_dir().join(format!("budwood-{}.plist", std::process::id()));
+    fs::write(&entitlements, ENTITLEMENTS).map_err(failed)?;
+    let sign = ["--force", "--sign", "-", "--entitlements"].map(OsStr::new);
+    let files = [entitlements.as_os_str(), bundle.as_os_str()];
+    let signed = run("/usr/bin/codesign", &[&sign[..], &files].concat());
+    let _ = fs::remove_file(&entitlements);
+    signed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_are_split_as_joined() {
+        let setup = Setup {
+            root: "/a b/root".into(),
+            vulkan: None,
+            network: vec!["--no-network".into()],
+        };
+        let parts = ["--root", "/a b/root", "--app", "c.d", "--no-network"];
+        assert_eq!(split(&join(&setup, "c.d")), parts);
+        assert_eq!(split(b""), [""; 0]);
+    }
+
+    #[test]
+    fn a_name_is_one_a_file_can_have() {
+        assert_eq!(file_name("Clock", "a.b"), "Clock");
+        assert_eq!(file_name(" ../A:b\n", "a.b"), "-A-b");
+        assert_eq!(file_name("..", "a.b"), "a.b");
+        assert_eq!(file_name(&"x".repeat(201), "a.b"), "a.b");
+    }
+
+    #[test]
+    fn an_app_is_made_and_replaced_but_no_other() {
+        let directory = std::env::temp_dir().join(format!("budwood-apps-{}", std::process::id()));
+        fs::create_dir_all(directory.join("R&D.app/Contents")).unwrap();
+        let setup = Setup {
+            root: "/root".into(),
+            ..Setup::default()
+        };
+        let label = Label {
+            name: "R&D".into(),
+            icon: Vec::new(),
+        };
+        let program = std::env::current_exe().unwrap();
+        let make = || make(&directory, &program, &setup, "a.b_c", &label);
+        let made = make().unwrap();
+        // Another app has the name.
+        assert_eq!(made, directory.join("R&D (Android).app"));
+        assert_eq!(make().as_ref(), Ok(&made), "in the place of the first");
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+        let info = fs::read_to_string(made.join("Contents/Info.plist")).unwrap();
+        assert!(info.contains("<string>R&amp;D</string>"));
+        assert!(info.contains("<string>io.github.gonokie.budwood.a.b-c</string>"));
+        let verify = ["--verify", "--strict"].map(OsStr::new);
+        let checked = [&verify[..], &[made.as_os_str()]].concat();
+        assert_eq!(run("/usr/bin/codesign", &checked), Ok(()));
+        // Nor is there room for one of another package.
+        let other = super::make(&directory, &program, &setup, "x.y", &label);
+        assert!(other.is_err());
+        fs::remove_dir_all(&directory).unwrap();
+    }
+}

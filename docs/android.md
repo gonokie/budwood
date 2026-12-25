@@ -29,11 +29,7 @@ older ([what a build needs](development.md)):
 brew install molten-vk
 cargo build --release -p budwood
 codesign --force --sign - --entitlements entitlements.plist target/release/budwood
-root=~/android-root
-env -i $(sed -n 's/^ *export \([^ ]*\) \(.*\)/\1=\2/p' $root/init.environ.rc $root/data/system/environ/classpath) \
-  target/release/budwood --root $root --window --vulkan "$(brew --prefix)/lib/libMoltenVK.dylib" \
-  --permissive --stdio null --socket zygote --socket usap_pool_primary:seqpacket \
-  /system/bin/app_process64 -Xzygote /system/bin --zygote --start-system-server --socket-name=zygote
+target/release/budwood --root ~/android-root --window
 ```
 
 The mouse is a finger. On a trackpad, two fingers scroll, a pinch zooms, and two
@@ -46,6 +42,17 @@ stop it.
 To open one app by itself, with no phone around it, give its package in place of
 `--window`, such as `--app com.android.settings`. Its window waits while Android
 starts. Closing the last window ends budwood.
+
+Make Mac App, in the File menu, makes a Mac app of the app whose window is in
+front. It goes in the Applications folder of your home folder, with the app's
+name and icon, and opens from Finder, Spotlight or the Dock like any other. It
+uses the same Android root, so keep that where it is, and has a copy of budwood
+in it: make it again to have a newer one. Only one budwood with a window can use
+an Android root at a time, so quit one such app before you open another.
+
+budwood finds Homebrew's MoltenVK; `--vulkan` names another library. A program
+and its arguments may be given too, and then nothing is assumed: not the
+environment, the sockets nor the options that Android's Zygote needs.
 
 Around the screen is a phone, with the power and volume buttons at its edge:
 hold one with the mouse to hold it down. Drag the phone to move the window. The
@@ -61,6 +68,7 @@ have all of these:
 | Volume Up, Volume Down | Command-Up, Command-Down |
 | Rotate Left, Rotate Right | Command-Left, Command-Right |
 | Open App in New Window: the app in front, by itself | Command-N |
+| Make Mac App, of the app whose window is in front | |
 | Save Screen, on the desktop | Command-S |
 | Show Frame: the phone, or the screen alone | Command-B |
 

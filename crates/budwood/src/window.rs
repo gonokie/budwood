@@ -11,8 +11,7 @@
 //! AppKit is Objective-C, called here through its runtime: budwood needs
 //! little of it, and no other crate.
 
-use std::ffi::{CStr, c_char, c_void};
-use std::path::Path;
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -20,6 +19,7 @@ use std::time::Duration;
 
 use lx::clock;
 
+use crate::bundle::Setup;
 use crate::gestures::{Act, Gestures, Phase};
 use crate::input::{Button, Inputs};
 use crate::priority;
@@ -577,18 +577,47 @@ fn selector(name: &CStr) -> Id {
     unsafe { sel_registerName(name.as_ptr()) }
 }
 
+/// Says `why` something cannot be done, and waits for the user to have read it.
+pub fn alert(why: &str) {
+    unsafe extern "C" fn show(why: *mut c_void) {
+        // SAFETY: from below, where it stays until this returns.
+        let why = unsafe { &*why.cast::<CString>() };
+        pooled(|| {
+            let app = send!(class(c"NSApplication"), c"sharedApplication"; Id);
+            send!(app, c"setActivationPolicy:", REGULAR => i64; bool);
+            send!(app, c"activateIgnoringOtherApps:", true => bool; ());
+            let alert = send!(class(c"NSAlert"), c"new"; Id);
+            send!(alert, c"setMessageText:", string(why) => Id; ());
+            send!(alert, c"runModal"; i64);
+        });
+    }
+    let mut start = why.chars();
+    let first = start.next().map(char::to_uppercase);
+    let why: String = first.into_iter().flatten().chain(start).collect();
+    let mut why = CString::new(why).unwrap_or_default();
+    let why = (&raw mut why).cast();
+    // SAFETY: it takes nothing.
+    if unsafe { libc::pthread_main_np() } != 0 {
+        // SAFETY: `show` takes a string, on the main thread, which this is.
+        unsafe { show(why) };
+    } else {
+        // SAFETY: as above; the main thread runs what is in its queue.
+        unsafe { dispatch_sync_f(&raw const _dispatch_main_q, why, show) };
+    }
+}
+
 /// Opens a window for a display of `width` by `height`, and runs `guest` on
 /// another thread with what shows frames in it. The process exits with the
 /// status `guest` gives, or with 0 once the window is closed. It returns only
 /// if there can be no window, with why.
 pub fn run(
     (width, height): (u16, u16),
-    root: Option<&Path>,
+    setup: Setup,
     alone: Option<String>,
     guest: impl FnOnce(Arc<dyn Screen>, Arc<Inputs>) -> u8 + Send + 'static,
 ) -> String {
     let app = send!(class(c"NSApplication"), c"sharedApplication"; Id);
-    app::show_only(alone, root.unwrap_or(Path::new("/")));
+    app::show_only(alone, setup);
     let opened = pooled(|| open(app, width, height));
     let Some(window) = opened else {
         return "cannot make a window".into();

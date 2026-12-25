@@ -8,7 +8,6 @@
 //! start, the phone's is never shown, and budwood ends with the last window.
 
 use std::ffi::{CString, c_char, c_void};
-use std::path::{Path, PathBuf};
 use std::ptr::{null_mut, without_provenance_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -21,6 +20,7 @@ use super::{
     now, objc_msgSend, pooled, rate, sel_registerName, selector, soon, string,
 };
 use crate::apps::{Apps, Launcher, Task};
+use crate::bundle::{self, Setup};
 use crate::compositor::Display;
 use crate::gestures::Gestures;
 use crate::input::Inputs;
@@ -73,8 +73,9 @@ const TRIES: u32 = 60;
 /// An app's window.
 #[derive(Debug)]
 struct App {
-    /// The app's package.
+    /// The app's package, and how it is shown.
     package: String,
+    label: Mutex<Label>,
     window: Id,
     /// What turns until the app shows something.
     spinner: Id,
@@ -110,8 +111,8 @@ static OPEN: Mutex<Vec<Arc<App>>> = Mutex::new(Vec::new());
 static APPS: OnceLock<Apps> = OnceLock::new();
 /// The app that is all there is to see, if one is.
 static ALONE: OnceLock<String> = OnceLock::new();
-/// Android's root, where the names of apps are.
-static ROOT: OnceLock<PathBuf> = OnceLock::new();
+/// What budwood was started with, as Android's root, where apps' names are.
+static SETUP: OnceLock<Setup> = OnceLock::new();
 /// What hears of the windows, an Objective-C object by its address.
 static OBSERVER: AtomicUsize = AtomicUsize::new(0);
 
@@ -139,10 +140,10 @@ pub fn serve(apps: Apps) {
     let _ = APPS.set(apps);
 }
 
-/// Shows only the app `package`, if there is one, of those under `root`.
-pub(super) fn show_only(package: Option<String>, root: &Path) {
+/// Shows only the app `package`, if there is one, of those `setup` has.
+pub(super) fn show_only(package: Option<String>, setup: Setup) {
     // `window::run` is called once.
-    let _ = ROOT.set(root.to_path_buf());
+    let _ = SETUP.set(setup);
     if let Some(package) = package {
         let _ = ALONE.set(package);
     }
@@ -230,9 +231,9 @@ unsafe extern "C" fn found(answer: *mut c_void) {
         Some(None) => return,
         None => return app.ask_later(answer.tries, waits),
     };
-    let label = ROOT
+    let label = SETUP
         .get()
-        .and_then(|root| labels::find(root, &app.package, Some(&launcher)));
+        .and_then(|setup| labels::find(&setup.root, &app.package, Some(&launcher)));
     match label {
         Some(label) => pooled(|| app.describe(&label)),
         // The launcher has not come to it.
@@ -279,7 +280,11 @@ unsafe extern "C" fn started(answer: *mut c_void) {
 
 /// Ends budwood, as the app that is all there is to see cannot be shown.
 fn fail(package: &str, why: &str) -> ! {
-    eprintln!("budwood: cannot open {package}: {why}");
+    let why = format!("cannot open {package}: {why}");
+    eprintln!("budwood: {why}");
+    if bundle::is_own() {
+        super::alert(&why);
+    }
     std::process::exit(super::FAILED);
 }
 
@@ -499,6 +504,15 @@ unsafe extern "C" fn open(task: *mut c_void) {
     }
 }
 
+/// Makes a Mac app of the app whose window is used, and shows it in Finder.
+pub(super) fn make_mac_app() {
+    let mac = send!(class(c"NSApplication"), c"sharedApplication"; Id);
+    match of(send!(mac, c"keyWindow"; Id)) {
+        Some(app) => app.make_mac_app(),
+        None => beep(),
+    }
+}
+
 /// Tells the app whose window `event` is in of it. Whether it is in any, and
 /// if so whether AppKit is not to have it too.
 pub(super) fn heard(event: Id) -> Option<bool> {
@@ -588,8 +602,23 @@ impl App {
         // `kCALayerWidthSizable` and `kCALayerHeightSizable`.
         send!(layer, c"setAutoresizingMask:", 2 | 16 => u32; ());
         send!(send!(view, c"layer"; Id), c"addSublayer:", layer => Id; ());
+        // As far as is known before Android runs.
+        let label = match bundle::name().filter(|_| is_alone()) {
+            Some(name) => Some(Label {
+                name,
+                icon: Vec::new(),
+            }),
+            None => SETUP
+                .get()
+                .and_then(|setup| labels::find(&setup.root, package, None)),
+        };
+        let label = label.unwrap_or_else(|| Label {
+            name: package.to_owned(),
+            icon: Vec::new(),
+        });
         let app = Arc::new(Self {
             package: package.to_owned(),
+            label: Mutex::new(label.clone()),
             window,
             spinner: add_spinner(view),
             view,
@@ -612,22 +641,45 @@ impl App {
             observe(window, method, what);
         }
         lock(&OPEN).push(Arc::clone(&app));
-        // As far as is known before Android runs.
-        let label = ROOT
-            .get()
-            .and_then(|root| labels::find(root, package, None));
-        app.describe(&label.unwrap_or_else(|| Label {
-            name: package.to_owned(),
-            icon: Vec::new(),
-        }));
+        app.describe(&label);
         Some(app)
+    }
+
+    /// Makes a Mac app of it, and shows that in Finder.
+    fn make_mac_app(&self) {
+        let Some((setup, home)) = SETUP.get().zip(std::env::home_dir()) else {
+            return beep();
+        };
+        let label = lock(&self.label).clone();
+        let package = self.package.clone();
+        // It copies files and runs programs.
+        std::thread::spawn(move || {
+            let applications = home.join("Applications");
+            let made = std::fs::create_dir_all(&applications)
+                .and_then(|()| std::env::current_exe())
+                .map_err(|e| e.to_string())
+                .and_then(|program| bundle::make(&applications, &program, setup, &package, &label));
+            match made {
+                Ok(path) => {
+                    let show = std::process::Command::new("/usr/bin/open")
+                        .arg("-R")
+                        .arg(path)
+                        .status();
+                    // It is there all the same.
+                    let _ = show;
+                }
+                Err(why) => super::alert(&format!("cannot make a Mac app: {why}")),
+            }
+        });
     }
 
     /// Shows it as `label` says: the window, and in the Dock if it is alone.
     fn describe(&self, label: &Label) {
         let name = CString::new(label.name.as_str()).unwrap_or_default();
         send!(self.window, c"setTitle:", string(&name) => Id; ());
-        if label.icon.is_empty() {
+        *lock(&self.label) = label.clone();
+        // A Mac app has its icon already.
+        if label.icon.is_empty() || is_alone() && bundle::is_own() {
             return;
         }
         let bytes = label.icon.as_ptr().cast::<c_void>();

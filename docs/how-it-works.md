@@ -54,7 +54,8 @@ sleeping threads hold no vCPUs. The design follows
 |---|---|
 | `crates/hvf` | Safe bindings to Hypervisor.framework (VM, stage-2 memory, vCPUs) |
 | `crates/lx` | The Linux personality: kernel process tree, ASID/PID allocators, guest RAM, page tables, VMAs, ELF loader, initial stack, exception classification, system calls. It never calls the hypervisor, so it is unit-tested and mutation-tested on its own |
-| `crates/budwood` | The EL1 shim, M:N vCPU worker scheduler, exit loop, Android property/logd support, and the CLI |
+| `crates/budwood` | The EL1 shim, M:N vCPU worker scheduler, exit loop, what stands in for a phone's daemons and hardware (compositor, input, sound, network and others), the windows, and the CLI |
+| `crates/vulkan` | The Vulkan driver Android loads, which passes its calls to the Mac |
 
 ## How a system call works
 
@@ -79,6 +80,44 @@ sequenceDiagram
 
 If the host removed or weakened a mapping, it resumes the vCPU at a flush
 routine instead, which invalidates the TLB and I-cache before the `eret`.
+
+## How an Android app gets a window
+
+Android's own framework runs unmodified: Zygote, `system_server` and the apps are
+guest processes in one VM. budwood stands in for what is below them.
+
+```mermaid
+flowchart LR
+    subgraph android["One hidden budwood: one Android"]
+        direction TB
+        apps["<b>Apps</b><br/>guest processes"]
+        fw["<b>Android's framework</b><br/>Zygote, system_server"]
+        comp["<b>budwood's compositor</b><br/>one display for each app"]
+        apps <-- "Binder" --> fw
+        apps -- "layers" --> comp
+        fw -- "transactions" --> comp
+    end
+    w1["<b>Clock (Android)</b><br/>a Mac app"]
+    w2["<b>Settings (Android)</b><br/>a Mac app"]
+    comp -- "pictures, in shared memory" --> w1
+    comp -- "pictures, in shared memory" --> w2
+    w1 -- "touches, keys, size" --> android
+    w2 -- "touches, keys, size" --> android
+```
+
+- **A display for each app.** Android takes each window for a screen that is
+  plugged in. The display comes with the window, has its size, and goes with it.
+  If an app wants a wide screen, Android turns the display, and the window takes
+  that shape.
+- **One Android for all.** Each Mac app is a process of its own, with a window
+  and a place in the Dock. The first starts a hidden budwood that runs Android,
+  and all of them speak to that one over a socket.
+- **Drawing on the Mac's GPU.** Apps draw with Vulkan, or with OpenGL ES on top
+  of it. budwood's driver passes that to MoltenVK, and so to Metal. Pictures are
+  shared with the windows, not copied.
+
+The design records say more about [processes](design/0001-multiple-processes.md),
+[graphics](design/0002-vulkan.md) and [networking](design/0003-networking.md).
 
 ## Measured cost (M3 Max)
 

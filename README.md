@@ -4,7 +4,7 @@
 
 # budwood
 
-**Android on your Mac, without an Android or Linux kernel.**
+**Android apps as Mac apps, without an Android or Linux kernel.**
 
 [![CI](https://github.com/gonokie/budwood/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/gonokie/budwood/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/gonokie/budwood/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/gonokie/budwood/actions/workflows/codeql.yml)
@@ -15,10 +15,10 @@
 
 </div>
 
-budwood runs Android and AArch64 Linux programs on Apple silicon Macs. There is
-no virtual phone to boot: programs run in a small virtual machine with no kernel
-inside, and budwood answers their system calls itself, in Rust, on macOS. The
-goal is APKs that run as ordinary Mac apps.
+budwood runs Android apps on Apple silicon Macs, each in a window of its own,
+with its own icon in the Dock. There is no virtual phone to boot: the apps run in
+a small virtual machine with no kernel inside, and budwood answers their system
+calls itself, in Rust, on macOS.
 
 <table>
 <tr>
@@ -27,8 +27,14 @@ goal is APKs that run as ordinary Mac apps.
 </td>
 <td>
 
-📱 **Android 16 in a window**<br>
-The launcher, Settings, Gallery, a browser and more, from Google's own image
+🪟 **Apps in windows of their own**<br>
+Resized, turned and closed like a Mac app's, each in the shape the app wants
+
+🚀 **Android apps as Mac apps**<br>
+Opened from Finder, Spotlight or the Dock, and sharing one Android
+
+📱 **Or the whole phone**<br>
+Android 16's launcher, Settings, a browser and more, from Google's own image
 
 🎨 **The Mac's GPU**<br>
 Android draws through Vulkan on Metal, at 60 frames a second
@@ -39,11 +45,8 @@ The mouse is a finger, two scroll on the trackpad, and Escape is Back
 🌐 **Internet**<br>
 The Mac's own network, with Android's permissions enforced
 
-📦 **APKs**<br>
-Android's installer installs them; TikTok starts and shows its sign-up page
-
-☕ **ART**<br>
-Android's Java runtime, with its JIT and compacting garbage collector
+🔊 **Sound**<br>
+What apps play comes out of the Mac
 
 🐧 **Linux programs**<br>
 Processes, threads, signals and job control, starting in milliseconds
@@ -57,21 +60,38 @@ Processes, threads, signals and job control, starting in milliseconds
 > [!NOTE]
 > budwood is **alpha**: for trying out and contributing, not yet for everyday use.
 
-**Not yet:** an easy way to install an APK, Google
-Play services, a microphone, a camera and Wi-Fi. Most third-party apps are untested.
-[The full list](docs/status.md).
+**Not yet:** Google Play services, a microphone, a camera and Wi-Fi. Most
+third-party apps are untested. [The full list](docs/status.md).
+
+## Two ways to use it
+
+| | budwood, the app | `budwood`, the command |
+|---|---|---|
+| **For** | Using Android apps on a Mac | Developers, and anyone who likes a terminal |
+| **What it does** | Sets Android up, installs apps that were tested with budwood, and has a switch for each thing an app may do | Runs Android, single apps, and Linux programs |
+| **Status** | In development, not released yet | [Released](https://github.com/gonokie/budwood/releases), as an alpha |
+| **Source** | Not open source | This repository, Apache-2.0 |
+
+The app is built on the engine in this repository, which other programs can use
+too.
 
 ## Get started
 
-Run a Linux or Android program from the terminal with the latest release:
+Run a Linux program, or one of Android's, from the terminal with the latest
+release:
 
 ```sh
 brew install gonokie/tap/budwood
 budwood ./hello
 ```
 
-To see Android in a window, build budwood from `main` and unpack Google's image:
-[Run Android](docs/android.md) has the commands.
+Android in windows is newer than that release. Build budwood from `main`, which
+then sets Android up by itself: [Run Android](docs/android.md) has the commands.
+An Android app then opens in a window with
+
+```sh
+budwood --root ~/android-root --app com.android.settings
+```
 
 > [!WARNING]
 > budwood is [not a sandbox](SECURITY.md). Programs act with your Mac user's
@@ -82,7 +102,7 @@ To see Android in a window, build budwood from `main` and unpack Google's image:
 | Page | What is in it |
 |---|---|
 | [Install](docs/install.md) | Homebrew, signed binaries, and how to verify them |
-| [Run Android](docs/android.md) | In a window, or one program at a time |
+| [Run Android](docs/android.md) | Set it up, open apps in windows, and make Mac apps of them |
 | [What works](docs/status.md) | And what does not yet |
 | [How it works](docs/how-it-works.md) | The design, the crates, and what a system call costs |
 | [How it compares](docs/comparison.md) | To the Android Emulator, Waydroid, gVisor and others |

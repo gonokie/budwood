@@ -1,7 +1,9 @@
 # Run Android
 
 - [Build an Android root](#build-an-android-root), once
-- [Run Android in a window](#run-android-in-a-window)
+- [Open one app](#open-one-app) in a window of its own
+- [Make a Mac app of it](#make-a-mac-app-of-it)
+- [Run the whole phone](#run-the-whole-phone)
 - [Run Android's programs](#run-androids-programs) in the terminal, one at a time
 
 ## Build an Android root
@@ -25,42 +27,55 @@ codesign --force --sign - --entitlements entitlements.plist target/release/budwo
 target/release/budwood --prepare ~/android-root --accept-terms
 ```
 
-## Run Android in a window
+## Open one app
 
-This starts all of Android: its services, then the launcher, in a window. It
-needs the Android root from [above](#build-an-android-root), and MoltenVK, which
-draws on the Mac's GPU:
+This needs the Android root from [above](#build-an-android-root), and MoltenVK,
+which draws on the Mac's GPU:
 
 ```sh
 brew install molten-vk
-target/release/budwood --root ~/android-root --window
+target/release/budwood --root ~/android-root --app com.android.settings
 ```
 
-The mouse is a finger. On a trackpad, two fingers scroll, a pinch zooms, and two
-fingers that tap twice are a double tap, which zooms where an app has it:
-scroll up on the home screen for the app drawer. Escape is Back. Command and
-the left or right arrow key turn the screen. Apps can go online; add
-`--no-network` to keep Android offline. Close the window or press Ctrl-C to
-stop it.
+`com.android.settings` is the app's package. Its window waits while Android
+starts, which nothing else is seen of. Closing the window quits the app.
 
-### One app, or the phone
-
-To open one app by itself, with no phone around it, give its package in place of
-`--window`, such as `--app com.android.settings`. Its window waits while Android
-starts. Closing it quits the app.
+- **The window's shape** is the app's to choose. A game made for a wide screen
+  opens wide. Others are laid out anew as you resize the window, and one that is
+  dragged to a shape its app does not take goes back. Each app opens again with
+  the size and place it had.
+- **The mouse** is a finger. On a trackpad, two fingers scroll, a pinch zooms,
+  and two fingers that tap twice are a double tap, which zooms where an app has
+  it. **Escape** is Back.
+- **The network** is the Mac's. `--no-network` keeps Android offline.
 
 Apps opened so share one Android for each root. The first starts it, unseen, and
 the others open on it in about a second. It ends 30 seconds after the last has
 closed. What it says goes to a file in `~/Library/Logs/budwood`, which is new
-each time it starts.
+each time it starts. Up to eight apps can be open at a time.
+
+## Make a Mac app of it
 
 Make Mac App, in the File menu, makes a Mac app of the app whose window is in
 front. It goes in the Applications folder of your home folder, with the app's
 icon and name, such as Clock (Android), as the Mac has a Clock too. It opens from
-Finder, Spotlight or the Dock like any other. It uses the same Android root, so
-keep that where it is, and has a copy of budwood in it: make it again to have a
-newer one. Up to eight can be open at a time. The phone's window has Android to
-itself: quit the apps before you open it, and it before them.
+Finder, Spotlight or the Dock like any other.
+
+It uses the same Android root, so keep that where it is, and has a copy of
+budwood in it. Make it again after you update budwood: apps made by different
+versions may not be able to share one Android.
+
+## Run the whole phone
+
+This shows all of Android, from its launcher on:
+
+```sh
+target/release/budwood --root ~/android-root --window
+```
+
+Scroll up on the home screen for the app drawer. Close the window or press Ctrl-C
+to stop it. The phone's window has Android to itself: quit the apps before you
+open it, and it before them.
 
 budwood finds Homebrew's MoltenVK; `--vulkan` names another library. A program
 and its arguments may be given too, and then nothing is assumed: not the

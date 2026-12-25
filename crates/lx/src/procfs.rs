@@ -401,21 +401,19 @@ impl Process {
         let slash = path.iter().position(|&b| b == b'/');
         let (process, rest) = path.split_at(slash.unwrap_or(path.len()));
         let own = self.ids().pid;
+        // Any of its threads names a process, though only the first is listed.
+        // An ended one's ID is in use until its parent collects it.
+        let owner = |tid| self.kernel().process_of_thread(tid);
         let pid = if process == b"self" {
             own
         } else {
-            id(process)?
+            owner(id(process)?)?
         };
-        // That of a process that ended is in use until its parent collects it.
-        let is_of = |tid| self.kernel().process_of_thread(tid) == Some(pid);
-        if !is_of(pid) {
-            return None;
-        }
         match rest {
             b"" => Some(Listing::Process(pid)),
             b"/fd" if pid == own => Some(Listing::Fds),
             b"/task" => Some(Listing::Threads(pid)),
-            _ => is_of(id(rest.strip_prefix(b"/task/")?)?).then_some(Listing::Thread),
+            _ => (owner(id(rest.strip_prefix(b"/task/")?)?)? == pid).then_some(Listing::Thread),
         }
     }
 
@@ -1320,7 +1318,9 @@ mod tests {
         };
 
         let both = ["77".to_owned(), tid.to_string()];
-        assert_eq!(names(&p, "/proc/77/task").unwrap(), both);
+        for path in ["/proc/77/task".to_owned(), format!("/proc/{tid}/task")] {
+            assert_eq!(names(&p, &path).unwrap(), both, "as crash_dump asks");
+        }
         let shared = ["task", "cgroup", "cmdline", "comm", "stat", "status"];
         assert_eq!(names(&p, "/proc/77").unwrap(), shared);
         let own = names(&p, "/proc/self/").unwrap();
@@ -1334,7 +1334,6 @@ mod tests {
             "/proc/77/fd",
             "/proc/77/task/4242",
             "/proc/4242/task/77",
-            &format!("/proc/{tid}/task"),
         ] {
             assert_eq!(names(&p, missing), None, "{missing}");
         }

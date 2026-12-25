@@ -25,6 +25,7 @@ Run an AArch64 Linux program on macOS.
 Usage: budwood [OPTIONS] <PROGRAM> [ARGS...]
        budwood --root <DIR> --app <PACKAGE> [OPTIONS]
        budwood --root <DIR> --window [OPTIONS]
+       budwood --prepare <DIR> [--accept-terms | --image <ZIP>]
 
 PROGRAM is a path in the guest's file system: under --root if given. Without
 one, --app and --window start Android, as its init would start Zygote.
@@ -67,6 +68,10 @@ Options:
                        As --network, and let programs reach this address of
                        the Mac itself, such as 127.0.0.1:8080. May be given
                        again for others
+      --prepare <DIR>  Make an Android root at DIR, for --root. Android's
+                       image, of 811 MB, is downloaded from Google, whose
+                       terms have to be accepted with --accept-terms, unless
+                       --image names one that is there
   -h, --help           Print help
   -V, --version        Print version
 
@@ -101,6 +106,15 @@ pub enum Command {
         program: OsString,
         /// Its arguments, including `argv[0]`.
         args: Vec<OsString>,
+    },
+    /// Make an Android root.
+    Prepare {
+        /// Where.
+        root: PathBuf,
+        /// The image to make it from, if it is not to be downloaded.
+        image: Option<PathBuf>,
+        /// Whether the user accepts Google's terms for the image.
+        accepts: bool,
     },
     /// Print usage.
     Help,
@@ -141,6 +155,10 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(Command::Help),
             Some("-V" | "--version") => return Ok(Command::Version),
+            Some("--prepare") => {
+                let root = args.next().ok_or("--prepare needs a value")?;
+                return parse_prepare(root.into(), args);
+            }
             Some("--trace") => config.trace = true,
             Some("--window") => window = true,
             Some("--app") => {
@@ -223,6 +241,31 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
         *boots = true;
     }
     Ok(command)
+}
+
+/// What is after `--prepare` and its value.
+fn parse_prepare(
+    root: PathBuf,
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<Command, String> {
+    let (mut image, mut accepts) = (None, false);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--image") => {
+                image = Some(PathBuf::from(args.next().ok_or("--image needs a value")?));
+            }
+            Some("--accept-terms") => accepts = true,
+            _ => {
+                let arg = arg.to_string_lossy();
+                return Err(format!("--prepare does not take {arg}"));
+            }
+        }
+    }
+    Ok(Command::Prepare {
+        root,
+        image,
+        accepts,
+    })
 }
 
 /// Zygote's arguments, as its `.rc` file has them.
@@ -350,6 +393,21 @@ mod tests {
         for few in [&["--root", "/r"][..], &["--app", "a.b"], &["--window"]] {
             assert_eq!(parse_strs(few), Err("missing program".into()), "{few:?}");
         }
+    }
+
+    #[test]
+    fn android_may_be_prepared() {
+        let prepare = |image: Option<&str>, accepts| Command::Prepare {
+            root: "/r".into(),
+            image: image.map(PathBuf::from),
+            accepts,
+        };
+        assert_eq!(parse_strs(&["--prepare", "/r"]), Ok(prepare(None, false)));
+        let all = ["--prepare", "/r", "--accept-terms", "--image", "/i"];
+        assert_eq!(parse_strs(&all), Ok(prepare(Some("/i"), true)));
+        assert!(parse_strs(&all[..4]).is_err());
+        assert!(parse_strs(&["--prepare", "/r", "--window"]).is_err());
+        assert!(parse_strs(&["--prepare"]).is_err());
     }
 
     #[test]

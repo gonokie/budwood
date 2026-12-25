@@ -6,29 +6,33 @@
 
 ## Build an Android root
 
-budwood runs Android's own binaries straight from a system image. With
-budwood [installed](install.md), build an Android root: Android 16's files,
-unpacked the way a device presents them, with the setup init does at boot
-(which runs under budwood). The script downloads Google's arm64 emulator
-image (810 MB, checked against its SHA-1) and unpacks it to about 1.4 GB:
+budwood runs Android's own binaries straight from a system image. With a budwood
+built from `main`, as the release is older
+([what a build needs](development.md)), build an Android root: Android 16's
+files, unpacked the way a device presents them, with the setup init does at boot
+(which runs under budwood). budwood downloads Google's arm64 emulator image (811
+MB, checked against its SHA-256) and unpacks it to about 1.4 GB. It needs 5 GB
+free meanwhile. A download that breaks off is gone on with the next time.
+
+The image comes under
+[Google's terms](https://developer.android.com/studio/terms). Read them, and
+leave out `--accept-terms` if you do not accept them:
 
 ```sh
-brew install sevenzip e2fsprogs erofs-utils
 git clone https://github.com/gonokie/budwood && cd budwood
-scripts/android-rootfs.py ~/android-root
+cargo build --release -p budwood
+codesign --force --sign - --entitlements entitlements.plist target/release/budwood
+target/release/budwood --prepare ~/android-root --accept-terms
 ```
 
 ## Run Android in a window
 
 This starts all of Android: its services, then the launcher, in a window. It
-needs the Android root from [above](#build-an-android-root), MoltenVK, which
-draws on the Mac's GPU, and a budwood built from `main`, as the release is
-older ([what a build needs](development.md)):
+needs the Android root from [above](#build-an-android-root), and MoltenVK, which
+draws on the Mac's GPU:
 
 ```sh
 brew install molten-vk
-cargo build --release -p budwood
-codesign --force --sign - --entitlements entitlements.plist target/release/budwood
 target/release/budwood --root ~/android-root --window
 ```
 

@@ -44,6 +44,7 @@ pub mod names;
 pub mod netd;
 mod port;
 pub mod power;
+pub mod prepare;
 mod priority;
 pub mod properties;
 pub mod scene;

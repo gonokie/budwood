@@ -10,6 +10,12 @@ then beta.
 
 ### Added
 
+- `budwood --prepare DIR` makes an Android root by itself, in seconds once the
+  image is there. It replaces `scripts/android-rootfs.py`, and needs neither
+  Python nor other tools. Google's terms for the image have to be accepted with
+  `--accept-terms`. A download that breaks off is gone on with, and a root is
+  there only once it is whole. Programs can do the same with
+  `budwood::prepare` ([#450](https://github.com/gonokie/budwood/issues/450)).
 - A program with windows of its own can show, open and install the apps of an
   Android that budwood runs (`budwood::desk`)
   ([#439](https://github.com/gonokie/budwood/issues/439)).

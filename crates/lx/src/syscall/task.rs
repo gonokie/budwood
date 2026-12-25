@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use super::{SysError, SysResult};
+use crate::creds::cap;
 use crate::errno::Errno;
-use crate::process::{Process, Tid};
+use crate::process::{Process, Scheduling, Thread, Tid};
 
 const PRIO_PROCESS: u64 = 0;
 const PRIO_PGRP: u64 = 1;
@@ -31,6 +32,8 @@ const SCHED_RR: u64 = 2;
 const SCHED_BATCH: u64 = 3;
 const SCHED_IDLE: u64 = 5;
 const SCHED_DEADLINE: u64 = 6;
+/// Added to a policy: `SCHED_RESET_ON_FORK`.
+const SCHED_RESET_ON_FORK: u64 = 0x4000_0000;
 /// The guest's CPU mask is one `unsigned long`: at most 64 CPUs.
 const CPUMASK_SIZE: u64 = 8;
 
@@ -138,8 +141,73 @@ impl Process {
     }
 
     pub(super) fn sys_sched_getscheduler(&mut self, pid: u64) -> SysResult {
+        let Scheduling {
+            policy,
+            reset_on_fork,
+            ..
+        } = self.scheduled(pid)?.scheduling;
+        Ok(policy
+            | if reset_on_fork {
+                SCHED_RESET_ON_FORK
+            } else {
+                0
+            })
+    }
+
+    /// The thread `pid` names for the scheduling calls, 0 for the caller.
+    fn scheduled(&mut self, pid: u64) -> Result<&mut Thread, Errno> {
         self.check_self(pid)?;
-        Ok(SCHED_OTHER)
+        let tid = match pid as u32 {
+            0 => self.current_tid(),
+            tid => tid,
+        };
+        Ok(self.thread_by_tid_mut(tid))
+    }
+
+    /// `sched_setscheduler(pid, policy, param)`, or `sched_setparam(pid,
+    /// param)` without a policy, which keeps the one there is.
+    pub(super) fn sys_sched_setscheduler(
+        &mut self,
+        pid: u64,
+        policy: Option<u64>,
+        param: u64,
+    ) -> SysResult {
+        let given = policy.map(|policy| policy & 0xffff_ffff);
+        if param == 0 || given.is_some_and(|policy| policy >> 31 != 0) || (pid as u32) >> 31 != 0 {
+            return Err(Errno::EINVAL.into());
+        }
+        let mut priority = [0; 4];
+        self.mm.read_user(param, &mut priority)?;
+        let priority = u32::from_le_bytes(priority);
+        let thread = self.scheduled(pid)?;
+        let (old, nice) = (thread.scheduling, thread.nice);
+        let new = Scheduling {
+            policy: given.map_or(old.policy, |policy| policy & !SCHED_RESET_ON_FORK),
+            priority,
+            reset_on_fork: given.map_or(old.reset_on_fork, |p| p & SCHED_RESET_ON_FORK != 0),
+        };
+        let fits = match new.policy {
+            SCHED_FIFO | SCHED_RR => (1..=99).contains(&priority),
+            SCHED_OTHER | SCHED_BATCH | SCHED_IDLE => priority == 0,
+            // Deadlines are not among what this call can say.
+            _ => false,
+        };
+        if !fits {
+            return Err(Errno::EINVAL.into());
+        }
+        // What takes `CAP_SYS_NICE`, as `user_check_sched_setscheduler` has it.
+        let limit = self.limits.real_time_priority();
+        let raised = priority > 0
+            && (new.policy != old.policy && limit == 0
+                || priority > old.priority && u64::from(priority) > limit);
+        let left_idle =
+            old.policy == SCHED_IDLE && new.policy != SCHED_IDLE && !self.limits.allow_nice(nice);
+        let unmarked = old.reset_on_fork && !new.reset_on_fork;
+        if (raised || left_idle || unmarked) && !self.credentials().capable(cap::SYS_NICE) {
+            return Err(Errno::EPERM.into());
+        }
+        self.scheduled(pid)?.scheduling = new;
+        Ok(0)
     }
 
     /// `sched_get_priority_min(policy)`, or `max` with `highest`.
@@ -165,9 +233,9 @@ impl Process {
     }
 
     pub(super) fn sys_sched_getparam(&mut self, pid: u64, param: u64) -> SysResult {
-        self.check_self(pid)?;
-        // `struct sched_param`: the priority, always 0 for SCHED_OTHER.
-        self.mm.write_user(param, &0u32.to_le_bytes())?;
+        // `struct sched_param`: only the priority.
+        let priority = self.scheduled(pid)?.scheduling.priority;
+        self.mm.write_user(param, &priority.to_le_bytes())?;
         Ok(0)
     }
 
@@ -229,8 +297,7 @@ impl Process {
     pub(super) fn sys_setpriority(&mut self, which: u64, who: u64, nice: u64) -> SysResult {
         let targets = self.priority_targets(which, who)?;
         let nice = ((nice & 0xffff_ffff) as u32).cast_signed().clamp(-20, 19);
-        let may_lower =
-            self.limits.allow_nice(nice) || self.credentials().capable(crate::creds::cap::SYS_NICE);
+        let may_lower = self.limits.allow_nice(nice) || self.credentials().capable(cap::SYS_NICE);
         // Each thread is set on its own, as Linux does: lowering a thread's
         // nice value takes RLIMIT_NICE or CAP_SYS_NICE, and a refusal leaves
         // the others set.
@@ -262,6 +329,7 @@ impl Process {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::creds::Credentials;
     use crate::syscall::SyscallError;
     use crate::syscall::table::nr;
     use crate::syscall::testing::{err, process, ret};
@@ -547,6 +615,128 @@ mod tests {
         assert_eq!(get(&mut p, PRIO_PROCESS, worker_who), ret(1));
         assert_eq!(get(&mut p, PRIO_PROCESS, u64::from(main)), ret(3));
         assert_eq!(get(&mut p, PRIO_PROCESS, u64::from(child)), ret(3));
+    }
+
+    #[test]
+    fn a_thread_keeps_the_scheduling_it_asks_for() {
+        let (mut p, scratch) = process();
+        let main = u64::from(p.current_tid());
+        let set = |p: &mut Process, pid: u64, policy: u64, priority: u32| {
+            p.mm.write_user(scratch, &priority.to_le_bytes()).unwrap();
+            p.syscall(nr::SCHED_SETSCHEDULER, [pid, policy, scratch, 0, 0, 0])
+        };
+        let get = |p: &mut Process, pid: u64| {
+            assert_eq!(
+                p.syscall(nr::SCHED_GETPARAM, [pid, scratch + 8, 0, 0, 0, 0]),
+                ret(0)
+            );
+            let mut priority = [0; 4];
+            p.mm.read_user(scratch + 8, &mut priority).unwrap();
+            let policy = p.syscall(nr::SCHED_GETSCHEDULER, [pid, 0, 0, 0, 0, 0]);
+            (policy, u32::from_le_bytes(priority))
+        };
+        let user = Credentials::new(1000, 1000);
+        let root = Credentials::new(0, 0);
+        p.set_credentials(root);
+
+        for (policy, priority) in [(3, 0), (5, 0), (1, 1), (2, 99), (0, 0)] {
+            assert_eq!(set(&mut p, 0, policy, priority), ret(0), "{policy}");
+            assert_eq!(get(&mut p, main), (ret(policy), priority));
+        }
+        // Another thread's is its own.
+        let worker = u64::from(p.add_thread(0));
+        assert_eq!(set(&mut p, worker, SCHED_FIFO, 7), ret(0));
+        assert_eq!(get(&mut p, worker), (ret(SCHED_FIFO), 7));
+        assert_eq!(get(&mut p, 0), (ret(SCHED_OTHER), 0));
+
+        for (policy, priority) in [
+            (0, 1),
+            (1, 0),
+            (2, 100),
+            (1, u32::MAX),
+            (4, 0),
+            (6, 0),
+            (7, 0),
+        ] {
+            let done = set(&mut p, 0, policy, priority);
+            assert_eq!(done, err(Errno::EINVAL), "{policy} {priority}");
+        }
+        assert_eq!(set(&mut p, 7, 0, 0), err(Errno::ESRCH));
+        assert_eq!(set(&mut p, u64::MAX, 0, 0), err(Errno::EINVAL));
+        assert_eq!(set(&mut p, 0, 1 << 31, 0), err(Errno::EINVAL));
+        let at = |p: &mut Process, param| p.syscall(nr::SCHED_SETSCHEDULER, [0, 0, param, 0, 0, 0]);
+        assert_eq!(at(&mut p, 0), err(Errno::EINVAL));
+        assert_eq!(at(&mut p, 0x10), err(Errno::EFAULT));
+
+        // `sched_setparam` changes only the priority.
+        let param = |p: &mut Process, pid: u64, priority: u32| {
+            p.mm.write_user(scratch, &priority.to_le_bytes()).unwrap();
+            p.syscall(nr::SCHED_SETPARAM, [pid, scratch, 0, 0, 0, 0])
+        };
+        let marked = SCHED_FIFO | SCHED_RESET_ON_FORK;
+        assert_eq!(set(&mut p, worker, marked, 7), ret(0));
+        assert_eq!(param(&mut p, worker, 9), ret(0));
+        assert_eq!(get(&mut p, worker), (ret(marked), 9));
+        assert_eq!(param(&mut p, worker, 0), err(Errno::EINVAL));
+
+        // An ordinary user may only go down.
+        p.set_credentials(user);
+        assert_eq!(set(&mut p, worker, marked, 9), ret(0));
+        assert_eq!(set(&mut p, worker, marked, 8), ret(0));
+        assert_eq!(set(&mut p, worker, marked, 9), err(Errno::EPERM));
+        assert_eq!(set(&mut p, worker, SCHED_FIFO, 8), err(Errno::EPERM));
+        let changed = SCHED_RR | SCHED_RESET_ON_FORK;
+        assert_eq!(set(&mut p, worker, changed, 8), err(Errno::EPERM));
+        assert_eq!(set(&mut p, 0, SCHED_BATCH, 0), ret(0));
+        assert_eq!(set(&mut p, 0, SCHED_IDLE, 0), ret(0));
+        assert_eq!(set(&mut p, 0, SCHED_IDLE, 0), ret(0));
+        assert_eq!(set(&mut p, 0, SCHED_OTHER, 0), err(Errno::EPERM));
+        // Or as far as `RLIMIT_RTPRIO` and `RLIMIT_NICE` let it.
+        p.set_credentials(Credentials::new(0, 0));
+        for (resource, limit) in [(14, 10u64), (13, 20)] {
+            let limits = [limit.to_le_bytes(); 2].concat();
+            p.mm.write_user(scratch + 16, &limits).unwrap();
+            let args = [0, resource, scratch + 16, 0, 0, 0];
+            assert_eq!(p.syscall(nr::PRLIMIT64, args), ret(0));
+        }
+        p.set_credentials(Credentials::new(1000, 1000));
+        assert_eq!(set(&mut p, 0, SCHED_OTHER, 0), ret(0));
+        assert_eq!(set(&mut p, 0, SCHED_RR, 10), ret(0));
+        assert_eq!(set(&mut p, 0, SCHED_RR, 11), err(Errno::EPERM));
+    }
+
+    #[test]
+    fn new_threads_inherit_the_scheduling_unless_it_is_to_be_reset() {
+        let (mut p, _) = process();
+        let real_time = Scheduling {
+            policy: SCHED_FIFO,
+            priority: 4,
+            reset_on_fork: false,
+        };
+        let batch = Scheduling {
+            policy: SCHED_BATCH,
+            ..Scheduling::default()
+        };
+        let reset = |scheduling| Scheduling {
+            reset_on_fork: true,
+            ..scheduling
+        };
+        for (parent, nice, child, child_nice) in [
+            (real_time, -5, real_time, -5),
+            (batch, 3, batch, 3),
+            (reset(real_time), 5, Scheduling::default(), 0),
+            (reset(batch), -5, batch, 0),
+            (reset(batch), 5, batch, 5),
+        ] {
+            let thread = p.thread_mut();
+            (thread.scheduling, thread.nice) = (parent, nice);
+            let new = p.add_thread(0);
+            let new = p.thread_by_tid(new);
+            assert_eq!((new.scheduling, new.nice), (child, child_nice));
+            let forked = p.fork_process(None, 0).unwrap();
+            let new = forked.thread();
+            assert_eq!((new.scheduling, new.nice), (child, child_nice));
+        }
     }
 
     #[test]

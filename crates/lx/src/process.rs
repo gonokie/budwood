@@ -65,6 +65,8 @@ pub(crate) struct Thread {
     pub(crate) filters: crate::seccomp::Filters,
     /// The nice value, -20 to 19 (`setpriority`), inherited by new threads.
     pub(crate) nice: i32,
+    /// Its scheduling policy (`sched_setscheduler`), inherited the same way.
+    pub(crate) scheduling: Scheduling,
     /// Where to store 0 and wake a futex when the thread exits
     /// (`CLONE_CHILD_CLEARTID`, `set_tid_address`).
     pub(crate) clear_child_tid: u64,
@@ -73,6 +75,38 @@ pub(crate) struct Thread {
     /// The SELinux contexts. A clone shares them, as an exec's surviving
     /// thread does; new threads and processes get a copy.
     pub(crate) security: crate::selinux::SharedAttrs,
+}
+
+/// How a thread asked to be scheduled. It is only kept: macOS schedules the
+/// host's threads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Scheduling {
+    /// `SCHED_*`.
+    pub(crate) policy: u64,
+    /// 1 to 99 for `SCHED_FIFO` and `SCHED_RR`, 0 for the others.
+    pub(crate) priority: u32,
+    /// `SCHED_RESET_ON_FORK`: what the thread creates is an ordinary one.
+    pub(crate) reset_on_fork: bool,
+}
+
+impl Scheduling {
+    /// What a thread or process created by one of this and `nice` has.
+    fn inherit(self, nice: i32) -> (Self, i32) {
+        if !self.reset_on_fork {
+            (self, nice)
+        } else if self.priority > 0 {
+            (Self::default(), 0)
+        } else {
+            let reset_on_fork = false;
+            (
+                Self {
+                    reset_on_fork,
+                    ..self
+                },
+                nice.max(0),
+            )
+        }
+    }
 }
 
 /// A guest process.
@@ -178,6 +212,7 @@ impl Process {
                     no_new_privs: false,
                     filters: Default::default(),
                     nice: 0,
+                    scheduling: Scheduling::default(),
                     clear_child_tid: 0,
                     restart: None,
                     security: crate::selinux::SharedAttrs::default(),
@@ -405,12 +440,14 @@ impl Process {
     pub(crate) fn add_thread(&mut self, clear_child_tid: u64) -> Tid {
         let tid = self.kernel.alloc_id();
         let parent = self.thread();
+        let (scheduling, nice) = parent.scheduling.inherit(parent.nice);
         let thread = Thread {
             signals: parent.signals.inherit(),
             name: parent.name,
             no_new_privs: parent.no_new_privs,
             filters: parent.filters.clone(),
-            nice: parent.nice,
+            nice,
+            scheduling,
             clear_child_tid,
             restart: None,
             security: parent.security.inherit(),
@@ -587,6 +624,8 @@ impl Process {
         child_thread.signals.pending = Default::default();
         child_thread.clear_child_tid = clear_child_tid;
         child_thread.restart = None;
+        (child_thread.scheduling, child_thread.nice) =
+            child_thread.scheduling.inherit(child_thread.nice);
         child_thread.security = child_thread.security.inherit();
         let ids = Identity {
             pid: child_pid,

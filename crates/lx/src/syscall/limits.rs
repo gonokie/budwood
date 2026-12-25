@@ -96,6 +96,12 @@ impl Limits {
         u64::try_from(20 - nice).is_ok_and(|least| least <= self.0[RLIMIT_NICE].soft)
     }
 
+    /// The soft `RLIMIT_RTPRIO`: the highest real-time priority to be had
+    /// without privilege.
+    pub(crate) fn real_time_priority(&self) -> u64 {
+        self.0[RLIMIT_RTPRIO].soft
+    }
+
     /// The soft `RLIMIT_MEMLOCK`: how many bytes may be locked.
     pub(crate) fn locked_memory(&self) -> u64 {
         self.0[RLIMIT_MEMLOCK].soft

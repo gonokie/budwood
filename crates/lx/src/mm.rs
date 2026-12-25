@@ -723,6 +723,25 @@ impl AddressSpace {
         Ok(end)
     }
 
+    /// For each page of `start..end`, 1 if it is in memory: `ENOMEM` if one
+    /// is not mapped. A file's page not used yet counts as being there, as
+    /// Linux tells whoever may not write the file: macOS keeps its cache.
+    pub fn in_memory(&self, start: u64, end: u64) -> Result<Vec<u8>, Errno> {
+        let end = self.advice_range(start, end - start);
+        let end = end.map_err(|_| Errno::ENOMEM)?;
+        let mut pages = Vec::new();
+        for vma in self.vmas.overlapping(start, end) {
+            let file = !matches!(vma.backing, Backing::Anonymous);
+            let (first, last) = (vma.start.max(start), vma.end.min(end));
+            pages.extend(
+                (first..last)
+                    .step_by(to_usize(PAGE_SIZE))
+                    .map(|page| u8::from(file || self.tables.translate(&self.ram, page).is_some())),
+            );
+        }
+        Ok(pages)
+    }
+
     /// Drops the pages of `addr..addr + len`, as `MADV_DONTNEED` does for
     /// private mappings: anonymous memory reads as zeros afterwards and file
     /// mappings reread the file. Like Linux, it discards what is mapped even

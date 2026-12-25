@@ -65,6 +65,8 @@ const SIOCGIFMTU: u64 = 0x8921;
 const SIOCGIFHWADDR: u64 = 0x8927;
 const SIOCGIFINDEX: u64 = 0x8933;
 const SIOCGIFTXQLEN: u64 = 0x8942;
+/// The wireless protocol, which only a Wi-Fi interface has.
+const SIOCGIWNAME: u64 = 0x8b01;
 /// How many packets wait to be sent, at most, as Linux has it.
 const QUEUE: u32 = 1000;
 
@@ -161,6 +163,7 @@ pub fn asks_of_interface(request: u64) -> bool {
             | SIOCGIFHWADDR
             | SIOCGIFINDEX
             | SIOCGIFTXQLEN
+            | SIOCGIWNAME
     )
 }
 
@@ -177,6 +180,9 @@ pub fn ask_interface(request: u64, ifreq: &mut [u8; IFREQ]) -> Result<(), Errno>
         }
     });
     let interface = interface.ok_or(Errno::ENODEV)?;
+    if request == SIOCGIWNAME {
+        return Err(Errno::EOPNOTSUPP);
+    }
     let mut addresses = addresses(false).into_iter();
     let v4 = addresses.find_map(|(index, address, prefix)| match address {
         IpAddr::V4(v4) if index == interface.index => Some((v4, prefix)),
@@ -761,6 +767,11 @@ mod tests {
         assert_eq!(name(1).unwrap(), *b"lo\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
         assert_eq!(name(2).unwrap(), *b"eth0\0\0\0\0\0\0\0\0\0\0\0\0");
         assert_eq!(name(3), Err(Errno::ENODEV));
+        // Neither is Wi-Fi.
+        for name in ["lo", "eth0"] {
+            assert_eq!(ask(SIOCGIWNAME, name, 0), Err(Errno::EOPNOTSUPP));
+        }
+        assert_eq!(ask(SIOCGIWNAME, "wlan0", 0), Err(Errno::ENODEV));
         // `SIOCSIFFLAGS` and `FIONREAD`.
         assert!(!asks_of_interface(0x8914) && !asks_of_interface(0x541b));
     }

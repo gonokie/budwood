@@ -1,4 +1,4 @@
-//! Waiting for descriptors: `ppoll`, and epoll (`epoll_create1`,
+//! Waiting for descriptors: `ppoll`, `pselect6`, and epoll (`epoll_create1`,
 //! `epoll_ctl`, `epoll_pwait`, `epoll_pwait2`).
 //!
 //! A wait looks at its descriptors and returns what is ready. If nothing
@@ -42,6 +42,16 @@ const EPOLLWAKEUP: u32 = 1 << 29;
 const EXCLUSIVE_OK: u32 =
     events::IN | events::OUT | events::ERR | events::HUP | EPOLLWAKEUP | EPOLLET | EPOLLEXCLUSIVE;
 
+/// What `select` is asked for with each of its sets of descriptors: to be
+/// read, to be written, and exceptions.
+const SELECT_ASKS: [u32; 3] = [events::IN, events::OUT, events::PRI];
+/// What makes a descriptor ready in each of them.
+const SELECT_READY: [u32; 3] = [
+    events::IN | events::HUP | events::ERR | events::NVAL,
+    events::OUT | events::ERR | events::NVAL,
+    events::PRI | events::NVAL,
+];
+
 /// One `struct pollfd`: the descriptor and the events asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PollFd {
@@ -64,6 +74,14 @@ enum Kind {
     /// at `timeout` (unless null).
     Fds {
         addr: u64,
+        entries: Vec<PollFd>,
+        timeout: u64,
+    },
+    /// `pselect6` on the `sets` of `size` bytes each (null for those not
+    /// given), which reports the time left at `timeout` (unless null).
+    Select {
+        sets: [u64; 3],
+        size: usize,
         entries: Vec<PollFd>,
         timeout: u64,
     },
@@ -91,6 +109,20 @@ impl PartialEq for Poll {
                         timeout,
                     },
                 ) => (a, e, t) == (addr, entries, timeout),
+                (
+                    Kind::Select {
+                        sets: a,
+                        size: s,
+                        entries: e,
+                        timeout: t,
+                    },
+                    Kind::Select {
+                        sets,
+                        size,
+                        entries,
+                        timeout,
+                    },
+                ) => (a, s, e, t) == (sets, size, entries, timeout),
                 (
                     Kind::Epoll {
                         epoll: e,
@@ -132,11 +164,7 @@ impl Process {
             return Err(SysError::Unsupported("ppoll with a signal mask".into()));
         }
         // Linux reads the timeout first.
-        let until = if timeout == 0 {
-            None
-        } else {
-            Deadline::After(self.read_timespec(timeout)?).instant()
-        };
+        let until = self.read_time_limit(timeout)?;
         if count > self.limits.open_files() {
             return Err(Errno::EINVAL.into());
         }
@@ -154,6 +182,72 @@ impl Process {
         self.poll(Poll {
             kind: Kind::Fds {
                 addr,
+                entries,
+                timeout,
+            },
+            until,
+        })
+    }
+
+    /// When a wait with the `struct timespec` at `timeout` ends: never if it
+    /// is null, or too long to represent.
+    fn read_time_limit(&mut self, timeout: u64) -> Result<Option<Instant>, Errno> {
+        if timeout == 0 {
+            return Ok(None);
+        }
+        Ok(Deadline::After(self.read_timespec(timeout)?).instant())
+    }
+
+    /// `pselect6(nfds, readfds, writefds, exceptfds, timeout, sig)`, with
+    /// `sig` the address of a signal mask's address and size, or null.
+    pub(super) fn sys_pselect6(
+        &mut self,
+        [count, read, write, except, timeout, sig]: [u64; 6],
+    ) -> Result<SyscallResult, SysError> {
+        if sig != 0 {
+            let mut mask = [0u8; 8];
+            self.mm.read_user(sig, &mut mask)?;
+            if mask != [0; 8] {
+                return Err(SysError::Unsupported("pselect6 with a signal mask".into()));
+            }
+        }
+        let until = self.read_time_limit(timeout)?;
+        // `nfds` is a C `int`. Linux leaves out what no descriptor can be.
+        let count = ((count & 0xffff_ffff) as u32).cast_signed();
+        let count = u64::try_from(count).map_err(|_| Errno::EINVAL)?;
+        let count = usize::try_from(count.min(self.limits.open_files())).expect("small");
+        // The sets are arrays of 64-bit words.
+        let size = count.div_ceil(64) * 8;
+        let sets = [read, write, except];
+        let mut asked = vec![0u32; count];
+        for (set, ask) in sets.into_iter().zip(SELECT_ASKS) {
+            if set == 0 {
+                continue;
+            }
+            let mut bits = vec![0u8; size];
+            self.mm.read_user(set, &mut bits)?;
+            for (fd, asked) in asked.iter_mut().enumerate() {
+                if bits[fd / 8] & (1 << (fd % 8)) != 0 {
+                    *asked |= ask;
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        for (fd, asked) in asked
+            .into_iter()
+            .enumerate()
+            .filter(|(_, asked)| *asked != 0)
+        {
+            self.fds.get(fd)?;
+            entries.push(PollFd {
+                fd: i32::try_from(fd).expect("below a C int"),
+                events: u16::try_from(asked).expect("poll bits fit in 16"),
+            });
+        }
+        self.poll(Poll {
+            kind: Kind::Select {
+                sets,
+                size,
                 entries,
                 timeout,
             },
@@ -275,8 +369,9 @@ impl Process {
     /// Looks at what `poll` waits for: returns what is ready, or 0 when the
     /// time is up, or else sleeps until something may have changed.
     pub(super) fn poll(&mut self, poll: Poll) -> Result<SyscallResult, SysError> {
-        let ready = self.report_ready(&poll)?;
-        if ready > 0 || expired(poll.until) {
+        let over = expired(poll.until);
+        let ready = self.report_ready(&poll, over)?;
+        if ready > 0 || over {
             self.report_time_left(&poll);
             return Ok(SyscallResult::Return(ready));
         }
@@ -286,7 +381,7 @@ impl Process {
         let waiter = Arc::new(Waiter::new());
         let mut wake_by = poll.until;
         match &poll.kind {
-            Kind::Fds { entries, .. } => {
+            Kind::Fds { entries, .. } | Kind::Select { entries, .. } => {
                 for entry in entries.iter().filter(|entry| entry.fd >= 0) {
                     let Ok(file) = self.fds.get(entry_fd(entry)) else {
                         continue;
@@ -308,8 +403,10 @@ impl Process {
     }
 
     /// Writes what is ready to the caller's buffer and returns how many
-    /// descriptors (`ppoll`) or events (epoll) that is.
-    fn report_ready(&mut self, poll: &Poll) -> Result<u64, Errno> {
+    /// descriptors (`ppoll`), members of sets (`pselect6`) or events (epoll)
+    /// that is. The sets are both asked and answered in, so they are written
+    /// only if the wait ends: something is ready, or its time is `over`.
+    fn report_ready(&mut self, poll: &Poll, over: bool) -> Result<u64, Errno> {
         match &poll.kind {
             Kind::Fds { addr, entries, .. } => {
                 let mut ready = 0;
@@ -330,6 +427,32 @@ impl Process {
                 }
                 Ok(ready)
             }
+            Kind::Select {
+                sets,
+                size,
+                entries,
+                ..
+            } => {
+                let mut answers = [(); 3].map(|()| vec![0u8; *size]);
+                let mut ready = 0;
+                for entry in entries {
+                    let fd = entry_fd(entry);
+                    let state = self.fds.get(fd).map_or(events::NVAL, |file| file.poll());
+                    for (index, answer) in answers.iter_mut().enumerate() {
+                        let asked = u32::from(entry.events) & SELECT_ASKS[index] != 0;
+                        if asked && state & SELECT_READY[index] != 0 {
+                            answer[fd / 8] |= 1 << (fd % 8);
+                            ready += 1;
+                        }
+                    }
+                }
+                if ready > 0 || over {
+                    for (set, answer) in sets.iter().zip(&answers).filter(|(set, _)| **set != 0) {
+                        self.mm.write_user(*set, answer)?;
+                    }
+                }
+                Ok(ready)
+            }
             Kind::Epoll { epoll, out, max } => {
                 let ready = epoll_of(epoll)
                     .expect("checked when the wait began")
@@ -346,11 +469,11 @@ impl Process {
         }
     }
 
-    /// For `ppoll`, writes the time left to the caller's timeout, as Linux
+    /// For `ppoll` and `pselect6`, writes the time left to the caller's timeout, as Linux
     /// does. Like Linux, a timeout in memory that cannot be written is
     /// left alone: the wait itself succeeded.
     fn report_time_left(&mut self, poll: &Poll) {
-        if let Kind::Fds { timeout, .. } = poll.kind
+        if let Kind::Fds { timeout, .. } | Kind::Select { timeout, .. } = poll.kind
             && timeout != 0
             && let Some(until) = poll.until
         {
@@ -360,12 +483,12 @@ impl Process {
     }
 
     /// A wait cut short by a signal, after reporting the time left. As on
-    /// Linux, `ppoll` runs again unless a handler runs, whatever its
+    /// Linux, `ppoll` and `pselect6` run again unless a handler runs, whatever its
     /// `SA_RESTART`; an epoll wait fails with `EINTR`.
     fn poll_interrupted(&mut self, poll: &Poll) -> SyscallResult {
         self.report_time_left(poll);
         let errno = match poll.kind {
-            Kind::Fds { .. } => Errno::ERESTARTNOHAND,
+            Kind::Fds { .. } | Kind::Select { .. } => Errno::ERESTARTNOHAND,
             Kind::Epoll { .. } => Errno::EINTR,
         };
         SyscallResult::Return(errno.as_syscall_return())
@@ -555,6 +678,106 @@ mod tests {
             p.finish_block(&block, WaitEnd::Interrupted),
             SyscallResult::Return(Errno::ERESTARTNOHAND.as_syscall_return())
         );
+    }
+
+    /// Writes a set of descriptors below 64 at `addr`.
+    fn write_set(p: &mut Process, addr: u64, fds: &[u64]) {
+        let bits = fds.iter().fold(0u64, |bits, fd| bits | 1 << fd);
+        p.mm.write_user(addr, &bits.to_le_bytes()).unwrap();
+    }
+
+    fn read_set(p: &mut Process, addr: u64) -> Vec<u64> {
+        let mut raw = [0u8; 8];
+        p.mm.read_user(addr, &mut raw).unwrap();
+        let bits = u64::from_le_bytes(raw);
+        (0..64).filter(|fd| bits & (1 << fd) != 0).collect()
+    }
+
+    #[test]
+    fn pselect6_answers_in_its_sets() {
+        let (mut p, scratch) = process();
+        let (a, b) = (eventfd(&mut p), eventfd(&mut p));
+        let [read, write, except] = [scratch + 256, scratch + 264, scratch + 272];
+        write_set(&mut p, read, &[a, b]);
+        write_set(&mut p, write, &[b]);
+        write_set(&mut p, except, &[a]);
+        timespec(&mut p, scratch, Duration::ZERO);
+        signal(&mut p, a, scratch + 64);
+        // One is there to be read and the other to be written: two members.
+        let args = [b + 1, read, write, except, scratch, 0];
+        assert_eq!(p.syscall(nr::PSELECT6, args), ret(2));
+        assert_eq!(read_set(&mut p, read), [a]);
+        assert_eq!(read_set(&mut p, write), [b]);
+        assert_eq!(read_set(&mut p, except), [0; 0]);
+        // Descriptors from `nfds` on are not looked at.
+        write_set(&mut p, read, &[a, 40]);
+        let args = [a + 1, read, 0, 0, scratch, 0];
+        assert_eq!(p.syscall(nr::PSELECT6, args), ret(1));
+        assert_eq!(read_set(&mut p, read), [a]);
+    }
+
+    #[test]
+    fn pselect6_checks_its_arguments() {
+        let (mut p, scratch) = process();
+        let (set, sig) = (scratch + 256, scratch + 512);
+        write_set(&mut p, set, &[40]);
+        let mut call = |args| p.syscall(nr::PSELECT6, args);
+        assert_eq!(call([41, set, 0, 0, 0, 0]), err(Errno::EBADF));
+        assert_eq!(call([41, 0x10, 0, 0, 0, 0]), err(Errno::EFAULT));
+        assert_eq!(call([41, 0, 0, 0, 0x10, 0]), err(Errno::EFAULT));
+        assert_eq!(call([41, 0, 0, 0, 0, 0x10]), err(Errno::EFAULT));
+        assert_eq!(call([u64::MAX, 0, 0, 0, 0, 0]), err(Errno::EINVAL));
+        // As `pselect` without a mask passes it: null and a size.
+        timespec(&mut p, scratch, Duration::ZERO);
+        p.mm.write_user(sig, &[0, 8u64].map(u64::to_le_bytes).concat())
+            .unwrap();
+        assert_eq!(p.syscall(nr::PSELECT6, [0, 0, 0, 0, scratch, sig]), ret(0));
+        p.mm.write_user(sig, &scratch.to_le_bytes()).unwrap();
+        assert!(matches!(
+            p.syscall(nr::PSELECT6, [0, 0, 0, 0, scratch, sig]),
+            Err(crate::syscall::SyscallError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn pselect6_sleeps_until_ready_or_out_of_time() {
+        let (mut p, scratch) = process();
+        let efd = eventfd(&mut p);
+        let set = scratch + 256;
+        write_set(&mut p, set, &[efd]);
+        let Ok(SyscallResult::Block(block)) = p.syscall(nr::PSELECT6, [efd + 1, set, 0, 0, 0, 0])
+        else {
+            panic!("nothing is ready");
+        };
+        assert_eq!(read_set(&mut p, set), [efd], "kept while it sleeps");
+        assert_eq!(
+            p.finish_block(&block, WaitEnd::Interrupted),
+            SyscallResult::Return(Errno::ERESTARTNOHAND.as_syscall_return())
+        );
+        assert_eq!(read_set(&mut p, set), [efd], "kept to be asked again");
+        let Ok(SyscallResult::Block(block)) = p.syscall(nr::PSELECT6, [efd + 1, set, 0, 0, 0, 0])
+        else {
+            panic!("nothing is ready");
+        };
+        signal(&mut p, efd, scratch + 64);
+        assert_eq!(block.waiter().ended(), Some(WaitEnd::Woken));
+        assert_eq!(
+            p.finish_block(&block, WaitEnd::Woken),
+            SyscallResult::Return(1)
+        );
+        assert_eq!(read_set(&mut p, set), [efd]);
+        // Out of time, the sets are emptied and no time is left.
+        p.syscall(nr::READ, [efd, scratch + 64, 8, 0, 0, 0])
+            .unwrap();
+        timespec(&mut p, scratch, Duration::from_millis(20));
+        assert_eq!(
+            run_blocking(&mut p, nr::PSELECT6, [efd + 1, set, 0, 0, scratch, 0]),
+            ret(0)
+        );
+        assert_eq!(read_set(&mut p, set), [0; 0]);
+        let mut left = [0u8; 16];
+        p.mm.read_user(scratch, &mut left).unwrap();
+        assert_eq!(left, [0; 16]);
     }
 
     #[test]

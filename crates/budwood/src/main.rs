@@ -29,6 +29,7 @@ use budwood::logd;
 use budwood::machine::{self, Launch, Outcome};
 use budwood::netd;
 use budwood::power;
+use budwood::prepare::{self, Step};
 use budwood::properties::PropertyService;
 use budwood::scene::Screen;
 use budwood::serving;
@@ -149,6 +150,17 @@ fn main() -> ExitCode {
                 ExitCode::from(run(None))
             }
         }
+        Ok(Command::Prepare {
+            root,
+            image,
+            accepts,
+        }) => match prepare_root(&root, image, accepts) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(why) => {
+                complain(&why);
+                ExitCode::from(EXIT_RUNTIME_ERROR)
+            }
+        },
         Ok(Command::Help) => {
             println!("{}", cli::USAGE);
             ExitCode::SUCCESS
@@ -169,6 +181,37 @@ fn serves_others() -> bool {
     std::env::args_os()
         .nth(1)
         .is_some_and(|first| first == "--serve")
+}
+
+/// Makes an Android root at `root`, and says how far it is.
+fn prepare_root(root: &Path, image: Option<PathBuf>, accepts: bool) -> Result<(), String> {
+    let on = |step| match step {
+        // Over what was there, as it changes often.
+        Step::Downloading(done, all) => {
+            eprint!("\rdownloading Android: {}%  ", done * 100 / all);
+        }
+        Step::Unpacking(percent) => eprint!("\runpacking Android: {percent}%    "),
+        Step::Finishing => eprintln!("\nstarting its programs"),
+    };
+    let budwood = std::env::current_exe().map_err(|e| format!("cannot find budwood: {e}"))?;
+    let image = if let Some(image) = image {
+        image
+    } else {
+        if !accepts {
+            return Err(format!(
+                "Android's image is downloaded from Google. Read Google's terms for it at \
+                 {}, and add --accept-terms if you accept them",
+                prepare::TERMS
+            ));
+        }
+        let home = std::env::home_dir().ok_or("there is no home folder")?;
+        let image = home.join("Library/Caches/budwood/arm64-v8a-36_r02.zip");
+        prepare::download(&image, &on)?;
+        image
+    };
+    prepare::prepare(root, &image, &budwood, &on)?;
+    println!("Android is at {}", root.display());
+    Ok(())
 }
 
 /// Says why budwood ends, in an alert too if it is a Mac app.

@@ -840,7 +840,7 @@ fn programs_share_graphics_buffers() {
 fn keystore2_starts_with_zygote_and_makes_keys() {
     let Some(root) = android_root() else { return };
     if !root.join("vendor/bin/hw").is_dir() {
-        eprintln!("the root has no KeyMint; build it again with android-rootfs.py; skipping");
+        eprintln!("the root has no KeyMint; build it again with --prepare; skipping");
         return;
     }
     let _held = ZYGOTE

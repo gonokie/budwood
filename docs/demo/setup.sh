@@ -1,7 +1,7 @@
 # Sourced, hidden, at the start of every tape in this directory (through
 # common.tape). Builds and signs budwood, and makes a scratch home whose
 # ~/android-root links to the Android root at BUDWOOD_ANDROID_ROOT, built by
-# scripts/android-rootfs.py, so the tapes type exactly docs/android.md's
+# `budwood --prepare`, so the tapes type exactly docs/android.md's
 # commands. The scratch directory holds the hello guest (from
 # cargo test -p budwood --test guests) and a link to the repository's docs.
 # shellcheck shell=bash

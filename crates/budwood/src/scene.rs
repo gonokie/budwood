@@ -120,6 +120,13 @@ impl Frame {
         rows
     }
 
+    /// How far what is in it is turned, in degrees to the left, by the layer
+    /// that is turned the furthest; or `None`, if all is upright.
+    pub(crate) fn angle(&self) -> Option<f64> {
+        let turned = self.0.iter().filter_map(|item| item.map.angle());
+        turned.max_by(|a, b| a.abs().total_cmp(&b.abs()))
+    }
+
     /// Draws the rows of it in `which` into `pixels`, whose rows are `stride`
     /// pixels apart and `width` long: red in the lowest byte, then green, blue
     /// and an alpha of 255. Many rows are drawn on several cores.
@@ -299,6 +306,14 @@ impl Map {
         inside.then_some((left as usize, top as usize))
     }
 
+    /// How far a layer to which this goes from the display is turned there,
+    /// in degrees to the left, if it is, and not mirrored.
+    fn angle(self) -> Option<f64> {
+        let turned = self.b != 0.0 || self.c != 0.0;
+        let as_is = self.a * self.d - self.b * self.c > 0.0;
+        (turned && as_is).then(|| f64::from(-self.b).atan2(self.a.into()).to_degrees())
+    }
+
     /// `inner`, and then this.
     pub(crate) fn after(self, inner: Self) -> Self {
         let (tx, ty) = self.apply(inner.tx, inner.ty);
@@ -401,6 +416,20 @@ impl Picture {
         // SAFETY: as above, `row` is memory of the host's alone, and any
         // bits are a `u32`.
         unsafe { from.copy_to_nonoverlapping(NonNull::from(&mut *row).cast(), row.len()) };
+    }
+}
+
+impl Picture {
+    /// The pixel at `x`, `y`: for those that are not wanted by the row.
+    fn pixel(&self, x: usize, y: usize) -> u32 {
+        assert!(y < self.height && x < self.width);
+        let base: NonNull<u32> = self.pixels.base().cast();
+        // SAFETY: the pixel is in the mapping, as `of` checked, and that is
+        // aligned to a page.
+        let from = unsafe { base.add(y * self.stride + x) };
+        // SAFETY: as above, and any bits are a `u32`. A program may write
+        // there meanwhile, so it is read once, as it is.
+        unsafe { from.read_volatile() }
     }
 }
 
@@ -1201,7 +1230,6 @@ impl Item {
             }
             return;
         }
-        read.1.resize(picture.width, 0);
         let (last_x, last_y) = (picture.width - 1, picture.height - 1);
         for x in across {
             let at = x as f32 + 0.5;
@@ -1213,11 +1241,17 @@ impl Item {
             }
             let (px, py) = map.apply(at, middle);
             let (px, py) = ((px as usize).min(last_x), (py as usize).min(last_y));
-            if read.0 != Some(py) {
-                picture.row(0, py, &mut read.1);
-                read.0 = Some(py);
-            }
-            let color = read.1[px] | opaque;
+            // A row on the display goes over many of a turned picture.
+            let color = if map.c == 0.0 {
+                if read.0 != Some(py) {
+                    read.1.resize(picture.width, 0);
+                    picture.row(0, py, &mut read.1);
+                    read.0 = Some(py);
+                }
+                read.1[px]
+            } else {
+                picture.pixel(px, py)
+            } | opaque;
             row[x] = if color >> 24 == 255 && self.alpha == 255 {
                 color
             } else {
@@ -1650,6 +1684,47 @@ mod tests {
             [k, k, k, k],
         ];
         assert_eq!(draw(&scene, 4, 4), diamond.concat());
+    }
+
+    #[test]
+    fn a_frame_says_how_far_its_picture_is_turned() {
+        // From a layer to the display, which counts down: to the left.
+        let turned = |degrees: f32, scale: f32| {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            Map {
+                a: scale * cos,
+                b: scale * sin,
+                c: -scale * sin,
+                d: scale * cos,
+                tx: 500.0,
+                ty: 300.0,
+            }
+            .inverse()
+            .unwrap()
+        };
+        for degrees in [90.0, 30.0, -45.0, -90.0, 179.0] {
+            let angle = turned(degrees, 2.0).angle().unwrap();
+            assert!((angle - f64::from(degrees)).abs() < 0.001, "{angle}");
+        }
+        assert_eq!(turned(0.0, 0.5).angle(), None);
+        let mirrored = Map {
+            a: -1.0,
+            b: 0.1,
+            ..Map::IDENTITY
+        };
+        assert_eq!(mirrored.angle(), None);
+        // Of several, the furthest.
+        let item = |map| Item {
+            on_display: Rect::new(0.0, 0.0, 1.0, 1.0),
+            bounds: Rect::new(0.0, 0.0, 1.0, 1.0),
+            map,
+            alpha: 255,
+            paint: Paint::Color(0),
+        };
+        assert_eq!(Frame(vec![item(Map::IDENTITY)]).angle(), None);
+        let maps = [Map::IDENTITY, turned(10.0, 1.0), turned(-50.0, 1.0)];
+        let angle = Frame(maps.map(item).into()).angle().unwrap();
+        assert!((angle + 50.0).abs() < 0.001, "{angle}");
     }
 
     #[test]

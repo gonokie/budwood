@@ -69,13 +69,19 @@ fn maps_line(vma: &Vma) -> Option<String> {
 /// and 48-bit addresses.
 const VMALLOC_TOTAL_KB: u64 = 133_141_626_880;
 
-/// How much of `ram` there is, is handed out and is free, in KiB.
+/// How much of `ram` programs are told there is, is handed out and is free,
+/// in KiB.
+///
+/// Like Linux, which keeps a 64-byte `struct page` for each 4 KiB page, the
+/// total leaves out a 64th. It is so never a round number of GiB, which
+/// Unreal Engine 4's allocator does not survive: it takes the low 32 bits of
+/// the total, and crashes if they are 0.
 ///
 /// No more is free than the host has `available`, if it says: guest RAM is
 /// taken from it page by page.
 pub(crate) fn ram_in_kb(ram: &GuestRam, available: Option<u64>) -> [u64; 3] {
     let kb = |bytes: u64| bytes / 1024;
-    let total = kb(ram.len());
+    let total = kb(ram.len() - ram.len() / 64);
     let used = kb(ram.allocated_frames() * PAGE_SIZE).min(total);
     [
         total,
@@ -1176,7 +1182,7 @@ mod tests {
             fields.iter().find(|(l, _)| l == label).unwrap().1
         };
         let total = get(&fields, "MemTotal");
-        assert_eq!(total, p.mm.ram().len() / 1024);
+        assert_eq!(total, p.mm.ram().len() / 1024 * 63 / 64);
         let used = p.mm.ram().allocated_frames() * PAGE_SIZE / 1024;
         assert!(used > 0, "the test process has pages");
         assert_eq!(get(&fields, "MemFree"), total - used);

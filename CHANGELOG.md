@@ -10,6 +10,10 @@ then beta.
 
 ### Added
 
+- Programs can wait with `pselect6`, which is what `select` calls, and are told
+  of a 64th less memory than there is, as Linux keeps some for itself. Unreal
+  Engine games start and connect with these
+  ([#466](https://github.com/gonokie/budwood/issues/466)).
 - Programs can make named pipes and plain files with `mknodat`
   ([#460](https://github.com/gonokie/budwood/issues/460)).
 - An app's window can be rotated, by the Device menu, Command-Right or a button

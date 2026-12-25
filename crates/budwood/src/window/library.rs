@@ -3,9 +3,11 @@
 //! Each is opened as a Mac app of its own, which is made when it is first
 //! ([`crate::bundle`]). This window shows none itself. It asks the Android that
 //! they share which there are (`far.rs`), and keeps the answer for the next
-//! time, when Android may have to start first.
+//! time, when Android may have to start first. An APK that is dropped on it, or
+//! chosen in the File menu, is installed ([`crate::installs`]).
 
-use std::ffi::{CString, OsString, c_void};
+use std::ffi::{CStr, CString, OsStr, OsString, c_char, c_void};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::mpsc::channel;
@@ -18,6 +20,7 @@ use super::{
 };
 use crate::apps::{Launcher, Manage};
 use crate::bundle::{self, Setup};
+use crate::installs::Staged;
 use crate::labels::{self, Label};
 use crate::serving;
 
@@ -38,10 +41,13 @@ const MOUSE_UP: u64 = 2;
 
 /// An app, and how it is shown.
 type Shown = (Launcher, Label);
+/// A method that takes one object, and gives a number.
+type Answer = unsafe extern "C" fn(Id, Id, Id) -> u64;
 
 /// What the window is made of, for the main thread only.
 #[derive(Debug, Clone, Copy)]
 struct Parts {
+    window: Id,
     scroll: Id,
     content: Id,
     /// What is told of clicks.
@@ -55,6 +61,10 @@ unsafe impl Sync for Parts {}
 
 static PARTS: OnceLock<Parts> = OnceLock::new();
 static SETUP: OnceLock<Setup> = OnceLock::new();
+/// Set once Android has started.
+static UP: OnceLock<()> = OnceLock::new();
+/// The files of the apps that wait to be installed, the one that is first.
+static INSTALLS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// The apps in the window, in order.
 static SHOWN: Mutex<Vec<Shown>> = Mutex::new(Vec::new());
 
@@ -119,9 +129,15 @@ fn open(mac: Id) -> bool {
     send!(window, c"setContentView:", scroll => Id; ());
     let listener = listener(
         c"BudwoodLibrary",
-        &[(c"opens:", opens), (c"resized:", resized)],
+        &[
+            (c"opens:", opens),
+            (c"resized:", resized),
+            (c"chooses:", chooses),
+        ],
     );
+    take_drops(window, listener);
     let parts = Parts {
+        window,
         scroll,
         content,
         listener,
@@ -138,28 +154,178 @@ fn open(mac: Id) -> bool {
     let close = send!(window, c"standardWindowButton:", 0 => u64; Id);
     send!(close, c"setTarget:", mac => Id; ());
     send!(close, c"setAction:", selector(c"terminate:") => Id; ());
-    add_menu(mac);
+    add_menus(mac, listener);
     send!(window, c"center"; ());
     send!(window, c"makeKeyAndOrderFront:", null_mut() => Id; ());
     send!(mac, c"activateIgnoringOtherApps:", true => bool; ());
     true
 }
 
-/// Gives the app its menu, with what ends it.
-fn add_menu(mac: Id) {
+/// Gives the app its menus: what ends it, and what installs an app.
+fn add_menus(mac: Id, listener: Id) {
     let new = |name| send!(class(name), c"new"; Id);
-    let (bar, item, menu) = (new(c"NSMenu"), new(c"NSMenuItem"), new(c"NSMenu"));
-    send!(
-        menu,
-        c"addItemWithTitle:action:keyEquivalent:",
-        string(c"Quit budwood") => Id,
-        selector(c"terminate:") => Id,
-        string(c"q") => Id;
-        Id
-    );
-    send!(item, c"setSubmenu:", menu => Id; ());
-    send!(bar, c"addItem:", item => Id; ());
+    let bar = new(c"NSMenu");
+    let items = [
+        (c"budwood", c"Quit budwood", c"q", mac, c"terminate:"),
+        (c"File", c"Install App\u{2026}", c"o", listener, c"chooses:"),
+    ];
+    for (title, name, key, target, action) in items {
+        let menu = send!(class(c"NSMenu"), c"alloc"; Id);
+        let menu = send!(menu, c"initWithTitle:", string(title) => Id; Id);
+        let item = send!(
+            menu,
+            c"addItemWithTitle:action:keyEquivalent:",
+            string(name) => Id,
+            selector(action) => Id,
+            string(key) => Id;
+            Id
+        );
+        send!(item, c"setTarget:", target => Id; ());
+        let item = new(c"NSMenuItem");
+        send!(item, c"setSubmenu:", menu => Id; ());
+        send!(bar, c"addItem:", item => Id; ());
+    }
     send!(mac, c"setMainMenu:", bar => Id; ());
+}
+
+/// Has `window` take files that are dropped on it, for `listener`, whose class
+/// is given what AppKit asks its delegate.
+fn take_drops(window: Id, listener: Id) {
+    // `NSPasteboardTypeFileURL`.
+    let kinds = send!(class(c"NSArray"), c"arrayWithObject:", string(c"public.file-url") => Id; Id);
+    let has = send!(listener, c"class"; Id);
+    let answer = [
+        (c"draggingEntered:", enters as Answer, c"Q@:@"),
+        (c"performDragOperation:", drops as Answer, c"B@:@"),
+    ];
+    for (name, method, kind) in answer {
+        // SAFETY: the method takes one object, and gives a number in the
+        // register for it, whose first byte is a Boolean too.
+        unsafe {
+            super::app::class_addMethod(has, selector(name), method as *const c_void, kind.as_ptr())
+        };
+    }
+    send!(window, c"setDelegate:", listener => Id; ());
+    send!(window, c"registerForDraggedTypes:", kinds => Id; ());
+}
+
+/// Files are over the window: they would be copied.
+unsafe extern "C" fn enters(_: Id, _: Id, _: Id) -> u64 {
+    /// `NSDragOperationCopy`.
+    const COPY: u64 = 1;
+    COPY
+}
+
+/// They are let go of there.
+unsafe extern "C" fn drops(_: Id, _: Id, dragging: Id) -> u64 {
+    pooled(|| {
+        let board = send!(dragging, c"draggingPasteboard"; Id);
+        let kinds = send!(class(c"NSArray"), c"arrayWithObject:", class(c"NSURL") => Id; Id);
+        let files = send!(
+            board,
+            c"readObjectsForClasses:options:",
+            kinds => Id,
+            null_mut() => Id;
+            Id
+        );
+        install(paths(files));
+    });
+    1
+}
+
+/// Install App was chosen.
+unsafe extern "C" fn chooses(_: Id, _: Id, _: Id) {
+    /// `NSModalResponseOK`.
+    const OK: i64 = 1;
+    pooled(|| {
+        let panel = send!(class(c"NSOpenPanel"), c"openPanel"; Id);
+        send!(panel, c"setAllowsMultipleSelection:", true => bool; ());
+        send!(panel, c"setMessage:", string(c"Choose an APK, or a bundle of them") => Id; ());
+        if send!(panel, c"runModal"; i64) == OK {
+            install(paths(send!(panel, c"URLs"; Id)));
+        }
+    });
+}
+
+/// Where the files are that the array `urls` has.
+fn paths(urls: Id) -> Vec<PathBuf> {
+    let path = |at| {
+        let url = send!(urls, c"objectAtIndex:", at => usize; Id);
+        let path = send!(url, c"fileSystemRepresentation"; *const c_char);
+        // SAFETY: a string that is there as long as the URL.
+        let path = (!path.is_null()).then(|| unsafe { CStr::from_ptr(path) })?;
+        Some(PathBuf::from(OsStr::from_bytes(path.to_bytes())))
+    };
+    (0..send!(urls, c"count"; usize)).filter_map(path).collect()
+}
+
+/// Installs the apps in `files`, one after another.
+fn install(files: Vec<PathBuf>) {
+    let mut installs = installs();
+    let idle = installs.is_empty();
+    installs.extend(files);
+    if idle && !installs.is_empty() {
+        std::thread::spawn(install_all);
+    }
+    drop(installs);
+    soon(say_installs, null_mut());
+}
+
+fn installs() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    // Every update leaves it consistent.
+    INSTALLS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn install_all() {
+    loop {
+        // It stays there until it is installed, for the window to say so.
+        let Some(file) = installs().first().cloned() else {
+            return;
+        };
+        if let Err(why) = install_one(&file) {
+            alert(&format!("{} is not installed: {why}", file_name(&file)));
+        }
+        installs().remove(0);
+        soon(say_installs, null_mut());
+    }
+}
+
+fn install_one(file: &Path) -> Result<(), String> {
+    let staged = Staged::new(file)?;
+    UP.wait();
+    let (tell, told) = channel();
+    let on_install = move |done| {
+        let _ = tell.send(done);
+    };
+    far::far().install(staged.paths(), Box::new(on_install));
+    told.recv()
+        .unwrap_or_else(|_| Err("Android has ended".into()))
+}
+
+fn file_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
+/// Says in the window's title what is being installed.
+unsafe extern "C" fn say_installs(_: *mut c_void) {
+    let text = match installs().as_slice() {
+        [] => String::new(),
+        [one] => format!("Installing {}\u{2026}", file_name(one)),
+        [one, rest @ ..] => {
+            format!(
+                "Installing {}, then {} more\u{2026}",
+                file_name(one),
+                rest.len()
+            )
+        }
+    };
+    pooled(|| {
+        if let Some(parts) = PARTS.get() {
+            let text = CString::new(text).unwrap_or_default();
+            send!(parts.window, c"setSubtitle:", string(&text) => Id; ());
+        }
+    });
 }
 
 unsafe extern "C" fn resized(_: Id, _: Id, _: Id) {
@@ -301,6 +467,7 @@ pub fn open_path(path: &Path) -> Result<(), String> {
 
 /// Android has started.
 fn is_up() {
+    let _ = UP.set(());
     // Who says so hears its answers too, and is not to wait for them.
     std::thread::spawn(|| {
         if let Some(setup) = SETUP.get() {

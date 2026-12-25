@@ -706,7 +706,14 @@ fn listener(name: &CStr, methods: &[(&CStr, Method)]) -> Id {
     for one in methods {
         // SAFETY: the class is not registered yet, and the method takes one
         // object and returns nothing, as its type says.
-        unsafe { app::class_addMethod(made, selector(one.0), one.1, c"v@:@".as_ptr()) };
+        unsafe {
+            app::class_addMethod(
+                made,
+                selector(one.0),
+                one.1 as *const c_void,
+                c"v@:@".as_ptr(),
+            )
+        };
     }
     // SAFETY: made above.
     unsafe { app::objc_registerClassPair(made) };

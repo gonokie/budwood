@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::{LIT, Surface, app};
-use crate::apps::{Launcher, Manage, OnLauncher, OnStart, OnTask, OnUse, Task};
+use crate::apps::{Launcher, Manage, OnInstall, OnLauncher, OnStart, OnTask, OnUse, Task};
 use crate::bundle::Setup;
 use crate::compositor::Display;
 use crate::input::{Button, FIRST, Input};
@@ -49,6 +49,7 @@ enum Waits {
     Opens(OnLauncher),
     Started(OnStart),
     Used(OnUse),
+    Installed(OnInstall),
 }
 
 impl std::fmt::Debug for Waits {
@@ -57,6 +58,7 @@ impl std::fmt::Debug for Waits {
             Self::Opens(_) => "Opens",
             Self::Started(_) => "Started",
             Self::Used(_) => "Used",
+            Self::Installed(_) => "Installed",
         })
     }
 }
@@ -144,6 +146,13 @@ impl Manage for Arc<Far> {
 
     fn focus(&self, id: i64) {
         self.say(Message::Focus { here: id == FIRST });
+    }
+
+    fn install(&self, apks: Vec<String>, on_install: OnInstall) {
+        self.ask(Waits::Installed(on_install), |asked| Message::Install {
+            asked,
+            apks,
+        });
     }
 }
 
@@ -281,6 +290,11 @@ impl Shows {
             Message::Used { asked, known } => {
                 if let Some(Waits::Used(on_use)) = far.answered(asked) {
                     on_use(known);
+                }
+            }
+            Message::Installed { asked, why } => {
+                if let Some(Waits::Installed(on_install)) = far.answered(asked) {
+                    on_install(why.map_or(Ok(()), Err));
                 }
             }
             Message::Lent { number, first } => {

@@ -32,6 +32,7 @@ pub mod gralloc;
 pub mod health;
 pub mod init;
 pub mod input;
+mod installs;
 mod labels;
 mod link;
 pub mod lmkd;

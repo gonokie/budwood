@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::sync::PoisonError;
 
-use crate::creds::Ids;
+use crate::creds::{Credentials, Ids};
 use crate::errno::Errno;
 use crate::fs::{DirEntry, Listing, OpenFile};
 use crate::kernel::Kernel;
@@ -13,6 +13,7 @@ use crate::layout::PAGE_SIZE;
 use crate::mem::GuestRam;
 use crate::process::{Process, Tid};
 use crate::selinux::{AttrFile, AttrName};
+use crate::syscall::may_access;
 use crate::vma::{Backing, Vma, VmaKind};
 
 /// Where the name column starts in `/proc/self/maps` (Linux pads the
@@ -210,20 +211,26 @@ pub struct ProcessFile {
     pid: u32,
     /// Its path below `/proc/<pid>/`.
     name: Vec<u8>,
+    /// Who asks, if it is only for whoever may trace the process.
+    asks: Option<Credentials>,
 }
 
 impl ProcessFile {
-    /// The file at canonical guest path `path`, if it is one.
-    fn at(path: &[u8]) -> Option<Self> {
+    /// The file at canonical guest path `path`, if it is one, for `caller`.
+    fn at(path: &[u8], caller: &Credentials) -> Option<Self> {
         let rest = path.strip_prefix(b"/proc/")?;
         let slash = rest.iter().position(|&b| b == b'/')?;
         let pid = id(&rest[..slash])?;
         let name = &rest[slash + 1..];
-        let known = matches!(name, b"stat" | b"status" | b"cmdline" | b"comm")
-            || matches!(task_file(name), Some((_, b"stat" | b"status" | b"comm")));
+        let of_thread =
+            |name: &[u8]| matches!(name, b"stat" | b"status" | b"comm" | b"attr/current");
+        let known = matches!(name, b"cmdline" | b"maps")
+            || of_thread(name)
+            || task_file(name).is_some_and(|(_, name)| of_thread(name));
         known.then(|| Self {
             pid,
             name: name.to_vec(),
+            asks: (name == b"maps").then(|| caller.clone()),
         })
     }
 }
@@ -283,7 +290,13 @@ impl Kernel {
         let pid = self.process_of_thread(file.pid)?;
         if let Some(process) = self.process(pid) {
             let process = process.lock().unwrap_or_else(PoisonError::into_inner);
-            if pid != file.pid && file.name != b"cmdline" {
+            // As if there were none, where Linux says `EACCES`.
+            if let Some(caller) = &file.asks
+                && !may_access(caller, process.credentials())
+            {
+                return None;
+            }
+            if pid != file.pid && !matches!(file.name.as_slice(), b"cmdline" | b"maps") {
                 let of_thread = [format!("task/{}/", file.pid).as_bytes(), &file.name].concat();
                 return process.process_file(&of_thread, false);
             }
@@ -326,15 +339,25 @@ impl Process {
             b"status" => self.status(pid).into_bytes(),
             b"cmdline" => self.cmdline().to_vec(),
             b"comm" => comm(&self.leader().name),
+            b"maps" => self.maps(),
+            b"attr/current" => self.label(pid),
             _ => match task_file(name)? {
                 (tid, b"stat") if self.has_thread(tid) => {
                     self.stat_line(Some(tid), own).into_bytes()
                 }
                 (tid, b"status") if self.has_thread(tid) => self.status(tid).into_bytes(),
                 (tid, b"comm") if self.has_thread(tid) => comm(&self.thread_by_tid(tid).name),
+                (tid, b"attr/current") if self.has_thread(tid) => self.label(tid),
                 _ => return None,
             },
         })
+    }
+
+    /// The SELinux context of thread `tid`, as others read it.
+    fn label(&self, tid: Tid) -> Vec<u8> {
+        let path = format!("/proc/{}/task/{tid}/attr/current", self.ids().pid);
+        self.attr_file(path.as_bytes())
+            .map_or_else(Vec::new, |attr| attr.contents())
     }
 
     /// The SELinux attribute file at canonical guest path `path`, if it is
@@ -448,13 +471,13 @@ impl Process {
                     ("cgroup", libc::DT_REG),
                     ("cmdline", libc::DT_REG),
                     ("comm", libc::DT_REG),
+                    ("maps", libc::DT_REG),
                     ("stat", libc::DT_REG),
                     ("status", libc::DT_REG),
                 ];
                 let own = [
                     ("exe", libc::DT_LNK),
                     ("fd", libc::DT_DIR),
-                    ("maps", libc::DT_REG),
                     ("mounts", libc::DT_REG),
                 ];
                 let own = own.into_iter().filter(|_| pid == self.ids().pid);
@@ -484,13 +507,12 @@ impl Process {
             .or_else(|| path.strip_prefix(format!("/proc/{pid}/").as_bytes()))
         {
             return match rest {
-                b"maps" => Some(self.maps()),
                 b"cgroup" => self.kernel().cgroups().membership(self.ids().pid),
                 b"mounts" => Some(self.root().list_mounts()),
                 _ => self.process_file(rest, true),
             };
         }
-        if let Some(file) = ProcessFile::at(path) {
+        if let Some(file) = ProcessFile::at(path, self.credentials()) {
             return self.other_file(file);
         }
         if let Some(contents) = crate::selinux::selinuxfs_file(path) {
@@ -983,12 +1005,7 @@ mod tests {
     #[test]
     fn status_describes_the_process() {
         let (mut p, scratch) = crate::syscall::testing::process();
-        p.set_credentials(crate::creds::Credentials::service(
-            1000,
-            1001,
-            &[3003, 1007],
-            Some(0b101),
-        ));
+        p.set_credentials(Credentials::service(1000, 1001, &[3003, 1007], Some(0b101)));
         p.umask = 0o77;
         p.thread_by_tid_mut(4242).name = *b"a\\b\nc\0ignored\0\0\0";
         p.thread_by_tid_mut(4242).no_new_privs = true;
@@ -1321,11 +1338,13 @@ mod tests {
         for path in ["/proc/77/task".to_owned(), format!("/proc/{tid}/task")] {
             assert_eq!(names(&p, &path).unwrap(), both, "as crash_dump asks");
         }
-        let shared = ["task", "cgroup", "cmdline", "comm", "stat", "status"];
+        let shared = [
+            "task", "cgroup", "cmdline", "comm", "maps", "stat", "status",
+        ];
         assert_eq!(names(&p, "/proc/77").unwrap(), shared);
         let own = names(&p, "/proc/self/").unwrap();
-        assert_eq!(own[..6], shared);
-        assert_eq!(own[6..], ["exe", "fd", "maps", "mounts"]);
+        assert_eq!(own[..7], shared);
+        assert_eq!(own[7..], ["exe", "fd", "mounts"]);
         let of_thread = format!("/proc/77/task/{tid}");
         assert_eq!(names(&p, &of_thread).unwrap(), ["comm", "stat", "status"]);
         for missing in [
@@ -1343,6 +1362,29 @@ mod tests {
             assert_eq!(read(&mut p, scratch, &path).unwrap(), b"worker\n");
         }
         assert_eq!(read(&mut p, scratch, "/proc/77/comm").unwrap(), b"acore\n");
+
+        // Its label is anyone's to read, and its map whoever may trace it.
+        for path in [
+            "/proc/77/attr/current",
+            &format!("{of_thread}/attr/current"),
+        ] {
+            assert_eq!(
+                read(&mut p, scratch, path),
+                read(&mut p, scratch, "/proc/self/attr/current"),
+            );
+        }
+        let maps = lock(&other).maps();
+        assert_ne!(maps, b"");
+        for path in ["/proc/77/maps".to_owned(), format!("/proc/{tid}/maps")] {
+            p.set_credentials(Credentials::new(0, 0));
+            assert_eq!(
+                read(&mut p, scratch, &path).unwrap(),
+                maps[..maps.len().min(4096)]
+            );
+            p.set_credentials(Credentials::new(10001, 10001));
+            assert_eq!(read(&mut p, scratch, &path), NOT_FOUND);
+        }
+        p.set_credentials(Credentials::new(0, 0));
 
         // Paths may start at the directory, as crash_dump's do.
         let mut at = |dirfd: u64, number: u64, path: &str, rest: [u64; 2]| {
@@ -1373,7 +1415,7 @@ mod tests {
         let (mut p, scratch, _other) = two();
         p.mm.write_user(scratch, b"/proc/77/stat\0").unwrap();
         let open = [(-100_i64).cast_unsigned(), scratch, 0, 0, 0, 0];
-        let file = ProcessFile::at(b"/proc/77/stat").unwrap();
+        let file = ProcessFile::at(b"/proc/77/stat", p.credentials()).unwrap();
         let asks = Ok(SyscallResult::ProcessFile(file.clone()));
         assert_eq!(p.syscall(nr::OPENAT, open), asks);
         // The answer is to one call only, and to the question asked.
@@ -1383,7 +1425,8 @@ mod tests {
             Ok(SyscallResult::Return(fd)) if fd.cast_signed() >= 0
         ));
         assert_eq!(p.syscall(nr::OPENAT, open), asks);
-        p.answer(ProcessFile::at(b"/proc/77/status").unwrap(), None);
+        let status = ProcessFile::at(b"/proc/77/status", p.credentials());
+        p.answer(status.unwrap(), None);
         assert_eq!(p.syscall(nr::OPENAT, open), asks);
         // It can be looked at, and not written.
         for (mode, value) in [(4, 0), (2, -13)] {
@@ -1426,7 +1469,7 @@ mod tests {
         let kernel = Arc::clone(reader.kernel());
         // Its parent, the reader, is there to collect it.
         let reader = kernel.add(reader).unwrap();
-        lock(&other).set_credentials(crate::creds::Credentials::new(7, 8));
+        lock(&other).set_credentials(Credentials::new(7, 8));
         // It has the last name its main thread took, and no other thread's.
         lock(&other).name_thread(*b"provider\0\0\0\0\0\0\0\0");
         let tid = lock(&other).add_thread(0);

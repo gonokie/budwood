@@ -195,6 +195,7 @@ impl Process {
             exited: true,
             stopped: options & WUNTRACED != 0,
             continued: options & WCONTINUED != 0,
+            traced: true,
         };
         self.wait_for_child(
             target,
@@ -247,6 +248,7 @@ impl Process {
             exited: options & WEXITED != 0,
             stopped: options & WSTOPPED != 0,
             continued: options & WCONTINUED != 0,
+            traced: options & WSTOPPED != 0,
         };
         let nohang = options & WNOHANG != 0;
         if never_waits && !nohang {

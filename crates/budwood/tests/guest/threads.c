@@ -667,6 +667,104 @@ static int own_files(void) {
     return 0;
 }
 
+#define NR_ptrace 117
+#define NR_wait4_any 260
+#define PTRACE_PEEKDATA 2
+#define PTRACE_CONT 7
+#define PTRACE_DETACH 17
+#define PTRACE_GETEVENTMSG 0x4201
+#define PTRACE_GETREGSET 0x4204
+#define PTRACE_SEIZE 0x4206
+#define PTRACE_INTERRUPT 0x4207
+#define PTRACE_O_TRACECLONE 8
+#define WNOHANG_ALL 0x40000001 /* with __WALL */
+#define STOPPED_FOR(event) ((event) << 16 | 0x057f)
+
+/* What the traced process and its tracer share. */
+struct traced {
+    volatile u64 count;
+    volatile u32 sleeper, clones;
+};
+
+static int sleeps_traced(void *arg) {
+    struct traced *shared = arg;
+    shared->sleeper = (u32)syscall1(NR_gettid, 0);
+    struct timespec pause = {1000, 0};
+    CHECK(syscall2(NR_nanosleep, (i64)&pause, 0) == 0);
+    return 0;
+}
+
+static __attribute__((noreturn)) void be_traced(struct traced *shared) {
+    struct thread other = {0};
+    spawn(&other, sleeps_traced, shared);
+    while (!shared->clones) shared->count++;
+    i64 pid = syscall6(NR_clone, 0, 0, 0, 0, 0, 0);
+    exit_group(pid == 0 ? 7 : 5);
+}
+
+static i64 trace(i64 request, i64 tid, i64 addr, void *data) {
+    return syscall4(NR_ptrace, request, tid, addr, (i64)data);
+}
+
+static void stops_for(i64 tid, i32 event) {
+    i32 status = 0;
+    CHECK(syscall4(NR_wait4_any, tid, (i64)&status, WNOHANG_ALL - 1, 0) == tid);
+    CHECK(status == STOPPED_FOR(event));
+}
+
+static int traced(void) {
+    i64 page = syscall6(NR_mmap, 0, 4096, PROT_READ | PROT_WRITE, 0x21 /* shared */, -1, 0);
+    CHECK(page > 0);
+    struct traced *shared = (void *)page;
+    i64 pid = syscall6(NR_clone, 17, 0, 0, 0, 0, 0);
+    if (pid == 0) be_traced(shared);
+    CHECK(pid > 0);
+    while (!shared->sleeper || !shared->count) syscall1(NR_sched_yield, 0);
+    i64 sleeper = shared->sleeper;
+
+    /* One runs and one sleeps, and goes on doing so until told to stop. */
+    CHECK(trace(PTRACE_SEIZE, pid, 0, (void *)PTRACE_O_TRACECLONE) == 0);
+    CHECK(trace(PTRACE_SEIZE, sleeper, 0, 0) == 0);
+    CHECK(syscall4(NR_wait4_any, sleeper, 0, WNOHANG_ALL, 0) == 0);
+    CHECK(trace(PTRACE_INTERRUPT, pid, 0, 0) == 0);
+    CHECK(trace(PTRACE_INTERRUPT, sleeper, 0, 0) == 0);
+    stops_for(sleeper, 128);
+    stops_for(pid, 128);
+
+    u64 regs[34], word = 0;
+    struct {
+        void *base;
+        u64 len;
+    } buffer = {regs, sizeof regs};
+    CHECK(trace(PTRACE_GETREGSET, sleeper, 1, &buffer) == 0);
+    CHECK(buffer.len == sizeof regs);
+    CHECK(regs[8] == 128); /* restart_syscall, to sleep on */
+    u64 count = shared->count;
+    struct timespec pause = {0, 20 * 1000 * 1000};
+    CHECK(syscall2(NR_nanosleep, (i64)&pause, 0) == 0);
+    CHECK(shared->count == count);
+    CHECK(trace(PTRACE_PEEKDATA, pid, (i64)&shared->count, &word) == 0);
+    CHECK(word == count);
+
+    CHECK(trace(PTRACE_CONT, pid, 0, 0) == 0);
+    while (shared->count == count) syscall1(NR_sched_yield, 0);
+    CHECK(trace(PTRACE_GETREGSET, pid, 1, &buffer) == -3); /* it runs */
+
+    /* It and what it clones stop. */
+    shared->clones = 1;
+    stops_for(pid, 3);
+    CHECK(trace(PTRACE_GETEVENTMSG, pid, 0, &word) == 0);
+    stops_for((i64)word, 128);
+    CHECK(trace(PTRACE_DETACH, (i64)word, 0, 0) == 0);
+    CHECK(trace(PTRACE_DETACH, pid, 0, 0) == 0);
+    /* The other thread is still stopped, but ends with its process. */
+    i32 status = 0;
+    CHECK(syscall4(NR_wait4_any, pid, (i64)&status, 0, 0) == pid);
+    CHECK(status == 5 << 8);
+    put("traced\n");
+    return 0;
+}
+
 struct epoll_event {
     u32 events;
     u64 data;
@@ -1476,6 +1574,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "sleeps")) return sleeps();
     if (str_eq(what, "pipes")) return pipes();
     if (str_eq(what, "own-files")) return own_files();
+    if (str_eq(what, "traced")) return traced();
     if (str_eq(what, "looper")) return looper();
     if (str_eq(what, "polls-input")) return polls_input();
     if (str_eq(what, "edge-triggered")) return edge_triggered();

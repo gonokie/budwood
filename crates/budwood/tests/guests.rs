@@ -266,6 +266,12 @@ fn a_thread_may_have_descriptors_of_its_own() {
 }
 
 #[test]
+fn a_process_traces_anothers_threads() {
+    let r = run(&[], &guest("threads", Link::Static), &["traced"]).success();
+    assert_eq!(r.stdout, "traced\n");
+}
+
+#[test]
 fn epoll_eventfd_timerfd_and_ppoll_wake_a_loop() {
     let r = run(&[], &guest("threads", Link::Static), &["looper"]).success();
     assert_eq!(r.stdout, "looped\n");

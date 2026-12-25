@@ -30,6 +30,7 @@ mod pidfd;
 mod poll;
 mod process;
 mod process_vm;
+mod ptrace;
 mod record_lock;
 mod route;
 mod seccomp;
@@ -65,6 +66,8 @@ pub(crate) use kept::Asking;
 pub(crate) use limits::Limits;
 pub(crate) use pending::SigInfo;
 pub use process::NewProcess;
+pub(crate) use process_vm::may_access;
+pub(crate) use ptrace::Tracee;
 pub(crate) use signal::ThreadSignals;
 pub use signal::{ExternalSignal, SigAction, SignalOutcome, SignalState};
 pub(crate) use thread::RestartBlock;
@@ -368,6 +371,7 @@ impl Process {
             nr::CLONE => return outcome(self.sys_clone(a0, a1, a2, a3, a4)),
             nr::EXECVE => return outcome(self.sys_execve(a0, a1, a2)),
             nr::EXECVEAT => return outcome(self.sys_execveat(a0, a1, a2, a3, a4)),
+            nr::PTRACE => return outcome(self.sys_ptrace([a0, a1, a2, a3])),
             nr::WAIT4 => return outcome(self.sys_wait4(a0, a1, a2, a3)),
             nr::WAITID => return outcome(self.sys_waitid(a0, a1, a2, a3, a4)),
             nr::SETPGID => self.sys_setpgid(a0, a1),

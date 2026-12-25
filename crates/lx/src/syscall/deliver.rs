@@ -78,10 +78,11 @@ pub struct Fault {
 
 impl Process {
     /// Whether the current thread has a signal to act on: one pending for
-    /// it or for the process that it does not block.
+    /// it or for the process that it does not block. Being to stop for a
+    /// tracer counts, as it ends sleeping calls the same way.
     pub fn has_deliverable_signal(&self) -> bool {
         let pending = self.thread().signals.pending.set() | self.signals.pending.set();
-        pending & !self.thread().signals.mask != 0
+        pending & !self.thread().signals.mask != 0 || self.stops_for_tracer()
     }
 
     /// Threads other than the current one that were sent a signal to act

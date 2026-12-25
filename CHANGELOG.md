@@ -615,6 +615,9 @@ then beta.
 
 ### Fixed
 
+- An app's window that fills the screen without being full screen no longer
+  changes between wide and tall over and over
+  ([#467](https://github.com/gonokie/budwood/issues/467)).
 - Apps that draw in 16-bit colours are no longer black, such as 1010! Klooni
   and many older games
   ([#464](https://github.com/gonokie/budwood/issues/464)).

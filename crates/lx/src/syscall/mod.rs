@@ -240,6 +240,7 @@ impl Process {
             nr::INOTIFY_ADD_WATCH => self.sys_inotify_add_watch(a0, a1, a2),
             nr::INOTIFY_RM_WATCH => self.sys_inotify_rm_watch(a0, a1),
             nr::PPOLL => return outcome(self.sys_ppoll(a0, a1, a2, a3)),
+            nr::PSELECT6 => return outcome(self.sys_pselect6(args)),
             nr::EPOLL_CREATE1 => self.sys_epoll_create1(a0),
             nr::EPOLL_CTL => self.sys_epoll_ctl(a0, a1, a2, a3),
             nr::EPOLL_PWAIT => {

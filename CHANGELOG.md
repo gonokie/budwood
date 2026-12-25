@@ -10,6 +10,10 @@ then beta.
 
 ### Added
 
+- Programs can wait with `pselect6`, which is what `select` calls, and are told
+  of a 64th less memory than there is, as Linux keeps some for itself. Unreal
+  Engine games start and connect with these
+  ([#466](https://github.com/gonokie/budwood/issues/466)).
 - Programs can make named pipes and plain files with `mknodat`
   ([#460](https://github.com/gonokie/budwood/issues/460)).
 - An app's window can be rotated, by the Device menu, Command-Right or a button
@@ -618,6 +622,9 @@ then beta.
 - Games no longer take the Mac for one with a single processor: there are
   `/proc/cpuinfo` and how fast each processor gets
   ([#470](https://github.com/gonokie/budwood/issues/470)).
+- An app's window that fills the screen without being full screen no longer
+  changes between wide and tall over and over
+  ([#467](https://github.com/gonokie/budwood/issues/467)).
 - Apps that draw in 16-bit colours are no longer black, such as 1010! Klooni
   and many older games
   ([#464](https://github.com/gonokie/budwood/issues/464)).

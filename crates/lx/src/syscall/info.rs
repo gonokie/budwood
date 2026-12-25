@@ -168,7 +168,7 @@ mod tests {
         let words = info.as_chunks::<8>().0;
         let words: Vec<u64> = words.iter().map(|w| u64::from_le_bytes(*w)).collect();
         assert!((before..=uptime()).contains(&words[0]));
-        let total = p.mm.ram().len();
+        let total = p.mm.ram().len() / 64 * 63;
         let used = p.mm.ram().allocated_frames() * crate::layout::PAGE_SIZE;
         // The test's few MiB are fewer than the host has to spare.
         assert_eq!(words[1..4], [0; 3]);

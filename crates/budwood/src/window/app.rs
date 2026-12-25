@@ -44,6 +44,11 @@ unsafe extern "C" {
 const PHONE: i64 = FIRST - 1;
 /// `NSWindowStyleMaskResizable`.
 const RESIZABLE: u64 = 8;
+/// The smaller side of a tablet's display, in points: Android's are as large
+/// as the Mac's here ([`POINTS`]). For an app on
+/// one as large, Android may not turn the display
+/// (`WindowManager.LARGE_SCREEN_SMALLEST_SCREEN_WIDTH_DP`).
+const LARGE: f64 = 600.0;
 /// `NSWindowStyleMaskFullScreen`.
 const FILLS: u64 = 1 << 14;
 /// A new window's size, and the smallest one may have, in points: about a
@@ -100,6 +105,9 @@ struct App {
     sides: Mutex<Option<[(f64, f64); 2]>>,
     /// Whether the user has just rotated it, which the app may not take.
     rotated: AtomicBool,
+    /// Whether its display stays as it is, whatever the app wants: the window
+    /// fills the screen, or is as large as a tablet.
+    stays: AtomicBool,
     /// Whether Android is to hear of a new size soon.
     resizing: AtomicBool,
     /// Whether it shows anything, and how often that changed.
@@ -391,19 +399,20 @@ unsafe extern "C" fn usual(id: *mut c_void) {
 
 /// A window is about to fill the screen, whose shape it has to take.
 unsafe extern "C" fn fills(_: Id, _: Id, notification: Id) {
-    turns(notification, false);
+    if let Some(app) = said_by(notification) {
+        app.stay(true);
+    }
 }
 
 unsafe extern "C" fn unfills(_: Id, _: Id, notification: Id) {
-    turns(notification, true);
+    if let Some(app) = said_by(notification) {
+        app.stay(app.is_large());
+    }
 }
 
-/// Whether the display of the window that `notification` is of turns.
-fn turns(notification: Id, does: bool) {
-    let id = said_by(notification).and_then(|app| app.id.get().copied());
-    if let Some((apps, id)) = APPS.get().zip(id) {
-        apps.turns(id, does);
-    }
+/// Whether a display with these sides, in points, is as large as a tablet's.
+fn is_large((width, height): (f64, f64)) -> bool {
+    width.min(height) >= LARGE
 }
 
 /// Android turned a display.
@@ -461,6 +470,8 @@ unsafe extern "C" fn appear(id: *mut c_void) {
     if let Some(app) = on(id) {
         pooled(|| {
             send!(app.spinner, c"removeFromSuperview"; ());
+            // It may open as large as it was.
+            app.stay(app.is_full() || app.is_large());
             app.has_new_shape();
             // It is there already if it is alone, and may be behind others.
             if !is_alone() {
@@ -715,6 +726,7 @@ impl App {
             usual: Mutex::default(),
             sides: Mutex::default(),
             rotated: AtomicBool::new(false),
+            stays: AtomicBool::new(false),
             resizing: AtomicBool::new(false),
             filled: AtomicBool::new(false),
             changes: AtomicU32::new(0),
@@ -878,6 +890,27 @@ impl App {
         }
     }
 
+    /// Whether it fills the screen, as macOS has windows do.
+    fn is_full(&self) -> bool {
+        send!(self.window, c"styleMask"; u64) & FILLS != 0
+    }
+
+    /// Whether its display is as large as a tablet's.
+    fn is_large(&self) -> bool {
+        let bounds = send!(self.view, c"bounds"; Rect);
+        is_large((bounds.width, bounds.height))
+    }
+
+    /// Has Android turn the display for the app, unless it `stays`.
+    fn stay(&self, stays: bool) {
+        if self.stays.swap(stays, Ordering::Relaxed) == stays {
+            return;
+        }
+        if let Some((apps, &id)) = APPS.get().zip(self.id.get()) {
+            apps.turns(id, !stays);
+        }
+    }
+
     /// Has the window be wide or tall, as the display was turned to be.
     fn reshape(&self) {
         let turn = self.turn.load(Ordering::Relaxed);
@@ -888,9 +921,10 @@ impl App {
             return;
         }
         self.shaped.store(turn, Ordering::Relaxed);
-        if send!(self.window, c"styleMask"; u64) & FILLS != 0 {
-            // It cannot be: the display takes its shape again.
+        if self.stays.load(Ordering::Relaxed) {
+            // It is not to be: the display takes its shape again.
             self.fit();
+            self.has_new_shape();
             return;
         }
         self.swap_sides();
@@ -904,9 +938,8 @@ impl App {
     /// Has the window be the other of wide and tall, if the app takes that.
     fn rotate(&self) {
         let turn = Turn::from_rotation(self.turn.load(Ordering::Relaxed)).unwrap_or_default();
-        let is_full = send!(self.window, c"styleMask"; u64) & FILLS != 0;
         // The app has it turned already, and would again.
-        if turn.is_sideways() || is_full || !self.filled.load(Ordering::Relaxed) {
+        if turn.is_sideways() || self.is_full() || !self.filled.load(Ordering::Relaxed) {
             return beep();
         }
         self.rotated.store(true, Ordering::Relaxed);
@@ -960,8 +993,7 @@ impl App {
     /// turned for a while, as for a film.
     fn remember(&self) {
         let turn = Turn::from_rotation(self.shaped.load(Ordering::Relaxed)).unwrap_or_default();
-        let is_full = send!(self.window, c"styleMask"; u64) & FILLS != 0;
-        if !self.filled.load(Ordering::Relaxed) || is_full {
+        if !self.filled.load(Ordering::Relaxed) || self.is_full() {
             return;
         }
         let usual = *lock(&self.usual);
@@ -973,6 +1005,7 @@ impl App {
 
     /// Has the display be as large as the window is.
     fn fit(&self) {
+        self.stay(self.is_full() || self.is_large());
         let turn = Turn::from_rotation(self.shaped.load(Ordering::Relaxed)).unwrap_or_default();
         // As it is before it is turned.
         let size = turn.size(self.size());
@@ -1107,6 +1140,16 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_that_fills_the_screen_is_large() {
+        // A Mac's screen, filled, and what a wide app's window would be made
+        // there if its display turned.
+        assert!(is_large((1512.0, 918.0)));
+        assert!(!is_large(across((1512.0, 918.0), (1512.0, 918.0))));
+        assert!(is_large((600.0, 1000.0)));
+        assert!(!is_large(SIZE));
+    }
 
     #[test]
     fn a_turned_window_stays_on_the_screen() {

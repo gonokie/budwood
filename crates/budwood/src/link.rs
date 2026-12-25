@@ -12,7 +12,7 @@ use std::sync::mpsc::{Sender, channel};
 use crate::port::Right;
 
 /// Changes when the messages do: apps made by another budwood may differ.
-pub(crate) const PROTOCOL: u32 = 2;
+pub(crate) const PROTOCOL: u32 = 3;
 /// The longest message.
 const LONGEST: usize = 1 << 16;
 

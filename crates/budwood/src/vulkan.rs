@@ -14,6 +14,7 @@ use lx::mm::Placement;
 use lx::shared::HostMapping;
 use lx::vendor::{Answer, Caller, FIRST, Later, Vendor, VendorProcess};
 use lx::vma::{Prot, VmaKind};
+use vulkan::build::Build;
 use vulkan::driver::{Driver, FRAME_SIZE};
 use vulkan::host::Library as HostLibrary;
 use vulkan::marshal::{HostMemory, Memory, Pixels};
@@ -184,6 +185,9 @@ impl VendorProcess for Process {
         let index = number as usize;
         if !FUNCTIONS.get(index).is_some_and(|f| finds(f.name)) {
             let gives = self.0.call(&mut memory, index, frame);
+            if let Some((number, build)) = self.0.build() {
+                return Answer::Later(Arc::new(Pipelines { number, build }));
+            }
             return match self.0.wait() {
                 Some(wait) => Answer::Later(Arc::new(Gpu { wait, gives })),
                 None => Answer::Now(gives),
@@ -197,6 +201,28 @@ impl VendorProcess for Process {
         let [of, name] = [of, name].map(u64::from_le_bytes);
         let found = self.0.offered(&mut memory, of, name);
         Answer::Now(found.map_or(0, |found| (STUB_SIZE * (found + 1)) as u64))
+    }
+
+    fn finish(&mut self, caller: Caller<'_>, value: u64) -> u64 {
+        self.0.finish(&mut Guest(caller), value)
+    }
+}
+
+/// A call that makes pipelines, which the driver knows by `number`.
+#[derive(Debug)]
+struct Pipelines {
+    number: u64,
+    build: Arc<Build>,
+}
+
+impl Later for Pipelines {
+    fn run(&self) -> u64 {
+        self.build.run();
+        self.number
+    }
+
+    fn finishes(&self) -> bool {
+        true
     }
 }
 

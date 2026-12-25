@@ -619,6 +619,9 @@ then beta.
 
 ### Fixed
 
+- A program's other threads go on while one makes a graphics pipeline, so that
+  games hitch less when something new appears
+  ([#472](https://github.com/gonokie/budwood/issues/472)).
 - An app's window that fills the screen without being full screen no longer
   changes between wide and tall over and over
   ([#467](https://github.com/gonokie/budwood/issues/467)).

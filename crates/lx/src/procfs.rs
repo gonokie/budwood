@@ -1216,6 +1216,9 @@ mod tests {
             read(&path).map(|speed| speed.trim_end().parse::<u32>().unwrap())
         };
         let slow = crate::platform::slow_cpus();
+        if cfg!(target_os = "linux") {
+            assert_eq!(slow, 0);
+        }
         for cpu in 0..cpu_count() {
             assert_eq!(speed(cpu), Some(CPU_SPEEDS[usize::from(cpu >= slow)]));
         }

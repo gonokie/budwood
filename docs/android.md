@@ -50,11 +50,11 @@ each time it starts.
 
 Make Mac App, in the File menu, makes a Mac app of the app whose window is in
 front. It goes in the Applications folder of your home folder, with the app's
-name and icon, and opens from Finder, Spotlight or the Dock like any other. It
-uses the same Android root, so keep that where it is, and has a copy of budwood
-in it: make it again to have a newer one. Up to eight can be open at a time. The
-phone's window has Android to itself: quit the apps before you open it, and it
-before them.
+icon and name, such as Clock (Android), as the Mac has a Clock too. It opens from
+Finder, Spotlight or the Dock like any other. It uses the same Android root, so
+keep that where it is, and has a copy of budwood in it: make it again to have a
+newer one. Up to eight can be open at a time. The phone's window has Android to
+itself: quit the apps before you open it, and it before them.
 
 budwood finds Homebrew's MoltenVK; `--vulkan` names another library. A program
 and its arguments may be given too, and then nothing is assumed: not the

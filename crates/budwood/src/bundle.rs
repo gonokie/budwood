@@ -159,20 +159,39 @@ fn file_name(name: &str, package: &str) -> String {
     }
 }
 
+/// What the Mac app of one with `name` is called: the Mac has a Clock and a
+/// Settings of its own.
+fn shown(name: &str) -> String {
+    format!("{name} (Android)")
+}
+
+/// Whether the app at `path` was made here, of `package`.
+fn is_of(path: &Path, package: &str) -> bool {
+    let same = format!("<string>{}</string>", identifier(package));
+    let info = fs::read_to_string(path.join("Contents/Info.plist"));
+    path.join(ARGUMENTS).is_file() && info.is_ok_and(|info| info.contains(&same))
+}
+
 /// Where in `directory` the app goes: nothing else is there, or an app made
 /// here of the same package.
 fn place(directory: &Path, name: &str, package: &str) -> Option<PathBuf> {
-    let same = format!("<string>{}</string>", identifier(package));
-    let names = [format!("{name}.app"), format!("{name} (Android).app")];
-    names.into_iter().find_map(|name| {
-        let path = directory.join(name);
-        let free = path.symlink_metadata().is_err();
-        let is_same = || {
-            let info = fs::read_to_string(path.join("Contents/Info.plist"));
-            path.join(ARGUMENTS).is_file() && info.is_ok_and(|info| info.contains(&same))
-        };
-        (free || is_same()).then_some(path)
-    })
+    // Two apps may have the same name.
+    let names = [
+        format!("{}.app", shown(name)),
+        format!("{name} ({package}).app"),
+    ];
+    let mut paths = names.into_iter().map(|name| directory.join(name));
+    paths.find(|path| path.symlink_metadata().is_err() || is_of(path, package))
+}
+
+/// Takes away the app of `package` in `directory` with the name it had before
+/// that said that it is Android's.
+fn remove_old(directory: &Path, name: &str, package: &str) {
+    let path = directory.join(format!("{name}.app"));
+    if is_of(&path, package) {
+        // One that stays does no harm.
+        let _ = fs::remove_dir_all(path);
+    }
 }
 
 /// Runs one of macOS's own programs.
@@ -215,7 +234,10 @@ pub(crate) fn make(
         // Its own directory, made above.
         let _ = fs::remove_dir_all(&new);
     }
-    made.map(|()| place)
+    made.map(|()| {
+        remove_old(directory, &name, package);
+        place
+    })
 }
 
 fn fill(
@@ -255,7 +277,7 @@ fn fill(
         fs::remove_file(&picture).map_err(failed)?;
         converted.is_ok() && icon.is_file()
     };
-    let info = info(&label.name, package, has_icon);
+    let info = info(&shown(&label.name), package, has_icon);
     fs::write(bundle.join("Contents/Info.plist"), info).map_err(failed)?;
     // Not in the bundle, whose contents are signed.
     let entitlements = std::env::temp_dir().join(format!("budwood-{}.plist", std::process::id()));
@@ -294,7 +316,7 @@ mod tests {
     #[test]
     fn an_app_is_made_and_replaced_but_no_other() {
         let directory = std::env::temp_dir().join(format!("budwood-apps-{}", std::process::id()));
-        fs::create_dir_all(directory.join("R&D.app/Contents")).unwrap();
+        fs::create_dir_all(directory.join("R&D (Android).app/Contents")).unwrap();
         let setup = Setup {
             root: "/root".into(),
             ..Setup::default()
@@ -307,18 +329,26 @@ mod tests {
         let make = || make(&directory, &program, &setup, "a.b_c", &label);
         let made = make().unwrap();
         // Another app has the name.
-        assert_eq!(made, directory.join("R&D (Android).app"));
+        assert_eq!(made, directory.join("R&D (a.b_c).app"));
+        // One of an older budwood.
+        let old = directory.join("R&D.app");
+        fs::rename(&made, &old).unwrap();
+        assert_eq!(make().as_ref(), Ok(&made));
+        assert!(!old.exists(), "the new one is in its place");
+        // One that is not budwood's.
+        fs::create_dir(&old).unwrap();
         assert_eq!(make().as_ref(), Ok(&made), "in the place of the first");
+        fs::remove_dir(&old).expect("left alone");
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
         let info = fs::read_to_string(made.join("Contents/Info.plist")).unwrap();
-        assert!(info.contains("<string>R&amp;D</string>"));
+        assert!(info.contains("<string>R&amp;D (Android)</string>"));
         assert!(info.contains("<string>io.github.gonokie.budwood.a.b-c</string>"));
         let verify = ["--verify", "--strict"].map(OsStr::new);
         let checked = [&verify[..], &[made.as_os_str()]].concat();
         assert_eq!(run("/usr/bin/codesign", &checked), Ok(()));
-        // Nor is there room for one of another package.
+        // One of another package has a place of its own.
         let other = super::make(&directory, &program, &setup, "x.y", &label);
-        assert!(other.is_err());
+        assert_eq!(other, Ok(directory.join("R&D (x.y).app")));
         fs::remove_dir_all(&directory).unwrap();
     }
 }

@@ -528,6 +528,9 @@ then beta.
 
 ### Changed
 
+- An app's window takes the shape the app wants: one made for a wide screen
+  opens wide, without bars. Each opens again with the size and place it had
+  ([#454](https://github.com/gonokie/budwood/issues/454)).
 - Pictures that are turned are drawn over ten times faster, so Android's
   animation of a turn is smooth from its start
   ([#424](https://github.com/gonokie/budwood/issues/424)).

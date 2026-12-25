@@ -1136,7 +1136,10 @@ impl Composer {
 
     /// Makes call `code` to it, if it is there, and waits for no reply.
     pub(crate) fn tell_tasks(&self, code: u32, call: Parcel) {
-        if let Some(tasks) = lock(&self.state).tasks {
+        // Not with the state locked, as `if let` would keep it: a call holds the
+        // device's lock when it takes that one.
+        let tasks = lock(&self.state).tasks;
+        if let Some(tasks) = tasks {
             let callbacks = lock(&self.callbacks).clone();
             callbacks.send(vec![(tasks, code, call)], &[]);
         }

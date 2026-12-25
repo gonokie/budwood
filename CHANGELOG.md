@@ -10,6 +10,9 @@ then beta.
 
 ### Added
 
+- `budwood::desk` tells what an app asks to be let do, and lets it or not, one
+  permission at a time
+  ([#452](https://github.com/gonokie/budwood/issues/452)).
 - `budwood --prepare DIR` makes an Android root by itself, in seconds once the
   image is there. It replaces `scripts/android-rootfs.py`, and needs neither
   Python nor other tools. Google's terms for the image have to be accepted with

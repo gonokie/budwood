@@ -18,8 +18,10 @@ use crate::transactions::Composer;
 
 /// `IBinder.SHELL_COMMAND_TRANSACTION`.
 const SHELL_COMMAND: u32 = u32::from_be_bytes(*b"_CMD");
+/// `IBinder.DUMP_TRANSACTION`.
+const DUMP: u32 = u32::from_be_bytes(*b"_DMP");
 /// The most that is read of an answer.
-const LONGEST: usize = 1 << 16;
+const LONGEST: usize = 1 << 20;
 /// What Android says of an app it does not install, and what that means.
 const REASONS: [(&str, &str); 7] = [
     (
@@ -41,7 +43,7 @@ const REASONS: [(&str, &str); 7] = [
 ];
 
 /// Android's package service, as its command has it.
-struct Packages(Arc<Composer>);
+pub(crate) struct Packages(pub(crate) Arc<Composer>);
 
 /// The call that has a service do what `arguments` say, with `input`. It
 /// writes what comes of it to `output`.
@@ -60,19 +62,46 @@ fn command(arguments: &[&str], input: OpenFile, output: &Arc<Description>) -> Pa
 }
 
 impl Packages {
-    /// Runs a command, and waits for what it says.
+    /// Runs a command, and waits for what it says of its success.
     fn run(&self, arguments: &[&str], input: &Path) -> Result<String, String> {
+        let said = self.say(arguments, input)?;
+        if said.starts_with("Success") {
+            Ok(said)
+        } else {
+            Err(explain(&said))
+        }
+    }
+
+    /// Runs a command, and waits for what it says.
+    pub(crate) fn say(&self, arguments: &[&str], input: &Path) -> Result<String, String> {
         let failed = |e: Errno| format!("budwood cannot ask Android: {e:?}");
         let input = OpenFile::from_host_path(b"", input).map_err(failed)?;
         let output = OpenFile::memfd(b"budwood", 0o600, 0).map_err(failed)?;
         let output = Arc::new(Description::from(output));
         let call = command(arguments, input, &output);
+        self.answer(SHELL_COMMAND, call, &output)
+    }
+
+    /// What the service tells of `package`, for people to read.
+    pub(crate) fn describe(&self, package: &str) -> Result<String, String> {
+        let failed = |e: Errno| format!("budwood cannot ask Android: {e:?}");
+        let output = OpenFile::memfd(b"budwood", 0o600, 0).map_err(failed)?;
+        let output = Arc::new(Description::from(output));
+        let mut call = Parcel::new();
+        call.file(Arc::clone(&output)).i32(1).string(Some(package));
+        self.answer(DUMP, call, &output)
+    }
+
+    /// Makes the call, waits until it is done, and reads what it wrote to
+    /// `output`.
+    fn answer(&self, code: u32, call: Parcel, output: &Arc<Description>) -> Result<String, String> {
+        let failed = |e: Errno| format!("budwood cannot ask Android: {e:?}");
         let (tell, told) = channel();
         let on_reply = Box::new(move |reply: Option<(&[u8], &_)>| {
             let _ = tell.send(reply.is_some());
             Parcel::new()
         });
-        self.0.ask_packages(SHELL_COMMAND, call, on_reply);
+        self.0.ask_packages(code, call, on_reply);
         if told.recv() != Ok(true) {
             return Err("Android does not answer".into());
         }
@@ -80,12 +109,7 @@ impl Packages {
         let output = output.host_or(Errno::EBADF).map_err(failed)?;
         let len = output.pread(&mut said, 0).map_err(failed)?;
         said.truncate(len);
-        let said = String::from_utf8_lossy(&said).trim().to_owned();
-        if said.starts_with("Success") {
-            Ok(said)
-        } else {
-            Err(explain(&said))
-        }
+        Ok(String::from_utf8_lossy(&said).trim().to_owned())
     }
 
     fn write(&self, session: &str, place: usize, path: &str) -> Result<(), String> {
@@ -98,7 +122,7 @@ impl Packages {
 }
 
 /// Where nothing is read from.
-const NOTHING: &str = "/dev/null";
+pub(crate) const NOTHING: &str = "/dev/null";
 
 /// Has Android install the app whose APKs are `paths`, and waits for that. Why
 /// it did not, otherwise.
@@ -133,7 +157,7 @@ fn session(made: &str) -> Option<&str> {
 }
 
 /// Why an app was not installed, where Android `said` so.
-fn explain(said: &str) -> String {
+pub(crate) fn explain(said: &str) -> String {
     let known = REASONS.iter().find(|(code, _)| said.contains(code));
     known.map_or_else(
         || {

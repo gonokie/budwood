@@ -132,6 +132,17 @@ const CONTROLS: [Control; 13] = [
     control(Command::Press(Button::Mute), c"Mute", c"", 0),
     control(Command::ShowFrame, c"Show Frame", c"b", 0),
 ];
+impl Command {
+    /// Whether it is for an app too, and not only for the phone.
+    fn is_for_apps(self) -> bool {
+        use Button::{Back, Mute, VolumeDown, VolumeUp};
+        matches!(
+            self,
+            Self::Quit | Self::Press(Back | VolumeUp | VolumeDown | Mute)
+        )
+    }
+}
+
 /// The menus: their titles, and where in [`CONTROLS`] each ends. macOS gives
 /// the first the app's name.
 const MENUS: [(&CStr, usize); 4] = [
@@ -231,7 +242,12 @@ fn add_menus(app: Id, target: Id, action: Id) {
     for (title, to) in MENUS {
         let menu = send!(class(c"NSMenu"), c"alloc"; Id);
         let menu = send!(menu, c"initWithTitle:", string(title) => Id; Id);
+        let mut empty = true;
         for control in &CONTROLS[from..to] {
+            if app::is_alone() && !control.does.is_for_apps() {
+                continue;
+            }
+            empty = false;
             let item = send!(
                 menu,
                 c"addItemWithTitle:action:keyEquivalent:",
@@ -250,6 +266,9 @@ fn add_menus(app: Id, target: Id, action: Id) {
             );
         }
         from = to;
+        if empty {
+            continue;
+        }
         let item = send!(class(c"NSMenuItem"), c"new"; Id);
         send!(item, c"setSubmenu:", menu => Id; ());
         send!(bar, c"addItem:", item => Id; ());

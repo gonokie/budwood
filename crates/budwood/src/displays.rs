@@ -36,8 +36,8 @@ pub(crate) struct Other {
     /// Android's own number for it, which its stack has: it has none while
     /// Android sleeps.
     number: Mutex<Option<i32>>,
-    /// The task to move there, once it has a stack.
-    task: Mutex<Option<i32>>,
+    /// Whether it has not had a stack yet, and the task to move there then.
+    new: Mutex<Option<Option<i32>>>,
 }
 
 /// What Android has a display show.
@@ -115,11 +115,11 @@ impl Other {
         *lock(&self.number)
     }
 
-    /// The stack and the task to move there, once there are both. Each task is
-    /// given once.
-    pub(crate) fn take_task(&self) -> Option<(i32, i32)> {
+    /// Its stack once it has one, and the task to move there if there is one.
+    /// They are given once.
+    pub(crate) fn take_new(&self) -> Option<(i32, Option<i32>)> {
         let stack = self.placed()?.stack;
-        lock(&self.task).take().map(|task| (stack, task))
+        lock(&self.new).take().map(|task| (stack, task))
     }
 
     /// Where its layers are, if it has any of its own.
@@ -159,7 +159,7 @@ impl Displays {
                 now: Mutex::new((display, 1)),
                 shows: Mutex::default(),
                 number: Mutex::default(),
-                task: Mutex::new(task),
+                new: Mutex::new(Some(task)),
             }));
             id
         };
@@ -354,7 +354,7 @@ mod tests {
         let displays = Displays::default();
         displays.add_for(HEADLESS, Arc::new(Nothing), Some(9));
         let other = &displays.others()[0];
-        assert_eq!((other.placed(), other.take_task()), (None, None));
+        assert_eq!((other.placed(), other.take_new()), (None, None));
         let turn = Turn::from_rotation(1).unwrap();
         other.have(|shows| shows.turn = turn);
         assert_eq!(other.placed(), None);
@@ -362,8 +362,8 @@ mod tests {
         let size = (1080, 2400);
         let stack = 5;
         assert_eq!(other.placed(), Some(Placed { stack, size, turn }));
-        assert_eq!(other.take_task(), Some((5, 9)));
-        assert_eq!(other.take_task(), None, "once");
+        assert_eq!(other.take_new(), Some((5, Some(9))));
+        assert_eq!(other.take_new(), None, "once");
         // While Android sleeps.
         other.have(|shows| shows.stack = None);
         assert_eq!((other.placed(), other.number()), (None, Some(5)));

@@ -171,6 +171,8 @@ pub struct Launch<'a> {
     /// Init's services, which control messages start and stop, if the
     /// system has them.
     pub init_services: Option<Arc<Services>>,
+    /// The speaker audioserver plays through, if it runs.
+    pub audio: Option<Arc<crate::audio_hal::Module>>,
     /// How important Android says its apps are, to end some when the Mac runs
     /// short of memory.
     pub apps: Arc<Apps>,
@@ -344,6 +346,9 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     }
     for (name, service) in &launch.binder_services {
         kernel.serve_binder(name, Arc::clone(service));
+    }
+    if let Some(audio) = &launch.audio {
+        audio.attach(&kernel);
     }
     if let Some(properties) = &launch.properties {
         properties

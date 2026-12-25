@@ -30,6 +30,7 @@ pub mod kernel;
 pub mod layout;
 pub mod loader;
 pub mod mem;
+pub mod message_queue;
 pub mod mm;
 pub mod mmu;
 pub mod network;

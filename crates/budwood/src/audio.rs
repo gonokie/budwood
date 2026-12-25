@@ -1,5 +1,5 @@
-//! Android's audio services, answered by budwood, for a Mac with no audio
-//! devices of Android's.
+//! Android's audio services, answered by budwood where audioserver does not
+//! run.
 //!
 //! On a device audioserver is AudioFlinger, which mixes and plays sound
 //! through the vendor's audio HAL, and the audio policy service, which
@@ -7,8 +7,10 @@
 //! second at a time, and system_server's AudioService asks them about
 //! volumes, devices and the microphone as it starts.
 //!
-//! budwood has no audio HAL to give audioserver, so it answers both as an
-//! audioserver with no devices would:
+//! With all of Android, audioserver itself runs, on budwood's HAL
+//! ([`crate::audio_hal`]). For a program run alone, and an image with no
+//! audioserver, budwood answers both as an audioserver with no devices
+//! would:
 //!
 //! - Settings, such as a stream's volume, a forced use or the master
 //!   balance, are accepted: with no device, nothing they change is heard.
@@ -18,8 +20,7 @@
 //! - Anything else, which needs a device or the policy's engine, such as
 //!   opening a track or a volume's range, is refused.
 //!
-//! Playing through Core Audio would make these the Mac's devices. Codes are
-//! the order of each interface's methods, as the image's own
+//! Codes are the order of each interface's methods, as the image's own
 //! `audioflinger-aidl-cpp.so` and `audiopolicy-aidl-cpp.so` send them.
 
 use std::sync::Arc;
@@ -27,6 +28,9 @@ use std::sync::Arc;
 use lx::binder::Sender;
 use lx::binder::host::HostService;
 use lx::binder::parcel::Parcel;
+
+/// The service that is both, as init names it.
+pub const SERVER: &str = "audioserver";
 
 /// AudioFlinger's name in servicemanager.
 pub const FLINGER: &str = "media.audio_flinger";

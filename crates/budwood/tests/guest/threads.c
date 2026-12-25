@@ -418,6 +418,46 @@ static int requeue(void) {
     return 0;
 }
 
+/* A mutex the kernel hands from thread to thread, as Bionic's with priority
+ * inheritance: free, it is taken without a call; taken, the kernel gives it
+ * on, and the word is always its owner's ID. */
+
+#define FUTEX_LOCK_PI2 (13 | FUTEX_PRIVATE)
+#define FUTEX_UNLOCK_PI (7 | FUTEX_PRIVATE)
+#define FUTEX_TID_MASK 0x3fffffff
+#define PI_THREADS 6
+#define PI_ROUNDS 5000
+
+static volatile u32 pi_mutex, pi_count;
+
+static int count_owning(void *arg) {
+    (void)arg;
+    u32 self = (u32)syscall0(178 /* gettid */);
+    for (int i = 0; i < PI_ROUNDS; i++) {
+        u32 free = 0;
+        if (!__atomic_compare_exchange_n(&pi_mutex, &free, self, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            CHECK(syscall6(NR_futex, (i64)&pi_mutex, FUTEX_LOCK_PI2, 0, 0, 0, 0) == 0);
+        CHECK((pi_mutex & FUTEX_TID_MASK) == self);
+        u32 count = pi_count;
+        if (i % 64 == 0) syscall0(NR_sched_yield);
+        pi_count = count + 1;
+        u32 mine = self;
+        if (!__atomic_compare_exchange_n(&pi_mutex, &mine, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            CHECK(syscall6(NR_futex, (i64)&pi_mutex, FUTEX_UNLOCK_PI, 0, 0, 0, 0) == 0);
+    }
+    return 0;
+}
+
+static int owned_mutex(void) {
+    struct thread t[PI_THREADS] = {0};
+    for (int i = 0; i < PI_THREADS; i++) spawn(&t[i], count_owning, 0);
+    for (int i = 0; i < PI_THREADS; i++) join(&t[i]);
+    CHECK(pi_count == PI_THREADS * PI_ROUNDS);
+    CHECK(pi_mutex == 0);
+    put("owned in turn\n");
+    return 0;
+}
+
 /* Signals for other threads: one spinning without system calls must be
  * stopped to run its handler, and one sleeping on a futex is woken with
  * EINTR. Handlers are the process's; each runs on the thread signalled. */
@@ -1570,6 +1610,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "discard-race")) return discard_race();
     if (str_eq(what, "signal-catcher")) return signal_catcher();
     if (str_eq(what, "requeue")) return requeue();
+    if (str_eq(what, "owned-mutex")) return owned_mutex();
     if (str_eq(what, "signal-threads")) return signal_threads();
     if (str_eq(what, "sleeps")) return sleeps();
     if (str_eq(what, "pipes")) return pipes();

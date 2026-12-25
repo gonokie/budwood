@@ -1718,7 +1718,8 @@ mod tests {
         let at = g.string(5, "/etc");
         let fd = g.value(nr::OPENAT, [CWD, at, TMPFILE, 0o10_0662, 0, 0]);
         let file = g.p.fds.get(to_usize(fd)).unwrap().host().unwrap();
-        let mode = u32::from(host_stat(file.host_path(), true).unwrap().st_mode);
+        let meta = std::fs::metadata(file.host_path()).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
         assert_eq!(mode & 0o7777, 0o640);
         g.value(nr::UMASK, [umask, 0, 0, 0, 0, 0]);
 

@@ -260,6 +260,12 @@ fn pipes_stream_between_blocked_threads() {
 }
 
 #[test]
+fn a_thread_may_have_descriptors_of_its_own() {
+    let r = run(&[], &guest("threads", Link::Static), &["own-files"]).success();
+    assert_eq!(r.stdout, "own files\n");
+}
+
+#[test]
 fn epoll_eventfd_timerfd_and_ppoll_wake_a_loop() {
     let r = run(&[], &guest("threads", Link::Static), &["looper"]).success();
     assert_eq!(r.stdout, "looped\n");

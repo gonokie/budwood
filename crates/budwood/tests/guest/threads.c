@@ -51,9 +51,9 @@ static void *new_stack(void) {
  * clone, then in the child call fn(arg) on the new stack and exit with its
  * result. The child finds fn and arg in x5 and x6, which it inherits.
  */
-static void spawn(struct thread *t, thread_fn fn, void *arg) {
+static void spawn_with(i64 flags, struct thread *t, thread_fn fn, void *arg) {
     register i64 x8 __asm__("x8") = NR_clone;
-    register i64 x0 __asm__("x0") = THREAD_FLAGS;
+    register i64 x0 __asm__("x0") = flags;
     register i64 x1 __asm__("x1") = (i64)new_stack();
     register i64 x2 __asm__("x2") = (i64)&t->tid;
     register i64 x3 __asm__("x3") = 0; /* TLS */
@@ -73,6 +73,10 @@ static void spawn(struct thread *t, thread_fn fn, void *arg) {
     CHECK(x0 > 0);
     /* CLONE_PARENT_SETTID, unless the thread has already exited. */
     CHECK(t->tid == (u32)x0 || t->tid == 0);
+}
+
+static void spawn(struct thread *t, thread_fn fn, void *arg) {
+    spawn_with(THREAD_FLAGS, t, fn, arg);
 }
 
 static i64 futex(volatile u32 *addr, int op, u32 val) {
@@ -569,6 +573,8 @@ static int sleeps(void) {
 #define NR_epoll_pwait 22
 #define NR_close 57
 #define NR_pipe2 59
+#define NR_fcntl 25
+#define F_DUPFD 0
 #define NR_read 63
 #define NR_ppoll 73
 #define NR_timerfd_create 85
@@ -624,6 +630,40 @@ static int pipes(void) {
     put("piped ");
     put_dec((i64)total);
     put("\n");
+    return 0;
+}
+
+/* Has a pipe, then opens and closes its lowest free descriptor over and over:
+ * always the same, if no other thread's come and go in the same table. */
+static void use_own_files(i64 lowest) {
+    for (int i = 0; i < 5000; i++) {
+        i64 fd = syscall3(NR_fcntl, 1, F_DUPFD, 0);
+        CHECK(fd == lowest);
+        CHECK(syscall1(NR_close, fd) == 0);
+    }
+}
+
+static int with_own_files(void *arg) {
+    int *fds = arg;
+    CHECK(syscall1(NR_close, fds[0]) == 0);
+    use_own_files(fds[0]);
+    /* The write end stays open until the thread ends. */
+    CHECK(syscall3(NR_write, fds[1], "x", 1) == 1);
+    return 0;
+}
+
+static int own_files(void) {
+    int fds[2];
+    CHECK(syscall2(NR_pipe2, (i64)fds, 0) == 0);
+    struct thread other = {0};
+    spawn_with(THREAD_FLAGS & ~(CLONE_FS | CLONE_FILES), &other, with_own_files, fds);
+    CHECK(syscall1(NR_close, fds[1]) == 0);
+    use_own_files(fds[1]);
+    char got[2];
+    CHECK(syscall3(NR_read, fds[0], got, 2) == 1);
+    CHECK(syscall3(NR_read, fds[0], got, 2) == 0); /* the thread's end is gone */
+    join(&other);
+    put("own files\n");
     return 0;
 }
 
@@ -1435,6 +1475,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "signal-threads")) return signal_threads();
     if (str_eq(what, "sleeps")) return sleeps();
     if (str_eq(what, "pipes")) return pipes();
+    if (str_eq(what, "own-files")) return own_files();
     if (str_eq(what, "looper")) return looper();
     if (str_eq(what, "polls-input")) return polls_input();
     if (str_eq(what, "edge-triggered")) return edge_triggered();

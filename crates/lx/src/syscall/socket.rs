@@ -1598,6 +1598,37 @@ mod tests {
         )
     }
 
+    #[test]
+    fn a_threads_own_sockets_go_with_it_even_from_a_queue() {
+        let (mut p, at) = process();
+        let main = p.current_tid();
+        // `CLONE_VM | CLONE_SIGHAND | CLONE_THREAD`: files of its own.
+        let Ok(SyscallResult::Spawn(thread)) = p.syscall(nr::CLONE, [0x1_0900, 0, 0, 0, 0, 0])
+        else {
+            panic!("a thread");
+        };
+        p.switch_to(thread.tid);
+        // Sends one socket through the other, into its own queue.
+        let (a, b) = pair(&mut p, STREAM, at);
+        let mut control = (CMSGHDR_SIZE as u64 + 4).to_le_bytes().to_vec();
+        control.extend(1i32.to_le_bytes());
+        control.extend(SCM_RIGHTS.to_le_bytes());
+        control.extend(b.to_le_bytes());
+        // One byte to send, where it is, and the message's header.
+        let header = [0, 0, at + 64, 1, at + 80, control.len() as u64, 0];
+        p.mm.write_user(at + 80, &control).unwrap();
+        for (i, word) in [at, 1].into_iter().chain(header).enumerate() {
+            let to = at + 64 + if i < 2 { 0 } else { 48 } + 8 * i as u64;
+            p.mm.write_user(to, &word.to_le_bytes()).unwrap();
+        }
+        assert_eq!(p.syscall(nr::SENDMSG, [a, at + 128, 0, 0, 0, 0]), ret(1));
+        let sent = Arc::downgrade(p.fds.get(fd_arg(b).unwrap()).unwrap());
+        assert_eq!(p.syscall(nr::EXIT, [0; 6]), Ok(SyscallResult::ThreadExit));
+        assert!(sent.upgrade().is_none());
+        p.switch_to(main);
+        assert_eq!(p.syscall(nr::CLOSE, [a, 0, 0, 0, 0, 0]), err(Errno::EBADF));
+    }
+
     /// Writes a `sockaddr_un` with `sun_path` at `at`; returns its length.
     fn sockaddr(p: &mut Process, at: u64, sun_path: &[u8]) -> u64 {
         let mut raw = AF_UNIX.to_le_bytes().to_vec();

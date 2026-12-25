@@ -59,6 +59,10 @@ then beta.
   stop. What programs ask of Wi-Fi interfaces and of files' project quotas is
   refused, as there are none
   ([#400](https://github.com/gonokie/budwood/issues/400)).
+- Threads with descriptors and a working directory of their own (`clone`
+  without `CLONE_FILES` and `CLONE_FS`). Android's crash handler makes one,
+  and without it a program that crashed ended with status 1 rather than by its
+  signal ([#402](https://github.com/gonokie/budwood/issues/402)).
 - `sendmmsg` and `recvmmsg`, and the socket options Android's browser and
   large apps ask for: `TCP_INFO`, `IP_MTU_DISCOVER`, `IP_MULTICAST_ALL`, and
   `SO_LINGER` on Unix sockets

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::labels::Label;
+use crate::window::mac_icon;
 
 /// What budwood needs of macOS to run programs.
 const ENTITLEMENTS: &str = include_str!("../../../entitlements.plist");
@@ -343,9 +344,13 @@ fn fill(
     let resources = bundle.join("Contents/Resources");
     let has_icon = !label.icon.is_empty() && {
         let picture = resources.join("icon.png");
-        fs::write(&picture, &label.icon).map_err(failed)?;
+        // budwood's own has the shape already.
+        let shaped = (package != LIBRARY)
+            .then(|| mac_icon(&label.icon))
+            .flatten();
+        fs::write(&picture, shaped.as_ref().unwrap_or(&label.icon)).map_err(failed)?;
         let icon = resources.join("app.icns");
-        let convert = ["-s", "format", "icns", "-z", "256", "256"].map(OsStr::new);
+        let convert = ["-s", "format", "icns", "-z", "512", "512"].map(OsStr::new);
         let files = [picture.as_os_str(), OsStr::new("--out"), icon.as_os_str()];
         // An app with no icon is as good.
         let converted = run("/usr/bin/sips", &[&convert[..], &files].concat());

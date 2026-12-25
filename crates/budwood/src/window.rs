@@ -161,6 +161,7 @@ mod far;
 mod frame;
 mod lender;
 mod library;
+mod shelf;
 mod spin;
 
 use frame::Stage;
@@ -695,29 +696,122 @@ fn image(bytes: &[u8]) -> Option<Id> {
     (!image.is_null()).then(|| send!(image, c"autorelease"; Id))
 }
 
+/// How much of a picture's side is the space Android's launcher leaves around
+/// an icon.
+const ICON_EDGE: f64 = 0.046;
+
+/// The icon in `picture`, as Android's launcher has it, in the shape macOS has
+/// its own in, as a PNG picture: others get a grey tile around them.
+pub(crate) fn mac_icon(picture: &[u8]) -> Option<Vec<u8>> {
+    /// The picture's side, the shape's in it, the space beside that, and how
+    /// round it is, as Apple's template has them.
+    const WHOLE: i64 = 1024;
+    const SIDE: f64 = 824.0;
+    const SPACE: f64 = 100.0;
+    const ROUND: f64 = 185.0;
+    /// `NSCompositingOperationCopy`, and `NSBitmapImageFileTypePNG`.
+    const COPY: u64 = 1;
+    const PNG: u64 = 4;
+    pooled(|| {
+        let icon = image(picture)?;
+        let bitmap = send!(class(c"NSBitmapImageRep"), c"alloc"; Id);
+        let bitmap = send!(
+            bitmap,
+            c"initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:",
+            null_mut() => Id,
+            WHOLE => i64,
+            WHOLE => i64,
+            8 => i64,
+            4 => i64,
+            true => bool,
+            false => bool,
+            string(c"NSDeviceRGBColorSpace") => Id,
+            0 => i64,
+            0 => i64;
+            Id
+        );
+        let bitmap = send!(bitmap, c"autorelease"; Id);
+        let contexts = class(c"NSGraphicsContext");
+        let context = send!(contexts, c"graphicsContextWithBitmapImageRep:", bitmap => Id; Id);
+        if context.is_null() {
+            return None;
+        }
+        let shape = Rect {
+            x: SPACE,
+            y: SPACE,
+            width: SIDE,
+            height: SIDE,
+        };
+        // An `NSSize` is as an `NSPoint`.
+        let size = send!(icon, c"size"; Point);
+        let inner = Rect {
+            x: size.x * ICON_EDGE,
+            y: size.y * ICON_EDGE,
+            width: size.x * (1.0 - 2.0 * ICON_EDGE),
+            height: size.y * (1.0 - 2.0 * ICON_EDGE),
+        };
+        send!(contexts, c"saveGraphicsState"; ());
+        send!(contexts, c"setCurrentContext:", context => Id; ());
+        let path = send!(
+            class(c"NSBezierPath"),
+            c"bezierPathWithRoundedRect:xRadius:yRadius:",
+            shape => Rect,
+            ROUND => f64,
+            ROUND => f64;
+            Id
+        );
+        send!(path, c"addClip"; ());
+        send!(
+            icon,
+            c"drawInRect:fromRect:operation:fraction:",
+            shape => Rect,
+            inner => Rect,
+            COPY => u64,
+            1.0 => f64;
+            ()
+        );
+        send!(contexts, c"restoreGraphicsState"; ());
+        let nothing = send!(class(c"NSDictionary"), c"dictionary"; Id);
+        let png = send!(
+            bitmap,
+            c"representationUsingType:properties:",
+            PNG => u64,
+            nothing => Id;
+            Id
+        );
+        let (from, len) = (
+            send!(png, c"bytes"; *const u8),
+            send!(png, c"length"; usize),
+        );
+        // SAFETY: the data has so many bytes there, until the pool is drained.
+        (!from.is_null()).then(|| unsafe { std::slice::from_raw_parts(from, len) }.to_vec())
+    })
+}
+
 /// A method that takes one object.
 type Method = unsafe extern "C" fn(Id, Id, Id);
 
 /// An object of a new class with `name`, which there is one of, that has
 /// `methods`.
 fn listener(name: &CStr, methods: &[(&CStr, Method)]) -> Id {
+    send!(new_class(c"NSObject", name, methods), c"new"; Id)
+}
+
+/// A new class with `name`, as `parent` is but for `methods`.
+fn new_class(parent: &CStr, name: &CStr, methods: &[(&CStr, Method)]) -> Id {
+    let parent = class(parent);
     // SAFETY: a new class of a name of budwood's own, made once.
-    let made = unsafe { app::objc_allocateClassPair(class(c"NSObject"), name.as_ptr(), 0) };
+    let made = unsafe { app::objc_allocateClassPair(parent, name.as_ptr(), 0) };
     for one in methods {
+        let name = selector(one.0);
+        let method = one.1 as *const c_void;
         // SAFETY: the class is not registered yet, and the method takes one
         // object and returns nothing, as its type says.
-        unsafe {
-            app::class_addMethod(
-                made,
-                selector(one.0),
-                one.1 as *const c_void,
-                c"v@:@".as_ptr(),
-            )
-        };
+        unsafe { app::class_addMethod(made, name, method, c"v@:@".as_ptr()) };
     }
     // SAFETY: made above.
     unsafe { app::objc_registerClassPair(made) };
-    send!(made, c"new"; Id)
+    made
 }
 
 /// Has the method `name` of `listener` called when `window` says `what`.
@@ -1165,6 +1259,16 @@ fn open(app: Id, width: u16, height: u16) -> Option<Window> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_icon_is_drawn_in_the_macs_shape() {
+        let logo = include_bytes!("../../../docs/assets/budwood.png");
+        let icon = mac_icon(logo).unwrap();
+        assert!(icon.starts_with(b"\x89PNG"));
+        // Its width, after the first part's length and name.
+        assert_eq!(icon[16..20], 1024_u32.to_be_bytes());
+        assert_eq!(mac_icon(b"no picture"), None);
+    }
 
     #[test]
     fn a_click_touches_the_panel_where_it_is_seen() {

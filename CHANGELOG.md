@@ -10,6 +10,12 @@ then beta.
 
 ### Added
 
+- Controls around Android's screen, as Xcode's Simulator has. The window's title
+  bar has buttons for Home, a screenshot and turning the screen. The menus have
+  those too, and Back, Recent Apps, Power, the volume and Mute, each but Mute
+  with a shortcut. Save Screen puts a picture of Android's screen on the
+  desktop. The window is dark while Android has its display off
+  ([#415](https://github.com/gonokie/budwood/issues/415)).
 - The trackpad's gestures work in the window: two fingers scroll, turn pages
   and pull shades, and a pinch zooms. A mouse's wheel scrolls too. None presses
   what is under the pointer
@@ -532,6 +538,9 @@ then beta.
 
 ### Fixed
 
+- Android no longer waits 4 seconds for a picture of its screen that never
+  comes, as when it turns its display off: budwood says at once that there is
+  none ([#415](https://github.com/gonokie/budwood/issues/415)).
 - `/proc/<pid>/cmdline` shows a program's arguments as they are in its memory
   now, where programs write names. Android names each app so, and an app that
   asks what its process is called was told Zygote's name: TikTok left out its

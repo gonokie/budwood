@@ -1657,6 +1657,8 @@ mod tests {
             *lock(&self.0) += 1;
         }
 
+        fn light(&self, _: bool) {}
+
         fn hertz(&self) -> u16 {
             60
         }

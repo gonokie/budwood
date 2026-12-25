@@ -68,6 +68,9 @@ pub trait Screen: std::fmt::Debug + Send + Sync {
     /// Has `ask` called when the user wants the display turned.
     fn when_turned(&self, ask: Box<dyn Fn(Turn) + Send + Sync>);
 
+    /// Turns it on or off: one that is off is dark.
+    fn light(&self, on: bool);
+
     /// How many frames it can show in a second.
     fn hertz(&self) -> u16;
 }

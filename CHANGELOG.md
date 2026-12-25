@@ -10,6 +10,12 @@ then beta.
 
 ### Added
 
+- Make Mac App, in the File menu, makes a Mac app of the Android app whose
+  window is in front, in the user's Applications folder. It has the app's name
+  and icon and opens with a double-click. `--root DIR` with `--app PACKAGE` or
+  `--window` is now enough to start Android from a Terminal, and a second budwood
+  with a window on the same Android root is refused
+  ([#436](https://github.com/gonokie/budwood/issues/436)).
 - `--app PACKAGE` opens an installed app straight into a window of its own, and
   no phone is seen. The window has the app's name, and budwood its icon in the
   Dock. Closing the last window ends budwood. Windows opened from the phone have

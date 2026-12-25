@@ -3,6 +3,8 @@
 #![allow(clippy::print_stdout, reason = "--help and --version print to stdout")]
 
 use std::ffi::OsString;
+use std::fs::File;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -14,6 +16,7 @@ use budwood::apexservice::{self, ApexService};
 use budwood::audio;
 use budwood::audio_hal;
 use budwood::bpfloader;
+use budwood::bundle::{self, Setup};
 use budwood::cli::{self, Command};
 use budwood::compositor::{self, Compositor, Display, HEADLESS};
 use budwood::connectivity::Connectivity;
@@ -44,18 +47,29 @@ const EXIT_RUNTIME_ERROR: u8 = 125;
 const EXIT_USAGE: u8 = 2;
 
 fn main() -> ExitCode {
-    match cli::parse(std::env::args_os().skip(1)) {
+    let mut arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // A Mac app made of an Android app has its own.
+    if arguments.is_empty()
+        && let Some(own) = bundle::arguments()
+    {
+        arguments = own;
+    }
+    match cli::parse(arguments.into_iter()) {
         Ok(Command::Run {
             mut config,
             root,
             sockets,
-            vulkan,
+            mut vulkan,
             window,
             app,
             offline,
-            program,
+            boots,
+            program: _,
             args,
         }) => {
+            if boots && vulkan.is_none() {
+                vulkan = bundle::vulkan();
+            }
             // Android's apps expect a network, as a phone has.
             if !offline && root.as_deref().is_some_and(android::is_android_root) {
                 config.network.get_or_insert_default();
@@ -67,7 +81,22 @@ fn main() -> ExitCode {
                 unsafe { std::env::set_var("MVK_CONFIG_LOG_LEVEL", "1") };
             }
             open_many_files();
-            let apps = root.clone();
+            let env = match &root {
+                Some(root) if boots => android::environment(root),
+                _ => Vec::new(),
+            };
+            let network = match &config.network {
+                None => vec!["--no-network".into()],
+                Some(allowed) => allowed
+                    .iter()
+                    .flat_map(|to| ["--network-allow".into(), to.to_string().into()])
+                    .collect(),
+            };
+            let setup = root.as_ref().map(|root| Setup {
+                root: root.canonicalize().unwrap_or_else(|_| root.clone()),
+                vulkan: vulkan.clone(),
+                network,
+            });
             let run = move |window| {
                 run(
                     &config,
@@ -75,17 +104,24 @@ fn main() -> ExitCode {
                     sockets,
                     vulkan.as_deref(),
                     window,
-                    &program,
                     &args,
+                    boots.then_some(env.as_slice()),
                 )
             };
             if window {
                 let side = |n: i32| u16::try_from(n).expect("a small display");
                 let size = (side(HEADLESS.width), side(HEADLESS.height));
-                let why = budwood::window::run(size, apps.as_deref(), app, |screen, inputs| {
-                    run(Some((screen, inputs)))
-                });
-                eprintln!("budwood: {why}");
+                // Two would both write to its files.
+                let in_use = setup.as_ref().map(|setup| only_one(&setup.root));
+                if let Some(Err(message)) = &in_use {
+                    complain(message);
+                    return ExitCode::from(EXIT_RUNTIME_ERROR);
+                }
+                let why =
+                    budwood::window::run(size, setup.unwrap_or_default(), app, |screen, inputs| {
+                        run(Some((screen, inputs)))
+                    });
+                complain(&why);
                 ExitCode::from(EXIT_RUNTIME_ERROR)
             } else {
                 ExitCode::from(run(None))
@@ -104,6 +140,34 @@ fn main() -> ExitCode {
             ExitCode::from(EXIT_USAGE)
         }
     }
+}
+
+/// Says why budwood ends, in an alert too if it is a Mac app.
+fn complain(why: &str) {
+    eprintln!("budwood: {why}");
+    if bundle::is_own() {
+        budwood::window::alert(why);
+    }
+}
+
+/// Has no other budwood show the Android at `root` until what this gives is
+/// closed.
+fn only_one(root: &Path) -> Result<Option<File>, String> {
+    // The root itself is locked by all who use it. One that is no Android
+    // root is refused later.
+    let Ok(file) = File::open(root.join("init.environ.rc")) else {
+        return Ok(None);
+    };
+    // SAFETY: flock has no memory-safety preconditions.
+    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    // A file system may have no locks.
+    if !locked && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock {
+        return Err(format!(
+            "another app is open that uses the Android at {}. Quit it first",
+            root.display()
+        ));
+    }
+    Ok(Some(file))
 }
 
 /// Lets budwood have as many files open as macOS allows one program. All
@@ -126,18 +190,19 @@ fn open_many_files() {
     unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
 }
 
-/// Runs the program, and gives budwood's exit status.
+/// Runs the program that is first in `args`, with `env` or budwood's own
+/// environment, and gives budwood's exit status.
 fn run(
     config: &machine::Config,
     root: Option<&Path>,
     sockets: Vec<machine::InitSocket>,
     vulkan: Option<&Path>,
     window: Option<(Arc<dyn Screen>, Arc<Inputs>)>,
-    program: &OsString,
     args: &[OsString],
+    env: Option<&[(String, String)]>,
 ) -> u8 {
     let fail = |message: String| {
-        eprintln!("budwood: {message}");
+        complain(&message);
         EXIT_RUNTIME_ERROR
     };
     if !sockets.is_empty() && root.is_none() {
@@ -180,9 +245,15 @@ fn run(
         return fail(format!("cannot make /dev/socket under the root: {e}"));
     }
     let args: Vec<Vec<u8>> = args.iter().map(|a| a.as_bytes().to_vec()).collect();
-    let env: Vec<Vec<u8>> = std::env::vars_os()
-        .map(|(key, value)| [key.as_bytes(), b"=", value.as_bytes()].concat())
-        .collect();
+    let env: Vec<Vec<u8>> = match env {
+        Some(env) => env
+            .iter()
+            .map(|(name, value)| format!("{name}={value}").into_bytes())
+            .collect(),
+        None => std::env::vars_os()
+            .map(|(key, value)| [key.as_bytes(), b"=", value.as_bytes()].concat())
+            .collect(),
+    };
     let mut random = [0u8; 16];
     // SAFETY: `random` is valid for 16 bytes, within getentropy's limit.
     if unsafe { libc::getentropy(random.as_mut_ptr().cast(), random.len()) } != 0 {
@@ -398,7 +469,7 @@ fn run(
         apps: Arc::clone(&lmkd.apps),
         root: &root,
         cwd: &cwd,
-        program: program.as_bytes(),
+        program: &args[0],
         args: &args,
         env: &env,
         ids,

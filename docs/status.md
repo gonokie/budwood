@@ -33,8 +33,9 @@ use. It grows one milestone and system call at a time, and today runs:
 
 ## Not yet
 
-- **A Mac window for each app.** Android's whole screen is in one window, with
-  its launcher and navigation bar ([#107](https://github.com/gonokie/budwood/issues/107)).
+- **Several Mac apps on one Android.** Each app can have a window, or be a Mac
+  app, but only one such Mac app can be open at a time
+  ([#107](https://github.com/gonokie/budwood/issues/107)).
 - **An easy way to install an APK.** It takes a script inside Android.
 - **Google Play services**, which the image does not have, so apps that need
   them do not work ([#340](https://github.com/gonokie/budwood/issues/340)).

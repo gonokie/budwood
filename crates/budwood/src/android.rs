@@ -332,6 +332,31 @@ pub fn shared_storage(root: &Path) -> Vec<SharedView> {
 /// Android's init mounts it with `hidepid=2` and this group.
 pub const READPROC: u32 = 3009;
 
+/// The environment init gives what it starts: what `root`'s `init.environ.rc`
+/// exports, and what derive_classpath found.
+pub fn environment(root: &Path) -> Vec<(String, String)> {
+    let files = ["init.environ.rc", "data/system/environ/classpath"];
+    let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap_or_default();
+    files
+        .map(read)
+        .iter()
+        .flat_map(|text| exports(text))
+        .collect()
+}
+
+/// The `export NAME VALUE` lines of `text`.
+fn exports(text: &str) -> Vec<(String, String)> {
+    let export = |line: &str| {
+        let (name, value) = line
+            .trim()
+            .strip_prefix("export ")?
+            .trim()
+            .split_once(' ')?;
+        Some((name.to_owned(), value.trim().to_owned()))
+    };
+    text.lines().filter_map(export).collect()
+}
+
 /// Whether `root` holds an Android system image.
 pub fn is_android_root(root: &Path) -> bool {
     root.join("system/build.prop").is_file()
@@ -1001,6 +1026,13 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::lookup;
     use super::*;
+
+    #[test]
+    fn exports_are_read_from_rc_files() {
+        let text = "# export NO no\non early-init\n    export A /a\nexport B b:c \nexport C\n";
+        let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        assert_eq!(exports(text), [pair("A", "/a"), pair("B", "b:c")]);
+    }
 
     #[test]
     fn the_device_has_features_unless_the_root_declares_its_own() {

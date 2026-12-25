@@ -13,6 +13,7 @@ use super::{
     ASK, Id, Rect, TITLE, Window, app, class, frame, objc_msgSend, pooled, sel_registerName,
     selector, string, turned,
 };
+use crate::bundle;
 use crate::input::{Button, Inputs};
 
 #[link(name = "objc")]
@@ -75,6 +76,7 @@ enum Command {
     SaveScreen,
     ShowFrame,
     OpenFront,
+    MakeMacApp,
 }
 
 /// The keys that go with Command: `NSEventModifierFlagShift` and
@@ -102,9 +104,10 @@ const fn control(does: Command, name: &'static CStr, key: &'static CStr, with: u
 
 /// The menus' controls. The arrow keys are `NSUpArrowFunctionKey` and those
 /// after it. Those the Simulator has too have its keys.
-const CONTROLS: [Control; 13] = [
+const CONTROLS: [Control; 14] = [
     control(Command::Quit, c"Quit", c"q", 0),
     control(Command::OpenFront, c"Open App in New Window", c"n", 0),
+    control(Command::MakeMacApp, c"Make Mac App", c"", 0),
     control(Command::SaveScreen, c"Save Screen", c"s", 0),
     control(Command::TurnLeft, c"Rotate Left", c"\u{f702}", 0),
     control(Command::TurnRight, c"Rotate Right", c"\u{f703}", 0),
@@ -138,7 +141,7 @@ impl Command {
         use Button::{Back, Mute, VolumeDown, VolumeUp};
         matches!(
             self,
-            Self::Quit | Self::Press(Back | VolumeUp | VolumeDown | Mute)
+            Self::Quit | Self::MakeMacApp | Self::Press(Back | VolumeUp | VolumeDown | Mute)
         )
     }
 }
@@ -147,7 +150,7 @@ impl Command {
 /// the first the app's name.
 const MENUS: [(&CStr, usize); 4] = [
     (TITLE, 1),
-    (c"File", 3),
+    (c"File", 4),
     (c"Device", CONTROLS.len() - 1),
     (c"View", CONTROLS.len()),
 ];
@@ -198,6 +201,7 @@ fn act(command: Command, sender: Id) {
         }
         Command::ShowFrame => tick(sender, window.stage.toggle()),
         Command::OpenFront => app::open_front(),
+        Command::MakeMacApp => app::make_mac_app(),
         Command::TurnLeft => turn(true),
         Command::TurnRight => turn(false),
         Command::SaveScreen => {
@@ -244,7 +248,8 @@ fn add_menus(app: Id, target: Id, action: Id) {
         let menu = send!(menu, c"initWithTitle:", string(title) => Id; Id);
         let mut empty = true;
         for control in &CONTROLS[from..to] {
-            if app::is_alone() && !control.does.is_for_apps() {
+            let made = control.does == Command::MakeMacApp && bundle::is_own();
+            if made || app::is_alone() && !control.does.is_for_apps() {
                 continue;
             }
             empty = false;
@@ -419,9 +424,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_control_is_in_one_menu_with_a_key_of_its_own() {
-        let keys: BTreeSet<_> = CONTROLS.iter().map(|c| (c.key, c.with)).collect();
-        assert_eq!(keys.len(), CONTROLS.len());
+    fn each_control_is_in_one_menu_and_no_two_share_a_key() {
+        let keyed = CONTROLS.iter().filter(|c| !c.key.is_empty());
+        let keys: BTreeSet<_> = keyed.clone().map(|c| (c.key, c.with)).collect();
+        assert_eq!(keys.len(), keyed.count());
         for (at, control) in CONTROLS.iter().enumerate() {
             assert_eq!(usize::try_from(tag_of(control.does)), Ok(at));
         }

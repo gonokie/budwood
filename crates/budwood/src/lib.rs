@@ -14,6 +14,7 @@ pub mod audio;
 pub mod audio_hal;
 mod awake;
 pub mod bpfloader;
+pub mod bundle;
 mod capture;
 pub mod cli;
 pub mod compositor;

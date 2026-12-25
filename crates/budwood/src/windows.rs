@@ -11,6 +11,7 @@
 use lx::binder::parcel::{Parcel, Reader};
 
 use crate::scene::{Map, Rect};
+use crate::turn::Turn;
 
 /// The listener's interface, and its call.
 pub(crate) const LISTENER: &str = "android.gui.IWindowInfosListener";
@@ -86,6 +87,19 @@ pub(crate) struct Site {
     pub(crate) trusted: bool,
     /// The part of the display the layer its touches are cropped to takes.
     pub(crate) crop: Option<Rect>,
+}
+
+impl Site {
+    /// Where it is on the panel, to which `panel` maps from the display.
+    pub(crate) fn seen_by(self, panel: Map) -> Self {
+        Self {
+            map: panel.after(self.map),
+            frame: panel.bounds(self.frame),
+            whole: panel.bounds(self.whole),
+            crop: self.crop.map(|crop| panel.bounds(crop)),
+            ..self
+        }
+    }
 }
 
 /// The whole pixels of `rect`, as SurfaceFlinger rounds them.
@@ -266,7 +280,7 @@ impl WindowInfo {
         // Its height first, as SurfaceFlinger has it.
         placed.content = [height as i32, width as i32];
         let back = site.map.inverse().unwrap_or(Map::IDENTITY);
-        placed.transform = [back.a, back.c, back.tx, back.b, back.d, back.ty];
+        placed.transform = back.parts();
         let on_display = |edges: &Edges| site.map.bounds(rect(*edges));
         let crop = |r: Rect| site.crop.map_or(r, |crop| r.intersect(crop));
         placed.touchable = if self.replace {
@@ -315,8 +329,10 @@ impl WindowInfo {
 }
 
 /// The call that tells a listener of `windows`, from the front to the back, on
-/// a display of `size`, as they are at the refresh at `time`.
-pub(crate) fn changed(windows: &[WindowInfo], size: (i32, i32), time: i64) -> Parcel {
+/// a panel of `size` with the display turned by `turn`, as they are at the
+/// refresh at `time`.
+#[expect(clippy::cast_precision_loss, reason = "sides are small")]
+pub(crate) fn changed(windows: &[WindowInfo], size: (i32, i32), turn: Turn, time: i64) -> Parcel {
     let mut p = Parcel::new();
     let count = i32::try_from(windows.len()).expect("few windows");
     // `WindowInfosUpdate`, present.
@@ -324,9 +340,12 @@ pub(crate) fn changed(windows: &[WindowInfo], size: (i32, i32), time: i64) -> Pa
     for window in windows {
         window.write(&mut p);
     }
-    // One display, 0: its size, and the map of its rotation, none.
-    p.i32(1).i32(0).i32(size.0).i32(size.1);
-    for part in [1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+    // One display, 0: its size as it is turned, and the map to it from the
+    // panel, where touches are.
+    let (width, height) = turn.size(size);
+    p.i32(1).i32(0).i32(width).i32(height);
+    let to_panel = turn.to_panel((size.0 as f32, size.1 as f32));
+    for part in to_panel.inverse().unwrap_or(Map::IDENTITY).parts() {
         p.f32(part);
     }
     // The refresh, by its number and its time.
@@ -341,6 +360,21 @@ pub(crate) struct Focus {
     name: Option<String>,
     time: i64,
     display: i32,
+}
+
+/// Android's window manager, its name, and the call that turns a display and
+/// keeps it so: Android 16's.
+pub(crate) const WINDOW_MANAGER: &str = "window";
+const WINDOW_MANAGER_INTERFACE: &str = "android.view.IWindowManager";
+pub(crate) const FREEZE_DISPLAY_ROTATION: u32 = 57;
+
+/// The call that asks the window manager for display 0 turned by `turn`. An
+/// app that says how it is to be seen still decides while it is.
+pub(crate) fn freeze(turn: Turn) -> Parcel {
+    let mut p = Parcel::new();
+    p.interface_token(WINDOW_MANAGER_INTERFACE).i32(0);
+    p.i32(turn.rotation()).string(Some("budwood"));
+    p
 }
 
 /// Android's input service, its name, and the call that gives a window the
@@ -497,6 +531,32 @@ mod tests {
     }
 
     #[test]
+    fn a_turned_display_has_its_windows_on_the_panel() {
+        let turn = Turn::from_rotation(1).unwrap();
+        // On a panel of 1080 by 2400: the display's top is its right side.
+        let placed = window().placed(31, &site().seen_by(turn.to_panel((1080.0, 2400.0))));
+        assert_eq!(placed.frame, [990, 100, 1030, 121]);
+        assert_eq!(placed.touchable[0], [1020, 100, 1030, 120]);
+        // Down the panel is across the window, and to its left is down.
+        assert_eq!(placed.transform, [0.0, 0.5, -50.0, -0.5, 0.0, 515.0]);
+        let mut cropped = site();
+        cropped.crop = Some(Rect::new(0.0, 0.0, 10.0, 20.0));
+        let cropped = cropped.seen_by(turn.to_panel((1080.0, 2400.0)));
+        assert_eq!(cropped.crop, Some(Rect::new(1060.0, 0.0, 1080.0, 10.0)));
+        assert_eq!(cropped.whole, Rect::new(985.0, 90.0, 1040.0, 130.0));
+
+        // The display: its size as it is seen, and from the panel to it.
+        let news = changed(&[], (1080, 2400), turn, 1);
+        let mut display = Parcel::new();
+        display.i32(1).i32(0).i32(2400).i32(1080);
+        for part in [0.0, 1.0, 0.0, -1.0, 0.0, 1080.0] {
+            display.f32(part);
+        }
+        display.i64(1).i64(1);
+        assert!(news.data().ends_with(display.data()));
+    }
+
+    #[test]
     fn a_window_is_placed_on_the_display() {
         let placed = window().placed(31, &site());
         assert_eq!((placed.id, placed.display), (31, 0));
@@ -519,7 +579,7 @@ mod tests {
             ty: 0.0,
         };
         let placed = window().placed(31, &turned);
-        assert_eq!(placed.transform, [0.0, -1.0, 0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(placed.transform, [0.0, 1.0, 0.0, -1.0, 0.0, 0.0]);
     }
 
     #[test]
@@ -572,7 +632,7 @@ mod tests {
     #[test]
     fn the_news_has_the_windows_and_the_display() {
         let windows = [window(), window()];
-        let news = changed(&windows, (1080, 2400), 1234);
+        let news = changed(&windows, (1080, 2400), Turn::default(), 1234);
         let mut expected = Parcel::new();
         expected.interface_token("android.gui.IWindowInfosListener");
         expected.i32(1).i32(2);

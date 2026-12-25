@@ -13,17 +13,19 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::null_mut;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::input::Inputs;
 use crate::priority;
 use crate::scene::{Frame, Rows, Screen};
+use crate::turn::Turn;
 
 /// An Objective-C object, class or selector, or a Core Foundation object.
 type Id = *mut c_void;
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Rect {
     x: f64,
     y: f64,
@@ -45,6 +47,24 @@ unsafe extern "C" {
     fn objc_msgSend();
     fn objc_autoreleasePoolPush() -> Id;
     fn objc_autoreleasePoolPop(pool: Id);
+    fn objc_allocateClassPair(parent: Id, name: *const c_char, extra: usize) -> Id;
+    fn objc_registerClassPair(class: Id);
+    fn class_addMethod(
+        class: Id,
+        selector: Id,
+        method: unsafe extern "C" fn(Id, Id, Id),
+        types: *const c_char,
+    ) -> bool;
+}
+
+unsafe extern "C" {
+    /// The main thread's queue, which its event loop runs.
+    static _dispatch_main_q: c_void;
+    fn dispatch_sync_f(
+        queue: *const c_void,
+        context: *mut c_void,
+        work: unsafe extern "C" fn(*mut c_void),
+    );
 }
 
 #[link(name = "AppKit", kind = "framework")]
@@ -211,7 +231,10 @@ impl Surface {
 /// The window's layer, and the frames it shows in turn.
 #[derive(Debug)]
 struct Shown {
+    window: Id,
     layer: Id,
+    /// How far the display is turned in them.
+    turn: Turn,
     frames: Vec<Buffer>,
     next: usize,
     /// The frame shown last.
@@ -222,9 +245,22 @@ struct Shown {
 // and an `IOSurface` used from any.
 unsafe impl Send for Shown {}
 
+/// How far the display is turned in the window's shape as it is now, which
+/// where the mouse is counts from. There is one window.
+static TURNED: AtomicI32 = AtomicI32::new(0);
+
+/// What asks Android to turn the display.
+type Ask = Box<dyn Fn(Turn) + Send + Sync>;
+static ASK: OnceLock<Ask> = OnceLock::new();
+
+fn turned() -> Turn {
+    Turn::from_rotation(TURNED.load(Ordering::Relaxed)).unwrap_or_default()
+}
+
 /// The window, as the compositor shows frames on it.
 #[derive(Debug)]
 struct Window {
+    /// The display's size, as it is upright.
     size: (usize, usize),
     /// The refresh rate of the Mac's screen it opened on.
     hertz: u16,
@@ -245,11 +281,29 @@ impl Screen for Window {
         self.hertz
     }
 
-    fn show(&self, frame: Frame) {
+    fn when_turned(&self, ask: Ask) {
+        // There is one compositor, which says so once.
+        let _ = ASK.set(ask);
+    }
+
+    fn show(&self, frame: Frame, turn: Turn) {
         // Every update leaves the frames consistent.
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
-        let changes = frame.changes(&shown.last, self.size);
-        if changes.is_empty() {
+        let size = turn.size(self.size);
+        // Until the window has its shape, should it fail once.
+        let turns = turn != turned();
+        if size != shown.turn.size(self.size) {
+            let frames = (0..FRAMES).map(|_| pooled(|| Buffer::new(size)));
+            let Some(frames) = frames.collect() else {
+                return;
+            };
+            shown.frames = frames;
+            shown.next = 0;
+            shown.last = Frame::default();
+        }
+        shown.turn = turn;
+        let changes = frame.changes(&shown.last, size);
+        if changes.is_empty() && !turns {
             return;
         }
         for buffer in &mut shown.frames {
@@ -265,28 +319,195 @@ impl Screen for Window {
             // One on the display is left alone while another can be had.
             if free.is_none()
                 && count < MOST_FRAMES
-                && let Some(new) = Buffer::new(self.size)
+                && let Some(new) = Buffer::new(size)
             {
                 shown.frames.insert(shown.next, new);
             }
             let count = shown.frames.len();
             let i = free.unwrap_or(shown.next);
             let buffer = &mut shown.frames[i];
-            if !buffer.surface.draw(&shown.last, self.size, &buffer.stale) {
+            if !buffer.surface.draw(&shown.last, size, &buffer.stale) {
                 return;
             }
-            buffer.stale = Rows::none(self.size.1);
-            let transaction = class(c"CATransaction");
-            send!(transaction, c"begin"; ());
-            // At once, not faded in.
-            send!(transaction, c"setDisableActions:", true => bool; ());
-            send!(shown.layer, c"setContents:", buffer.surface.0 => Id; ());
-            send!(transaction, c"commit"; ());
-            // No event loop runs on this thread to do it.
-            send!(transaction, c"flush"; ());
+            buffer.stale = Rows::none(size.1);
+            let picture = buffer.surface.0;
+            if turns {
+                Reshape {
+                    window: shown.window,
+                    layer: shown.layer,
+                    picture,
+                    size: self.size,
+                    turn,
+                }
+                .wait();
+            } else {
+                at_once(|| send!(shown.layer, c"setContents:", picture => Id; ()));
+                // No event loop runs on this thread to do it.
+                send!(class(c"CATransaction"), c"flush"; ());
+            }
             shown.next = (i + 1) % count;
         });
     }
+}
+
+/// Changes layers together, and at once, not faded in.
+fn at_once(change: impl FnOnce()) {
+    let transaction = class(c"CATransaction");
+    send!(transaction, c"begin"; ());
+    send!(transaction, c"setDisableActions:", true => bool; ());
+    change();
+    send!(transaction, c"commit"; ());
+}
+
+/// The window's shape for a display that was turned, and what is on it.
+struct Reshape {
+    window: Id,
+    layer: Id,
+    picture: Id,
+    size: (usize, usize),
+    turn: Turn,
+}
+
+impl Reshape {
+    /// Gives the window its shape on the main thread, where AppKit is, and
+    /// waits until it has it: a frame shown before would not fit. The main
+    /// thread never waits for the one that shows frames.
+    fn wait(mut self) {
+        let this = (&raw mut self).cast();
+        // SAFETY: the queue is there from the start, and `reshape` is done
+        // with `self` when this returns.
+        unsafe { dispatch_sync_f(&raw const _dispatch_main_q, this, reshape) };
+    }
+}
+
+unsafe extern "C" fn reshape(this: *mut c_void) {
+    // SAFETY: from `Reshape::wait`, which waits for this.
+    let this = unsafe { &*this.cast::<Reshape>() };
+    pooled(|| this.apply());
+}
+
+impl Reshape {
+    fn apply(&self) {
+        let screen = send!(self.window, c"screen"; Id);
+        let main = || send!(class(c"NSScreen"), c"mainScreen"; Id);
+        let screen = if screen.is_null() { main() } else { screen };
+        let visible = send!(screen, c"visibleFrame"; Rect);
+        let scale = send!(screen, c"backingScaleFactor"; f64);
+        let content = fit(self.turn.size(self.size), scale, visible);
+        let frame = send!(self.window, c"frameRectForContentRect:", content => Rect; Rect);
+        let old = send!(self.window, c"frame"; Rect);
+        let frame = around(frame, old, visible);
+        at_once(|| {
+            send!(self.window, c"setFrame:display:", frame => Rect, true => bool; ());
+            send!(self.layer, c"setFrame:", content => Rect; ());
+            send!(self.layer, c"setContents:", self.picture => Id; ());
+        });
+        TURNED.store(self.turn.rotation(), Ordering::Relaxed);
+    }
+}
+
+/// The size of a window's content for a display of `size` pixels on a screen
+/// with `scale` pixels to a point, of which it may take `visible`: as large
+/// as its pixels, or as fits the screen whichever way the display is turned.
+#[expect(clippy::cast_precision_loss, reason = "sides are small")]
+fn fit((width, height): (usize, usize), scale: f64, visible: Rect) -> Rect {
+    let (width, height) = (width as f64, height as f64);
+    let mut points = 1.0 / scale.max(1.0);
+    if visible.height > 0.0 {
+        points = points.min(visible.height * TALLEST / width.max(height));
+        points = points.min(visible.width / width);
+    }
+    Rect {
+        x: 0.0,
+        y: 0.0,
+        width: (points * width).round(),
+        height: (points * height).round(),
+    }
+}
+
+/// A window of `frame`'s size with its middle where `old`'s is, or as near as
+/// it fits in `visible`.
+fn around(frame: Rect, old: Rect, visible: Rect) -> Rect {
+    let along = |old: f64, was: f64, is: f64, start: f64, room: f64| {
+        let most = (start + room - is).max(start);
+        (old + (was - is) / 2.0).round().clamp(start, most)
+    };
+    Rect {
+        x: along(old.x, old.width, frame.width, visible.x, visible.width),
+        y: along(old.y, old.height, frame.height, visible.y, visible.height),
+        ..frame
+    }
+}
+
+/// The menu's commands to turn the display.
+unsafe extern "C" fn turn_left(_: Id, _: Id, _: Id) {
+    ask_turn(true);
+}
+
+unsafe extern "C" fn turn_right(_: Id, _: Id, _: Id) {
+    ask_turn(false);
+}
+
+fn ask_turn(left: bool) {
+    // Android may not have come so far.
+    if let Some(ask) = ASK.get() {
+        ask(turned().next(left));
+    }
+}
+
+fn string(text: &CStr) -> Id {
+    send!(class(c"NSString"), c"stringWithUTF8String:", text.as_ptr() => *const c_char; Id)
+}
+
+fn selector(name: &CStr) -> Id {
+    // SAFETY: `name` is a C string.
+    unsafe { sel_registerName(name.as_ptr()) }
+}
+
+/// Gives the app its menus.
+fn add_menus(app: Id) {
+    type Command = unsafe extern "C" fn(Id, Id, Id);
+    let (left, right): (Command, Command) = (turn_left, turn_right);
+    // SAFETY: a new class of a name of budwood's own, made once.
+    let commands =
+        unsafe { objc_allocateClassPair(class(c"NSObject"), c"BudwoodCommands".as_ptr(), 0) };
+    for (name, command) in [(c"turnLeft:", left), (c"turnRight:", right)] {
+        // SAFETY: the class is not registered yet, and the method takes one
+        // object and returns nothing, as its type says.
+        unsafe { class_addMethod(commands, selector(name), command, c"v@:@".as_ptr()) };
+    }
+    // SAFETY: made above.
+    unsafe { objc_registerClassPair(commands) };
+    let commands = send!(commands, c"new"; Id);
+    let bar = send!(class(c"NSMenu"), c"new"; Id);
+    let menu = |title: &CStr, items: &[(&CStr, &CStr, &CStr, Id)]| {
+        let menu = send!(class(c"NSMenu"), c"alloc"; Id);
+        let menu = send!(menu, c"initWithTitle:", string(title) => Id; Id);
+        for &(title, action, key, target) in items {
+            let item = send!(
+                menu,
+                c"addItemWithTitle:action:keyEquivalent:",
+                string(title) => Id,
+                selector(action) => Id,
+                string(key) => Id;
+                Id
+            );
+            send!(item, c"setTarget:", target => Id; ());
+        }
+        let item = send!(class(c"NSMenuItem"), c"new"; Id);
+        send!(item, c"setSubmenu:", menu => Id; ());
+        send!(bar, c"addItem:", item => Id; ());
+    };
+    // macOS gives the first the app's name.
+    menu(TITLE, &[(c"Quit", c"terminate:", c"q", app)]);
+    // `NSLeftArrowFunctionKey` and `NSRightArrowFunctionKey`, with Command.
+    let (left, right) = (c"\u{f702}", c"\u{f703}");
+    let items = [
+        (c"Rotate Left", c"turnLeft:", left, commands),
+        (c"Rotate Right", c"turnRight:", right, commands),
+    ];
+    menu(c"Device", &items);
+    send!(app, c"setMainMenu:", bar => Id; ());
 }
 
 /// Opens a window for a display of `width` by `height`, and runs `guest` on
@@ -333,7 +554,7 @@ pub fn run(
                 true => bool;
                 Id
             );
-            if !hear(app, view, (width, height), event, &heard) {
+            if !hear(view, (width, height), event, &heard) {
                 send!(app, c"sendEvent:", event => Id; ());
             }
         });
@@ -364,12 +585,10 @@ const FLAG_KEYS: [(u16, u64); 7] = [
     (58, 1 << 19),
     (61, 1 << 19),
 ];
-/// The Q key's code: with Command it quits, as in every app.
-const Q: u16 = 12;
 
 /// Tells `inputs` of `event`, which happened to `view`, the content of the
 /// window for a display of `size`. Whether AppKit is not to have it too.
-fn hear(app: Id, view: Id, size: (u16, u16), event: Id, inputs: &Inputs) -> bool {
+fn hear(view: Id, size: (u16, u16), event: Id, inputs: &Inputs) -> bool {
     let kind = send!(event, c"type"; u64);
     let flags = send!(event, c"modifierFlags"; u64);
     match kind {
@@ -383,7 +602,7 @@ fn hear(app: Id, view: Id, size: (u16, u16), event: Id, inputs: &Inputs) -> bool
                 && send!(event, c"window"; Id) == send!(view, c"window"; Id);
             // One that starts inside is followed outside, along the edge.
             if kind == event::MOUSE_DOWN && inside || kind == event::MOUSE_DRAGGED {
-                let (x, y) = on_display(at, bounds, size);
+                let (x, y) = on_panel(at, bounds, size, turned());
                 if kind == event::MOUSE_DOWN || inputs.is_touched() {
                     inputs.touch(x, y);
                 }
@@ -394,12 +613,8 @@ fn hear(app: Id, view: Id, size: (u16, u16), event: Id, inputs: &Inputs) -> bool
             inputs.lift();
             false
         }
-        event::KEY_DOWN if flags & COMMAND != 0 => {
-            if send!(event, c"keyCode"; u16) == Q {
-                send!(app, c"terminate:", null_mut() => Id; ());
-            }
-            false
-        }
+        // The menus' keys.
+        event::KEY_DOWN if flags & COMMAND != 0 => false,
         event::KEY_DOWN | event::KEY_UP => {
             let code = send!(event, c"keyCode"; u16);
             inputs.key(code, kind == event::KEY_DOWN);
@@ -422,6 +637,12 @@ fn hear(app: Id, view: Id, size: (u16, u16), event: Id, inputs: &Inputs) -> bool
     }
 }
 
+/// Where the touchscreen, as large as a panel of `size`, is touched by `at`, a
+/// point in a view with `bounds` that shows the display turned by `turn`.
+fn on_panel(at: Point, bounds: Rect, size: (u16, u16), turn: Turn) -> (i32, i32) {
+    turn.pixel(on_display(at, bounds, turn.size(size)), size)
+}
+
 /// Where `at`, a point in a view with `bounds`, is on a display of `size`:
 /// the view counts up from the bottom.
 #[expect(clippy::cast_possible_truncation, reason = "within the display")]
@@ -441,21 +662,10 @@ fn open(app: Id, width: u16, height: u16) -> Option<(Window, Id)> {
     send!(app, c"setActivationPolicy:", REGULAR => i64; bool);
     let size = (usize::from(width), usize::from(height));
     let frames: Option<Vec<_>> = (0..FRAMES).map(|_| Buffer::new(size)).collect();
-    // As large as its pixels, or as fits the screen.
-    let (width, height) = (f64::from(width), f64::from(height));
     let screen = send!(class(c"NSScreen"), c"mainScreen"; Id);
-    let scale = send!(screen, c"backingScaleFactor"; f64).max(1.0);
+    let scale = send!(screen, c"backingScaleFactor"; f64);
     let visible = send!(screen, c"visibleFrame"; Rect);
-    let mut points = height / scale;
-    if visible.height > 0.0 {
-        points = points.min(visible.height * TALLEST);
-    }
-    let content = Rect {
-        x: 0.0,
-        y: 0.0,
-        width: (points * width / height).round(),
-        height: points.round(),
-    };
+    let content = fit(size, scale, visible);
     let window = send!(class(c"NSWindow"), c"alloc"; Id);
     let window = send!(
         window,
@@ -469,13 +679,7 @@ fn open(app: Id, width: u16, height: u16) -> Option<(Window, Id)> {
     if window.is_null() {
         return None;
     }
-    let title = send!(
-        class(c"NSString"),
-        c"stringWithUTF8String:",
-        TITLE.as_ptr() => *const c_char;
-        Id
-    );
-    send!(window, c"setTitle:", title => Id; ());
+    send!(window, c"setTitle:", string(TITLE) => Id; ());
     let view = send!(window, c"contentView"; Id);
     send!(view, c"setWantsLayer:", true => bool; ());
     // A layer of our own: AppKit draws in the view's.
@@ -491,9 +695,8 @@ fn open(app: Id, width: u16, height: u16) -> Option<(Window, Id)> {
     // Closing the window ends the app, as `terminate:` does.
     let close = send!(window, c"standardWindowButton:", 0 => u64; Id);
     send!(close, c"setTarget:", app => Id; ());
-    // SAFETY: a C string.
-    let terminate = unsafe { sel_registerName(c"terminate:".as_ptr()) };
-    send!(close, c"setAction:", terminate => Id; ());
+    send!(close, c"setAction:", selector(c"terminate:") => Id; ());
+    add_menus(app);
     send!(window, c"center"; ());
     send!(window, c"makeKeyAndOrderFront:", null_mut() => Id; ());
     // Where the user is, even if another app fills the screen.
@@ -502,7 +705,9 @@ fn open(app: Id, width: u16, height: u16) -> Option<(Window, Id)> {
         size,
         hertz: rate(send!(screen, c"maximumFramesPerSecond"; i64)),
         shown: Mutex::new(Shown {
+            window,
             layer,
+            turn: Turn::default(),
             frames: frames?,
             next: 0,
             last: Frame::default(),
@@ -514,6 +719,56 @@ fn open(app: Id, width: u16, height: u16) -> Option<(Window, Id)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_click_touches_the_panel_where_it_is_seen() {
+        let turn = |rotation| Turn::from_rotation(rotation).unwrap();
+        let size = (1080, 2400);
+        let click = |x, y, width, height, turn| {
+            let bounds = Rect {
+                x: 0.0,
+                y: 0.0,
+                width,
+                height,
+            };
+            on_panel(Point { x, y }, bounds, size, turn)
+        };
+        // 10 to the right and 20 down in a view of half the size.
+        assert_eq!(click(10.0, 1180.0, 540.0, 1200.0, turn(0)), (20, 40));
+        assert_eq!(click(10.0, 520.0, 1200.0, 540.0, turn(1)), (1039, 20));
+        assert_eq!(click(10.0, 520.0, 1200.0, 540.0, turn(3)), (40, 2379));
+    }
+
+    #[test]
+    fn a_window_keeps_its_scale_and_place_when_it_is_turned() {
+        let area = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let sides = |rect: Rect| (rect.width, rect.height);
+        let screen = area(0.0, 50.0, 1800.0, 1000.0);
+        let (upright, turned) = ((1080, 2400), (2400, 1080));
+        // 850 points of the screen's height, for 2400 pixels.
+        assert_eq!(sides(fit(upright, 2.0, screen)), (383.0, 850.0));
+        assert_eq!(sides(fit(turned, 2.0, screen)), (850.0, 383.0));
+        // A large screen shows every pixel, a narrow one what fits.
+        let large = area(0.0, 0.0, 5000.0, 4000.0);
+        assert_eq!(sides(fit(turned, 2.0, large)), (1200.0, 540.0));
+        let narrow = area(0.0, 0.0, 600.0, 1000.0);
+        assert_eq!(sides(fit(turned, 2.0, narrow)), (600.0, 270.0));
+        assert_eq!(sides(fit(upright, 0.0, Rect::default())), (1080.0, 2400.0));
+
+        let place = |old: Rect| {
+            let new = around(area(0.0, 0.0, 800.0, 400.0), old, screen);
+            assert_eq!(sides(new), (800.0, 400.0));
+            (new.x, new.y)
+        };
+        assert_eq!(place(area(700.0, 100.0, 400.0, 800.0)), (500.0, 300.0));
+        assert_eq!(place(area(0.0, 100.0, 400.0, 800.0)), (0.0, 300.0));
+        assert_eq!(place(area(1400.0, -500.0, 400.0, 800.0)), (1000.0, 50.0));
+    }
 
     #[test]
     fn android_draws_as_often_as_the_screen_shows() {

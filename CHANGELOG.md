@@ -10,6 +10,10 @@ then beta.
 
 ### Added
 
+- The window turns when Android turns its screen, as for an app that asks to be
+  on its side. Rotate Left and Rotate Right, in the new Device menu, turn it
+  with Command and an arrow key
+  ([#412](https://github.com/gonokie/budwood/issues/412)).
 - The Mac's mouse and keyboard work in the window. Android has a touchscreen,
   which the mouse touches, and a keyboard, on which Escape is Back; and it is
   told where its windows are, so that touches and keys reach them

@@ -19,6 +19,7 @@ use lx::fs::Description;
 use lx::shared::HostMapping;
 
 use crate::priority;
+use crate::turn::Turn;
 use crate::windows::{Site, WindowInfo};
 
 /// `layer_state_t`'s changes to a layer's place, as bits of `what`.
@@ -60,9 +61,12 @@ const MAX_DEPTH: u32 = 50;
 
 /// Something that shows what is on the display.
 pub trait Screen: std::fmt::Debug + Send + Sync {
-    /// Shows `frame` from now on. The memory it is in is the programs' again
-    /// once this returns.
-    fn show(&self, frame: Frame);
+    /// Shows `frame` from now on, which Android drew for a display turned by
+    /// `turn`. The memory it is in is the programs' again once this returns.
+    fn show(&self, frame: Frame, turn: Turn);
+
+    /// Has `ask` called when the user wants the display turned.
+    fn when_turned(&self, ask: Box<dyn Fn(Turn) + Send + Sync>);
 
     /// How many frames it can show in a second.
     fn hertz(&self) -> u16;
@@ -273,7 +277,7 @@ impl Map {
     }
 
     /// `inner`, and then this.
-    fn after(self, inner: Self) -> Self {
+    pub(crate) fn after(self, inner: Self) -> Self {
         let (tx, ty) = self.apply(inner.tx, inner.ty);
         Self {
             a: self.a * inner.a + self.b * inner.c,
@@ -283,6 +287,12 @@ impl Map {
             tx,
             ty,
         }
+    }
+
+    /// Its numbers as Android sends them, row by row.
+    pub(crate) fn parts(self) -> [f32; 6] {
+        // Adding 0 makes 0 of -0.
+        [self.a, self.b, self.tx, self.c, self.d, self.ty].map(|part| part + 0.0)
     }
 
     /// The way back, if there is one.
@@ -619,14 +629,16 @@ impl Scene {
     }
 
     /// The windows among the layers, which `infos` describes, as they are on a
-    /// display of `width` by `height`: from the front to the back, and those
-    /// that are hidden too.
+    /// panel of `size` with the display turned by `turn`: from the front to
+    /// the back, and those that are hidden too.
     pub(crate) fn windows(
         &self,
-        width: f32,
-        height: f32,
+        size: (f32, f32),
+        turn: Turn,
         infos: &BTreeMap<i32, WindowInfo>,
     ) -> Vec<WindowInfo> {
+        let panel = turn.to_panel(size);
+        let (width, height) = turn.size(size);
         let mut flat = self.flat(width, height);
         let mut order = Vec::new();
         for &(_, id) in &flat.children.get(&None).cloned().unwrap_or_default() {
@@ -636,7 +648,7 @@ impl Scene {
         front_first
             .filter_map(|&(id, hidden)| {
                 let info = infos.get(&id).filter(|info| info.takes_input())?;
-                Some(info.placed(id, &flat.site(id, hidden, info)?))
+                Some(info.placed(id, &flat.site(id, hidden, info)?.seen_by(panel)))
             })
             .collect()
     }
@@ -2154,7 +2166,7 @@ mod tests {
         }
         infos.insert(6, WindowInfo::default());
         let list = |scene: &Scene| {
-            let windows = scene.windows(100.0, 100.0, &infos);
+            let windows = scene.windows((100.0, 100.0), Turn::default(), &infos);
             let seen = |window: &WindowInfo| (window.id, window.is_visible());
             windows.iter().map(seen).collect::<Vec<_>>()
         };
@@ -2169,7 +2181,7 @@ mod tests {
             scene.add(id, Some(parent), false, false);
         }
         let deep: BTreeMap<i32, WindowInfo> = [(120, window.clone()), (159, window)].into();
-        let windows = scene.windows(100.0, 100.0, &deep);
+        let windows = scene.windows((100.0, 100.0), Turn::default(), &deep);
         assert_eq!(windows.iter().map(|w| w.id).collect::<Vec<_>>(), [120]);
     }
 

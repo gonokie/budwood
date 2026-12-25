@@ -32,6 +32,7 @@ use lx::fs::{Description, SocketType};
 use crate::compositor::Layers;
 use crate::expected;
 use crate::scene::{Frame, Picture, Place, Rect, Scene, Screen};
+use crate::turn::Turn;
 use crate::vsync::Vsync;
 use crate::windows::{self, Focus, WindowInfo};
 
@@ -46,6 +47,9 @@ const ON_RELEASE_BUFFER: u32 = 2;
 const FLAGS_CHANGED: i64 = 0x40;
 const BUFFER_CHANGED: i64 = 0x20_0000;
 const INPUT_INFO_CHANGED: i64 = 0x4000_0000;
+/// `DisplayState::eDisplayProjectionChanged`: how a display is turned, and
+/// where layers go on it.
+const PROJECTION_CHANGED: i32 = 4;
 /// The layer flag `eEnableBackpressure`.
 const ENABLE_BACKPRESSURE: i32 = 0x100;
 
@@ -109,6 +113,8 @@ struct Transaction {
     /// Transactions with the same token are applied in order.
     token: Option<u32>,
     changes: Vec<Change>,
+    /// How far to turn the display, if it changes.
+    turn: Option<Turn>,
     /// The windows to give the keyboard.
     focus: Vec<Focus>,
     /// Whom to tell once the windows are as it says.
@@ -385,9 +391,20 @@ impl Reading<'_> {
         self.skip_parcelable()?;
         let token = self.binder()?;
         self.skip(8)?;
-        // Displays: a token and a surface, what changes, and the values.
-        let displays = self.count()?;
-        self.skip(displays.checked_mul(2 * BINDER_SIZE + 56)?)?;
+        // Displays, of which there is one: a token and a surface, what
+        // changes, flags, the layers it shows, and how it is turned; then
+        // where they go on it, and its size.
+        let mut turn = None;
+        for _ in 0..self.count()? {
+            self.skip(2 * BINDER_SIZE)?;
+            let what = self.i32()?;
+            self.skip(8)?;
+            let rotation = self.i32()?;
+            if what & PROJECTION_CHANGED != 0 {
+                turn = Turn::from_rotation(rotation).or(turn);
+            }
+            self.skip(40)?;
+        }
         let mut changes = Vec::new();
         for _ in 0..self.count()? {
             changes.push(self.change()?);
@@ -416,6 +433,7 @@ impl Reading<'_> {
         Some(Transaction {
             token,
             changes,
+            turn,
             focus,
             reported,
             forgotten,
@@ -562,6 +580,10 @@ struct State {
     layers: HashMap<i32, Layer>,
     /// What is where on the display.
     scene: Scene,
+    /// How far the display is turned.
+    turn: Turn,
+    /// Android's window manager, once it is there.
+    manager: Option<u32>,
     /// What is in the buffers sent so far, by their IDs.
     pictures: HashMap<i64, Arc<Picture>>,
     /// Whether the next refresh will apply what waits.
@@ -570,7 +592,7 @@ struct State {
     windows: BTreeMap<i32, WindowInfo>,
     /// What those who are told of windows were told last, and how many there
     /// were of them.
-    told: (Vec<WindowInfo>, i64),
+    told: (Vec<WindowInfo>, i64, Turn),
     /// Android's input service, once it is there, and the window last asked to
     /// have the keyboard before it was.
     input: Option<u32>,
@@ -578,22 +600,21 @@ struct State {
 }
 
 impl State {
-    /// Tells those who want to know where the windows are now, on a display of
+    /// Tells those who want to know where the windows are now, on a panel of
     /// `size`, if that is not what they know; and then has the window that is
     /// to have the keyboard get it.
     #[expect(clippy::cast_precision_loss, reason = "sides are small")]
     fn tell_windows(&mut self, news: &mut News, layers: &Layers, size: (i32, i32), time: i64) {
-        let windows = self
-            .scene
-            .windows(size.0 as f32, size.1 as f32, &self.windows);
+        let panel = (size.0 as f32, size.1 as f32);
+        let windows = self.scene.windows(panel, self.turn, &self.windows);
         let (listeners, count) = layers.listeners();
-        if (&windows, count) != (&self.told.0, self.told.1) {
+        if (&windows, count, self.turn) != (&self.told.0, self.told.1, self.told.2) {
             for listener in listeners {
-                let call = windows::changed(&windows, size, time);
+                let call = windows::changed(&windows, size, self.turn, time);
                 let code = windows::ON_WINDOW_INFOS_CHANGED;
                 news.calls.push((listener, code, call));
             }
-            self.told = (windows, count);
+            self.told = (windows, count, self.turn);
         }
         for listener in news.reported.drain(..) {
             let mut call = Parcel::new();
@@ -658,6 +679,7 @@ impl State {
         told: &mut BTreeMap<u32, Vec<Stats>>,
     ) {
         news.done.extend(transaction.token);
+        self.turn = transaction.turn.unwrap_or(self.turn);
         // What each listener is told of this transaction, one entry for the
         // same callbacks.
         let mut entries: Vec<(Listener, Vec<Surface>)> = Vec::new();
@@ -811,9 +833,12 @@ impl Composer {
             if state.due {
                 self.wait();
             }
-            let (width, height) = (self.size.0 as f32, self.size.1 as f32);
-            let frame = self.screen.as_ref();
-            let frame = frame.map(|screen| (screen, Frame(state.scene.flatten(width, height))));
+            let turn = state.turn;
+            let (width, height) = turn.size((self.size.0 as f32, self.size.1 as f32));
+            let frame = self.screen.as_ref().map(|screen| {
+                let frame = Frame(state.scene.flatten(width, height));
+                (screen, frame, turn)
+            });
             (news, frame)
         };
         // Not with the state locked: a call holds the device's lock when it
@@ -822,18 +847,39 @@ impl Composer {
         if !self.asked.swap(true, Ordering::Relaxed) {
             // The context manager is there, as the program found this service.
             let composer = Arc::downgrade(self);
-            let on_service = move |service| {
+            let on_input = move |service| {
                 if let Some(composer) = composer.upgrade() {
                     composer.input_service(service);
                 }
             };
-            expected::expect(&callbacks, windows::INPUT_SERVICE, Box::new(on_service));
+            expected::expect(&callbacks, windows::INPUT_SERVICE, Box::new(on_input));
+            let composer = Arc::downgrade(self);
+            let on_manager = move |service| {
+                if let Some(composer) = composer.upgrade() {
+                    lock(&composer.state).manager = Some(service);
+                }
+            };
+            expected::expect(&callbacks, windows::WINDOW_MANAGER, Box::new(on_manager));
         }
         callbacks.send(news.calls, &news.done);
         // Before the next refresh, so before a buffer in it is given back.
-        if let Some((screen, frame)) = frame {
-            screen.show(frame);
+        if let Some((screen, frame, turn)) = frame {
+            screen.show(frame, turn);
         }
+    }
+
+    /// Asks WindowManager for the display turned by `turn`, if it is there.
+    fn ask_turn(&self, turn: Turn) {
+        let Some(manager) = lock(&self.state).manager else {
+            return;
+        };
+        let call = (
+            manager,
+            windows::FREEZE_DISPLAY_ROTATION,
+            windows::freeze(turn),
+        );
+        let callbacks = lock(&self.callbacks).clone();
+        callbacks.send(vec![call], &[]);
     }
 
     /// Android's input service is there, as `service`.
@@ -861,16 +907,25 @@ impl Transactions {
         screen: Option<Arc<dyn Screen>>,
         size: (i32, i32),
     ) -> Self {
+        let composer = Arc::new(Composer {
+            state: Mutex::default(),
+            layers,
+            vsync,
+            callbacks: Mutex::default(),
+            screen,
+            size,
+            asked: AtomicBool::new(false),
+        });
+        if let Some(screen) = &composer.screen {
+            let composer = Arc::downgrade(&composer);
+            screen.when_turned(Box::new(move |turn| {
+                if let Some(composer) = composer.upgrade() {
+                    composer.ask_turn(turn);
+                }
+            }));
+        }
         Self {
-            composer: Arc::new(Composer {
-                state: Mutex::default(),
-                layers,
-                vsync,
-                callbacks: Mutex::default(),
-                screen,
-                size,
-                asked: AtomicBool::new(false),
-            }),
+            composer,
             warned: AtomicBool::new(false),
         }
     }
@@ -1151,7 +1206,10 @@ mod tests {
             let count = i32::try_from(some).unwrap();
             this.i32(count);
             for _ in 0..some {
-                this.binder(None).binder(None).words(14);
+                // What changes, and how it is turned, are those of `turn`.
+                let (what, rotation) = sent.turn.map_or((8, 3), |turn| (12, turn.rotation()));
+                this.binder(None).binder(None).i32(what).words(2);
+                this.i32(rotation).words(10);
             }
             this.i32(i32::try_from(sent.changes.len()).unwrap());
             for change in &sent.changes {
@@ -1593,7 +1651,9 @@ mod tests {
     struct Seen(Mutex<usize>);
 
     impl Screen for Seen {
-        fn show(&self, _: Frame) {
+        fn when_turned(&self, _: Box<dyn Fn(Turn) + Send + Sync>) {}
+
+        fn show(&self, _: Frame, _: Turn) {
             *lock(&self.0) += 1;
         }
 
@@ -1626,6 +1686,28 @@ mod tests {
         // Forgotten, it is still shown, and then no more.
         assert_eq!(refresh(&mut state, buffer(5, 4), vec![5]), 1);
         assert_eq!(refresh(&mut state, buffer(5, 5), Vec::new()), 0);
+    }
+
+    #[test]
+    fn the_display_stays_turned_until_it_is_turned_again() {
+        let mut state = State::default();
+        let layers = Layers::default();
+        layers.listen(50);
+        let mut refresh = |turn: Option<i32>| {
+            let turn = turn.and_then(Turn::from_rotation);
+            state.waiting.push_back(Transaction {
+                turn,
+                ..with(vec![])
+            });
+            let mut news = state.refresh(TIME, PERIOD, &layers);
+            state.tell_windows(&mut news, &layers, (100, 200), TIME);
+            (state.turn.rotation(), news.calls.len())
+        };
+        // Who listens to windows is told of each turn.
+        assert_eq!(refresh(None), (0, 1));
+        assert_eq!(refresh(Some(1)), (1, 1));
+        assert_eq!(refresh(None), (1, 0));
+        assert_eq!(refresh(Some(3)), (3, 1));
     }
 
     #[test]

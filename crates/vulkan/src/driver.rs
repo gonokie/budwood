@@ -1,6 +1,6 @@
 //! What the guest's driver has budwood do, for each process.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -74,6 +74,8 @@ struct Owned {
 #[derive(Debug, Default)]
 struct Objects {
     owned: HashMap<u64, Owned>,
+    /// Those that go with each, by its name.
+    children: HashMap<u64, HashSet<u64>>,
     /// How many were ever made.
     made: u64,
     /// Where the next object the program holds as a pointer goes, and how
@@ -122,6 +124,7 @@ impl Handles for Objects {
             parent,
         };
         self.owned.insert(guest, owned);
+        self.children.entry(parent).or_default().insert(guest);
         Some(guest)
     }
 }
@@ -130,22 +133,20 @@ impl Objects {
     /// Forgets `guest`, and all that went with it; those that have memory
     /// here are added to `gone`.
     fn forget(&mut self, guest: u64, gone: &mut Vec<u64>) {
-        if let Some(owned) = self.owned.remove(&guest)
-            && has_memory(owned.object)
-        {
-            gone.push(guest);
+        if let Some(owned) = self.owned.remove(&guest) {
+            if let Some(others) = self.children.get_mut(&owned.parent) {
+                others.remove(&guest);
+            }
+            if has_memory(owned.object) {
+                gone.push(guest);
+            }
         }
         self.empty(guest, gone);
     }
 
     /// Forgets all that goes with `parent`, as [`Objects::forget`] does.
     fn empty(&mut self, parent: u64, gone: &mut Vec<u64>) {
-        let children = self
-            .owned
-            .iter()
-            .filter(|(_, owned)| owned.parent == parent);
-        let children: Vec<u64> = children.map(|(&guest, _)| guest).collect();
-        for child in children {
+        for child in self.children.remove(&parent).unwrap_or_default() {
             self.forget(child, gone);
         }
     }

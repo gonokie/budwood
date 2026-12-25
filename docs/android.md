@@ -36,10 +36,11 @@ env -i $(sed -n 's/^ *export \([^ ]*\) \(.*\)/\1=\2/p' $root/init.environ.rc $ro
   /system/bin/app_process64 -Xzygote /system/bin --zygote --start-system-server --socket-name=zygote
 ```
 
-The mouse is a finger: drag up for the app drawer. Escape is Back. Command and
-the left or right arrow key turn the screen. Apps can
-go online; add `--no-network` to keep Android offline. Close the window or
-press Ctrl-C to stop it.
+The mouse is a finger. On a trackpad, two fingers scroll and a pinch zooms:
+scroll up on the home screen for the app drawer. Escape is Back. Command and
+the left or right arrow key turn the screen. Apps can go online; add
+`--no-network` to keep Android offline. Close the window or press Ctrl-C to
+stop it.
 
 Android keeps its data in the root, so use a copy of it to try something out.
 Apps act with your Mac user's permissions, and budwood is

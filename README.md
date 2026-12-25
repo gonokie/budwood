@@ -34,7 +34,7 @@ The launcher, Settings, Gallery, a browser and more, from Google's own image
 Android draws through Vulkan on Metal, at 60 frames a second
 
 🖱️ **Mouse and keyboard**<br>
-The mouse is a finger, and Escape is Back
+The mouse is a finger, two scroll on the trackpad, and Escape is Back
 
 🌐 **Internet**<br>
 The Mac's own network, with Android's permissions enforced

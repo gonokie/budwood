@@ -2,8 +2,9 @@
 //! the Mac's keyboard.
 //!
 //! Android finds its input devices in `/dev/input`. budwood has two there: a
-//! touchscreen as large as the display, which one finger touches where the
-//! mouse presses, and a keyboard with a PC's keys. What the window hears
+//! touchscreen as large as the display, which a finger touches where the
+//! mouse presses, and up to two where the trackpad's gestures have them
+//! (`gestures.rs`), and a keyboard with a PC's keys. What the window hears
 //! ([`crate::window`]) is sent to them.
 //!
 //! The Command key is macOS's own. Escape is Android's Back key.
@@ -32,6 +33,11 @@ const BTN_TOUCH: u16 = 0x14a;
 const POSITION_X: u16 = 0x35;
 const POSITION_Y: u16 = 0x36;
 const TRACKING_ID: u16 = 0x39;
+/// `ABS_MT_TOOL_TYPE`, and its `MT_TOOL_FINGER` and `MT_TOOL_PALM`: Android
+/// takes back what a touch did that turns out to be a palm's.
+const TOOL: u16 = 0x37;
+const FINGER: i32 = 0;
+const PALM: i32 = 2;
 /// The last ID a touch has, before they start again.
 const LAST_ID: i32 = 0xffff;
 
@@ -150,15 +156,34 @@ const KEYS: &[(u16, u16)] = &[
     (114, 110),
 ];
 
+/// The fingers on the touchscreen.
+#[derive(Debug, Default)]
+struct Touch {
+    /// Where each is, while it touches.
+    fingers: [Option<(i32, i32)>; 2],
+    /// Which of them the device spoke of last.
+    slot: usize,
+}
+
 /// The devices, and what is pressed on them.
 #[derive(Debug)]
 pub struct Inputs {
     touchscreen: Arc<Device>,
     keyboard: Arc<Device>,
-    /// Where the finger is, while it touches.
-    touch: Mutex<Option<(i32, i32)>>,
+    touch: Mutex<Touch>,
     next_id: AtomicI32,
     keys: Mutex<BTreeSet<u16>>,
+}
+
+impl Touch {
+    /// Makes what comes after in `happened` be of the finger `slot`.
+    fn speak_of(&mut self, slot: usize, happened: &mut Vec<Event>) {
+        if self.slot != slot {
+            self.slot = slot;
+            let slot = i32::try_from(slot).expect("one of two");
+            happened.push((kind::ABS, ABS_MT_SLOT, slot));
+        }
+    }
 }
 
 impl Inputs {
@@ -178,9 +203,10 @@ impl Inputs {
             properties: BTreeSet::from([DIRECT]),
             keys: BTreeSet::from([BTN_TOUCH]),
             axes: BTreeMap::from([
-                (ABS_MT_SLOT, axis(0)),
+                (ABS_MT_SLOT, axis(1)),
                 (POSITION_X, axis(i32::from(width) - 1)),
                 (POSITION_Y, axis(i32::from(height) - 1)),
+                (TOOL, axis(PALM)),
                 (TRACKING_ID, axis(LAST_ID)),
             ]),
             ..description("budwood touchscreen", 1)
@@ -214,41 +240,75 @@ impl Inputs {
         Ok(tmpfs)
     }
 
-    /// The finger touches `x`, `y`, or moves there.
+    /// The finger touches `x`, `y`, or moves there, and no other does.
     pub fn touch(&self, x: i32, y: i32) {
+        self.fingers([Some((x, y)), None]);
+    }
+
+    /// These fingers touch, or move there, and those that are none lift.
+    pub fn fingers(&self, fingers: [Option<(i32, i32)>; 2]) {
         // Every update leaves it consistent.
         let mut touch = self.touch.lock().unwrap_or_else(PoisonError::into_inner);
-        if *touch == Some((x, y)) {
+        if touch.fingers == fingers {
             return;
         }
+        let touched = touch.fingers != [None; 2];
         let mut happened: Vec<Event> = Vec::new();
-        let fresh = touch.is_none();
-        if fresh {
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed) & LAST_ID;
-            happened.push((kind::ABS, TRACKING_ID, id));
+        for (slot, finger) in fingers.into_iter().enumerate() {
+            let old = std::mem::replace(&mut touch.fingers[slot], finger);
+            if old == finger {
+                continue;
+            }
+            touch.speak_of(slot, &mut happened);
+            if finger.is_none() {
+                happened.push((kind::ABS, TRACKING_ID, -1));
+            } else if old.is_none() {
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed) & LAST_ID;
+                happened.push((kind::ABS, TRACKING_ID, id));
+            }
+            if let Some((x, y)) = finger {
+                happened.push((kind::ABS, POSITION_X, x));
+                happened.push((kind::ABS, POSITION_Y, y));
+            }
         }
-        happened.push((kind::ABS, POSITION_X, x));
-        happened.push((kind::ABS, POSITION_Y, y));
-        if fresh {
-            happened.push((kind::KEY, BTN_TOUCH, 1));
+        let touches = fingers != [None; 2];
+        if touches != touched {
+            happened.push((kind::KEY, BTN_TOUCH, touches.into()));
         }
-        *touch = Some((x, y));
         self.touchscreen.send(&happened);
     }
 
-    /// Whether the finger touches.
+    /// Whether a finger touches.
     pub fn is_touched(&self) -> bool {
         let touch = self.touch.lock().unwrap_or_else(PoisonError::into_inner);
-        touch.is_some()
+        touch.fingers != [None; 2]
     }
 
-    /// The finger lifts, if it touches.
+    /// The fingers lift, if any touch.
     pub fn lift(&self) {
-        let mut touch = self.touch.lock().unwrap_or_else(PoisonError::into_inner);
-        if touch.take().is_some() {
-            let up = [(kind::ABS, TRACKING_ID, -1), (kind::KEY, BTN_TOUCH, 0)];
-            self.touchscreen.send(&up);
-        }
+        self.fingers([None; 2]);
+    }
+
+    /// The fingers lift, and Android takes back what they did.
+    pub fn take_back(&self) {
+        let of_each = |tool: i32, of: [bool; 2]| {
+            let mut touch = self.touch.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut happened: Vec<Event> = Vec::new();
+            for slot in (0..2).filter(|&slot| of[slot]) {
+                touch.speak_of(slot, &mut happened);
+                happened.push((kind::ABS, TOOL, tool));
+            }
+            if !happened.is_empty() {
+                self.touchscreen.send(&happened);
+            }
+        };
+        let touching = {
+            let touch = self.touch.lock().unwrap_or_else(PoisonError::into_inner);
+            touch.fingers.map(|finger| finger.is_some())
+        };
+        of_each(PALM, touching);
+        self.lift();
+        of_each(FINGER, touching);
     }
 
     /// The Mac's key `code` is pressed (`down`) or let go. A key it has no
@@ -344,6 +404,30 @@ mod tests {
     }
 
     #[test]
+    fn two_fingers_touch_and_what_they_did_is_taken_back() {
+        let (inputs, touchscreen, _keyboard) = inputs();
+        let (slot, id, tool, button) = (0x2f, 0x39, 0x37, 0x14a);
+        let at = |x, y| [(3, 0x35, x), (3, 0x36, y)];
+        inputs.fingers([Some((1, 2)), Some((3, 4))]);
+        let ([a, b], [c, d]) = (at(1, 2), at(3, 4));
+        let both = [(3, id, 0), a, b, (3, slot, 1), (3, id, 1), c, d];
+        let both: Vec<_> = both.into_iter().chain([(1, button, 1)]).collect();
+        assert_eq!(read(&touchscreen), both);
+        // One moves past the edge.
+        inputs.fingers([Some((-1, 2)), Some((3, 4))]);
+        let [a, b] = at(-1, 2);
+        assert_eq!(read(&touchscreen), [(3, slot, 0), a, b]);
+        inputs.fingers([Some((-1, 2)), None]);
+        assert_eq!(read(&touchscreen), [(3, slot, 1), (3, id, -1)]);
+        inputs.take_back();
+        let palm = [(3, slot, 0), (3, tool, 2), (3, id, -1), (1, button, 0)];
+        let palm: Vec<_> = palm.into_iter().chain([(3, tool, 0)]).collect();
+        assert_eq!(read(&touchscreen), palm);
+        inputs.take_back();
+        assert_eq!(read(&touchscreen), [], "nothing touches");
+    }
+
+    #[test]
     fn keys_go_down_and_up_once() {
         let (inputs, touchscreen, keyboard) = inputs();
         // A, and Escape, which is Back.
@@ -399,7 +483,13 @@ mod tests {
         let paths = inputs.devices().map(|device| device.path().to_vec());
         assert_eq!(paths, [b"/dev/input/event0", b"/dev/input/event1"]);
         // As large as the display: EVIOCGABS of each axis.
-        for (axis, last) in [(0x35, 1079), (0x36, 2399), (0x2f, 0), (0x39, 0xffff)] {
+        for (axis, last) in [
+            (0x35, 1079),
+            (0x36, 2399),
+            (0x2f, 1),
+            (0x37, 2),
+            (0x39, 0xffff),
+        ] {
             let request = 2 << 30 | 24 << 16 | 0x45 << 8 | (0x40 + axis);
             let (_, info) = touchscreen.ioctl(request, &[0; 24]).unwrap();
             let word = |i: usize| i32::from_le_bytes(info[4 * i..4 * i + 4].try_into().unwrap());

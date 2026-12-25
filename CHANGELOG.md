@@ -10,6 +10,10 @@ then beta.
 
 ### Added
 
+- The trackpad's gestures work in the window: two fingers scroll, turn pages
+  and pull shades, and a pinch zooms. A mouse's wheel scrolls too. None presses
+  what is under the pointer
+  ([#414](https://github.com/gonokie/budwood/issues/414)).
 - The window turns when Android turns its screen, as for an app that asks to be
   on its side. Rotate Left and Rotate Right, in the new Device menu, turn it
   with Command and an arrow key

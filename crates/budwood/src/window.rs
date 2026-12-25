@@ -15,7 +15,11 @@ use std::ffi::{CStr, c_char, c_void};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
+use lx::clock;
+
+use crate::gestures::{Act, Gestures, Phase};
 use crate::input::Inputs;
 use crate::priority;
 use crate::scene::{Frame, Rows, Screen};
@@ -542,19 +546,31 @@ pub fn run(
     // Ends the process itself, when the window is closed or the app quit.
     // SAFETY: a constant of the framework's, set when it is loaded.
     let mode = unsafe { NSDefaultRunLoopMode };
+    let mut gestures = Gestures::default();
     loop {
         pooled(|| {
-            let forever = send!(class(c"NSDate"), c"distantFuture"; Id);
+            let date = class(c"NSDate");
+            let until = match gestures.until() {
+                Some(until) => {
+                    let wait = until.saturating_sub(now()).as_secs_f64();
+                    send!(date, c"dateWithTimeIntervalSinceNow:", wait => f64; Id)
+                }
+                None => send!(date, c"distantFuture"; Id),
+            };
             let event = send!(
                 app,
                 c"nextEventMatchingMask:untilDate:inMode:dequeue:",
                 u64::MAX => u64,
-                forever => Id,
+                until => Id,
                 mode => Id,
                 true => bool;
                 Id
             );
-            if !hear(view, (width, height), event, &heard) {
+            act(gestures.rest(now()), &gestures, (width, height), &heard);
+            if event.is_null() {
+                return;
+            }
+            if !hear(view, (width, height), event, &heard, &mut gestures) {
                 send!(app, c"sendEvent:", event => Id; ());
             }
         });
@@ -570,6 +586,8 @@ mod event {
     pub(super) const KEY_UP: u64 = 11;
     pub(super) const FLAGS_CHANGED: u64 = 12;
     pub(super) const APP_KIT: u64 = 13;
+    pub(super) const SCROLL_WHEEL: u64 = 22;
+    pub(super) const MAGNIFY: u64 = 30;
 }
 /// `NSEventSubtypeApplicationDeactivated`.
 const DEACTIVATED: i16 = 2;
@@ -588,18 +606,18 @@ const FLAG_KEYS: [(u16, u64); 7] = [
 
 /// Tells `inputs` of `event`, which happened to `view`, the content of the
 /// window for a display of `size`. Whether AppKit is not to have it too.
-fn hear(view: Id, size: (u16, u16), event: Id, inputs: &Inputs) -> bool {
+fn hear(view: Id, size: (u16, u16), event: Id, inputs: &Inputs, gestures: &mut Gestures) -> bool {
     let kind = send!(event, c"type"; u64);
     let flags = send!(event, c"modifierFlags"; u64);
     match kind {
         event::MOUSE_DOWN | event::MOUSE_DRAGGED => {
             let at = send!(event, c"locationInWindow"; Point);
             let bounds = send!(view, c"bounds"; Rect);
-            let inside = at.x >= 0.0
-                && at.y >= 0.0
-                && at.x < bounds.width
-                && at.y < bounds.height
-                && send!(event, c"window"; Id) == send!(view, c"window"; Id);
+            let inside = is_inside(view, event, at, bounds);
+            if kind == event::MOUSE_DOWN {
+                // The mouse has the finger now.
+                act(gestures.end(now()), gestures, size, inputs);
+            }
             // One that starts inside is followed outside, along the edge.
             if kind == event::MOUSE_DOWN && inside || kind == event::MOUSE_DRAGGED {
                 let (x, y) = on_panel(at, bounds, size, turned());
@@ -629,12 +647,97 @@ fn hear(view: Id, size: (u16, u16), event: Id, inputs: &Inputs) -> bool {
             }
             false
         }
+        event::SCROLL_WHEEL | event::MAGNIFY => {
+            gesture(view, size, event, inputs, gestures);
+            false
+        }
         event::APP_KIT if send!(event, c"subtype"; i16) == DEACTIVATED => {
+            gestures.end(now());
             inputs.release();
             false
         }
         _ => false,
     }
+}
+
+/// How many points a line is, which a mouse's wheel counts in.
+const LINE: f64 = 16.0;
+
+fn now() -> Duration {
+    clock::now(clock::CLOCK_MONOTONIC)
+}
+
+/// Takes `event`, a gesture on the trackpad or a turn of a mouse's wheel, for
+/// `view`, which shows a display of `size`.
+fn gesture(view: Id, size: (u16, u16), event: Id, inputs: &Inputs, gestures: &mut Gestures) {
+    let at = send!(event, c"locationInWindow"; Point);
+    let bounds = send!(view, c"bounds"; Rect);
+    let inside = is_inside(view, event, at, bounds);
+    let goes_on = gestures.start().is_some() || gestures.touches();
+    // The mouse's finger stays the mouse's.
+    if !goes_on && (!inside || inputs.is_touched()) {
+        return;
+    }
+    let shown = turned().size(size);
+    let (x, y) = on_display(at, bounds, shown);
+    let at = (f64::from(x), f64::from(y));
+    let phase = Phase::of(send!(event, c"phase"; u64));
+    let done = if send!(event, c"type"; u64) == event::MAGNIFY {
+        let by = send!(event, c"magnification"; f64);
+        let shown = (f64::from(shown.0), f64::from(shown.1));
+        gestures.pinch(phase, at, by, shown)
+    } else {
+        // Android glides by itself.
+        if send!(event, c"momentumPhase"; u64) != 0 {
+            return;
+        }
+        let mut pixels = f64::from(shown.0) / bounds.width.max(1.0);
+        if !send!(event, c"hasPreciseScrollingDeltas"; bool) {
+            pixels *= LINE;
+        }
+        let (x, y) = (
+            send!(event, c"scrollingDeltaX"; f64),
+            send!(event, c"scrollingDeltaY"; f64),
+        );
+        gestures.scroll(phase, at, (x * pixels, y * pixels), now())
+    };
+    act(done, gestures, size, inputs);
+}
+
+/// Has the touchscreen, as large as a panel of `size`, do what `gestures`
+/// did.
+fn act(done: Option<Act>, gestures: &Gestures, size: (u16, u16), inputs: &Inputs) {
+    #[expect(clippy::cast_possible_truncation, reason = "near the display")]
+    let on_panel =
+        |at: (f64, f64)| turned().pixel((at.0.round() as i32, at.1.round() as i32), size);
+    match done {
+        Some(Act::Touch(fingers)) => {
+            if fingers != [None; 2]
+                && !inputs.is_touched()
+                && let Some(start) = gestures.start()
+            {
+                let (x, y) = on_panel(start);
+                inputs.touch(x, y);
+            }
+            inputs.fingers(fingers.map(|finger| finger.map(on_panel)));
+        }
+        Some(Act::TakeBack) => inputs.take_back(),
+        Some(Act::Stop(at)) => {
+            let (x, y) = on_panel(at);
+            inputs.touch(x, y);
+            inputs.take_back();
+        }
+        None => {}
+    }
+}
+
+/// Whether `event`, at `at` in its window, is in `view`, which has `bounds`.
+fn is_inside(view: Id, event: Id, at: Point, bounds: Rect) -> bool {
+    at.x >= 0.0
+        && at.y >= 0.0
+        && at.x < bounds.width
+        && at.y < bounds.height
+        && send!(event, c"window"; Id) == send!(view, c"window"; Id)
 }
 
 /// Where the touchscreen, as large as a panel of `size`, is touched by `at`, a

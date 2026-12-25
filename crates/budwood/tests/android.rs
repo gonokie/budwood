@@ -799,7 +799,7 @@ fn opengl_es_draws_on_the_macs_gpu() {
     )
     .success();
     assert_eq!(
-        r.stdout, "EGL 1.5\nOpenGL_ES\n6 frames\na texture\n",
+        r.stdout, "EGL 1.5\nOpenGL_ES\n6 frames\na texture\na picture\n",
         "{}",
         r.stderr
     );

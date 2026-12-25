@@ -250,6 +250,7 @@ impl Memory for Guest<'_> {
     fn buffer(&mut self, handle: u64) -> Option<Pixels> {
         let (buffer, host) = self.0.buffer(handle)?;
         Some(Pixels {
+            format: buffer.descriptor.format,
             width: buffer.stride().into(),
             height: buffer.descriptor.height.unsigned_abs().into(),
             row: buffer.row_size(),

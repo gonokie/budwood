@@ -245,7 +245,7 @@ mod tests {
         assert_eq!(words(2), [0, 1]);
         let size = usize::try_from(words(1)[0]).unwrap();
         assert_eq!(size, reply.len() - 8);
-        assert_eq!(words(2), [128, 2]);
+        assert_eq!(words(2), [100, 2]);
         for index in 0..2 {
             // Present; its size, with a 24-byte object for the file; one
             // descriptor, present, alone.
@@ -271,14 +271,14 @@ mod tests {
         assert!(numbers[0] < numbers[1] && numbers[1] < numbers[2]);
         // One that is drawn has the pixels where the mapper has them.
         let (made, file) = drawn(asked(1), |pixels, stride| {
-            assert_eq!((pixels.len(), stride), (128, 64));
-            pixels[64] = 0x0403_0201;
+            assert_eq!((pixels.len(), stride), (8, 4));
+            pixels[4] = 0x0403_0201;
         })
         .unwrap();
         let (found, pixels) = lx::syscall::gralloc::pixels(&file).unwrap();
         assert_eq!(found, made);
         // SAFETY: the two rows are in the mapping.
-        let pixels = unsafe { pixels.base().cast::<[[u32; 64]; 2]>().read() };
+        let pixels = unsafe { pixels.base().cast::<[[u32; 4]; 2]>().read() };
         assert_eq!((pixels[0][0], pixels[1][0]), (0, 0x0403_0201));
         assert!(drawn(asked(0), |_, _| ()).is_none());
     }

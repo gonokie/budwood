@@ -30,7 +30,7 @@
 //!   to have: plain sRGB too, also for wide colours. An app's renderer stops
 //!   the app if it cannot have it.
 //! - The display's power: the window is dark while Android has it off.
-//! - Pictures of the display and of layers ([`crate::capture`]).
+//! - Pictures of the display and of layers (`capture`).
 //! - Boot display modes and brightness are unsupported; every other call
 //!   is an unsupported operation.
 //!

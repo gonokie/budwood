@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::driver::OWN;
 use crate::host::Arguments;
 use crate::registry::{Object, STRUCTS};
 use crate::table::{Function, Kind, Len, Param, Struct, To};
@@ -25,7 +26,6 @@ const LONGEST: usize = 4096;
 /// The extension that budwood answers itself, so that the host's library
 /// must not be asked to enable it, and one to ask for in its place: part of
 /// every Vulkan since 1.1.
-const NATIVE_BUFFER: &[u8] = b"VK_ANDROID_native_buffer\0";
 const HARMLESS: &[u8] = b"VK_KHR_maintenance1\0";
 
 /// `VkWriteDescriptorSet`'s `sType`, and where its descriptors' type is.
@@ -82,6 +82,8 @@ pub trait HostMemory: Send + std::fmt::Debug {
 /// A graphics buffer's pixels.
 #[derive(Debug)]
 pub struct Pixels {
+    /// Android's number of their format.
+    pub format: i32,
     /// The pixels in each row, with those past the buffer's width.
     pub width: u64,
     /// Its height.
@@ -427,7 +429,10 @@ impl<'a> Call<'a> {
             To::Texts => {
                 for at in (0..len).step_by(8) {
                     let mut text = self.text(number(&bytes, at, true))?;
-                    if self.blocks[text].bytes(NATIVE_BUFFER.len()) == NATIVE_BUFFER {
+                    let own = |(name, _): &(&str, u32)| {
+                        self.blocks[text].bytes(name.len() + 1) == [name.as_bytes(), b"\0"].concat()
+                    };
+                    if OWN.iter().any(own) {
                         text = self.keep(HARMLESS);
                     }
                     put(&mut bytes, at, self.blocks[text].address());

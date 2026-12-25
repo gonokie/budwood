@@ -546,7 +546,7 @@ mod tests {
         // Present, with a buffer: 14 words and a file.
         assert_eq!(words(4), [1, 1, 56, 1]);
         let magic = 0x4742_3031;
-        assert_eq!(words(8), [magic, 2, 1, 64, 1, 1, 0x333, 0]);
+        assert_eq!(words(8), [magic, 2, 1, 4, 1, 1, 0x333, 0]);
         let id = i32::try_from(taken.buffer.id).unwrap();
         assert_eq!(words(6), [id, 0, 1, 1, 0, HANDLE_INTS[0]]);
         // The file; no fence, and no error.

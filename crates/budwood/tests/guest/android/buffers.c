@@ -59,7 +59,7 @@ static int child(int socket) {
     CHECK(1, AHardwareBuffer_recvHandleFromUnixSocket(socket, &buffer) == 0);
     CHECK(2, AHardwareBuffer_lock(buffer, WRITE, -1, 0, (void **)&pixels) == 0);
     CHECK(3, pixels[0] == 0xff112233);
-    pixels[64 * 49 + 1] = 0xff445566;
+    pixels[52 * 49 + 1] = 0xff445566;
     CHECK(4, AHardwareBuffer_unlock(buffer, 0) == 0);
     CHECK(5, AHardwareBuffer_setDataSpace(buffer, 0x08810000) == 0);
     AHardwareBuffer_release(buffer);
@@ -76,7 +76,7 @@ static int run(int argc, char **argv, char **envp) {
     Desc made;
     AHardwareBuffer_describe(buffer, &made);
     CHECK(12, made.width == 50 && made.height == 50 && made.format == RGBA);
-    CHECK(13, made.stride == 64);
+    CHECK(13, made.stride == 52);
     u64 id, other_id;
     CHECK(14, AHardwareBuffer_allocate(&desc, &other) == 0);
     CHECK(15, AHardwareBuffer_getId(buffer, &id) == 0);
@@ -99,7 +99,7 @@ static int run(int argc, char **argv, char **envp) {
     if (status != 0)
         return 30 + (status >> 8);
     CHECK(23, AHardwareBuffer_lock(buffer, READ, -1, 0, (void **)&pixels) == 0);
-    CHECK(24, pixels[64 * 49 + 1] == 0xff445566);
+    CHECK(24, pixels[52 * 49 + 1] == 0xff445566);
     CHECK(25, AHardwareBuffer_unlock(buffer, 0) == 0);
     CHECK(26, AHardwareBuffer_getDataSpace(buffer) == 0x08810000);
     AHardwareBuffer_release(buffer);

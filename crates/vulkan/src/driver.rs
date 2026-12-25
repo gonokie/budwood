@@ -1636,6 +1636,16 @@ mod tests {
     }
 
     #[test]
+    fn what_changes_objects_waits_for_pipelines() {
+        for name in ["vkDestroyShaderModule", "vkMergePipelineCaches"] {
+            assert!(changes(name), "{name}");
+        }
+        for name in ["vkCreateShaderModule", "vkGetPipelineCacheData"] {
+            assert!(!changes(name), "{name}");
+        }
+    }
+
+    #[test]
     fn versions_are_at_most_the_newest_offered() {
         let mut p = Program::new();
         let instance = p.instance();

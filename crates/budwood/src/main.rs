@@ -61,6 +61,7 @@ fn main() -> ExitCode {
             mut vulkan,
             window,
             app,
+            library,
             serves,
             offline,
             boots,
@@ -97,6 +98,9 @@ fn main() -> ExitCode {
                 vulkan: vulkan.clone(),
                 network,
             });
+            if library && serves.is_none() {
+                return show_library(setup, arguments);
+            }
             // The budwood that runs Android for this app does the rest.
             if let (Some(package), None) = (&app, serves) {
                 let Some(setup) = setup else {
@@ -160,6 +164,32 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("budwood: {message}\n\n{}", cli::USAGE);
             ExitCode::from(EXIT_USAGE)
+        }
+    }
+}
+
+/// Opens the budwood app, or is it.
+fn show_library(setup: Option<Setup>, arguments: Vec<OsString>) -> ExitCode {
+    let Some(setup) = setup.filter(|setup| android::is_android_root(&setup.root)) else {
+        complain("--library needs --root with an Android system");
+        return ExitCode::from(EXIT_RUNTIME_ERROR);
+    };
+    if bundle::is_own() {
+        complain(&budwood::window::run_library(setup, arguments));
+        return ExitCode::from(EXIT_RUNTIME_ERROR);
+    }
+    let opened = bundle::library(&setup).and_then(|path| {
+        budwood::window::open_path(&path)?;
+        Ok(path)
+    });
+    match opened {
+        Ok(path) => {
+            println!("budwood: opened {}", path.display());
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            complain(&format!("cannot open the budwood app: {why}"));
+            ExitCode::from(EXIT_RUNTIME_ERROR)
         }
     }
 }

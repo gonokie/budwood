@@ -15,12 +15,13 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use super::controls::beep;
 use super::{
-    Ask, BUFFERED, Face, Frames, Id, Point, Rect, STYLE, Surface, after, class, hear,
-    kCAGravityTopLeft, now, objc_msgSend, pooled, rate, sel_registerName, selector, soon, string,
+    Ask, BUFFERED, Face, Frames, Id, Point, Rect, STYLE, Surface, after, class, hear, image,
+    kCAGravityTopLeft, listener, now, objc_msgSend, observe, pooled, rate, sel_registerName, soon,
+    string,
 };
 use crate::apps::{Launcher, Manage, Task};
 use crate::bundle::{self, Setup};
-use crate::compositor::{Display, HEADLESS};
+use crate::compositor::Display;
 use crate::gestures::Gestures;
 use crate::input::{self, FIRST, Input, MOST};
 use crate::labels::{self, Label};
@@ -29,9 +30,9 @@ use crate::turn::Turn;
 
 #[link(name = "objc")]
 unsafe extern "C" {
-    fn objc_allocateClassPair(parent: Id, name: *const c_char, extra: usize) -> Id;
-    fn objc_registerClassPair(class: Id);
-    fn class_addMethod(
+    pub(super) fn objc_allocateClassPair(parent: Id, name: *const c_char, extra: usize) -> Id;
+    pub(super) fn objc_registerClassPair(class: Id);
+    pub(super) fn class_addMethod(
         class: Id,
         selector: Id,
         method: unsafe extern "C" fn(Id, Id, Id),
@@ -261,7 +262,9 @@ unsafe extern "C" fn started(answer: *mut c_void) {
 
 /// The refresh rate of the Mac's screen that the app alone is on.
 pub(super) fn hertz() -> u16 {
-    open_ones().first().map_or(HEADLESS.hertz, |app| app.hertz)
+    open_ones()
+        .first()
+        .map_or_else(|| super::HERTZ.load(Ordering::Relaxed), |app| app.hertz)
 }
 
 /// Shows `picture`, if it is another one, in the window of the app that is
@@ -308,39 +311,25 @@ fn of(window: Id) -> Option<Arc<App>> {
 
 /// Prepares for windows beside `phone`.
 pub(super) fn prepare(phone: Id) {
-    // SAFETY: a new class of a name of budwood's own, made once.
-    let made = unsafe { objc_allocateClassPair(class(c"NSObject"), c"BudwoodApps".as_ptr(), 0) };
-    let hears: [(_, unsafe extern "C" fn(Id, Id, Id)); 3] = [
-        (c"resized:", resized),
-        (c"used:", used),
-        (c"closes:", closes),
-    ];
-    for (name, method) in hears {
-        // SAFETY: the class is not registered yet, and the method takes one
-        // object and returns nothing, as its type says.
-        unsafe { class_addMethod(made, selector(name), method, c"v@:@".as_ptr()) };
-    }
-    // SAFETY: made above.
-    unsafe { objc_registerClassPair(made) };
-    let observer = send!(made, c"new"; Id);
+    let observer = listener(
+        c"BudwoodApps",
+        &[
+            (c"resized:", resized),
+            (c"used:", used),
+            (c"closes:", closes),
+        ],
+    );
     OBSERVER.store(observer.expose_provenance(), Ordering::Relaxed);
-    observe(phone, c"used:", c"NSWindowDidBecomeKeyNotification");
+    observe(
+        observer,
+        phone,
+        c"used:",
+        c"NSWindowDidBecomeKeyNotification",
+    );
 }
 
-/// Has the observer's `method` called when `window` says `what`.
-fn observe(window: Id, method: &std::ffi::CStr, what: &std::ffi::CStr) {
-    let method = selector(method);
-    let center = send!(class(c"NSNotificationCenter"), c"defaultCenter"; Id);
-    let observer: Id = std::ptr::with_exposed_provenance_mut(OBSERVER.load(Ordering::Relaxed));
-    send!(
-        center,
-        c"addObserver:selector:name:object:",
-        observer => Id,
-        method => Id,
-        string(what) => Id,
-        window => Id;
-        ()
-    );
+fn observer() -> Id {
+    std::ptr::with_exposed_provenance_mut(OBSERVER.load(Ordering::Relaxed))
 }
 
 /// The app whose window `notification` is of.
@@ -648,7 +637,7 @@ impl App {
             (c"used:", c"NSWindowDidBecomeKeyNotification"),
             (c"closes:", c"NSWindowWillCloseNotification"),
         ] {
-            observe(window, method, what);
+            observe(observer(), window, method, what);
         }
         lock(&OPEN).push(Arc::clone(&app));
         app.describe(&label);
@@ -657,18 +646,14 @@ impl App {
 
     /// Makes a Mac app of it, and shows that in Finder.
     fn make_mac_app(&self) {
-        let Some((setup, home)) = SETUP.get().zip(std::env::home_dir()) else {
+        let Some(setup) = SETUP.get() else {
             return beep();
         };
         let label = lock(&self.label).clone();
         let package = self.package.clone();
         // It copies files and runs programs.
         std::thread::spawn(move || {
-            let applications = home.join("Applications");
-            let made = std::fs::create_dir_all(&applications)
-                .and_then(|()| std::env::current_exe())
-                .map_err(|e| e.to_string())
-                .and_then(|program| bundle::make(&applications, &program, setup, &package, &label));
+            let made = bundle::made(setup, &package, &label);
             match made {
                 Ok(path) => {
                     let show = std::process::Command::new("/usr/bin/open")
@@ -689,23 +674,12 @@ impl App {
         send!(self.window, c"setTitle:", string(&name) => Id; ());
         *lock(&self.label) = label.clone();
         // A Mac app has its icon already.
-        if label.icon.is_empty() || is_alone() && bundle::is_own() {
+        if is_alone() && bundle::is_own() {
             return;
         }
-        let bytes = label.icon.as_ptr().cast::<c_void>();
-        let data = send!(
-            class(c"NSData"),
-            c"dataWithBytes:length:",
-            bytes => *const c_void,
-            label.icon.len() => usize;
-            Id
-        );
-        let image = send!(class(c"NSImage"), c"alloc"; Id);
-        let image = send!(image, c"initWithData:", data => Id; Id);
-        if image.is_null() {
+        let Some(image) = image(&label.icon) else {
             return;
-        }
-        let image = send!(image, c"autorelease"; Id);
+        };
         if is_alone() {
             let mac = send!(class(c"NSApplication"), c"sharedApplication"; Id);
             send!(mac, c"setApplicationIconImage:", image => Id; ());
@@ -834,7 +808,7 @@ impl App {
     /// Its window closes: so does what is on it.
     fn end(self: &Arc<Self>) {
         let center = send!(class(c"NSNotificationCenter"), c"defaultCenter"; Id);
-        let observer: Id = std::ptr::with_exposed_provenance_mut(OBSERVER.load(Ordering::Relaxed));
+        let observer = observer();
         let any: Id = null_mut();
         send!(
             center,

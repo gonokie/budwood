@@ -39,6 +39,20 @@ the left or right arrow key turn the screen. Apps can go online; add
 `--no-network` to keep Android offline. Close the window or press Ctrl-C to
 stop it.
 
+### The budwood app
+
+```sh
+target/release/budwood --root ~/android-root --library
+```
+
+This makes budwood.app in the Applications folder of your home folder, and opens
+it. From then on open it like any other Mac app. It shows the Android apps there
+are. Double-click one to open it: it becomes a Mac app beside budwood.app, such
+as Clock (Android), with its own place in the Dock. A newer budwood makes them
+again as you open them, once you gave the command above again.
+
+### One app, or the phone
+
 To open one app by itself, with no phone around it, give its package in place of
 `--window`, such as `--app com.android.settings`. Its window waits while Android
 starts. Closing it quits the app.

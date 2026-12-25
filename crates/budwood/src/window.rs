@@ -13,7 +13,7 @@
 
 use std::ffi::{CStr, CString, OsString, c_char, c_void};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -160,10 +160,12 @@ mod controls;
 mod far;
 mod frame;
 mod lender;
+mod library;
 mod spin;
 
 use frame::Stage;
 pub(crate) use lender::Lender;
+pub use library::{open_path, run_library};
 
 /// Runs `body` with a pool for the objects it makes for a moment.
 fn pooled<T>(body: impl FnOnce() -> T) -> T {
@@ -676,6 +678,58 @@ fn string(text: &CStr) -> Id {
     send!(class(c"NSString"), c"stringWithUTF8String:", text.as_ptr() => *const c_char; Id)
 }
 
+/// The picture that `bytes` are, of a kind macOS knows, if they are one.
+fn image(bytes: &[u8]) -> Option<Id> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let data = send!(
+        class(c"NSData"),
+        c"dataWithBytes:length:",
+        bytes.as_ptr().cast() => *const c_void,
+        bytes.len() => usize;
+        Id
+    );
+    let image = send!(class(c"NSImage"), c"alloc"; Id);
+    let image = send!(image, c"initWithData:", data => Id; Id);
+    (!image.is_null()).then(|| send!(image, c"autorelease"; Id))
+}
+
+/// A method that takes one object.
+type Method = unsafe extern "C" fn(Id, Id, Id);
+
+/// An object of a new class with `name`, which there is one of, that has
+/// `methods`.
+fn listener(name: &CStr, methods: &[(&CStr, Method)]) -> Id {
+    // SAFETY: a new class of a name of budwood's own, made once.
+    let made = unsafe { app::objc_allocateClassPair(class(c"NSObject"), name.as_ptr(), 0) };
+    for &(name, method) in methods {
+        // SAFETY: the class is not registered yet, and the method takes one
+        // object and returns nothing, as its type says.
+        unsafe { app::class_addMethod(made, selector(name), method, c"v@:@".as_ptr()) };
+    }
+    // SAFETY: made above.
+    unsafe { app::objc_registerClassPair(made) };
+    send!(made, c"new"; Id)
+}
+
+/// Has `method` of `listener` called when `window` says `what`.
+fn observe(listener: Id, window: Id, method: &CStr, what: &CStr) {
+    let center = send!(class(c"NSNotificationCenter"), c"defaultCenter"; Id);
+    send!(
+        center,
+        c"addObserver:selector:name:object:",
+        listener => Id,
+        selector(method) => Id,
+        string(what) => Id,
+        window => Id;
+        ()
+    );
+}
+
+/// The refresh rate of the Mac's screen, once a window knows.
+static HERTZ: AtomicU16 = AtomicU16::new(HEADLESS.hertz);
+
 fn selector(name: &CStr) -> Id {
     // SAFETY: `name` is a C string.
     unsafe { sel_registerName(name.as_ptr()) }
@@ -734,7 +788,7 @@ pub fn run_app(setup: Setup, package: String, arguments: Vec<OsString>) -> Strin
     let joins = setup.clone();
     let inputs: Arc<dyn Input> = Arc::<far::Far>::clone(far::far());
     show(size, setup, Some(package), &inputs, move |_| {
-        app::fail(&far::join(&joins, &arguments))
+        app::fail(&far::join(&joins, &arguments, app::android_is_up))
     })
 }
 

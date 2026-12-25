@@ -202,8 +202,9 @@ impl Input for Far {
 }
 
 /// Joins the Android of `setup`, or starts one with `arguments`, and does what
-/// it says for as long as it runs. Gives why it cannot go on.
-pub(super) fn join(setup: &Setup, arguments: &[OsString]) -> String {
+/// it says for as long as it runs. `on_up` is called once Android has started,
+/// and must not wait. Gives why it cannot go on.
+pub(super) fn join(setup: &Setup, arguments: &[OsString], on_up: fn()) -> String {
     for _ in 0..TRIES {
         let port = format!("io.github.gonokie.budwood.app.{}", std::process::id());
         let Some(pictures) = Named::new(&port) else {
@@ -227,10 +228,11 @@ pub(super) fn join(setup: &Setup, arguments: &[OsString]) -> String {
                 LIT.store(lit, Ordering::Relaxed);
                 app::serve(Arc::clone(far));
                 if up {
-                    app::android_is_up();
+                    on_up();
                 }
                 let mut shows = Shows {
                     pictures,
+                    on_up,
                     has: HashMap::new(),
                     kept: VecDeque::new(),
                 };
@@ -252,6 +254,7 @@ pub(super) fn join(setup: &Setup, arguments: &[OsString]) -> String {
 /// The pictures the window shows.
 struct Shows {
     pictures: Named,
+    on_up: fn(),
     has: HashMap<u32, Surface>,
     /// Those that may be on the screen, the latest last.
     kept: VecDeque<u32>,
@@ -262,7 +265,7 @@ impl Shows {
     fn take(&mut self, message: Message, far: &Far) -> Result<(), String> {
         match message {
             Message::Refused { why } => return Err(why),
-            Message::Up {} => app::android_is_up(),
+            Message::Up {} => (self.on_up)(),
             Message::Lit { on } => LIT.store(on, Ordering::Relaxed),
             Message::Opens { asked, known } => {
                 if let Some(Waits::Opens(on_launcher)) = far.answered(asked) {

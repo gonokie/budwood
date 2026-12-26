@@ -318,7 +318,7 @@ mod tests {
         assert_eq!(g.splice([count, 0, into, 0, 8, 0]), ret(8));
         assert_eq!(g.drain(), 7u64.to_le_bytes());
         assert_eq!(g.splice([count, 0, into, 0, 8, 0]), err(Errno::EAGAIN));
-        // Nor can the host's FIFOs be spliced.
+        // A named pipe is one like any other.
         let fifo = std::ffi::CString::new(g.path().to_str().unwrap()).unwrap();
         // SAFETY: the path is a C string.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
@@ -327,7 +327,10 @@ mod tests {
         let Ok(SyscallResult::Return(fifo)) = g.p.syscall(nr::OPENAT, args) else {
             panic!("openat");
         };
-        assert_eq!(g.splice([fifo, 0, into, 0, 8, 0]), err(Errno::EINVAL));
+        assert_eq!(g.splice([into, 0, fifo, 0, 8, 0]), err(Errno::EBADF));
+        g.write(fifo, b"named");
+        assert_eq!(g.splice([fifo, 0, into, 0, 8, 0]), ret(5));
+        assert_eq!(g.drain(), b"named");
     }
 
     #[test]

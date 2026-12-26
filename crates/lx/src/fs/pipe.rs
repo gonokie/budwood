@@ -10,11 +10,15 @@
 //! Operations never block here: they report `EAGAIN` when they would, and
 //! the system call layer either returns that (`O_NONBLOCK`) or waits for
 //! the pipe's [`WaitQueue`] and tries again.
+//!
+//! A named pipe (`fifo(7)`) is one of these too, for as long as it is open
+//! anywhere: see [`Fifo`].
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use super::file::{OpenFile, OpenFlags};
 use crate::errno::Errno;
 use crate::wait::{WaitQueue, Waiter, events};
 
@@ -33,7 +37,12 @@ struct State {
     capacity: usize,
     readers: usize,
     writers: usize,
+    /// How often it was opened for reading, and for writing, by name.
+    read_opens: u64,
+    write_opens: u64,
     queue: WaitQueue,
+    /// Those that opened one end and wait for somebody to open the other.
+    openers: WaitQueue,
 }
 
 impl State {
@@ -53,6 +62,20 @@ struct Pipe {
 }
 
 impl Pipe {
+    /// An empty one, with this many readers and writers each.
+    fn new(ends: usize) -> Arc<Self> {
+        static NEXT_INO: AtomicU64 = AtomicU64::new(1);
+        Arc::new(Self {
+            state: Mutex::new(State {
+                capacity: CAPACITY,
+                readers: ends,
+                writers: ends,
+                ..State::default()
+            }),
+            ino: NEXT_INO.fetch_add(1, Ordering::Relaxed),
+        })
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         // Every update leaves the state consistent.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -63,32 +86,128 @@ impl Pipe {
 #[derive(Debug)]
 pub struct PipeEnd {
     pipe: Arc<Pipe>,
+    read: bool,
     write: bool,
+    /// The file that names it, if one does.
+    file: Option<Arc<OpenFile>>,
+    /// The opens for writing there had been when this was opened without
+    /// waiting for a writer: that none is left is not told before one came.
+    unmet: Option<u64>,
+}
+
+/// A named pipe, which exists while it is open: what is in it goes when the
+/// last end does.
+#[derive(Debug, Default)]
+pub(crate) struct Fifo(Weak<Pipe>);
+
+/// An end of a named pipe that waits for somebody to open the other.
+#[derive(Debug)]
+pub(crate) struct Opening {
+    end: PipeEnd,
+    /// The opens of the other end there had been.
+    met: u64,
+}
+
+impl Opening {
+    /// The end, once the other was opened, if only for a moment. Until then
+    /// the next open wakes `waiter`.
+    pub(crate) fn finish(self, waiter: &Arc<Waiter>) -> Result<PipeEnd, Self> {
+        let mut state = self.end.pipe.lock();
+        let opens = if self.end.write {
+            state.read_opens
+        } else {
+            state.write_opens
+        };
+        if opens == self.met {
+            state.openers.add(waiter, u32::MAX);
+            drop(state);
+            return Err(self);
+        }
+        drop(state);
+        Ok(self.end)
+    }
+}
+
+impl Fifo {
+    /// Whether it is open.
+    pub(crate) fn is_open(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    /// Opens `file`, which names it, as `flags` say: the end, or one that
+    /// has to wait for the other. `ENXIO` for one to write to that nobody
+    /// reads, if it is not to wait.
+    pub(crate) fn open(
+        &mut self,
+        file: Arc<OpenFile>,
+        flags: OpenFlags,
+    ) -> Result<Result<PipeEnd, Opening>, Errno> {
+        let (read, write) = match flags.access() {
+            OpenFlags::RDONLY => (true, false),
+            OpenFlags::WRONLY => (false, true),
+            OpenFlags::RDWR => (true, true),
+            _ => return Err(Errno::EINVAL),
+        };
+        let waits = !flags.has(OpenFlags::NONBLOCK);
+        let pipe = self.0.upgrade().unwrap_or_else(|| Pipe::new(0));
+        let mut state = pipe.lock();
+        if write && !read && !waits && state.readers == 0 {
+            return Err(Errno::ENXIO);
+        }
+        state.readers += usize::from(read);
+        state.writers += usize::from(write);
+        state.read_opens += u64::from(read);
+        state.write_opens += u64::from(write);
+        state.openers.notify(u32::MAX);
+        let alone = if write {
+            state.readers == 0
+        } else {
+            state.writers == 0
+        };
+        let met = if write {
+            state.read_opens
+        } else {
+            state.write_opens
+        };
+        drop(state);
+        self.0 = Arc::downgrade(&pipe);
+        let end = PipeEnd {
+            pipe,
+            read,
+            write,
+            file: Some(file),
+            unmet: (alone && !waits).then_some(met),
+        };
+        Ok(if alone && waits {
+            Err(Opening { end, met })
+        } else {
+            Ok(end)
+        })
+    }
 }
 
 /// Makes a pipe, returning its read and write ends.
 pub fn pipe() -> (PipeEnd, PipeEnd) {
-    static NEXT_INO: AtomicU64 = AtomicU64::new(1);
-    let pipe = Arc::new(Pipe {
-        state: Mutex::new(State {
-            capacity: CAPACITY,
-            readers: 1,
-            writers: 1,
-            ..State::default()
-        }),
-        ino: NEXT_INO.fetch_add(1, Ordering::Relaxed),
-    });
-    let read = PipeEnd {
+    let pipe = Pipe::new(1);
+    let end = |write: bool| PipeEnd {
         pipe: Arc::clone(&pipe),
-        write: false,
+        read: !write,
+        write,
+        file: None,
+        unmet: None,
     };
-    (read, PipeEnd { pipe, write: true })
+    (end(false), end(true))
 }
 
 impl PipeEnd {
     /// Whether this is the write end.
     pub fn is_write_end(&self) -> bool {
         self.write
+    }
+
+    /// The file that names the pipe, if one does.
+    pub fn file(&self) -> Option<&Arc<OpenFile>> {
+        self.file.as_ref()
     }
 
     /// The pipe's inode number.
@@ -121,7 +240,7 @@ impl PipeEnd {
     /// Reads into `buf`: some bytes, 0 at end of file, or `EAGAIN` if the
     /// pipe is empty but has writers.
     pub fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
-        if self.write {
+        if !self.read {
             return Err(Errno::EBADF);
         }
         let mut state = self.pipe.lock();
@@ -199,21 +318,23 @@ impl PipeEnd {
 
     /// The end's readiness, counting it writable with `room` bytes free.
     fn readiness(&self, state: &State, room: usize) -> u32 {
+        let mut ready = 0;
         if self.write {
-            match state.readers {
+            ready |= match state.readers {
                 0 => events::OUT | events::WRNORM | events::ERR,
                 _ if state.room() >= room => events::OUT | events::WRNORM,
                 _ => 0,
-            }
-        } else {
-            let data = if state.buffer.is_empty() {
-                0
-            } else {
-                events::IN | events::RDNORM
             };
-            let hangup = if state.writers == 0 { events::HUP } else { 0 };
-            data | hangup
         }
+        if self.read {
+            if !state.buffer.is_empty() {
+                ready |= events::IN | events::RDNORM;
+            }
+            if state.writers == 0 && self.unmet != Some(state.write_opens) {
+                ready |= events::HUP;
+            }
+        }
+        ready
     }
 
     /// Wakes `waiter` when any of `wanted` may have happened, at once if
@@ -255,7 +376,8 @@ impl Drop for PipeEnd {
             state.writers -= 1;
             // Readers see end of file.
             state.queue.notify(events::IN | events::HUP);
-        } else {
+        }
+        if self.read {
             state.readers -= 1;
             state.queue.notify(events::OUT | events::ERR);
         }
@@ -401,5 +523,49 @@ mod tests {
         let writer = Arc::new(Waiter::new());
         w.wait(&writer, events::OUT);
         assert_eq!(writer.ended(), Some(WaitEnd::Woken));
+    }
+
+    #[test]
+    fn a_named_pipe_hangs_up_only_after_a_writer() {
+        let dir = crate::fs::testing::TempDir::new();
+        let host = dir.path().join("fifo");
+        let name = std::ffi::CString::new(host.to_str().unwrap()).unwrap();
+        // SAFETY: the path is NUL-terminated.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let resolved = crate::fs::Resolved {
+            guest: b"/fifo".to_vec(),
+            host,
+            kept: None,
+        };
+        let mut fifo = Fifo::default();
+        let mut open = |access| {
+            let flags = OpenFlags(access | OpenFlags::NONBLOCK);
+            let file = OpenFile::named_pipe(&resolved, flags).unwrap();
+            fifo.open(Arc::new(file), flags).unwrap().unwrap()
+        };
+        let read = open(OpenFlags::RDONLY);
+        assert_eq!(read.poll(), 0, "no writer came yet");
+        assert_eq!(read.read(&mut [0; 4]), Ok(0));
+        let write = open(OpenFlags::WRONLY);
+        assert_eq!(read.read(&mut [0; 4]), Err(Errno::EAGAIN));
+        assert_eq!(write.write(b"left", true), Ok(4));
+        drop(write);
+        assert_eq!(read.poll(), events::IN | events::RDNORM | events::HUP);
+        assert_eq!(read.read(&mut [0; 9]), Ok(4));
+        assert_eq!(read.poll(), events::HUP);
+        // Another reader has seen none.
+        assert_eq!(open(OpenFlags::RDONLY).poll(), 0);
+        // For both, it is ready for both.
+        drop(read);
+        let both = open(OpenFlags::RDWR);
+        assert_eq!(both.poll(), events::OUT | events::WRNORM);
+        assert_eq!(both.write(b"x", true), Ok(1));
+        assert_eq!(
+            both.poll(),
+            events::IN | events::RDNORM | events::OUT | events::WRNORM
+        );
+        // What is in it goes with the last end.
+        drop(both);
+        assert!(!fifo.is_open());
     }
 }

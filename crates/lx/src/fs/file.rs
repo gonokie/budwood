@@ -198,8 +198,10 @@ impl OpenFlags {
         }
         if self.has(Self::PATH) {
             // A path handle cannot read or write; opening it read-only is
-            // the closest host equivalent.
+            // the closest host equivalent. It waits for nobody to open the
+            // other end of a named pipe.
             host &= !(libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC);
+            host |= libc::O_NONBLOCK;
         }
         host
     }
@@ -491,6 +493,8 @@ pub struct OpenFile {
     opened: Option<Arc<Opened>>,
     /// The name it has on the host, if it has none for the guest.
     temporary: Option<Temporary>,
+    /// Whether it only tells of a named pipe.
+    is_named_pipe: bool,
 }
 
 /// How the host names of `O_TMPFILE`'s files start, which guests are not
@@ -557,7 +561,24 @@ impl OpenFile {
             object: None,
             opened: None,
             temporary: None,
+            is_named_pipe: false,
         })
+    }
+
+    /// Opens the named pipe at `resolved`, only to tell of it: a [`Fifo`]
+    /// holds what goes through it. `flags` are what the program asked for.
+    ///
+    /// [`Fifo`]: super::pipe::Fifo
+    pub(crate) fn named_pipe(resolved: &Resolved, flags: OpenFlags) -> Result<Self, Errno> {
+        let mut file = Self::open(resolved, OpenFlags(OpenFlags::PATH), 0)?;
+        file.status = Mutex::new(flags.0 & OpenFlags::STATUS | OpenFlags::LARGEFILE);
+        file.is_named_pipe = true;
+        Ok(file)
+    }
+
+    /// Whether [`OpenFile::named_pipe`] opened it.
+    pub(crate) fn is_named_pipe(&self) -> bool {
+        self.is_named_pipe
     }
 
     /// A new file in `directory` without a name there (`O_TMPFILE`).
@@ -775,6 +796,7 @@ impl OpenFile {
             object: None,
             opened: None,
             temporary: None,
+            is_named_pipe: false,
         }
     }
 
@@ -818,6 +840,7 @@ impl OpenFile {
             object: None,
             opened: None,
             temporary: None,
+            is_named_pipe: false,
         })
     }
 

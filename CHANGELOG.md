@@ -630,6 +630,11 @@ then beta.
 
 ### Fixed
 
+- A program that opens a named pipe, or reads from one, no longer holds up its
+  other threads until somebody opens the other end or writes. What goes through
+  a named pipe stays among the programs budwood runs: one of the Mac's no longer
+  sees it. .NET's CoreCLR, which osu! is made with, needs this to start
+  ([#477](https://github.com/gonokie/budwood/issues/477)).
 - A program's other threads go on while one reads much of a file, so that
   games hitch less as they load what comes into sight
   ([#474](https://github.com/gonokie/budwood/issues/474)).

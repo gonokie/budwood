@@ -24,7 +24,7 @@ use crate::creds::Credentials;
 use crate::errno::Errno;
 use crate::fs::record_lock::RecordLocks;
 use crate::fs::{DatagramService, Ending, Name, Namespace, OpenFile, StreamService};
-use crate::fs::{FileId, Inotify};
+use crate::fs::{Fifo, FileId, Inotify, OpenFlags, Opening, PipeEnd};
 use crate::network::Network;
 use crate::process::{Process, Tid};
 use crate::procfs::Zombie;
@@ -356,6 +356,9 @@ pub struct Kernel {
     shared_futexes: Mutex<BTreeMap<SharedFutex, FutexQueue>>,
     /// Every file's `fcntl` record locks. Taken after a process's lock.
     record_locks: Mutex<RecordLocks>,
+    /// The named pipes that are open, by the file that names each. Taken
+    /// after a process's lock, and before a pipe's.
+    fifos: Mutex<BTreeMap<FileId, Fifo>>,
     /// The inotify instances, to tell of changes. Taken after a process's
     /// lock, and before an instance's.
     inotify: Mutex<Vec<Weak<Inotify>>>,
@@ -1186,6 +1189,17 @@ impl Kernel {
     /// The record locks, locked.
     pub(crate) fn record_locks(&self) -> MutexGuard<'_, RecordLocks> {
         lock(&self.record_locks)
+    }
+
+    /// Opens the named pipe `file` tells of, as `flags` say.
+    pub(crate) fn open_fifo(
+        &self,
+        file: Arc<OpenFile>,
+        flags: OpenFlags,
+    ) -> Result<Result<PipeEnd, Opening>, Errno> {
+        let mut fifos = lock(&self.fifos);
+        fifos.retain(|_, fifo| fifo.is_open());
+        fifos.entry(file.identity()).or_default().open(file, flags)
     }
 
     /// The waiters on shared futexes, locked.

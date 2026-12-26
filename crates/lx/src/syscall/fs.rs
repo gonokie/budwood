@@ -4,18 +4,22 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt as _;
 use std::sync::Arc;
 
+use super::io::SyscallOutcome;
+use super::thread::{Block, Resume};
 use super::{SysError, SysResult, SyscallResult};
 use crate::creds::{Credentials, cap};
 use crate::errno::Errno;
 use crate::fs::{
-    Description, Follow, MAX_PIPE_CAPACITY, Name, Node, Object, OpenFile, OpenFlags, PATH_MAX,
-    PIPE_CAPACITY, Resolved, STAT_SIZE, access, fd_arg, host_stat, stat_path, statx_of,
+    Description, Follow, MAX_PIPE_CAPACITY, Name, Node, Object, OpenFile, OpenFlags, Opening,
+    PATH_MAX, PIPE_CAPACITY, PipeEnd, Resolved, STAT_SIZE, access, fd_arg, host_stat, stat_path,
+    statx_of,
 };
 use crate::fuse::Want;
 use crate::layout::{PAGE_SIZE, align_down, to_usize};
 use crate::platform::XattrTarget;
 use crate::process::Process;
 use crate::selinux::ContextQuery;
+use crate::wait::{WaitEnd, Waiter};
 
 /// `dirfd` meaning the working directory.
 pub(super) const AT_FDCWD: i32 = -100;
@@ -177,7 +181,7 @@ impl Process {
     fn host_file(&self, fd: u64, call: &str) -> Result<Arc<OpenFile>, SysError> {
         let file = self.fds.get(fd_arg(fd)?)?;
         let host = file
-            .host()
+            .file()
             .ok_or_else(|| SysError::Unsupported(format!("{call} on a pipe or eventfd")))?;
         Ok(Arc::clone(host))
     }
@@ -309,11 +313,18 @@ impl Process {
         self.attr_file(path).map(Object::Attr)
     }
 
-    pub(super) fn sys_openat(&mut self, dirfd: u64, path: u64, flags: u64, mode: u64) -> SysResult {
+    pub(super) fn sys_openat(
+        &mut self,
+        dirfd: u64,
+        path: u64,
+        flags: u64,
+        mode: u64,
+    ) -> SyscallOutcome {
         let path = self.read_path_at(dirfd, path)?;
         let flags = OpenFlags((flags & 0xffff_ffff) as u32);
         if flags.has(OpenFlags::TMPFILE) {
-            return self.open_temporary(dirfd, &path, flags, mode);
+            let fd = self.open_temporary(dirfd, &path, flags, mode)?;
+            return Ok(SyscallResult::Return(fd));
         }
         // An exclusive create must not follow a link to an existing file.
         let follow =
@@ -333,7 +344,7 @@ impl Process {
             let fd = self
                 .fds
                 .insert(Arc::new(file), flags.has(OpenFlags::CLOEXEC))?;
-            return Ok(fd as u64);
+            return Ok(SyscallResult::Return(fd as u64));
         }
         if path.starts_with(b"/")
             && let Some(file) = self.open_generated(&path)
@@ -348,10 +359,10 @@ impl Process {
             let fd = self
                 .fds
                 .insert(Arc::new(file.into()), flags.has(OpenFlags::CLOEXEC))?;
-            return Ok(fd as u64);
+            return Ok(SyscallResult::Return(fd as u64));
         }
         if let Some(fd) = self.open_device(dirfd, &path, flags)? {
-            return Ok(fd);
+            return Ok(SyscallResult::Return(fd));
         }
         let resolved = self.resolve_at(dirfd, &path, follow)?;
         if let Some(file) = self
@@ -364,11 +375,15 @@ impl Process {
             let fd = self
                 .fds
                 .insert(Arc::new(file), flags.has(OpenFlags::CLOEXEC))?;
-            return Ok(fd as u64);
+            return Ok(SyscallResult::Return(fd as u64));
         }
         // The host applies its own umask too; it is normally no stricter.
         let mode = u32::try_from(mode & 0o7777).expect("masked") & !self.umask;
         let mut file = self.open_resolved(&resolved, flags, mode)?;
+        if file.is_named_pipe() {
+            let opened = self.kernel().open_fifo(Arc::new(file), flags)?;
+            return self.finish_fifo(opened, flags);
+        }
         // Reopened through its link, a memfd keeps its seals: they are the
         // file's.
         if follow == Follow::Yes
@@ -380,7 +395,34 @@ impl Process {
         let fd = self
             .fds
             .insert(Arc::new(file.into()), flags.has(OpenFlags::CLOEXEC))?;
-        Ok(fd as u64)
+        Ok(SyscallResult::Return(fd as u64))
+    }
+
+    /// Gives a descriptor for the end of a named pipe, once somebody has
+    /// the other open. A signal ends the wait (`ERESTARTSYS`).
+    fn finish_fifo(
+        &mut self,
+        opened: Result<PipeEnd, Opening>,
+        flags: OpenFlags,
+    ) -> SyscallOutcome {
+        let waiter = Arc::new(Waiter::new());
+        let opening = match opened.or_else(|opening| opening.finish(&waiter)) {
+            Ok(end) => {
+                let file = Arc::new(Description::fifo(end));
+                let fd = self.fds.insert(file, flags.has(OpenFlags::CLOEXEC))?;
+                return Ok(SyscallResult::Return(fd as u64));
+            }
+            Err(opening) => opening,
+        };
+        if self.has_deliverable_signal() {
+            return Err(Errno::ERESTARTSYS.into());
+        }
+        self.block_on(&waiter);
+        let resume: Resume = Box::new(move |p, end| match end {
+            WaitEnd::Interrupted => Err(Errno::ERESTARTSYS.into()),
+            WaitEnd::Woken | WaitEnd::TimedOut => p.finish_fifo(Err(opening), flags),
+        });
+        Ok(SyscallResult::Block(Block::for_retry(waiter, None, resume)))
     }
 
     /// Opens the file at `path` for `truncate`, which takes only regular
@@ -466,7 +508,16 @@ impl Process {
                 }
             }
         }
-        access::check_open(ids, self.credentials(), &resolved.host, flags)?;
+        let is_fifo = access::check_open(ids, self.credentials(), &resolved.host, flags)?;
+        // The host has those that came with a descriptor open already.
+        if is_fifo
+            && !flags.has(OpenFlags::PATH)
+            && !flags.has(OpenFlags::DIRECTORY)
+            && !flags.has(OpenFlags::CREAT | OpenFlags::EXCL)
+            && !resolved.host.starts_with("/dev/fd")
+        {
+            return OpenFile::named_pipe(resolved, flags);
+        }
         OpenFile::open(resolved, flags, mode)
     }
 
@@ -3078,11 +3129,120 @@ mod tests {
         let fifo = CString::new(g._dir.path().join("fifo").as_os_str().as_bytes());
         // SAFETY: the path is NUL-terminated.
         assert_eq!(unsafe { libc::mkfifo(fifo.unwrap().as_ptr(), 0o600) }, 0);
-        let others = [g.open("/fifo", 2), g.value(nr::EVENTFD2, [0; 6])];
-        for other in others {
-            let unknown = SyscallError::Unsupported("ioctl request 0x541b".into());
-            assert_eq!(g.call(nr::IOCTL, ask(other)), Err(unknown));
+        let named = g.open("/fifo", 2);
+        g.value(nr::WRITE, [named, text, 3, 0, 0, 0]);
+        assert_eq!(g.call(nr::IOCTL, ask(named)), ret(0));
+        assert_eq!(g.read_bytes(at, 4), 3i32.to_le_bytes());
+        let other = g.value(nr::EVENTFD2, [0; 6]);
+        let unknown = SyscallError::Unsupported("ioctl request 0x541b".into());
+        assert_eq!(g.call(nr::IOCTL, ask(other)), Err(unknown));
+    }
+
+    /// Opens the named pipe `/fifo`, making it if it is not there.
+    fn open_fifo(g: &mut Guest, flags: u64) -> Result<SyscallResult, SyscallError> {
+        let host = g._dir.path().join("fifo");
+        if !host.exists() {
+            let host = CString::new(host.as_os_str().as_bytes()).unwrap();
+            // SAFETY: the path is NUL-terminated.
+            assert_eq!(unsafe { libc::mkfifo(host.as_ptr(), 0o640) }, 0);
         }
+        let path = g.string(0, "/fifo");
+        g.call(nr::OPENAT, [CWD, path, flags, 0, 0, 0])
+    }
+
+    #[test]
+    fn named_pipes_wait_for_the_other_end() {
+        const NONBLOCK: u64 = OpenFlags::NONBLOCK as u64;
+        for first in [0, 1] {
+            let mut g = Guest::new();
+            let Ok(SyscallResult::Block(block)) = open_fifo(&mut g, first) else {
+                panic!("nobody has the other end");
+            };
+            assert_eq!(block.waiter().ended(), None);
+            // Another that waits likewise does not end it.
+            let Ok(SyscallResult::Block(_)) = open_fifo(&mut g, first) else {
+                panic!("nobody has the other end");
+            };
+            let Ok(SyscallResult::Return(second)) = open_fifo(&mut g, 1 - first) else {
+                panic!("the other end waits");
+            };
+            assert_eq!(block.waiter().ended(), Some(WaitEnd::Woken));
+            let SyscallResult::Return(first_fd) = g.p.finish_block(&block, WaitEnd::Woken) else {
+                panic!("the other end is open");
+            };
+            let (read, write) = if first == 0 {
+                (first_fd, second)
+            } else {
+                (second, first_fd)
+            };
+            let text = g.string(1, "hello");
+            assert_eq!(g.call(nr::WRITE, [write, text, 5, 0, 0, 0]), ret(5));
+            assert_eq!(g.call(nr::READ, [read, text + 8, 9, 0, 0, 0]), ret(5));
+            assert_eq!(g.read_bytes(text + 8, 5), b"hello");
+            // Empty, it waits, and lets others go on.
+            let Ok(SyscallResult::Block(block)) = g.call(nr::READ, [read, text, 9, 0, 0, 0]) else {
+                panic!("nothing to read");
+            };
+            assert_eq!(g.call(nr::WRITE, [write, text, 1, 0, 0, 0]), ret(1));
+            assert_eq!(block.waiter().ended(), Some(WaitEnd::Woken));
+        }
+        // One that does not wait.
+        let mut g = Guest::new();
+        assert_eq!(open_fifo(&mut g, 1 + NONBLOCK), err(Errno::ENXIO));
+        let read = open_fifo(&mut g, NONBLOCK);
+        assert!(matches!(read, Ok(SyscallResult::Return(_))), "{read:?}");
+        let write = open_fifo(&mut g, 1);
+        assert!(matches!(write, Ok(SyscallResult::Return(_))), "{write:?}");
+        assert_eq!(open_fifo(&mut g, 3), err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn a_signal_ends_the_wait_for_the_other_end() {
+        let mut g = Guest::new();
+        let Ok(SyscallResult::Block(block)) = open_fifo(&mut g, 0) else {
+            panic!("nobody has the other end");
+        };
+        let result = g.p.finish_block(&block, WaitEnd::Interrupted);
+        let restart = Errno::ERESTARTSYS.as_syscall_return();
+        assert_eq!(result, SyscallResult::Return(restart));
+        // It reads no more.
+        let write = 1 + u64::from(OpenFlags::NONBLOCK);
+        assert_eq!(open_fifo(&mut g, write), err(Errno::ENXIO));
+    }
+
+    #[test]
+    fn named_pipes_are_told_of_as_files() {
+        let mut g = Guest::new();
+        let Ok(SyscallResult::Return(both)) = open_fifo(&mut g, 2 + 0o4000) else {
+            panic!("it is its own other end");
+        };
+        let at = g.string(1, "");
+        assert_eq!(g.call(nr::FSTAT, [both, at, 0, 0, 0, 0]), ret(0));
+        let host = std::fs::metadata(g._dir.path().join("fifo")).unwrap();
+        let ino = std::os::unix::fs::MetadataExt::ino(&host);
+        assert_eq!(g.read_bytes(at + 8, 8), ino.to_le_bytes());
+        assert_eq!(g.read_bytes(at + 16, 4), 0o010_640u32.to_le_bytes());
+        assert_eq!(g.call(nr::FCHMOD, [both, 0o600, 0, 0, 0, 0]), ret(0));
+        assert_eq!(g.call(nr::FSTAT, [both, at, 0, 0, 0, 0]), ret(0));
+        assert_eq!(g.read_bytes(at + 16, 4), 0o010_600u32.to_le_bytes());
+        let flags = g.value(nr::FCNTL, [both, F_GETFL, 0, 0, 0, 0]);
+        assert_eq!(flags, 0o4002 + u64::from(OpenFlags::LARGEFILE));
+        assert_eq!(g.p.fds.get(to_usize(both)).unwrap().path(), b"/fifo");
+        // Read and written with one descriptor.
+        assert_eq!(g.call(nr::WRITE, [both, at, 5, 0, 0, 0]), ret(5));
+        assert_eq!(g.call(nr::READ, [both, at, 9, 0, 0, 0]), ret(5));
+        assert_eq!(g.call(nr::READ, [both, at, 9, 0, 0, 0]), err(Errno::EAGAIN));
+        // One only to name it neither waits nor counts, and it is no
+        // directory.
+        let path = u64::from(OpenFlags::PATH);
+        let named = open_fifo(&mut g, path);
+        assert!(matches!(named, Ok(SyscallResult::Return(_))), "{named:?}");
+        let directory = open_fifo(&mut g, u64::from(OpenFlags::DIRECTORY));
+        assert_eq!(directory, err(Errno::ENOTDIR));
+        let exclusive = u64::from(OpenFlags::CREAT | OpenFlags::EXCL);
+        assert_eq!(open_fifo(&mut g, exclusive), err(Errno::EEXIST));
+        assert_eq!(g.call(nr::CLOSE, [both, 0, 0, 0, 0, 0]), ret(0));
+        assert_eq!(open_fifo(&mut g, 1 + 0o4000), err(Errno::ENXIO));
     }
 
     #[test]

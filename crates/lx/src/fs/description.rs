@@ -119,6 +119,12 @@ impl Description {
         Self::object(Object::Pipe(end), access | flags & OpenFlags::NONBLOCK)
     }
 
+    /// An end of a named pipe, whose file was opened as it is to be.
+    pub(crate) fn fifo(end: PipeEnd) -> Self {
+        let status = end.file().map_or(0, |file| file.status_flags());
+        Self::object(Object::Pipe(end), status)
+    }
+
     /// An inotify instance, with `O_NONBLOCK` from `flags`.
     pub fn inotify(inotify: Arc<Inotify>, flags: u32) -> Self {
         Self::object(
@@ -286,6 +292,14 @@ impl Description {
         }
     }
 
+    /// The host file, or the one that names the pipe this is.
+    pub fn file(&self) -> Option<&Arc<OpenFile>> {
+        match self.object_ref() {
+            Some(Object::Pipe(end)) => end.file(),
+            _ => self.host(),
+        }
+    }
+
     /// The host file, or `errno` for a runtime object.
     pub fn host_or(&self, errno: Errno) -> Result<&Arc<OpenFile>, Errno> {
         self.host().ok_or(errno)
@@ -297,7 +311,10 @@ impl Description {
         match self {
             Self::Host(file) => file.path().to_vec(),
             Self::Object { object, .. } => match object {
-                Object::Pipe(end) => format!("pipe:[{}]", end.ino()).into_bytes(),
+                Object::Pipe(end) => match end.file() {
+                    Some(file) => file.path().to_vec(),
+                    None => format!("pipe:[{}]", end.ino()).into_bytes(),
+                },
                 Object::EventFd(_) => b"anon_inode:[eventfd]".to_vec(),
                 Object::Inotify(_) => b"anon_inode:inotify".to_vec(),
                 Object::Timer(_) => b"anon_inode:[timerfd]".to_vec(),
@@ -352,9 +369,11 @@ impl Description {
     /// The metadata as a Linux `struct stat`, with owners shown through
     /// `ids`. Runtime objects belong to the user running the runtime.
     pub fn stat(&self, ids: IdMap) -> Result<[u8; STAT_SIZE], Errno> {
-        let object = match self {
-            Self::Host(file) => return file.stat(ids),
-            Self::Object { object, .. } => object,
+        if let Some(file) = self.file() {
+            return file.stat(ids);
+        }
+        let Self::Object { object, .. } = self else {
+            unreachable!("a host file is one");
         };
         // SAFETY: an all-zero `stat` is a valid value of this plain C struct.
         let mut st: libc::stat = unsafe { core::mem::zeroed() };

@@ -630,7 +630,7 @@ mod tests {
             }
         }
 
-        /// A named pipe's (read, write) ends, opened on the host.
+        /// A named pipe's (read, write) ends.
         fn fifo(&mut self, name: &str) -> (u64, u64) {
             let path = std::ffi::CString::new(self.host(name).to_str().unwrap()).unwrap();
             // SAFETY: `path` is a valid C string.
@@ -1616,15 +1616,15 @@ mod tests {
         let most = f.call(nr::FCNTL, [read, SET, 1 << 31, 0, 0, 0]);
         assert_eq!(most, ret(1 << 31));
         f.p.set_credentials(crate::creds::Credentials::new(501, 20));
-        // One of the host's is as big as it is.
+        // A named one likewise.
         let name = std::ffi::CString::new(f.host("fifo").to_str().unwrap()).unwrap();
         // SAFETY: the path is a C string.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         let fifo = f.open("fifo", O_RDWR);
         let mut fcntl = |cmd, arg| f.call(nr::FCNTL, [fifo, cmd, arg, 0, 0, 0]);
         assert_eq!(fcntl(GET, 0), ret(65536));
-        assert_eq!(fcntl(SET, 4096), ret(65536));
-        assert_eq!(fcntl(SET, 65537), err(Errno::EPERM));
+        assert_eq!(fcntl(SET, 4096), ret(4096));
+        assert_eq!(fcntl(GET, 0), ret(4096));
     }
 
     #[test]

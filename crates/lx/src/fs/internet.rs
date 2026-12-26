@@ -331,8 +331,11 @@ impl InternetSocket {
     /// Binds it to `address`: any, a loopback one, or the one programs have
     /// on the network; for UDP, also a group's.
     pub fn bind(&self, address: SocketAddr) -> Result<(), Errno> {
+        // Lock `phase` before `ends`, matching `listen`, `join`,
+        // `connect_outside`, and `shutdown`.
+        let phase = lock(&self.phase);
         let mut ends = lock(&self.ends);
-        if ends.bound.is_some() || !matches!(self.phase(), Phase::Fresh | Phase::Open) {
+        if ends.bound.is_some() || !matches!(*phase, Phase::Fresh | Phase::Open) {
             return Err(Errno::EINVAL);
         }
         let ip = plain_ip(address.ip());
@@ -1172,5 +1175,21 @@ mod tests {
         assert_eq!(socket.connect(dead), Err(Errno::ECONNREFUSED));
         assert_eq!(socket.phase(), Phase::Failed);
         assert_eq!(socket.connect(dead), Err(Errno::ECONNABORTED));
+    }
+
+    #[test]
+    fn concurrent_bind_and_listen_do_not_deadlock() {
+        let loopback = Arc::default();
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        for _ in 0..64 {
+            let socket = Arc::new(InternetSocket::new(false, true, &loopback).unwrap());
+            let peer = Arc::clone(&socket);
+            let binder = std::thread::spawn(move || peer.bind(addr));
+            let listened = socket.listen();
+            let bound = binder.join().unwrap();
+            assert_eq!(listened, Ok(()));
+            assert!(matches!(bound, Ok(()) | Err(Errno::EINVAL)));
+            assert!(socket.is_listening());
+        }
     }
 }

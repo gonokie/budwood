@@ -232,7 +232,7 @@ fn put(bytes: &mut [u8], at: usize, value: u64) {
 fn descriptors(at: usize) -> Option<To> {
     let fields = STRUCTS[structure(WRITE_DESCRIPTOR_SET)?].fields;
     fields.iter().find_map(|&(field, kind)| match kind {
-        Kind::Pointer(to, _) if field == at => Some(to),
+        Kind::Pointer(to, _, _) if field == at => Some(to),
         _ => None,
     })
 }
@@ -304,6 +304,13 @@ impl<'a> Call<'a> {
         Ok(self.at(address, len)?.number(at, wide))
     }
 
+    /// The NUL-terminated UTF-8 string in the copy that starts at `address`.
+    pub(crate) fn string(&self, address: u64) -> Result<String, Refused> {
+        let bytes = self.at(address, 1)?.bytes(usize::MAX);
+        let len = bytes.iter().position(|&b| b == 0).ok_or(Refused)?;
+        String::from_utf8(bytes[..len].to_vec()).map_err(|_| Refused)
+    }
+
     /// Changes it.
     pub(crate) fn set(
         &mut self,
@@ -369,12 +376,12 @@ impl<'a> Call<'a> {
         i: usize,
         copied: &mut [Option<usize>],
     ) -> Result<(), Refused> {
-        let (to, len, written) = match params[i] {
-            Param::In(to, len) => (to, len, false),
-            Param::Out(to, len) => (to, len, true),
+        let (to, len, written, null) = match params[i] {
+            Param::In(to, len, null) => (to, len, false, null),
+            Param::Out(to, len, null) => (to, len, true, null),
             _ => return Ok(()),
         };
-        if copied[i].is_some() || given[i] == 0 {
+        if copied[i].is_some() || (given[i] == 0 && null) {
             return Ok(());
         }
         let mut wrote = None;
@@ -399,6 +406,9 @@ impl<'a> Call<'a> {
             }
             Len::Field(..) => return Err(Refused),
         };
+        if given[i] == 0 {
+            return if count == 0 { Ok(()) } else { Err(Refused) };
+        }
         let results = self.results.len();
         copied[i] = Some(self.copy(given[i], to, count, written, 0)?);
         if written {
@@ -482,6 +492,9 @@ impl<'a> Call<'a> {
 
     /// Copies the string at `at`, with its NUL.
     fn text(&mut self, at: u64) -> Result<usize, Refused> {
+        if at == 0 {
+            return Err(Refused);
+        }
         let mut text = Vec::new();
         while text.last() != Some(&0) {
             if text.len() == LONGEST {
@@ -563,7 +576,7 @@ impl<'a> Call<'a> {
         depth: usize,
     ) -> Result<(), Refused> {
         // What a descriptor of another type would have may be anything.
-        if structure.kind == Some(WRITE_DESCRIPTOR_SET) {
+        let active_descriptor = if structure.kind == Some(WRITE_DESCRIPTOR_SET) {
             let (used, unused) = descriptor(number(bytes, DESCRIPTOR_TYPE, false));
             for at in DESCRIPTORS {
                 if used != Some(at) {
@@ -571,11 +584,15 @@ impl<'a> Call<'a> {
                 }
             }
             self.unused = unused;
-        } else if structure.name == "VkDescriptorImageInfo"
-            && let Some(at) = self.unused
-        {
-            put(bytes, at, 0);
-        }
+            used
+        } else {
+            if structure.name == "VkDescriptorImageInfo"
+                && let Some(at) = self.unused
+            {
+                put(bytes, at, 0);
+            }
+            None
+        };
         for &(at, kind) in structure.fields {
             let value = match kind {
                 Kind::Handles(object, null, count) => {
@@ -600,8 +617,13 @@ impl<'a> Call<'a> {
                     continue;
                 }
                 Kind::Next => self.chain(number(bytes, at, true), written, depth + 1)?,
-                Kind::Pointer(to, len) => self.follow(bytes, at, (to, len), false, depth)?,
-                Kind::Filled(to, len) => self.follow(bytes, at, (to, len), true, depth)?,
+                Kind::Pointer(to, len, null) => {
+                    let null = null && active_descriptor != Some(at);
+                    self.follow(bytes, at, (to, len, null), false, depth)?
+                }
+                Kind::Filled(to, len, null) => {
+                    self.follow(bytes, at, (to, len, null), true, depth)?
+                }
                 Kind::Unknown => 0,
             };
             put(bytes, at, value);
@@ -615,12 +637,12 @@ impl<'a> Call<'a> {
         &mut self,
         bytes: &[u8],
         at: usize,
-        (to, len): (To, Len),
+        (to, len, null): (To, Len, bool),
         written: bool,
         depth: usize,
     ) -> Result<u64, Refused> {
         let guest = number(bytes, at, true);
-        if guest == 0 {
+        if guest == 0 && null {
             return Ok(0);
         }
         let count = match len {
@@ -635,6 +657,9 @@ impl<'a> Call<'a> {
         // Vulkan does not look at a pointer to nothing.
         if count == 0 {
             return Ok(0);
+        }
+        if guest == 0 {
+            return Err(Refused);
         }
         let block = self.copy(guest, to, count, written, depth)?;
         Ok(self.blocks[block].address())

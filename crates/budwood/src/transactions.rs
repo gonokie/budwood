@@ -1017,8 +1017,10 @@ impl Composer {
             let mut news = state.refresh(time.cast_signed(), period, &self.layers);
             if let Some((manager, tasks)) = state.manager.zip(state.tasks) {
                 let ready = others.iter().filter_map(|other| other.take_new());
-                let calls =
-                    ready.flat_map(|(stack, task)| apps::settle(manager, tasks, stack, task));
+                let calls = ready.flat_map(|(stack, task)| {
+                    let listens = apps::listen(tasks).into_iter().flatten();
+                    apps::settle(manager, tasks, stack, task).chain(listens)
+                });
                 news.calls.extend(calls);
             }
             news.calls.extend(state.power.take().map(awake::keep));

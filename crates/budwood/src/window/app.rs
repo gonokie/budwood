@@ -87,6 +87,8 @@ struct App {
     spinner: Id,
     view: Id,
     layer: Id,
+    /// The Back button, which is there while something covers the app.
+    back: Id,
     /// Pixels to a point.
     scale: f64,
     hertz: u16,
@@ -299,6 +301,16 @@ pub(super) fn present(picture: Option<&Surface>, turn: Turn, filled: bool) {
         }
         app.showed(turn, filled);
     }
+}
+
+/// Something covers the app that is all there is to see, or no longer.
+pub(super) fn cover(is: bool) {
+    unsafe extern "C" fn show(is: *mut c_void) {
+        if let Some(app) = open_ones().first() {
+            pooled(|| send!(app.back, c"setHidden:", is.is_null() => bool; ()));
+        }
+    }
+    soon(show, without_provenance_mut(usize::from(is)));
 }
 
 /// Ends budwood, as the app that is all there is to see cannot be shown.
@@ -711,6 +723,7 @@ impl App {
             icon: Vec::new(),
         });
         let app = Arc::new(Self {
+            back: super::controls::add_to_app(window),
             package: package.to_owned(),
             label: Mutex::new(label.clone()),
             window,
@@ -743,7 +756,6 @@ impl App {
         ] {
             observe(observer(), window, method, what);
         }
-        super::controls::add_to_app(window);
         lock(&OPEN).push(Arc::clone(&app));
         app.describe(&label);
         Some(app)

@@ -9,6 +9,8 @@
 
 use std::sync::{Arc, Weak};
 
+use lx::binder::Sender;
+use lx::binder::host::HostService;
 use lx::binder::parcel::{Parcel, Reader};
 
 use crate::compositor::Display;
@@ -29,7 +31,12 @@ const GET_FOCUSED_ROOT_TASK_INFO: u32 = 31;
 const FOCUS_TOP_TASK: u32 = 33;
 const MOVE_ROOT_TASK_TO_DISPLAY: u32 = 49;
 const GET_ALL_ROOT_TASK_INFOS_ON_DISPLAY: u32 = 55;
+const REGISTER_TASK_STACK_LISTENER: u32 = 45;
 const SET_ACTIVITY_CONTROLLER: u32 = 82;
+
+/// What that service tells of tasks, all of it one-way, and that they changed.
+const LISTENER_INTERFACE: &str = "android.app.ITaskStackListener";
+const ON_TASK_STACK_CHANGED: u32 = 1;
 
 /// Android's service for the apps there are, its name, and its call.
 pub(crate) const PACKAGES: &str = "package";
@@ -220,6 +227,127 @@ fn read_any(data: &[u8]) -> Option<bool> {
     Some(r.i32()? > 0)
 }
 
+/// Reads a string of 16 bits a character, and one after it unless it is null.
+fn skip_component(r: &mut Reader<'_>) -> Option<()> {
+    if r.string()?.is_some() {
+        r.string()?;
+    }
+    Some(())
+}
+
+/// Skips an `Intent` that has only what tells it from others, as those of tasks
+/// have.
+fn skip_intent(r: &mut Reader<'_>) -> Option<()> {
+    let is_none = |r: &mut Reader<'_>, none| (r.i32()? == none).then_some(());
+    r.string8()?;
+    if r.i32()? != 0 {
+        r.string8()?;
+    }
+    // Type and identifier; flags; package.
+    r.string8()?;
+    r.string8()?;
+    r.skip(8)?;
+    r.string8()?;
+    skip_component(r)?;
+    // No source's bounds; categories; no selector or clip; whose it is; no
+    // extras, original or creator.
+    is_none(r, 0)?;
+    for _ in 0..r.i32()? {
+        r.string8()?;
+    }
+    is_none(r, 0)?;
+    is_none(r, 0)?;
+    r.i32()?;
+    is_none(r, -1)?;
+    is_none(r, 0)?;
+    is_none(r, 0)
+}
+
+/// Reads the reply to `getAllRootTaskInfosOnDisplay`: whether there is more
+/// than one activity, so that something covers the app's first.
+fn read_covered(data: &[u8]) -> Option<bool> {
+    let mut r = Reader::new(data);
+    // No exception; how many there are; the first, present.
+    if r.i32()? != 0 {
+        return None;
+    }
+    match r.i32()? {
+        0 => return Some(false),
+        1 if r.i32()? != 0 => {}
+        2.. => return Some(true),
+        _ => return None,
+    }
+    // Its bounds.
+    if r.i32()? != 0 {
+        r.skip(16)?;
+    }
+    // The tasks in it: their numbers, what they show, their bounds and users.
+    for _ in 0..r.i32()? {
+        r.i32()?;
+    }
+    for _ in 0..r.i32()? {
+        r.string()?;
+    }
+    for _ in 0..r.i32()? {
+        if r.i32()? != 0 {
+            r.skip(16)?;
+        }
+    }
+    for _ in 0..r.i32()? {
+        r.i32()?;
+    }
+    // Whether it is seen, and its place. Its user, number, app and display, and
+    // whether it runs.
+    r.skip(7 * 4)?;
+    if r.i32()? != 0 {
+        skip_intent(&mut r)?;
+    }
+    // The first activity and the top one, and two names of what started it.
+    for _ in 0..4 {
+        skip_component(&mut r)?;
+    }
+    Some(r.i32()? > 1)
+}
+
+/// Hears of tasks.
+#[derive(Debug)]
+struct Changes {
+    on_change: fn(),
+}
+
+impl HostService for Changes {
+    fn descriptor(&self) -> &'static str {
+        LISTENER_INTERFACE
+    }
+
+    fn call(&self, code: u32, _: &[u8], _: Sender) -> Result<Parcel, i32> {
+        if code == ON_TASK_STACK_CHANGED {
+            (self.on_change)();
+        }
+        // Nobody waits for it.
+        Ok(Parcel::new())
+    }
+}
+
+/// The calls that have `tasks`, Android's service for them, ask before an
+/// activity starts ([`web`]) and tell of changes, if this runs Android for
+/// others. They are for each display that gets a stack: the last controller
+/// counts, and `monkey` leaves none.
+pub(crate) fn listen(tasks: u32) -> Option<[(u32, u32, Parcel); 2]> {
+    serving::is_on().then(|| {
+        let mut control = call(TASKS_INTERFACE, &[]);
+        web::control(&mut control);
+        let mut listen = call(TASKS_INTERFACE, &[]);
+        listen.service(Arc::new(Changes {
+            on_change: serving::tasks_changed,
+        }));
+        [
+            (tasks, SET_ACTIVITY_CONTROLLER, control),
+            (tasks, REGISTER_TASK_STACK_LISTENER, listen),
+        ]
+    })
+}
+
 fn call(interface: &str, arguments: &[i32]) -> Parcel {
     let mut call = Parcel::new();
     call.interface_token(interface);
@@ -289,6 +417,12 @@ pub trait Manage: std::fmt::Debug + Send + Sync {
     /// as while Android sleeps.
     fn is_used(&self, id: i64, on_use: OnUse);
 
+    /// Tells `on_use` whether display `id` has more than the app's first
+    /// activity: another app's, or another of its own.
+    fn is_covered(&self, _id: i64, on_use: OnUse) {
+        on_use(None);
+    }
+
     /// Gives the keyboard to what is on display `id`.
     fn focus(&self, id: i64);
 
@@ -326,6 +460,21 @@ impl Apps {
             Named::Other(other) => other.number(),
             Named::Gone => None,
         }
+    }
+
+    /// Tells `on_use` what `read` makes of the tasks on display `id`.
+    fn ask_of_tasks(&self, id: i64, read: fn(&[u8]) -> Option<bool>, on_use: OnUse) {
+        let Some((composer, number)) = self.composer.upgrade().zip(self.number(id)) else {
+            // Android has not come to use it.
+            on_use(Some(false));
+            return;
+        };
+        let ask = call(TASKS_INTERFACE, &[number]);
+        let on_reply = Box::new(move |reply: Option<(&[u8], &_)>| {
+            on_use(reply.and_then(|(data, _)| read(data)));
+            Parcel::new()
+        });
+        composer.ask_tasks(GET_ALL_ROOT_TASK_INFOS_ON_DISPLAY, ask, on_reply);
     }
 }
 
@@ -371,12 +520,6 @@ impl Manage for Apps {
             on_start(reply.and_then(|(data, _)| read_started(data)).is_some());
             Parcel::new()
         });
-        if serving::is_on() {
-            // Each time, as another that takes over leaves none behind.
-            let mut control = call(TASKS_INTERFACE, &[]);
-            web::control(&mut control);
-            composer.tell_tasks(SET_ACTIVITY_CONTROLLER, control);
-        }
         composer.ask_tasks(START_ACTIVITY, start(launcher, number), on_reply);
     }
 
@@ -397,17 +540,11 @@ impl Manage for Apps {
     }
 
     fn is_used(&self, id: i64, on_use: OnUse) {
-        let Some((composer, number)) = self.composer.upgrade().zip(self.number(id)) else {
-            // Android has not come to use it.
-            on_use(Some(false));
-            return;
-        };
-        let ask = call(TASKS_INTERFACE, &[number]);
-        let on_reply = Box::new(move |reply: Option<(&[u8], &_)>| {
-            on_use(reply.and_then(|(data, _)| read_any(data)));
-            Parcel::new()
-        });
-        composer.ask_tasks(GET_ALL_ROOT_TASK_INFOS_ON_DISPLAY, ask, on_reply);
+        self.ask_of_tasks(id, read_any, on_use);
+    }
+
+    fn is_covered(&self, id: i64, on_use: OnUse) {
+        self.ask_of_tasks(id, read_covered, on_use);
     }
 
     fn focus(&self, id: i64) {
@@ -449,6 +586,8 @@ impl Manage for Apps {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     /// A reply with a task of these numbers and names.
@@ -489,6 +628,65 @@ mod tests {
         for len in 0..80 {
             assert_eq!(read_front(&one[..len]), None, "{len}");
         }
+    }
+
+    /// The start of what Android 16 says of a display with `tasks`, the first
+    /// of which has `activities`.
+    fn covers(tasks: i32, activities: i32) -> Vec<u8> {
+        let mut p = Parcel::new();
+        p.i32(0).i32(tasks).i32(1);
+        p.i32(1).i32(0).i32(0).i32(1520).i32(840);
+        p.i32(1).i32(8).i32(1).string(Some("a.b/.C"));
+        p.i32(1).i32(1).i32(0).i32(0).i32(1520).i32(840);
+        p.i32(1).i32(0);
+        // Seen, first; user 0, task 8, app 10152, display 2, running.
+        p.i32(1).i32(0);
+        p.i32(0).i32(8).i32(10152).i32(2).i32(1);
+        // Its intent.
+        p.i32(1).string8(Some("android.intent.action.MAIN")).i32(0);
+        p.string8(None).string8(None).i32(0x1000_0000).i32(0);
+        p.string8(None).string(Some("a.b")).string(Some("a.b.C"));
+        p.i32(0).i32(1);
+        p.string8(Some("android.intent.category.LAUNCHER"));
+        p.i32(0).i32(0).i32(-2).i32(-1).i32(0).i32(0);
+        for _ in 0..3 {
+            p.string(Some("a.b")).string(Some("a.b.C"));
+        }
+        p.string(None).i32(activities).i64(5);
+        p.into_data()
+    }
+
+    #[test]
+    fn what_covers_an_app_is_read() {
+        assert_eq!(read_covered(&covers(1, 1)), Some(false));
+        assert_eq!(read_covered(&covers(1, 2)), Some(true));
+        assert_eq!(read_covered(&covers(2, 1)), Some(true), "another task");
+        assert_eq!(read_covered(&[0; 8]), Some(false), "nothing is there");
+        assert_eq!(read_covered(&[255; 64]), None, "an exception");
+        let whole = covers(1, 2);
+        for len in (0..whole.len() - 8).step_by(4) {
+            assert_eq!(read_covered(&whole[..len]), None, "{len}");
+        }
+    }
+
+    #[test]
+    fn changes_of_tasks_are_heard() {
+        static HEARD: AtomicUsize = AtomicUsize::new(0);
+        let changes = Changes {
+            on_change: || {
+                HEARD.fetch_add(1, Ordering::Relaxed);
+            },
+        };
+        let sender = Sender {
+            pid: 1,
+            tid: 1,
+            euid: 1000,
+        };
+        for code in [ON_TASK_STACK_CHANGED, 2, 30] {
+            changes.call(code, &[], sender).unwrap();
+        }
+        assert_eq!(HEARD.load(Ordering::Relaxed), 1);
+        assert_eq!(changes.descriptor(), LISTENER_INTERFACE);
     }
 
     #[test]

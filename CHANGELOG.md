@@ -12,8 +12,8 @@ then beta.
 
 - Web pages that an app in a window of its own opens are shown in the Mac's
   browser, and the app stays where it is. Pages to sign in at stay in Android,
-  as they lead back to the app. The window has a Back button for those, and for
-  whatever else covers the app
+  as they lead back to the app. The window has a Back button while those, or
+  anything else, cover the app
   ([#512](https://github.com/gonokie/budwood/issues/512)).
 - Programs can say which CPUs a thread is to run on, with `sched_setaffinity`,
   and are told the same after. macOS still chooses. .NET apps for Android that

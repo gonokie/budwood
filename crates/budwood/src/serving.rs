@@ -16,6 +16,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,11 @@ const IDLE: Duration = Duration::from_secs(30);
 const ENDS: Duration = Duration::from_secs(2);
 /// How long those who join are told why Android ended.
 const TELLS: Duration = Duration::from_secs(1);
+/// How often Android's tasks are looked at after they change, and how long
+/// apart. One that ends is still among them for a while, and Android does not
+/// say when it is not.
+const LOOKS: u32 = 10;
+const APART: Duration = Duration::from_millis(200);
 /// The longest side a display may have, and its fastest rate.
 const LONGEST: i32 = 1 << 14;
 const FASTEST: u16 = 240;
@@ -128,6 +134,8 @@ struct Client {
     link: Link,
     /// Its display's ID, and what shows that, once it has a window.
     shown: OnceLock<(i64, Arc<Lender>)>,
+    /// Whether it knows that something covers its app.
+    covered: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -151,6 +159,8 @@ struct Serving {
     apps: OnceLock<Box<dyn Manage>>,
     /// Held while an app is given a display.
     opening: Mutex<()>,
+    /// How often the displays' tasks are still to be looked at.
+    looks: AtomicU32,
 }
 
 /// The one of this process, if it runs Android for others.
@@ -215,6 +225,24 @@ pub fn serve(apps: impl Manage + 'static) {
     }
 }
 
+/// Android's tasks are not as they were. This does not wait.
+pub(crate) fn tasks_changed() {
+    if let Some(serving) = SERVING.get()
+        && serving.looks.swap(LOOKS, Ordering::Relaxed) == 0
+    {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(APART);
+                serving.look_for_covers();
+                // This was the last, unless they changed again.
+                if serving.looks.fetch_sub(1, Ordering::Relaxed) == 1 {
+                    break;
+                }
+            }
+        });
+    }
+}
+
 /// Android has started.
 pub fn android_is_up() {
     if let Some(serving) = SERVING.get() {
@@ -268,6 +296,7 @@ impl Serving {
             changed: Condvar::new(),
             apps: OnceLock::new(),
             opening: Mutex::default(),
+            looks: AtomicU32::new(0),
         }
     }
 
@@ -303,6 +332,23 @@ impl Serving {
                 .unwrap_or_else(PoisonError::into_inner);
             state = rested;
             state.leaves |= waited.timed_out();
+        }
+    }
+
+    /// Tells each app whether something covers it, if that has changed.
+    fn look_for_covers(&self) {
+        let clients = lock(&self.state).clients.clone();
+        for client in clients {
+            if let Some((apps, &(id, _))) = self.apps.get().zip(client.shown.get()) {
+                let on_use = move |known| {
+                    if let Some(is) = known
+                        && client.covered.swap(is, Ordering::Relaxed) != is
+                    {
+                        client.link.say(Message::Covered { is });
+                    }
+                };
+                apps.is_covered(id, Box::new(on_use));
+            }
         }
     }
 
@@ -370,6 +416,7 @@ impl Serving {
         let client = Arc::new(Client {
             link: link.clone(),
             shown: OnceLock::new(),
+            covered: AtomicBool::new(false),
         });
         {
             let mut state = lock(&self.state);
@@ -545,7 +592,7 @@ mod tests {
 
     /// Writes down what it is asked.
     #[derive(Debug, Default)]
-    struct Asked(Arc<Mutex<Vec<String>>>);
+    struct Asked(Arc<Mutex<Vec<String>>>, Arc<Mutex<Option<bool>>>);
 
     impl Asked {
         fn note(&self, what: String) {
@@ -588,6 +635,10 @@ mod tests {
 
         fn is_used(&self, _: i64, on_use: OnUse) {
             on_use(None);
+        }
+
+        fn is_covered(&self, _: i64, on_use: OnUse) {
+            on_use(*lock(&self.1));
         }
 
         fn focus(&self, id: i64) {
@@ -650,6 +701,42 @@ mod tests {
             port,
         });
         (link, heard, named)
+    }
+
+    #[test]
+    fn an_app_hears_when_something_covers_it() {
+        let serving = Arc::new(Serving::new("net".into()));
+        let asked = Asked::default();
+        let covered = Arc::clone(&asked.1);
+        serving.apps.set(Box::new(asked)).unwrap();
+        input::prepare(&Inputs::new(10, 10));
+        let (link, mut heard, _port) = join(&serving, "covered");
+        heard.next();
+        let look = |known| {
+            *lock(&covered) = known;
+            serving.look_for_covers();
+        };
+        // It has no display yet.
+        look(Some(true));
+        link.say(Message::Open {
+            width: 10,
+            height: 20,
+            dpi: 320,
+            hertz: 60,
+        });
+        let used = Some(Message::Used {
+            asked: 1,
+            known: None,
+        });
+        link.say(Message::IsUsed { asked: 1 });
+        assert_eq!(heard.next(), used);
+        look(Some(true));
+        assert_eq!(heard.next(), Some(Message::Covered { is: true }));
+        // It hears of what changes, and not of what is not known.
+        look(Some(true));
+        look(None);
+        look(Some(false));
+        assert_eq!(heard.next(), Some(Message::Covered { is: false }));
     }
 
     #[test]

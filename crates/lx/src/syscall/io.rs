@@ -291,8 +291,16 @@ impl Process {
             return interrupted_io(io.done);
         }
         let waiter = Arc::new(Waiter::new());
-        let wanted = if io.write { events::OUT } else { events::IN };
-        io.file.wait(&waiter, wanted);
+        if io.write {
+            let needed = if io.total() <= PIPE_BUF as u64 {
+                to_usize(io.total())
+            } else {
+                1
+            };
+            io.file.wait_for_write(&waiter, needed);
+        } else {
+            io.file.wait(&waiter, events::IN);
+        }
         self.block_on(&waiter);
         let deadline = io.file.next_instant();
         SyscallResult::Block(Block::for_io(waiter, deadline, io))
@@ -528,10 +536,11 @@ fn write_retrying(file: &Description, data: &[u8], atomic: bool) -> Result<usize
 
 #[cfg(test)]
 mod tests {
-    use super::{PAGE_SIZE, SyscallResult};
+    use super::{PAGE_SIZE, PIPE_BUF, SyscallResult};
     use crate::errno::Errno;
     use crate::syscall::table::nr;
     use crate::syscall::testing::{err, process, process_with_file, ret};
+    use crate::wait::WaitEnd;
 
     #[test]
     fn write_validates_descriptor_and_buffer() {
@@ -723,5 +732,81 @@ mod tests {
             p.syscall(nr::WRITE, [write_fd, anon, 16, 0, 0, 0]),
             err(Errno::EFAULT)
         );
+    }
+
+    #[test]
+    fn blocking_pipe_write_waits_for_its_own_room() {
+        let (mut p, _) = process();
+        let scratch = match p.syscall(nr::MMAP, [0, 32 * PAGE_SIZE, 3, 0x22, u64::MAX, 0]) {
+            Ok(SyscallResult::Return(addr)) => addr,
+            other => panic!("mmap failed: {other:?}"),
+        };
+        assert_eq!(p.syscall(nr::PIPE2, [scratch, 0, 0, 0, 0, 0]), ret(0));
+        let mut fds = [0u8; 8];
+        p.mm.read_user(scratch, &mut fds).unwrap();
+        let read_fd = u64::from(u32::from_le_bytes(fds[..4].try_into().unwrap()));
+        let write_fd = u64::from(u32::from_le_bytes(fds[4..].try_into().unwrap()));
+
+        // Fill the 64 KiB pipe, leaving PIPE_BUF - 1 bytes free.
+        let fill = 16 * PAGE_SIZE - (PIPE_BUF as u64 - 1);
+        assert_eq!(
+            p.syscall(nr::WRITE, [write_fd, scratch, fill, 0, 0, 0]),
+            ret(fill)
+        );
+
+        // An atomic write of exactly PIPE_BUF blocks until PIPE_BUF bytes fit.
+        let block = match p.syscall(nr::WRITE, [write_fd, scratch, PIPE_BUF as u64, 0, 0, 0]) {
+            Ok(SyscallResult::Block(block)) => block,
+            other => panic!("expected Block, got {other:?}"),
+        };
+        assert_eq!(block.waiter().ended(), None, "less than PIPE_BUF free");
+        assert_eq!(p.syscall(nr::READ, [read_fd, scratch, 1, 0, 0, 0]), ret(1));
+        assert_eq!(block.waiter().ended(), Some(WaitEnd::Woken));
+        assert_eq!(
+            p.finish_block(&block, WaitEnd::Woken),
+            SyscallResult::Return(PIPE_BUF as u64)
+        );
+
+        // Now the pipe is completely full; a non-atomic write (> PIPE_BUF)
+        // blocks, and when 1 byte is freed it writes immediately on retry.
+        let big = PIPE_BUF as u64 + 1;
+        let block = match p.syscall(nr::WRITE, [write_fd, scratch, big, 0, 0, 0]) {
+            Ok(SyscallResult::Block(block)) => block,
+            other => panic!("expected Block, got {other:?}"),
+        };
+        assert_eq!(block.waiter().ended(), None);
+        assert_eq!(p.syscall(nr::READ, [read_fd, scratch, 1, 0, 0, 0]), ret(1));
+        assert_eq!(block.waiter().ended(), Some(WaitEnd::Woken));
+        let block2 = match p.finish_block(&block, WaitEnd::Woken) {
+            SyscallResult::Block(block) => block,
+            other => panic!("expected partial write then Block, got {other:?}"),
+        };
+        assert_eq!(block2.waiter().ended(), None);
+        // Drain the rest so the remaining bytes finish cleanly.
+        assert_eq!(
+            p.syscall(nr::READ, [read_fd, scratch, 16 * PAGE_SIZE, 0, 0, 0]),
+            ret(16 * PAGE_SIZE)
+        );
+        assert_eq!(
+            p.finish_block(&block2, WaitEnd::Woken),
+            SyscallResult::Return(big)
+        );
+
+        // Non-pipe blocking write (full eventfd) also wakes through wait_for_write.
+        let efd = match p.syscall(nr::EVENTFD2, [0, 0, 0, 0, 0, 0]) {
+            Ok(SyscallResult::Return(fd)) => fd,
+            other => panic!("eventfd2 failed: {other:?}"),
+        };
+        p.mm.write_user(scratch, &(u64::MAX - 1).to_le_bytes())
+            .unwrap();
+        assert_eq!(p.syscall(nr::WRITE, [efd, scratch, 8, 0, 0, 0]), ret(8));
+        p.mm.write_user(scratch, &1u64.to_le_bytes()).unwrap();
+        let efd_block = match p.syscall(nr::WRITE, [efd, scratch, 8, 0, 0, 0]) {
+            Ok(SyscallResult::Block(block)) => block,
+            other => panic!("expected full eventfd Block, got {other:?}"),
+        };
+        assert_eq!(efd_block.waiter().ended(), None);
+        assert_eq!(p.syscall(nr::READ, [efd, scratch + 8, 8, 0, 0, 0]), ret(8));
+        assert_eq!(efd_block.waiter().ended(), Some(WaitEnd::Woken));
     }
 }

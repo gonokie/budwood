@@ -11,7 +11,7 @@
 [![Release](https://img.shields.io/github/v/release/gonokie/budwood?include_prereleases&sort=semver)](https://github.com/gonokie/budwood/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-[Run Android](docs/android.md) · [What works](docs/status.md) · [How it works](docs/how-it-works.md) · [Roadmap](docs/roadmap.md) · [Contribute](CONTRIBUTING.md)
+[Run Android](docs/android.md) · [What works](docs/status.md) · [Tested apps](docs/apps.md) · [How it works](docs/how-it-works.md) · [Roadmap](docs/roadmap.md) · [Contribute](CONTRIBUTING.md)
 
 </div>
 
@@ -46,8 +46,11 @@ calls itself, in Rust, on macOS.
 > [!NOTE]
 > budwood is **alpha**: for developers and testers, not yet for everyday use.
 
+**Tested apps:** 58 so far, all open source, from VLC and Organic Maps to
+SuperTuxKart and Mindustry. [The list](docs/apps.md).
+
 **Not yet:** Google Play services, a microphone, a camera and Wi-Fi. Most
-third-party apps are untested. [The full list](docs/status.md).
+other apps are untested. [The full list](docs/status.md).
 
 ## Two ways to use it
 
@@ -99,6 +102,7 @@ budwood --root ~/android-root --app com.android.settings
 | [Install](docs/install.md) | Homebrew, signed binaries, and how to verify them |
 | [Run Android](docs/android.md) | Set it up, open apps in windows, and make Mac apps of them |
 | [What works](docs/status.md) | And what does not yet |
+| [Tested apps](docs/apps.md) | Each with the version that was tried |
 | [How it works](docs/how-it-works.md) | The design, the crates, and what a system call costs |
 | [How it compares](docs/comparison.md) | To the Android Emulator, Waydroid, gVisor and others |
 | [Roadmap](docs/roadmap.md) | Milestones, done and next |

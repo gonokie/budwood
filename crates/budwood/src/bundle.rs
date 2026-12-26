@@ -5,12 +5,12 @@
 //! and the menu bar take it for what it shows. It uses the Android root it was
 //! made from.
 
-use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
+use std::{fs, io};
 
 use crate::labels::Label;
 use crate::window::mac_icon;
@@ -27,6 +27,8 @@ const NAME: &str = "Contents/Resources/name";
 /// Which budwood made it.
 const MAKER: &str = "Contents/Resources/maker";
 const VULKAN: &str = "Contents/Frameworks/libMoltenVK.dylib";
+/// The attribute by which macOS knows what was downloaded.
+const DOWNLOADED: &CStr = c"com.apple.quarantine";
 /// Where Homebrew has that library.
 const HOMEBREW: [&str; 2] = [
     "/opt/homebrew/lib/libMoltenVK.dylib",
@@ -302,6 +304,23 @@ pub(crate) fn make(
     })
 }
 
+/// Copies a file of budwood's to `new`, which is not a download, even if
+/// budwood was. macOS would not open an app that is, as Apple has not checked
+/// it: it was made here.
+fn copy(file: &Path, new: &Path) -> io::Result<()> {
+    fs::copy(file, new)?;
+    let path = CString::new(new.as_os_str().as_bytes())?;
+    // SAFETY: both strings end with a NUL.
+    if unsafe { libc::removexattr(path.as_ptr(), DOWNLOADED.as_ptr(), 0) } == 0 {
+        return Ok(());
+    }
+    match io::Error::last_os_error() {
+        // It had no such mark.
+        error if error.raw_os_error() == Some(libc::ENOATTR) => Ok(()),
+        error => Err(error),
+    }
+}
+
 fn fill(
     bundle: &Path,
     program: &Path,
@@ -314,9 +333,9 @@ fn fill(
         let directory = bundle.join(part);
         fs::create_dir_all(directory.parent().expect("in a directory")).map_err(failed)?;
     }
-    fs::copy(program, bundle.join(PROGRAM)).map_err(failed)?;
+    copy(program, &bundle.join(PROGRAM)).map_err(failed)?;
     if let Some(vulkan) = &setup.vulkan {
-        fs::copy(vulkan, bundle.join(VULKAN)).map_err(failed)?;
+        copy(vulkan, &bundle.join(VULKAN)).map_err(failed)?;
         // Signed again, as what is in a bundle has to be.
         let library = bundle.join(VULKAN);
         let sign = ["--force", "--sign", "-"].map(OsStr::new);
@@ -375,6 +394,29 @@ mod tests {
         assert_eq!(file_name(" ../A:b\n", "a.b"), "-A-b");
         assert_eq!(file_name("..", "a.b"), "a.b");
         assert_eq!(file_name(&"x".repeat(201), "a.b"), "a.b");
+    }
+
+    #[test]
+    fn a_copy_of_a_download_is_none() {
+        let directory = std::env::temp_dir().join(format!("budwood-copy-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let [file, new] = ["file", "new"].map(|name| directory.join(name));
+        fs::write(&file, "what it has").unwrap();
+        copy(&file, &new).expect("it needs no mark");
+        let mark = ["-w", "com.apple.quarantine", "0081;0;Safari;"].map(OsStr::new);
+        run("/usr/bin/xattr", &[&mark[..], &[file.as_os_str()]].concat()).unwrap();
+        let is_marked = |path: &Path| {
+            let print = ["-p", "com.apple.quarantine"].map(OsStr::new);
+            run(
+                "/usr/bin/xattr",
+                &[&print[..], &[path.as_os_str()]].concat(),
+            )
+            .is_ok()
+        };
+        copy(&file, &new).unwrap();
+        assert_eq!((is_marked(&file), is_marked(&new)), (true, false));
+        assert_eq!(fs::read(&new).unwrap(), b"what it has");
+        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

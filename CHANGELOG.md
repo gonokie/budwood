@@ -643,6 +643,9 @@ then beta.
 
 ### Fixed
 
+- Mac apps that a downloaded budwood makes are not marked as downloads
+  themselves. macOS could refuse to open them
+  ([#527](https://github.com/gonokie/budwood/issues/527)).
 - Flutter apps that draw with Vulkan are seen whole. Parts of Saber's pages, or
   all of them, were blank: they were drawn as triangle fans, which Metal does
   not have. Programs are now told so

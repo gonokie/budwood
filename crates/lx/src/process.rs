@@ -69,6 +69,9 @@ pub(crate) struct Thread {
     pub(crate) nice: i32,
     /// Its scheduling policy (`sched_setscheduler`), inherited the same way.
     pub(crate) scheduling: Scheduling,
+    /// The CPUs it asked to run on (`sched_setaffinity`), inherited by new
+    /// threads. It is only kept: macOS does not let threads choose.
+    pub(crate) cpus: u64,
     /// Where to store 0 and wake a futex when the thread exits
     /// (`CLONE_CHILD_CLEARTID`, `set_tid_address`).
     pub(crate) clear_child_tid: u64,
@@ -240,6 +243,7 @@ impl Process {
                     filters: Default::default(),
                     nice: 0,
                     scheduling: Scheduling::default(),
+                    cpus: u64::MAX,
                     clear_child_tid: 0,
                     restart: None,
                     security: crate::selinux::SharedAttrs::default(),
@@ -543,6 +547,7 @@ impl Process {
             filters: parent.filters.clone(),
             nice,
             scheduling,
+            cpus: parent.cpus,
             clear_child_tid,
             restart: None,
             security: parent.security.inherit(),

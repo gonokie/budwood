@@ -49,6 +49,8 @@ enum Ask {
     Policy,
     /// The policy, if it is to change, and the priority.
     Schedule(Option<u64>, u32),
+    /// The CPUs to run on.
+    SetCpus(u64),
 }
 
 /// An [`Ask`] of another process's thread.
@@ -71,7 +73,10 @@ impl Elsewhere {
         if !process.has_thread(self.tid) {
             return Err(Errno::ESRCH);
         }
-        let changes = matches!(self.ask, Ask::SetNice(_) | Ask::Schedule(..));
+        let changes = matches!(
+            self.ask,
+            Ask::SetNice(_) | Ask::Schedule(..) | Ask::SetCpus(_)
+        );
         let user = process.credentials().uid;
         let same = [user.real, user.effective].contains(&self.caller.uid.effective);
         if changes && !same && !self.caller.capable(cap::SYS_NICE) {
@@ -245,6 +250,15 @@ impl Process {
             Ask::Schedule(policy, priority) => {
                 self.schedule(tid, policy, priority, caller).map(|()| 0)
             }
+            Ask::SetCpus(cpus) => {
+                // Those the Mac does not have are left out.
+                let cpus = cpus & cpu_mask();
+                if cpus == 0 {
+                    return Err(Errno::EINVAL);
+                }
+                self.thread_by_tid_mut(tid).cpus = cpus;
+                Ok(0)
+            }
         }
     }
 
@@ -327,9 +341,14 @@ impl Process {
 
     /// `getcpu(cpu, node)`. Which of the Mac's CPUs a thread runs on is not
     /// known, and changes. Programs ask so as to keep threads out of each
-    /// other's way, for which each thread has a CPU here.
+    /// other's way, for which each thread has a CPU here, of those it asked
+    /// to run on.
     pub(super) fn sys_getcpu(&mut self, cpu: u64, node: u64) -> SysResult {
-        let of_thread = self.current_tid() % cpu_mask().count_ones();
+        let cpus = self.thread().cpus & cpu_mask();
+        let skipped = self.current_tid() % cpus.count_ones();
+        // Without its lowest ones, the next is.
+        let rest = (0..skipped).fold(cpus, |cpus, _| cpus & (cpus - 1));
+        let of_thread = rest.trailing_zeros();
         for (at, value) in [(cpu, of_thread), (node, 0)] {
             if at != 0 {
                 self.mm.write_user(at, &value.to_le_bytes())?;
@@ -355,9 +374,30 @@ impl Process {
         if len < CPUMASK_SIZE || !len.is_multiple_of(CPUMASK_SIZE) {
             return Err(Errno::EINVAL.into());
         }
-        self.mm.write_user(mask, &cpu_mask().to_le_bytes())?;
+        let tid = match (pid & 0xffff_ffff) as u32 {
+            0 => self.current_tid(),
+            tid => tid,
+        };
+        let cpus = self.thread_by_tid(tid).cpus & cpu_mask();
+        self.mm.write_user(mask, &cpus.to_le_bytes())?;
         // Linux copies only its own mask's size and returns that.
         Ok(CPUMASK_SIZE)
+    }
+
+    /// `sched_setaffinity(pid, len, mask)`. A thread is told of the CPUs it
+    /// asked for, but macOS still chooses.
+    pub(super) fn sys_sched_setaffinity(
+        &mut self,
+        pid: u64,
+        len: u64,
+        mask: u64,
+    ) -> Result<SyscallResult, SysError> {
+        let mut cpus = [0; 8];
+        // A shorter mask has no more CPUs, and what is after is ignored.
+        // The length is an `unsigned int`.
+        let len = usize::try_from((len & 0xffff_ffff).min(CPUMASK_SIZE)).expect("at most 8");
+        self.mm.read_user(mask, &mut cpus[..len])?;
+        self.ask_priority(pid, Ask::SetCpus(u64::from_le_bytes(cpus)))
     }
 
     /// The threads `which` and `who` name, as `getpriority` and
@@ -420,8 +460,8 @@ impl Process {
         result
     }
 
-    /// [`Self::ask_thread`] for the priority calls, which know no thread by a
-    /// negative ID, where the scheduling calls refuse it.
+    /// [`Self::ask_thread`] for the priority and affinity calls, which know no
+    /// thread by a negative ID, where the scheduling calls refuse it.
     fn ask_priority(&mut self, who: u64, ask: Ask) -> Result<SyscallResult, SysError> {
         if who >> 31 & 1 != 0 {
             return Err(Errno::ESRCH.into());
@@ -702,6 +742,10 @@ mod tests {
         let batch = [who, SCHED_BATCH, scratch];
         assert_eq!(done(&mut p, nr::SCHED_SETSCHEDULER, batch), 0);
         assert_eq!(done(&mut p, nr::SCHED_GETSCHEDULER, [who, 0, 0]), 3);
+        p.mm.write_user(scratch + 8, &1_u64.to_le_bytes()).unwrap();
+        let first = [who, 8, scratch + 8];
+        assert_eq!(done(&mut p, nr::SCHED_SETAFFINITY, first), 0);
+        assert_eq!(other.lock().unwrap().thread_by_tid(tid).cpus, 1);
 
         let negative = [PRIO_PROCESS, 0xffff_ffff, 0];
         assert_eq!(done(&mut p, nr::GETPRIORITY, negative), ESRCH);
@@ -716,6 +760,7 @@ mod tests {
         let six = [PRIO_PROCESS, who, 6];
         assert_eq!(done(&mut p, nr::SETPRIORITY, six), EPERM);
         assert_eq!(done(&mut p, nr::SCHED_SETSCHEDULER, batch), EPERM);
+        assert_eq!(done(&mut p, nr::SCHED_SETAFFINITY, first), EPERM);
         assert_eq!(done(&mut p, nr::GETPRIORITY, six), 15);
         p.set_credentials(Credentials::new(0, 0));
         assert_eq!(done(&mut p, nr::SETPRIORITY, lower), 0, "root may");
@@ -1016,6 +1061,74 @@ mod tests {
             p.syscall(nr::SCHED_GETAFFINITY, [0, 8, 0x10, 0, 0, 0]),
             err(Errno::EFAULT)
         );
+    }
+
+    #[test]
+    fn a_thread_keeps_the_cpus_it_asked_for() {
+        let (mut p, scratch) = process();
+        let all = cpu_mask();
+        let set = |p: &mut Process, pid: u64, len: u64, cpus: u64| {
+            p.mm.write_user(scratch, &cpus.to_le_bytes()).unwrap();
+            p.syscall(nr::SCHED_SETAFFINITY, [pid, len, scratch, 0, 0, 0])
+        };
+        let get = |p: &mut Process, pid: u64| {
+            let args = [pid, 8, scratch, 0, 0, 0];
+            assert_eq!(p.syscall(nr::SCHED_GETAFFINITY, args), ret(8));
+            let mut cpus = [0; 8];
+            p.mm.read_user(scratch, &mut cpus).unwrap();
+            u64::from_le_bytes(cpus)
+        };
+        // What it was told, given back, as .NET does.
+        assert_eq!(set(&mut p, 0, 8, all), ret(0));
+        assert_eq!(get(&mut p, 0), all);
+        assert_eq!(set(&mut p, 0, 128, u64::MAX), ret(0));
+        assert_eq!(get(&mut p, 0), all, "only those there are");
+
+        let older = u64::from(p.add_thread(0));
+        assert_eq!(set(&mut p, 0, 1, 0xff01), ret(0));
+        assert_eq!(get(&mut p, 0), 1, "of a short mask, no more than it has");
+        assert_eq!(get(&mut p, older), all, "another thread's stay");
+        let newer = u64::from(p.add_thread(0));
+        assert_eq!(get(&mut p, newer), 1, "a new thread has its creator's");
+        assert_eq!(set(&mut p, older, 8, 1), ret(0));
+        assert_eq!(get(&mut p, older), 1);
+
+        for (len, cpus) in [(8, 0), (0, 1), (1, 0x100)] {
+            let none = err(Errno::EINVAL);
+            assert_eq!(set(&mut p, 0, len, cpus), none, "{len} {cpus:x}");
+        }
+        if all != u64::MAX {
+            assert_eq!(set(&mut p, 0, 8, !all), err(Errno::EINVAL));
+        }
+        assert_eq!(get(&mut p, 0), 1, "a refusal changes nothing");
+        for pid in [7, u64::MAX] {
+            assert_eq!(set(&mut p, pid, 8, 1), err(Errno::ESRCH));
+        }
+        let nowhere = [0, 8, 0x10, 0, 0, 0];
+        assert_eq!(
+            p.syscall(nr::SCHED_SETAFFINITY, nowhere),
+            err(Errno::EFAULT)
+        );
+    }
+
+    #[test]
+    fn a_thread_is_on_a_cpu_it_asked_for() {
+        let (mut p, scratch) = process();
+        let all = cpu_mask();
+        for cpu in 0..all.count_ones() {
+            for more in [0, 1, 1 << (all.count_ones() - 1)] {
+                let cpus = 1_u64 << cpu | more;
+                p.thread_mut().cpus = cpus;
+                let args = [scratch, 0, 0, 0, 0, 0];
+                assert_eq!(p.syscall(nr::GETCPU, args), ret(0));
+                let mut on = [0; 4];
+                p.mm.read_user(scratch, &mut on).unwrap();
+                let on = u32::from_le_bytes(on);
+                assert!(cpus >> on & 1 == 1, "{on} is not of {cpus:b}");
+                let ones = (cpus & ((1 << on) - 1)).count_ones();
+                assert_eq!(ones, p.current_tid() % cpus.count_ones());
+            }
+        }
     }
 
     #[test]

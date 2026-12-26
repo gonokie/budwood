@@ -14,6 +14,7 @@ use crate::driver::OWN;
 use crate::host::Arguments;
 use crate::registry::{Object, STRUCTS};
 use crate::table::{Function, Kind, Len, Param, Struct, To};
+use crate::template::Entry;
 
 /// The most one call may copy: far more than programs pass in one.
 const MOST: usize = 64 << 20;
@@ -36,6 +37,9 @@ const DESCRIPTORS: [usize; 3] = [40, 48, 56];
 /// Where a `VkDescriptorImageInfo` has its sampler, and its view.
 const SAMPLER: usize = 0;
 const VIEW: usize = 8;
+
+/// The type of descriptors that are plain bytes.
+const INLINE_BYTES: u64 = 1_000_138_000;
 
 /// Which of [`DESCRIPTORS`] a descriptor of type `kind` uses, if any, and
 /// which part of a `VkDescriptorImageInfo` it does not.
@@ -222,6 +226,15 @@ fn number(bytes: &[u8], at: usize, wide: bool) -> u64 {
 
 fn put(bytes: &mut [u8], at: usize, value: u64) {
     bytes[at..at + 8].copy_from_slice(&value.to_ne_bytes());
+}
+
+/// What the pointer at `at` in a `VkWriteDescriptorSet` points to.
+fn descriptors(at: usize) -> Option<To> {
+    let fields = STRUCTS[structure(WRITE_DESCRIPTOR_SET)?].fields;
+    fields.iter().find_map(|&(field, kind)| match kind {
+        Kind::Pointer(to, _) if field == at => Some(to),
+        _ => None,
+    })
 }
 
 /// The structure whose `sType` is `kind`, by its index.
@@ -414,6 +427,57 @@ impl<'a> Call<'a> {
     fn keep(&mut self, bytes: &[u8]) -> usize {
         self.blocks.push(Block::new(bytes));
         self.blocks.len() - 1
+    }
+
+    /// Copies the descriptors at `at`, which are laid out as `entries` say,
+    /// and gives the copy's address. What is between them is copied as it is.
+    pub(crate) fn descriptors(&mut self, at: u64, entries: &[Entry]) -> Result<u64, Refused> {
+        let mut parts = Vec::with_capacity(entries.len());
+        let mut end = 0;
+        for entry in entries.iter().filter(|entry| entry.count > 0) {
+            let (used, unused) = descriptor(entry.kind);
+            let to = match (used, entry.kind) {
+                (Some(at), _) => Some(descriptors(at).ok_or(Refused)?),
+                (None, INLINE_BYTES) => None,
+                (None, _) => return Err(Refused),
+            };
+            // Of plain bytes, the count is of those, and there is no stride.
+            let last = match to {
+                Some(to) => (entry.count - 1)
+                    .checked_mul(entry.stride)
+                    .and_then(|last| last.checked_add(size(to) as u64)),
+                None => Some(entry.count),
+            };
+            let last = last.and_then(|last| last.checked_add(entry.offset));
+            end = end.max(last.ok_or(Refused)?);
+            // All may be in one place, so what is copied does not bound them.
+            let most = entry.count.saturating_mul(to.map_or(1, size) as u64);
+            if most > MOST as u64 {
+                return Err(Refused);
+            }
+            parts.extend(to.map(|to| (entry, to, unused)));
+        }
+        let mut bytes = self.read(at, usize::try_from(end).map_err(|_| Refused)?)?;
+        for (entry, to, unused) in parts {
+            self.unused = unused;
+            for i in 0..entry.count {
+                // Within the copy, whose size is a `usize`.
+                let at = usize::try_from(entry.offset + i * entry.stride).map_err(|_| Refused)?;
+                match to {
+                    To::Structs(index) => {
+                        let structure = &STRUCTS[index];
+                        self.fix(&mut bytes[at..at + structure.size], structure, false, 0)?;
+                    }
+                    To::Handles(object, null) => {
+                        let host = self.handle(object, null, number(&bytes, at, true))?;
+                        put(&mut bytes, at, host);
+                    }
+                    To::Bytes(_) | To::Texts => return Err(Refused),
+                }
+            }
+        }
+        let block = self.keep(&bytes);
+        Ok(self.blocks[block].address())
     }
 
     /// Copies the string at `at`, with its NUL.

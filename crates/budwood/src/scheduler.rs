@@ -27,6 +27,7 @@ const PREEMPT_QUANTUM: Duration = Duration::from_millis(5);
 pub(crate) struct ThreadContext {
     pub(crate) pid: u32,
     pub(crate) tid: Tid,
+    pub(crate) exec_gen: u64,
     pub(crate) process: Arc<Mutex<Process>>,
     pub(crate) regs: Box<UserRegs>,
     pub(crate) tpidr_el0: u64,
@@ -683,6 +684,7 @@ mod tests {
         ThreadContext {
             pid: tid,
             tid,
+            exec_gen: 0,
             process: Arc::new(Mutex::new(proc)),
             regs: Box::new(UserRegs::default()),
             tpidr_el0: 0,

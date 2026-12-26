@@ -974,6 +974,13 @@ mod tests {
         // and frees the worker TID.
         let worker = p.add_thread(0);
         assert_eq!(p.thread_count(), 2);
+        assert_eq!(p.exec_gen(), 0);
+        // Trace the non-leader and exec from it: its trace record must move to
+        // the surviving leader PID, and `exec_gen` must advance.
+        let tracer_pid = 999;
+        kernel.trace(worker, tracer_pid);
+        p.switch_to(worker);
+        p.thread_mut().tracee = Some(Box::new(crate::syscall::Tracee::new(tracer_pid, 0)));
 
         // Successful execve through a #! script.
         write_cstr(&mut p, scratch + 0x400, b"/script");
@@ -988,13 +995,19 @@ mod tests {
             Ok(SyscallResult::Exec(loaded)) => loaded,
             other => panic!("expected Exec, got {other:?}"),
         };
+        assert_eq!(p.exec_gen(), 1);
+        assert_eq!(kernel.traced_by(tracer_pid), vec![IDS.pid]);
+        assert!(p.thread().tracee.is_some());
+        // If an untraced non-leader later execs, the leader's trace record is cleared.
+        let untraced = p.add_thread(0);
+        p.switch_to(untraced);
         assert_eq!(loaded.entry, 0x40_0000);
         assert_eq!(p.exe(), b"/prog");
         assert_eq!(&p.leader().name[..7], b"script\0", "not its interpreter");
         assert_eq!(p.cmdline(), b"/prog\0-v\0/script\0arg1\0");
         names_written_over_the_arguments(&mut p, loaded.args);
-        assert_eq!(p.thread_count(), 1);
-        assert_eq!(p.current_tid(), IDS.pid);
+        assert_eq!(p.thread_count(), 2);
+        assert_eq!(p.current_tid(), untraced);
         kernel.set_next_id_for_test(worker);
         assert_eq!(kernel.alloc_id(), worker, "execve freed worker TID");
         kernel.release_id(worker);
@@ -1023,6 +1036,10 @@ mod tests {
             Ok(SyscallResult::Exec(loaded)) => loaded,
             other => panic!("expected Exec via AT_EMPTY_PATH, got {other:?}"),
         };
+        assert_eq!(p.exec_gen(), 2);
+        assert_eq!(p.thread_count(), 1);
+        assert_eq!(p.current_tid(), IDS.pid);
+        assert!(kernel.traced_by(tracer_pid).is_empty());
         assert_eq!(&p.leader().name[..5], b"prog\0");
         assert_eq!(loaded2.entry, 0x40_0000);
 

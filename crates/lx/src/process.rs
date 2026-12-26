@@ -192,6 +192,10 @@ pub struct Process {
     /// What the current call reads of other processes.
     pub(crate) others: crate::procfs::Others,
     pub(crate) keeper: crate::syscall::Asking,
+    /// Incremented on every successful `execve` so pre-exec thread contexts
+    /// (including the original leader when a non-leader calls `execve`) exit
+    /// instead of resuming with freed page tables.
+    exec_gen: u64,
 }
 
 impl Process {
@@ -267,7 +271,13 @@ impl Process {
             args: (0, 0),
             others: crate::procfs::Others::default(),
             keeper: crate::syscall::Asking::default(),
+            exec_gen: 0,
         })
+    }
+
+    /// Monotonic counter incremented on every successful `execve`.
+    pub fn exec_gen(&self) -> u64 {
+        self.exec_gen
     }
 
     /// The kernel the process belongs to.
@@ -774,6 +784,7 @@ impl Process {
             args: self.args,
             others: crate::procfs::Others::default(),
             keeper: crate::syscall::Asking::default(),
+            exec_gen: 0,
         })
     }
 
@@ -824,14 +835,21 @@ impl Process {
         survivor.signals.altstack = Default::default();
         survivor.clear_child_tid = 0;
         survivor.restart = None;
+        let survivor_tracer = survivor.tracee.as_ref().map(|tracee| tracee.tracer());
         for &tid in self.threads.keys() {
             if tid != self.ids.pid {
                 self.kernel.release_id(tid);
             }
         }
+        if let Some(tracer) = survivor_tracer {
+            self.kernel.trace(self.ids.pid, tracer);
+        } else {
+            self.kernel.untrace(self.ids.pid);
+        }
         self.threads.clear();
         self.threads.insert(self.ids.pid, survivor);
         self.current = self.ids.pid;
+        self.exec_gen = self.exec_gen.wrapping_add(1);
         self.interrupt_all();
         self.vendor = None;
         self.blocked.clear();

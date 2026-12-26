@@ -459,6 +459,7 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     scheduler.add_thread(Ready::Run(ThreadContext {
         pid: root_pid,
         tid: root_pid,
+        exec_gen: 0,
         process: Arc::clone(&process),
         regs: main_regs,
         tpidr_el0: 0,
@@ -1098,6 +1099,7 @@ impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
         &self,
         pid: u32,
         tid: Tid,
+        exec_gen: u64,
         process_arc: &'p Arc<Mutex<Process>>,
     ) -> Option<MutexGuard<'p, Process>> {
         if self.shared.scheduler.is_process_dead(pid) {
@@ -1105,7 +1107,7 @@ impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
             return None;
         }
         let mut process = lock(process_arc);
-        if !process.has_thread(tid) {
+        if process.exec_gen() != exec_gen || !process.has_thread(tid) {
             drop(process);
             self.shared.scheduler.finish_thread();
             return None;
@@ -1118,22 +1120,26 @@ impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
         &mut self,
         ctx: &ThreadContext,
         process_arc: &'p Arc<Mutex<Process>>,
-        locked: Option<(MutexGuard<'p, Process>, Option<u64>)>,
+        process: MutexGuard<'p, Process>,
+        after_block: Option<Option<u64>>,
     ) -> Result<Option<Outcome>, RunError> {
+        // Load guest context and register as running while holding `process` so
+        // a concurrent `execve` cannot free `ctx.ttbr0` or collide on `tid`.
         self.load_context(ctx)?;
         let mut exit_loop = ExitLoop::new(
             self.shared,
             self.scope,
             ctx.pid,
             ctx.tid,
+            ctx.exec_gen,
             process_arc,
             self.vcpu,
             &mut self.loaded_ttbr,
             self.slot,
         );
-        let res = match locked {
-            Some((process, syscall)) => exit_loop.run_after_block(process, syscall),
-            None => exit_loop.run_loaded(),
+        let res = match after_block {
+            Some(syscall) => exit_loop.run_after_block(process, syscall),
+            None => exit_loop.run_loaded(process),
         };
         exit_loop.cleanup();
         res
@@ -1142,12 +1148,13 @@ impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
     fn run_ready(&mut self, ready: Ready) -> Result<Option<Outcome>, RunError> {
         match ready {
             Ready::Run(ctx) => {
-                if self.shared.scheduler.is_process_dead(ctx.pid) {
-                    self.shared.scheduler.finish_thread();
-                    return Ok(None);
-                }
                 let process_arc = Arc::clone(&ctx.process);
-                self.run_exit_loop(&ctx, &process_arc, None)
+                let Some(process) =
+                    self.lock_live_thread(ctx.pid, ctx.tid, ctx.exec_gen, &process_arc)
+                else {
+                    return Ok(None);
+                };
+                self.run_exit_loop(&ctx, &process_arc, process, None)
             }
             Ready::FinishSyscall {
                 mut ctx,
@@ -1156,9 +1163,10 @@ impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
                 arg0,
                 call,
             } => {
-                let (pid, tid) = (ctx.pid, ctx.tid);
+                let (pid, tid, exec_gen) = (ctx.pid, ctx.tid, ctx.exec_gen);
                 let process_arc = Arc::clone(&ctx.process);
-                let Some(mut process) = self.lock_live_thread(pid, tid, &process_arc) else {
+                let Some(mut process) = self.lock_live_thread(pid, tid, exec_gen, &process_arc)
+                else {
                     return Ok(None);
                 };
                 let result = Ok(process.finish_block(&block, end));
@@ -1223,11 +1231,12 @@ impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
                     }
                 };
                 ctx.regs.x[0] = value;
-                self.run_exit_loop(&ctx, &process_arc, Some((process, Some(arg0))))
+                self.run_exit_loop(&ctx, &process_arc, process, Some(Some(arg0)))
             }
             Ready::FinishPageWait { ctx } => {
                 let process_arc = Arc::clone(&ctx.process);
-                let Some(mut process) = self.lock_live_thread(ctx.pid, ctx.tid, &process_arc)
+                let Some(mut process) =
+                    self.lock_live_thread(ctx.pid, ctx.tid, ctx.exec_gen, &process_arc)
                 else {
                     return Ok(None);
                 };
@@ -1235,7 +1244,7 @@ impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
                 if self.shared.stopping() {
                     return Ok(None);
                 }
-                self.run_exit_loop(&ctx, &process_arc, Some((process, None)))
+                self.run_exit_loop(&ctx, &process_arc, process, Some(None))
             }
         }
     }
@@ -1246,6 +1255,7 @@ struct ExitLoop<'a, 'scope, 'env, 'vm> {
     scope: &'scope Scope<'scope, 'env>,
     pid: u32,
     tid: Tid,
+    exec_gen: u64,
     process: &'a Arc<Mutex<Process>>,
     vcpu: &'a mut Vcpu<'vm>,
     loaded_ttbr: &'a mut u64,
@@ -1293,6 +1303,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
         scope: &'scope Scope<'scope, 'env>,
         pid: u32,
         tid: Tid,
+        exec_gen: u64,
         process: &'a Arc<Mutex<Process>>,
         vcpu: &'a mut Vcpu<'vm>,
         loaded_ttbr: &'a mut u64,
@@ -1303,6 +1314,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             scope,
             pid,
             tid,
+            exec_gen,
             process,
             vcpu,
             loaded_ttbr,
@@ -1395,6 +1407,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
         Ok(ThreadContext {
             pid: self.pid,
             tid: self.tid,
+            exec_gen: self.exec_gen,
             process: Arc::clone(self.process),
             regs: Box::new(self.read_user_regs()?),
             tpidr_el0: self.vcpu.sys_reg(SysReg::TPIDR_EL0)?,
@@ -1425,13 +1438,21 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             return None;
         }
         let mut process = lock(self.process);
-        if !process.has_thread(self.tid) {
+        if process.exec_gen() != self.exec_gen || !process.has_thread(self.tid) {
             drop(process);
             self.unmark_running();
             self.shared.scheduler.finish_thread();
             return None;
         }
         process.switch_to(self.tid);
+        Some(process)
+    }
+
+    /// Relocks `self.process` and, only if this thread still belongs to the
+    /// current exec generation, registers it in `scheduler.running`.
+    fn relock_and_mark_running(&mut self) -> Option<MutexGuard<'a, Process>> {
+        let process = self.relock_live()?;
+        self.mark_running();
         Some(process)
     }
 
@@ -1446,8 +1467,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
         self.unmark_running();
         drop(process);
         let done = work();
-        self.mark_running();
-        Some((self.relock_live()?, done))
+        Some((self.relock_and_mark_running()?, done))
     }
 
     /// Parks this thread while its process is stopped by job control (caller
@@ -1480,36 +1500,24 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
         self.park_unlocked(stop_signal)
     }
 
-    fn run_loaded(&mut self) -> Result<Option<Outcome>, RunError> {
+    fn run_loaded(
+        &mut self,
+        mut process: MutexGuard<'a, Process>,
+    ) -> Result<Option<Outcome>, RunError> {
         if self.shared.stopping() {
             return Ok(None);
         }
-        if self.shared.scheduler.is_process_dead(self.pid) {
-            self.shared.scheduler.finish_thread();
-            return Ok(None);
-        }
-        // Register in `running` before checking signals so any signal sent
-        // after we unlock `process` is guaranteed to kick this vCPU.
+        // Register in `running` while holding `process` before checking signals
+        // so any signal sent after we unlock `process` is guaranteed to kick
+        // this vCPU and no stale pre-exec thread can collide on `tid`.
         self.mark_running();
-        let next = {
-            let mut process = lock(self.process);
-            if !process.has_thread(self.tid) {
-                drop(process);
-                self.unmark_running();
-                self.shared.scheduler.finish_thread();
-                return Ok(None);
-            }
-            process.switch_to(self.tid);
-            if self.shared.scheduler.is_process_stopped(self.pid) {
-                self.park_for_job_stop(process, None)?
-            } else {
-                match self.deliver_signals(&mut process, None)? {
-                    SignalAction::Continue => self.resume_unless_traced(process)?,
-                    SignalAction::Stop(outcome) => Next::Stop(outcome),
-                    SignalAction::JobStop(signal) => {
-                        self.park_for_job_stop(process, Some(signal))?
-                    }
-                }
+        let next = if self.shared.scheduler.is_process_stopped(self.pid) {
+            self.park_for_job_stop(process, None)?
+        } else {
+            match self.deliver_signals(&mut process, None)? {
+                SignalAction::Continue => self.resume_unless_traced(process)?,
+                SignalAction::Stop(outcome) => Next::Stop(outcome),
+                SignalAction::JobStop(signal) => self.park_for_job_stop(process, Some(signal))?,
             }
         };
         match next {
@@ -1995,8 +2003,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                 self.shared
                     .scheduler
                     .membarrier(self.shared.vm, self.pid, self.tid)?;
-                self.mark_running();
-                let Some(relocked) = self.relock_live() else {
+                let Some(relocked) = self.relock_and_mark_running() else {
                     return Ok(Next::Leave);
                 };
                 process = relocked;
@@ -2030,6 +2037,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             Ok(SyscallResult::Exec(loaded)) => {
                 let retired = process.take_retired_mm();
                 let new_ttbr = process.mm.translation_table_base();
+                let new_exec_gen = process.exec_gen();
                 drop(process);
                 let old_tid = self.tid;
                 self.unmark_running();
@@ -2041,7 +2049,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                     return Ok(Next::Leave);
                 }
                 self.tid = self.pid;
-                self.mark_running();
+                self.exec_gen = new_exec_gen;
                 self.vcpu.set_sys_reg(SysReg::TTBR0_EL1, new_ttbr)?;
                 *self.loaded_ttbr = new_ttbr;
                 let fresh_regs = UserRegs {
@@ -2058,6 +2066,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                 (self.flush, self.last_flush) = (None, 0);
                 let mut process = lock(self.process);
                 process.switch_to(self.tid);
+                self.mark_running();
                 return self.resume(&mut process);
             }
             Ok(SyscallResult::Signal(ext)) => {
@@ -2085,8 +2094,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                     }
                     SignalOutcome::Delivered | SignalOutcome::Continued => {}
                 }
-                self.mark_running();
-                let Some(relocked) = self.relock_live() else {
+                let Some(relocked) = self.relock_and_mark_running() else {
                     return Ok(Next::Leave);
                 };
                 process = relocked;
@@ -2166,6 +2174,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
         self.shared.scheduler.add_thread(Ready::Run(ThreadContext {
             pid: self.pid,
             tid,
+            exec_gen: self.exec_gen,
             process: Arc::clone(self.process),
             regs,
             tpidr_el0,
@@ -2202,13 +2211,15 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                     .membarrier(self.shared.vm, self.pid, self.tid)?;
             }
             self.run_sync_flush()?;
-            self.mark_running();
             let mut parent = lock(self.process);
             if let Some(f) = flush {
                 parent.mm.finish_flush(f);
             }
             if let Some(f) = self.flush.take() {
                 parent.mm.finish_flush(f);
+            }
+            if parent.exec_gen() == self.exec_gen && parent.has_thread(self.tid) {
+                self.mark_running();
             }
         }
 
@@ -2221,6 +2232,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
         self.shared.scheduler.add_thread(Ready::Run(ThreadContext {
             pid: info.pid,
             tid: info.pid,
+            exec_gen: 0,
             process: child_arc,
             regs: child_regs,
             tpidr_el0: child_tls,
@@ -2462,6 +2474,7 @@ impl<'env> Shared<'env> {
         self.scheduler.add_thread(Ready::Run(ThreadContext {
             pid,
             tid: pid,
+            exec_gen: 0,
             process,
             regs: Box::new(UserRegs {
                 pc: loaded.entry,

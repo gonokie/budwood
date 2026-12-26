@@ -19,4 +19,5 @@ mod memory;
 #[allow(clippy::unreadable_literal, reason = "Vulkan's numbers")]
 pub mod registry;
 pub mod table;
+mod template;
 pub mod wait;

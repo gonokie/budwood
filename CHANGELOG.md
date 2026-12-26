@@ -10,6 +10,9 @@ then beta.
 
 ### Added
 
+- Programs can update Vulkan descriptors by template, which the driver said it
+  could do but had no function for. Games made with Unity need it
+  ([#476](https://github.com/gonokie/budwood/issues/476)).
 - Programs can wait with `pselect6`, which is what `select` calls, and are told
   of a 64th less memory than there is, as Linux keeps some for itself. Unreal
   Engine games start and connect with these

@@ -10,6 +10,7 @@ use crate::marshal::{Call, Handles, HostMemory, Memory};
 use crate::memory::{self, Host, Shared, has_memory};
 use crate::registry::{EXTENSIONS, FUNCTIONS, Object};
 use crate::table::{Function, Gives, Param, To};
+use crate::template;
 use crate::wait::{Wait, Waits};
 
 /// `VK_SUCCESS`.
@@ -130,14 +131,14 @@ impl Handles for Objects {
 }
 
 impl Objects {
-    /// Forgets `guest`, and all that went with it; those that have memory
-    /// here are added to `gone`.
+    /// Forgets `guest`, and all that went with it; those that more is kept
+    /// of here are added to `gone`.
     fn forget(&mut self, guest: u64, gone: &mut Vec<u64>) {
         if let Some(owned) = self.owned.remove(&guest) {
             if let Some(others) = self.children.get_mut(&owned.parent) {
                 others.remove(&guest);
             }
-            if has_memory(owned.object) {
+            if has_memory(owned.object) || owned.object == Object::DescriptorUpdateTemplate {
                 gone.push(guest);
             }
         }
@@ -203,6 +204,9 @@ pub struct Driver {
     /// The hardware buffers whose memory the program has as Vulkan's, by its
     /// `VkDeviceMemory`.
     imports: HashMap<u64, Box<dyn HostMemory>>,
+    /// How each template of descriptors lays them out, by its
+    /// `VkDescriptorUpdateTemplate`.
+    templates: HashMap<u64, Vec<template::Entry>>,
     /// What the last call has still to wait for.
     wait: Option<Wait>,
     /// The pipelines being made, by the number of the call.
@@ -226,6 +230,7 @@ impl Driver {
             shared: HashMap::new(),
             buffers: HashMap::new(),
             imports: HashMap::new(),
+            templates: HashMap::new(),
             wait: None,
             builds: HashMap::new(),
             build: None,
@@ -258,6 +263,7 @@ impl Driver {
             .params
             .iter()
             .any(|&param| matches!(param, Param::Unknown));
+        let whole = whole || template::updates(FUNCTIONS[index].name);
         let own = matches!(
             FUNCTIONS[index].name,
             "vkGetSwapchainGrallocUsageANDROID"
@@ -405,6 +411,9 @@ impl Driver {
             _ => {}
         }
         let entry = self.entry(index)?;
+        if template::updates(function.name) {
+            return self.update(memory, entry, &given);
+        }
         let host = self.host();
         let (types, pixels) = match function.name {
             "vkAllocateMemory" => {
@@ -421,6 +430,11 @@ impl Driver {
         let arguments = call.arguments(function, &given).ok()?;
         let info = arguments.whole[1];
         let (mut shared, mut about_buffers) = (None, false);
+        let entries = if template::makes(function.name) {
+            Some(template::entries(&call, info).ok()?)
+        } else {
+            None
+        };
         match (function.name, &pixels) {
             ("vkCreateDevice", _) => memory::enable(&mut call, info).ok()?,
             ("vkAllocateMemory", None) => {
@@ -504,6 +518,8 @@ impl Driver {
             self.shared.extend(shared.map(|shared| (made, shared)));
             self.buffers.extend(buffer.map(|buffer| (made, buffer)));
             self.imports.extend(import.map(|import| (made, import)));
+            self.templates
+                .extend(entries.map(|entries| (made, entries)));
         }
         self.after(memory, function, &given, &passed);
         finished.ok()?;
@@ -555,6 +571,29 @@ impl Driver {
         })
     }
 
+    /// `vkUpdateDescriptorSetWithTemplate`, the host's `entry`, of a device,
+    /// a set, a template and where the descriptors are.
+    fn update(&mut self, memory: &mut dyn Memory, entry: Entry, given: &[u64]) -> Option<u64> {
+        let [device, set, template, at] = *given else {
+            return None;
+        };
+        let entries = self.templates.get(&template)?;
+        let mut arguments = Arguments::default();
+        arguments.whole[..3].copy_from_slice(&[
+            self.objects.host(Object::Device, device)?,
+            self.objects.host(Object::DescriptorSet, set)?,
+            self.objects
+                .host(Object::DescriptorUpdateTemplate, template)?,
+        ]);
+        let mut call = Call::new(memory, &mut self.objects);
+        arguments.whole[3] = call.descriptors(at, entries).ok()?;
+        // SAFETY: the function is the host's, and its arguments are of its
+        // own objects and of a copy that lives until `call` goes, with all
+        // that the template says is there.
+        unsafe { self.library.call(entry, &arguments) };
+        Some(0)
+    }
+
     /// What a call to `function` changes here.
     fn after(
         &mut self,
@@ -580,6 +619,7 @@ impl Driver {
             let device = self.objects.host(Object::Device, given[0]);
             for guest in gone {
                 self.imports.remove(&guest);
+                self.templates.remove(&guest);
                 if let Some(shared) = self.shared.remove(&guest) {
                     memory.unshare(shared.at, shared.host.size());
                 }
@@ -1302,6 +1342,23 @@ mod tests {
         ask(format!("destroy pipeline {pipeline:x} of {device:x}"));
     }
 
+    extern "C" fn create_template(_: u64, info: u64, _: u64, to: u64) -> i32 {
+        let (count, layout) = (peek::<u32>(info + 20), peek::<u64>(info + 40));
+        ask(format!("template of {count} for {layout:x}"));
+        poke(to, 0x7000u64);
+        0
+    }
+
+    extern "C" fn destroy_template(_: u64, template: u64, _: u64) {
+        ask(format!("destroy template {template:x}"));
+    }
+
+    /// Tells the first 19 words there are.
+    extern "C" fn update_with(device: u64, set: u64, template: u64, data: u64) {
+        let words: Vec<u64> = (0..19).map(|i| peek(data + 8 * i)).collect();
+        ask(format!("{device:x} {set:x} {template:x} {words:x?}"));
+    }
+
     extern "C" fn destroy_module(_: u64, module: u64, _: u64) {
         let making = MAKING.load(Ordering::SeqCst);
         ask(format!("destroy module {module:x}, in use: {making}"));
@@ -1340,6 +1397,9 @@ mod tests {
             b"vkEnumerateInstanceVersion" => version as *const c_void,
             b"vkEnumeratePhysicalDeviceGroups" => groups as *const c_void,
             b"vkResetDescriptorPool" => reset as *const c_void,
+            b"vkCreateDescriptorUpdateTemplate" => create_template as *const c_void,
+            b"vkDestroyDescriptorUpdateTemplate" => destroy_template as *const c_void,
+            b"vkUpdateDescriptorSetWithTemplate" => update_with as *const c_void,
             b"vkCmdUpdateBuffer" => update as *const c_void,
             b"vkCreateInstance" => create_instance as *const c_void,
             b"vkEnumeratePhysicalDevices" => enumerate as *const c_void,
@@ -1742,17 +1802,12 @@ mod tests {
             "vkGetSwapchainGrallocUsageANDROID",
             "vkAcquireImageANDROID",
             "vkQueueSignalReleaseImageANDROID",
+            "vkUpdateDescriptorSetWithTemplate",
         ] {
             assert!(p.offered(device, name), "{name}");
         }
-        // The host's lacks it; the tables cannot describe it; none is so
-        // called.
-        for name in [
-            "vkCreateEvent",
-            "vkUpdateDescriptorSetWithTemplate",
-            "vkNothing",
-            "",
-        ] {
+        // The host's lacks it, though the driver knows it; none is so called.
+        for name in ["vkCreateEvent", "vkNothing", ""] {
             assert!(!p.offered(device, name), "{name}");
         }
         assert_eq!(p.driver.offered(&mut p.memory, device, 0), None);
@@ -2520,6 +2575,110 @@ mod tests {
         assert!(copied(&mut p, "VkWriteDescriptorSet", &words).is_ok());
         let words = [35, 0, 0, 0, 1 << 32 | 1, image, 0, 0];
         assert_eq!(copied(&mut p, "VkWriteDescriptorSet", &words), Err(Refused));
+    }
+
+    impl Program {
+        /// A template of `entries`: how many, of what type, where, and how
+        /// far apart.
+        fn template(&mut self, device: u64, entries: &[[u64; 4]]) -> Result<u64, u64> {
+            let layout = Object::DescriptorSetLayout;
+            let objects = &mut self.driver.objects;
+            let layout = objects.guest(&mut self.memory, layout, 0x55, device);
+            let words: Vec<u64> = (entries.iter())
+                .flat_map(|[count, kind, offset, stride]| [0, kind << 32 | count, *offset, *stride])
+                .collect();
+            let (list, to) = (self.words(&words), self.words(&[0]));
+            let count = (entries.len() as u64) << 32;
+            let info = [1_000_085_000, 0, count, list, 0, layout.unwrap(), 0, 0, 0];
+            let info = self.words(&info);
+            let made = self.call("vkCreateDescriptorUpdateTemplate", &[device, info, 0, to]);
+            if made == 0 {
+                Ok(self.long(to))
+            } else {
+                Err(made)
+            }
+        }
+    }
+
+    #[test]
+    fn descriptors_are_updated_as_their_template_says() {
+        const UPDATE: &str = "vkUpdateDescriptorSetWithTemplate";
+        let mut p = Program::new();
+        let device = p.device();
+        let objects = &mut p.driver.objects;
+        let mut make = |object, host| objects.guest(&mut p.memory, object, host, device).unwrap();
+        let set = make(Object::DescriptorSet, 0x50);
+        let sampler = make(Object::Sampler, 0x51);
+        let view = make(Object::ImageView, 0x52);
+        let buffer = make(Object::Buffer, 0x53);
+        let texels = make(Object::BufferView, 0x54);
+        asked();
+        // Out of order, with a gap after the first word and one between the
+        // buffers; none of the last.
+        let entries = [
+            [2, 6, 8, 32],
+            [1, 1, 64, 0],
+            [1, 2, 88, 0],
+            [2, 4, 112, 8],
+            [16, 1_000_138_000, 136, 0],
+            [0, 6, 1 << 40, 0],
+        ];
+        let template = p.template(device, &entries).unwrap();
+        let data = [
+            &[9, buffer, 1, 2, 9, buffer, 3, 4][..],
+            &[sampler, view, 5, 1, view, 6],
+            &[texels, 0, 9, 7, 8],
+        ];
+        let data = data.concat();
+        let at = p.words(&data);
+        assert_eq!(p.call(UPDATE, &[device, set, template, at]), 0);
+        assert_eq!(
+            asked(),
+            [
+                "template of 6 for 55",
+                "3000 50 7000 \
+                 [9, 53, 1, 2, 9, 53, 3, 4, 51, 52, 5, 0, 52, 6, 54, 0, 9, 7, 8]",
+            ]
+        );
+        // Objects that are not there, in each, and memory that is not.
+        for (i, wrong) in [(1, view), (5, 1), (8, buffer), (12, 1), (14, 1)] {
+            let mut data = data.clone();
+            data[i] = wrong;
+            let at = p.words(&data);
+            p.call(UPDATE, &[device, set, template, at]);
+        }
+        p.call(UPDATE, &[device, set, template, 8]);
+        // And arguments that are something else.
+        for wrong in [
+            [set, set, template, at],
+            [device, device, template, at],
+            [device, set, set, at],
+        ] {
+            p.call(UPDATE, &wrong);
+        }
+        assert_eq!(asked(), [""; 0]);
+        // Layouts that go past what there can be, and types that are none.
+        for entry in [
+            [2, 6, 0, u64::MAX],
+            [2, 6, 0, u64::MAX - 8],
+            [1, 6, u64::MAX, 0],
+            [1, 6, 1 << 40, 0],
+            [1, 99, 0, 0],
+            [0xffff_ffff, 6, 0, 0],
+        ] {
+            let template = p.template(device, &[entry]).unwrap();
+            asked();
+            p.call(UPDATE, &[device, set, template, at]);
+            assert_eq!(asked(), [""; 0], "{entry:?}");
+        }
+        // One that is gone is forgotten, by itself or with the device.
+        let kept = p.driver.templates.len();
+        p.call("vkDestroyDescriptorUpdateTemplate", &[device, template, 0]);
+        assert_eq!(p.driver.templates.len(), kept - 1);
+        p.call(UPDATE, &[device, set, template, at]);
+        assert_eq!(asked(), ["destroy template 7000"]);
+        p.call("vkDestroyDevice", &[device, 0]);
+        assert!(p.driver.templates.is_empty());
     }
 
     #[test]

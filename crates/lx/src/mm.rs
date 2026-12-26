@@ -365,6 +365,12 @@ impl AddressSpace {
         self.pending_flush = PendingFlush::TlbAndIcache;
     }
 
+    /// Whether a thread that last performed flush `seen` needs to flush the TLB
+    /// (and possibly I-cache) before resuming guest code.
+    pub fn needs_flush(&self, seen: u64) -> bool {
+        self.pending_flush != PendingFlush::None || self.last_flush > self.performed_flush.max(seen)
+    }
+
     /// Returns the invalidation the guest must perform before a thread
     /// resumes, if any, and clears the request. Once the guest has performed
     /// it (the vCPU that ran the flush exits again), pass it to
@@ -4039,22 +4045,30 @@ mod tests {
         #[test]
         fn a_thread_flushes_for_itself_until_anothers_flush_is_performed() {
             let mut mm = space();
+            assert!(!mm.needs_flush(0));
             assert_eq!(mm.take_flush_request(0), None, "nothing changed yet");
             mm.mark_tlb_flush();
+            assert!(mm.needs_flush(0));
+            assert!(mm.needs_flush(1));
             let first = mm.take_flush_request(0).expect("requested");
             // Another thread cannot tell whether it ran yet. The one that
             // took it runs on only after it.
+            assert!(!mm.needs_flush(first.number()));
+            assert!(mm.needs_flush(0));
             assert_eq!(mm.take_flush_request(first.number()), None);
             let other = mm.take_flush_request(0).expect("not performed yet");
             assert_eq!(other.number(), first.number(), "they cover the same");
             assert!(!other.needs_icache());
             // Either having run is enough for every thread.
             mm.finish_flush(other);
+            assert!(!mm.needs_flush(0));
             assert_eq!(mm.take_flush_request(0), None);
             // A later one is news to a thread that took the first.
             mm.request_icache_flush();
             let second = mm.take_flush_request(0).expect("requested");
             assert!(second.number() > first.number());
+            assert!(mm.needs_flush(first.number()));
+            assert!(!mm.needs_flush(second.number()));
             let other = mm.take_flush_request(first.number()).expect("a later one");
             assert!(other.needs_icache(), "as the one it stands in for");
             // So does one for a new change, which covers those before it.

@@ -145,6 +145,9 @@ static int memory(void) {
     i64 child = fork_process();
     if (child == 0) {
         letter[1] = 0xc41d;
+        /* Cache FLAG's CoW translation in this vCPU's TLB before notifying
+         * the parent to overwrite it via process_vm_writev. */
+        CHECK(FLAG == 1);
         CHECK(syscall3(NR_write, ends[1], (i64) "x", 1) == 1);
         /* No call of its own tells it that its memory changed. */
         while (FLAG == 1) {

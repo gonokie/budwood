@@ -1766,7 +1766,9 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
         let stopped = self.shared.scheduler.is_process_stopped(self.pid);
         let has_signal = process.has_deliverable_signal();
         let yield_vcpu = self.shared.scheduler.should_yield(self.tid);
-        if !stopped && !has_signal && !yield_vcpu {
+        let traced = process.stops_for_tracer();
+        let needs_flush = process.mm.needs_flush(self.last_flush);
+        if !stopped && !has_signal && !yield_vcpu && !traced && !needs_flush {
             return Ok(Next::Resume);
         }
         self.enter_shim()?;

@@ -72,6 +72,8 @@ impl Library {
         if get.is_null() {
             return Err("it has no vkGetInstanceProcAddr".to_owned());
         }
+        #[cfg(target_os = "macos")]
+        crate::shader::hurry();
         // SAFETY: Vulkan gives the function of this name this type.
         let get = unsafe { std::mem::transmute::<*mut c_void, GetProc>(get) };
         Ok(Self { get })

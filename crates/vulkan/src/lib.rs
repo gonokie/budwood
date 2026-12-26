@@ -18,6 +18,8 @@ mod memory;
 #[rustfmt::skip]
 #[allow(clippy::unreadable_literal, reason = "Vulkan's numbers")]
 pub mod registry;
+#[cfg(target_os = "macos")]
+mod shader;
 pub mod table;
 mod template;
 pub mod wait;

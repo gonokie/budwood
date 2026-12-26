@@ -40,7 +40,7 @@ target/release/budwood --root ~/android-root --app com.android.settings
 `com.android.settings` is the app's package. Its window waits while Android
 starts, which is not seen itself. Closing the window quits the app.
 
-![Three Android apps, each in a macOS window of its own: Settings, Calculator, which is wide, and Clock](demo/windows.webp)
+![Three Android apps on a Mac, each in a window that looks like a phone: Settings, a calculator on its side, and Clock](demo/windows.webp)
 
 - **The window** is a phone. A game made for a wide screen opens on its side, and
   Rotate turns other apps, if they take it. The View menu has three sizes, which

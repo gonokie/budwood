@@ -1,8 +1,10 @@
 //! macOS host implementations for [`crate::platform`].
 
-use std::ffi::CStr;
+use std::ffi::{CStr, OsStr};
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -180,12 +182,38 @@ pub(crate) fn rename_with_flags(
     } else {
         0
     };
-    // SAFETY: both paths are NUL-terminated.
-    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), flags) } == 0 {
-        Ok(())
-    } else {
-        Err(Errno::last_host())
+    let rename = || {
+        // SAFETY: both paths are NUL-terminated.
+        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), flags) } == 0 {
+            Ok(())
+        } else {
+            Err(Errno::last_host())
+        }
+    };
+    let done = rename();
+    if done != Err(Errno::EACCES) {
+        return done;
     }
+    // macOS 15 does not rename a directory that its owner may not write to,
+    // even within its parent, which newer ones and Linux do.
+    let Some(mode) = unwritable_directory(from, to) else {
+        return done;
+    };
+    if chmod_nofollow(from, mode | 0o200) != 0 {
+        return done;
+    }
+    let done = rename();
+    chmod_nofollow(if done.is_ok() { to } else { from }, mode);
+    done
+}
+
+/// The mode of `from`, if it is a directory that its owner may not write to,
+/// and `to` is in the same parent.
+fn unwritable_directory(from: &CStr, to: &CStr) -> Option<u32> {
+    let [from, to] = [from, to].map(|path| Path::new(OsStr::from_bytes(path.to_bytes())));
+    let about = from.symlink_metadata().ok()?;
+    let mode = about.mode() & 0o7777;
+    (about.is_dir() && mode & 0o200 == 0 && from.parent() == to.parent()).then_some(mode)
 }
 
 /// Opens a host path with `flags` and `mode`.
@@ -629,6 +657,28 @@ mod tests {
     use std::os::fd::FromRawFd as _;
 
     use super::*;
+
+    #[test]
+    fn a_directory_is_unwritable_within_its_parent() {
+        let dir = crate::fs::testing::TempDir::new();
+        let path = |name: &str| {
+            let path = dir.path().join(name);
+            std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap()
+        };
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        std::fs::write(dir.path().join("f"), "").unwrap();
+        let (d, f) = (path("d"), path("f"));
+        assert_eq!(unwritable_directory(&d, &path("e")), None);
+        assert_eq!(chmod_nofollow(&d, 0o1555), 0);
+        assert_eq!(chmod_nofollow(&f, 0o444), 0);
+        assert_eq!(unwritable_directory(&d, &path("e")), Some(0o1555));
+        assert_eq!(unwritable_directory(&d, &path("in/e")), None);
+        assert_eq!(unwritable_directory(&f, &path("e")), None);
+        assert_eq!(unwritable_directory(&path("none"), &path("e")), None);
+        assert_eq!(rename_with_flags(&d, &path("e"), false, false), Ok(()));
+        let moved = dir.path().join("e").metadata().unwrap();
+        assert_eq!(moved.mode() & 0o7777, 0o1555, "as it was");
+    }
 
     #[test]
     fn select_takes_any_descriptor() {

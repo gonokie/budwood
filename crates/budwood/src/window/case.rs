@@ -14,6 +14,8 @@ pub(super) const SIDES: (f64, f64) = (412.0, 915.0);
 /// The fewest pixels to such a point: Android's pictures and thin lines look
 /// poor with less.
 const FEWEST: f64 = 1.5;
+/// How far the phone is below the title bar, in the Mac's points.
+const GAP: f64 = 4.0;
 /// The size's name in the user's defaults.
 const CHOSEN: &std::ffi::CStr = c"WindowSize";
 
@@ -66,7 +68,7 @@ impl Size {
     /// both upright and on its side.
     fn fit(self, visible: Rect, bar: f64) -> f64 {
         let width = visible.width - 2.0 * BODY;
-        let height = visible.height - 2.0 * BODY - bar;
+        let height = visible.height - 2.0 * BODY - GAP - bar;
         if width <= 0.0 || height <= 0.0 {
             return self.scale();
         }
@@ -95,9 +97,9 @@ fn content(scale: f64, wide: bool, bar: f64) -> (f64, f64) {
     let side = |side: f64| (side * scale).round() + 2.0 * BODY;
     let (short, long) = (side(SIDES.0), side(SIDES.1));
     if wide {
-        (long, short + bar)
+        (long, short + GAP + bar)
     } else {
-        (short, long + bar)
+        (short, long + GAP + bar)
     }
 }
 
@@ -155,11 +157,11 @@ impl Case {
         let new = send!(self.window, c"frameRectForContentRect:", all => Rect; Rect);
         let new = super::around(new, send!(self.window, c"frame"; Rect), visible);
         let body = Rect {
-            height: height - bar,
+            height: height - bar - GAP,
             ..all
         };
         let bar = Rect {
-            y: body.height,
+            y: height - bar,
             height: bar,
             ..all
         };
@@ -214,8 +216,8 @@ mod tests {
 
     #[test]
     fn a_phone_on_its_side_has_its_title_bar_on_top() {
-        assert_eq!(content(1.0, false, 28.0), (436.0, 967.0));
-        assert_eq!(content(1.0, true, 28.0), (939.0, 464.0));
+        assert_eq!(content(1.0, false, 28.0), (436.0, 971.0));
+        assert_eq!(content(1.0, true, 28.0), (939.0, 468.0));
     }
 
     #[test]

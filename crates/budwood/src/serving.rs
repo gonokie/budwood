@@ -670,6 +670,18 @@ mod tests {
 
     type Notes = Arc<Mutex<Vec<String>>>;
 
+    /// Held by a test whose app has a display, until that app is gone. Tests
+    /// each serve an Android of their own, but the displays' keys are the
+    /// process's, and an app that goes lets go of them.
+    static DISPLAY: Mutex<()> = Mutex::new(());
+
+    /// Waits until `serving` has no more than `count` apps.
+    fn wait_for_apps(serving: &Serving, count: usize) {
+        while lock(&serving.state).clients.len() > count {
+            std::thread::yield_now();
+        }
+    }
+
     fn serving() -> (Arc<Serving>, Notes) {
         input::prepare(&Inputs::new(10, 10));
         let serving = Arc::new(Serving::new("net".into()));
@@ -705,6 +717,7 @@ mod tests {
 
     #[test]
     fn an_app_hears_when_something_covers_it() {
+        let _display = lock(&DISPLAY);
         let serving = Arc::new(Serving::new("net".into()));
         let asked = Asked::default();
         let covered = Arc::clone(&asked.1);
@@ -737,10 +750,14 @@ mod tests {
         look(None);
         look(Some(false));
         assert_eq!(heard.next(), Some(Message::Covered { is: false }));
+        drop(heard);
+        drop(link);
+        wait_for_apps(&serving, 0);
     }
 
     #[test]
     fn an_app_has_a_display_until_it_goes() {
+        let _display = lock(&DISPLAY);
         let (serving, notes) = serving();
         let (link, mut heard, _port) = join(&serving, "app");
         let welcome = |up, lit| Some(Message::Welcome { up, lit });
@@ -804,9 +821,7 @@ mod tests {
         assert!(inputs.is_down(0));
         drop(heard);
         drop(link);
-        while lock(&serving.state).clients.len() > 1 {
-            std::thread::yield_now();
-        }
+        wait_for_apps(&serving, 1);
         assert!(!inputs.is_down(0), "what it held is let go");
         let all = [
             "open 10x20",

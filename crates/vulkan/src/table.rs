@@ -60,10 +60,10 @@ pub enum Param {
     Float,
     /// An object, and whether it may be null.
     Handle(Object, bool),
-    /// A pointer to what the function reads.
-    In(To, Len),
-    /// A pointer to what it writes, and may read first.
-    Out(To, Len),
+    /// A pointer to what the function reads, and whether it may be null.
+    In(To, Len, bool),
+    /// A pointer to what it writes, and may read first, and whether it may be null.
+    Out(To, Len, bool),
     /// The allocator, which is always the host's.
     Nothing,
     /// One the tables cannot describe.
@@ -144,10 +144,10 @@ pub enum Kind {
     Handles(Object, bool, usize),
     /// This many structures.
     Structs(usize, usize),
-    /// A pointer to what is only read.
-    Pointer(To, Len),
-    /// A pointer to what is written.
-    Filled(To, Len),
+    /// A pointer to what is only read, and whether it may be null.
+    Pointer(To, Len, bool),
+    /// A pointer to what is written, and whether it may be null.
+    Filled(To, Len, bool),
     /// One the tables cannot describe: null.
     Unknown,
 }

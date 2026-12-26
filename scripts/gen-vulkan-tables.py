@@ -108,6 +108,7 @@ class Member:
     length: str | None
     values: str | None
     optional: bool
+    pointer_optional: bool
 
     @staticmethod
     def of(element: ET.Element, constants: dict[str, int]) -> Member:
@@ -132,6 +133,8 @@ class Member:
         # An array parameter is a pointer.
         if element.tag == "param" and "[" in after:
             pointers += 1
+        optional_parts = element.get("optional", "").split(",")
+        no_auto = element.get("noautovalidity") == "true"
         return Member(
             name=name.text or "",
             type=element.findtext("type", ""),
@@ -141,8 +144,10 @@ class Member:
             length=element.get("altlen") or element.get("len"),
             values=element.get("values"),
             # Or null at times the registry cannot tell.
-            optional="true" in element.get("optional", "").split(",")
-            or element.get("noautovalidity") == "true",
+            optional="true" in optional_parts or no_auto,
+            # For a pointer itself: the first entry of `optional` (a structure
+            # member with `noautovalidity` may also be conditionally null).
+            pointer_optional=optional_parts[0] == "true" or (element.tag == "member" and no_auto),
         )
 
 
@@ -356,7 +361,8 @@ class Tables:
                 try:
                     to, length = self.target(member), self.length(member, find)
                     way = "Pointer" if member.const else "Filled"
-                    kind = f"Kind::{way}({to}, {length})"
+                    null = str(member.pointer_optional).lower()
+                    kind = f"Kind::{way}({to}, {length}, {null})"
                 except (KeyError, ValueError):
                     kind = "Kind::Unknown"
             elif self.is_plain(member.type):
@@ -400,7 +406,8 @@ class Tables:
                     out.append("Param::Unknown")
                     continue
                 way = "In" if param.const else "Out"
-                out.append(f"Param::{way}({to}, {length})")
+                null = str(param.pointer_optional).lower()
+                out.append(f"Param::{way}({to}, {length}, {null})")
             elif param.type == "float":
                 out.append("Param::Float")
             elif self.kind_or_scalar(param.type) == "handle":

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::build::{Build, builds};
 use crate::host::{Arguments, Entry, Library};
-use crate::marshal::{Call, Handles, HostMemory, Memory};
+use crate::marshal::{Call, Handles, HostMemory, Memory, Refused};
 use crate::memory::{self, Host, Shared, has_memory};
 use crate::registry::{EXTENSIONS, FUNCTIONS, Object};
 use crate::table::{Function, Gives, Param, To};
@@ -399,13 +399,6 @@ impl Driver {
             "vkQueueSignalReleaseImageANDROID" => {
                 return self.release(memory, function, &given);
             }
-            // `ppEnabledExtensionNames`, after how many there are.
-            "vkCreateInstance" if !known(memory, given[0].checked_add(48)?)? => {
-                return Some(result(EXTENSION_NOT_PRESENT));
-            }
-            "vkCreateDevice" if !known(memory, given[1].checked_add(48)?)? => {
-                return Some(result(EXTENSION_NOT_PRESENT));
-            }
             // Nothing may go while a thread waits for it.
             "vkDestroyDevice" | "vkDestroyInstance" => self.end_waits(),
             _ => {}
@@ -429,6 +422,18 @@ impl Driver {
         let mut call = Call::new(memory, &mut self.objects);
         let arguments = call.arguments(function, &given).ok()?;
         let info = arguments.whole[1];
+        // Validate requested extensions on the copied host structures so a
+        // concurrent guest thread cannot swap names after checking.
+        let extensions = match function.name {
+            "vkCreateInstance" => Some(arguments.whole[0]),
+            "vkCreateDevice" => Some(info),
+            _ => None,
+        };
+        if let Some(create) = extensions
+            && !known(&call, create).ok()?
+        {
+            return Some(result(EXTENSION_NOT_PRESENT));
+        }
         let (mut shared, mut about_buffers) = (None, false);
         let entries = if template::makes(function.name) {
             Some(template::entries(&call, info).ok()?)
@@ -606,7 +611,7 @@ impl Driver {
         if name.starts_with("vkDestroy") || name.starts_with("vkFree") {
             // The last kind of object it takes.
             let last = function.params.iter().rev().find_map(|param| match param {
-                Param::Handle(object, _) | Param::In(To::Handles(object, _), _) => Some(*object),
+                Param::Handle(object, _) | Param::In(To::Handles(object, _), _, _) => Some(*object),
                 _ => None,
             });
             let mut gone = Vec::new();
@@ -811,25 +816,21 @@ fn given(memory: &mut dyn Memory, function: &Function, frame: u64) -> Option<Vec
     Some(given)
 }
 
-/// Whether the driver has every extension in the list whose count is at
-/// `at`, with the pointer to it next.
-fn known(memory: &mut dyn Memory, at: u64) -> Option<bool> {
-    let mut list = [0; 16];
-    if !memory.read(at, &mut list) {
-        return None;
+/// Whether the driver has every extension in the copied list whose count is at
+/// offset 48 of `info`, with the pointer to it next.
+fn known(call: &Call<'_>, info: u64) -> Result<bool, Refused> {
+    let count = usize::try_from(call.number(info, 48, false)?).map_err(|_| Refused)?;
+    if count == 0 {
+        return Ok(true);
     }
-    let [count, names] = [0, 8].map(|i| u64::from_le_bytes(list[i..i + 8].try_into().expect("8")));
-    for i in 0..count & 0xffff_ffff {
-        let mut name = [0; 8];
-        if !memory.read(names.checked_add(8 * i)?, &mut name) {
-            return None;
-        }
-        let name = text(memory, u64::from_le_bytes(name))?;
+    let names = call.number(info, 56, true)?;
+    for i in 0..count {
+        let name = call.string(call.number(names, 8 * i, true)?)?;
         if !EXTENSIONS.contains(&name.as_str()) {
-            return Some(false);
+            return Ok(false);
         }
     }
-    Some(true)
+    Ok(true)
 }
 
 /// The string at `at`, if it is a name Vulkan could have.
@@ -870,7 +871,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::marshal::{Pixels, Refused};
+    use crate::marshal::Pixels;
     use crate::registry::STRUCTS;
     use crate::table::{Len, Needs};
 
@@ -1154,8 +1155,8 @@ mod tests {
     ) {
         ask(format!(
             "barrier {source} {target} {flags} {memories} {} {buffers} {buffer} {images} {}",
-            peek::<u32>(memory),
-            peek::<u32>(image)
+            if memories > 0 { peek::<u32>(memory) } else { 0 },
+            if images > 0 { peek::<u32>(image) } else { 0 },
         ));
     }
 
@@ -2691,11 +2692,15 @@ mod tests {
         let own = [29, 0, 0, 18, 0, 0, 5, 1, 0, 0, 0, 0];
         let at = p.words(&own);
         // What it points to is not there, so the host is given nothing.
-        let function = test_function(Param::Out(To::Structs(index), Len::Fixed(1)));
+        let function = test_function(Param::Out(To::Structs(index), Len::Fixed(1), false));
         let mut call = Call::new(&mut p.memory, &mut p.driver.objects);
         assert_eq!(call.arguments(&function, &[at]), Err(Refused));
         assert!(format!("{call:?}").contains("blocks"));
         p.memory.write(at + 56, &[0; 8]);
+        let mut call = Call::new(&mut p.memory, &mut p.driver.objects);
+        assert_eq!(call.arguments(&function, &[at]), Err(Refused));
+        let name = p.text("main");
+        p.memory.write(at + 56, &name.to_le_bytes());
         let mut call = Call::new(&mut p.memory, &mut p.driver.objects);
         let host = call.arguments(&function, &[at]).unwrap().whole[0];
         assert_eq!(peek::<u64>(host + 48), 0);
@@ -2707,7 +2712,7 @@ mod tests {
             p.driver.objects.host(Object::ShaderModule, module),
             Some(0x9000)
         );
-        assert_eq!(p.long(at + 56), 0, "never the host's pointers");
+        assert_eq!(p.long(at + 56), name, "never the host's pointers");
     }
 
     fn test_function(param: Param) -> Function {
@@ -2723,7 +2728,7 @@ mod tests {
     fn copied(p: &mut Program, name: &str, words: &[u64]) -> Result<Vec<u64>, Refused> {
         let index = STRUCTS.iter().position(|s| s.name == name).unwrap();
         let at = p.words(words);
-        let function = test_function(Param::In(To::Structs(index), Len::Fixed(1)));
+        let function = test_function(Param::In(To::Structs(index), Len::Fixed(1), false));
         let mut call = Call::new(&mut p.memory, &mut p.driver.objects);
         let host = call.arguments(&function, &[at])?.whole[0];
         let len = STRUCTS[index].size as u64 / 8;
@@ -2793,5 +2798,183 @@ mod tests {
         // A pointer to none of something may point anywhere.
         let host = copied(&mut p, "VkShaderModuleCreateInfo", &[16, 0, 0, 0, 1]).unwrap();
         assert_eq!(host[4], 0);
+    }
+
+    #[test]
+    fn required_null_pointers_are_refused() {
+        let mut p = Program::new();
+        let failed = result(UNKNOWN);
+        let to = p.words(&[0]);
+        let inst_info = p.info(1, &[]);
+        asked();
+        // Required function pointer parameters must not be NULL.
+        assert_eq!(p.call("vkCreateInstance", &[0, 0, to]), failed);
+        assert_eq!(p.call("vkCreateInstance", &[inst_info, 0, 0]), failed);
+        assert_eq!(asked(), [""; 0]);
+
+        let instance = p.instance();
+        let gpu = p.gpu(instance);
+        let dev_info = p.info(3, &[]);
+        let count = p.words(&[0]);
+        asked();
+        assert_eq!(p.call("vkCreateDevice", &[gpu, 0, 0, to]), failed);
+        assert_eq!(p.call("vkCreateDevice", &[gpu, dev_info, 0, 0]), failed);
+        // `void` functions return 0 when refused and never reach the host.
+        assert_eq!(p.call("vkGetPhysicalDeviceProperties", &[gpu, 0]), 0);
+        // `pPhysicalDeviceCount` has `optional="false,true"`, so the pointer is required.
+        assert_eq!(
+            p.call("vkEnumeratePhysicalDevices", &[instance, 0, 0]),
+            failed
+        );
+        assert_eq!(asked(), [""; 0]);
+        // `pPhysicalDevices` has `optional="true"`, so NULL is accepted.
+        assert_eq!(
+            p.call("vkEnumeratePhysicalDevices", &[instance, count, 0]),
+            0
+        );
+
+        let device = p.device();
+        let pool = p.pool(device);
+        let [buffer, _] = p.buffers(device, pool);
+        // `commandBufferCount` is at offset 28 (high 32 bits of word 3).
+        let alloc = p.words(&[40, 0, pool, 1 << 32]);
+        asked();
+        assert_eq!(
+            p.call("vkAllocateCommandBuffers", &[device, alloc, 0]),
+            failed
+        );
+        // Variable-length array pointer: NULL with count > 0 is refused; count == 0 is allowed.
+        p.call("vkCmdPipelineBarrier", &[buffer, 1, 2, 3, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(asked(), [""; 0]);
+        p.call("vkCmdPipelineBarrier", &[buffer, 1, 2, 3, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(asked(), ["barrier 1 2 3 0 0 0 0 0 0"]);
+
+        // Required structure pointer fields must not be NULL.
+        assert_eq!(
+            copied(&mut p, "VkShaderModuleCreateInfo", &[16, 0, 0, 16, 0]),
+            Err(Refused)
+        );
+        assert_eq!(
+            copied(
+                &mut p,
+                "VkPipelineShaderStageCreateInfo",
+                &[18, 0, 0, 0, 0, 0]
+            ),
+            Err(Refused)
+        );
+        assert_eq!(
+            copied(
+                &mut p,
+                "VkDeviceBufferMemoryRequirements",
+                &[1_000_225_001, 0, 0]
+            ),
+            Err(Refused)
+        );
+        assert_eq!(
+            copied(
+                &mut p,
+                "VkPipelineCreationFeedbackCreateInfo",
+                &[1_000_192_000, 0, 0, 0, 0]
+            ),
+            Err(Refused)
+        );
+        // Active descriptor pointer in `VkWriteDescriptorSet` with count > 0 must not be NULL.
+        assert_eq!(
+            copied(
+                &mut p,
+                "VkWriteDescriptorSet",
+                &[35, 0, 0, 0, 1 << 32 | 1, 0, 0, 0]
+            ),
+            Err(Refused)
+        );
+        // Extension name list with count > 0 or a NULL entry must not be accepted.
+        assert_eq!(
+            copied(&mut p, "VkInstanceCreateInfo", &[1, 0, 0, 0, 0, 0, 1, 0]),
+            Err(Refused)
+        );
+        let null_entry = p.words(&[0]);
+        assert_eq!(
+            copied(
+                &mut p,
+                "VkInstanceCreateInfo",
+                &[1, 0, 0, 0, 0, 0, 1, null_entry]
+            ),
+            Err(Refused)
+        );
+        // Optional structure pointer (`pApplicationInfo`) and zero-length pointer are allowed.
+        assert!(copied(&mut p, "VkInstanceCreateInfo", &[1, 0, 0, 0, 0, 0, 0, 0]).is_ok());
+    }
+
+    #[test]
+    fn extension_check_is_bounded_and_reads_guest_once() {
+        /// Memory wrapper that overwrites an extension name once its NUL byte is read.
+        struct Flipping<'a> {
+            inner: &'a mut Range,
+            name_at: u64,
+            trigger: u64,
+            replace: &'static [u8],
+            flipped: bool,
+        }
+
+        impl Memory for Flipping<'_> {
+            fn read(&mut self, at: u64, to: &mut [u8]) -> bool {
+                let ok = self.inner.read(at, to);
+                if ok && !self.flipped && at == self.trigger {
+                    self.flipped = true;
+                    self.inner.write(self.name_at, self.replace);
+                }
+                ok
+            }
+            fn write(&mut self, at: u64, bytes: &[u8]) -> bool {
+                self.inner.write(at, bytes)
+            }
+            fn allocate(&mut self, size: u64) -> Option<u64> {
+                self.inner.allocate(size)
+            }
+            fn share(&mut self, size: u64) -> Option<(u64, Box<dyn HostMemory>)> {
+                self.inner.share(size)
+            }
+            fn unshare(&mut self, at: u64, size: u64) {
+                self.inner.unshare(at, size);
+            }
+            fn buffer(&mut self, handle: u64) -> Option<Pixels> {
+                self.inner.buffer(handle)
+            }
+        }
+
+        let mut p = Program::new();
+        let failed = result(UNKNOWN);
+        let refused = result(EXTENSION_NOT_PRESENT);
+        let to = p.words(&[0]);
+        // Huge `enabledExtensionCount` is rejected by the copy cap without looping.
+        let huge = p.words(&[1, 0, 0, 0, 0, 0, u64::from(u32::MAX), BASE, 0]);
+        asked();
+        assert_eq!(p.call("vkCreateInstance", &[huge, 0, to]), failed);
+        // Host-only internal extension requested directly by guest is refused.
+        let host_ext = p.info(1, &["VK_EXT_external_memory_host"]);
+        assert_eq!(p.call("vkCreateInstance", &[host_ext, 0, to]), refused);
+        assert_eq!(asked(), [""; 0]);
+
+        // Guest mutating the extension string after the first read cannot smuggle
+        // an unlisted extension into the host library (TOCTOU regression).
+        let allowed = "VK_KHR_multiview";
+        let name_at = p.text(allowed);
+        let list = p.words(&[name_at]);
+        let info = p.words(&[1, 0, 0, 0, 0, 0, 1, list, 0]);
+        let mut frame = vec![0; FRAME_SIZE];
+        frame[0..8].copy_from_slice(&info.to_le_bytes());
+        frame[16..24].copy_from_slice(&to.to_le_bytes());
+        let frame = p.put(&frame);
+        let index = index("vkCreateInstance").unwrap();
+        let mut flipping = Flipping {
+            inner: &mut p.memory,
+            name_at,
+            trigger: name_at + allowed.len() as u64,
+            replace: b"VK_EXT_secret_00\0",
+            flipped: false,
+        };
+        assert_eq!(p.driver.call(&mut flipping, index, frame), 0);
+        assert!(flipping.flipped);
+        assert_eq!(asked(), ["instance [\"VK_KHR_multiview\"] 0"]);
     }
 }

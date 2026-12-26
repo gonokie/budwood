@@ -15,6 +15,10 @@ use crate::wait::{Wait, Waits};
 
 /// `VK_SUCCESS`.
 const SUCCESS: i32 = 0;
+/// The type of `VkPhysicalDevicePortabilitySubsetFeaturesKHR`.
+const PORTABILITY_FEATURES: u32 = 1_000_163_000;
+/// Where its `triangleFans` is.
+const TRIANGLE_FANS: u64 = 68;
 /// `VK_INCOMPLETE`.
 const INCOMPLETE: i32 = 5;
 /// `VK_ERROR_MEMORY_MAP_FAILED`.
@@ -649,6 +653,9 @@ impl Driver {
             "vkGetPhysicalDeviceProperties2" | "vkGetPhysicalDeviceProperties2KHR" => {
                 limit(memory, given[1] + 16);
             }
+            "vkGetPhysicalDeviceFeatures2" | "vkGetPhysicalDeviceFeatures2KHR" => {
+                without_fans(memory, given[1]);
+            }
             _ => {}
         }
     }
@@ -860,6 +867,25 @@ fn limit(memory: &mut dyn Memory, at: u64) {
     }
 }
 
+/// Has the features at `at` say that there are no triangle fans, if they
+/// tell. Metal has none, and `MoltenVK` leaves the render pass to make
+/// triangles of one, which loses what a pass drew and does not keep.
+fn without_fans(memory: &mut dyn Memory, mut at: u64) {
+    // No program chains more; one that chains a circle must not hang this.
+    for _ in 0..256 {
+        let mut head = [0; 16];
+        if at == 0 || !memory.read(at, &mut head) {
+            return;
+        }
+        let [a, b, c, d, _, _, _, _, next @ ..] = head;
+        if u32::from_le_bytes([a, b, c, d]) == PORTABILITY_FEATURES {
+            memory.write(at + TRIANGLE_FANS, &[0; 4]);
+            return;
+        }
+        at = u64::from_le_bytes(next);
+    }
+}
+
 /// A `VkResult` as a function returns it.
 fn result(value: i32) -> u64 {
     value.cast_unsigned().into()
@@ -1066,6 +1092,14 @@ mod tests {
         ask(format!("chain {}", peek::<u32>(next)));
         assert_eq!(peek::<u64>(next + 8), 0);
         poke(next + 16, 7u32);
+    }
+
+    /// Has every feature there is, in the structure after the first.
+    extern "C" fn features2(_: u64, to: u64) {
+        let next: u64 = peek(to + 8);
+        for at in (16..76).step_by(4) {
+            poke(next + at, 1u32);
+        }
     }
 
     extern "C" fn extensions(layer: u64, count: u64, to: u64) -> i32 {
@@ -1417,6 +1451,7 @@ mod tests {
             b"vkEnumeratePhysicalDevices" => enumerate as *const c_void,
             b"vkGetPhysicalDeviceProperties" => properties as *const c_void,
             b"vkGetPhysicalDeviceProperties2" => properties2 as *const c_void,
+            b"vkGetPhysicalDeviceFeatures2" => features2 as *const c_void,
             b"vkEnumerateInstanceExtensionProperties" => extensions as *const c_void,
             b"vkEnumerateDeviceExtensionProperties" => device_extensions as *const c_void,
             b"vkCreateDevice" => create_device as *const c_void,
@@ -1747,6 +1782,32 @@ mod tests {
         assert_eq!(p.long(to + 8), next, "its own pointers");
         assert_eq!(p.word(known + 16), 7);
         assert_eq!(asked(), ["chain 1000196000"]);
+    }
+
+    #[test]
+    fn there_are_no_triangle_fans() {
+        let mut p = Program::new();
+        let instance = p.instance();
+        let gpu = p.gpu(instance);
+        let told = p.words(&[PORTABILITY_FEATURES.into()]);
+        p.put(&[0; 72]);
+        // After one the tables lack.
+        let next = p.words(&[0x7fff_ffff, told]);
+        let mut head = vec![0; 240];
+        head[..4].copy_from_slice(&1_000_059_000u32.to_le_bytes());
+        head[8..16].copy_from_slice(&next.to_le_bytes());
+        let to = p.put(&head);
+        p.call("vkGetPhysicalDeviceFeatures2", &[gpu, to]);
+        let fans = told + TRIANGLE_FANS;
+        assert_eq!([fans - 4, fans, fans + 4].map(|at| p.word(at)), [1, 0, 1]);
+    }
+
+    #[test]
+    fn a_circle_of_features_has_an_end() {
+        let mut p = Program::new();
+        let at = p.put(&[0; 16]);
+        p.memory.write(at + 8, &at.to_le_bytes());
+        without_fans(&mut p.memory, at);
     }
 
     #[test]

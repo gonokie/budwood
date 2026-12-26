@@ -635,6 +635,10 @@ then beta.
 
 ### Fixed
 
+- Flutter apps that draw with Vulkan are seen whole. Parts of Saber's pages, or
+  all of them, were blank: they were drawn as triangle fans, which Metal does
+  not have. Programs are now told so
+  ([#464](https://github.com/gonokie/budwood/issues/464)).
 - Video that Android decodes is seen, both in apps that give it a place of its
   own on the screen, as most players do, and in those that draw it with the
   GPU, as Firefox does. It was black

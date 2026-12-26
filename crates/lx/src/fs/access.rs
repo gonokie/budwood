@@ -112,14 +112,21 @@ pub(crate) fn check(ids: IdMap, who: &Credentials, host: &Path, want: u32) -> Re
 }
 
 /// Checks that `who` may open the file at `host` with `flags`. An open
-/// that fails whoever asks passes, for the host to say why.
+/// that fails whoever asks passes, for the host to say why. Returns whether
+/// it is a named pipe, which is not to be opened on the host.
 pub(crate) fn check_open(
     ids: IdMap,
     who: &Credentials,
     host: &Path,
     flags: OpenFlags,
-) -> Result<(), Errno> {
+) -> Result<bool, Errno> {
+    let is_fifo = |st: &libc::stat| st.st_mode & libc::S_IFMT == libc::S_IFIFO;
+    if ids == IdMap::Identity {
+        return Ok(host_stat(host, false).is_ok_and(|st| is_fifo(&st)));
+    }
+    let mut fifo = false;
     check_as(ids, who, host, |st| {
+        fifo = is_fifo(st);
         let directory = st.st_mode & libc::S_IFMT == libc::S_IFDIR;
         let want = open_wants(flags);
         let exclusive = flags.has(OpenFlags::CREAT) && flags.has(OpenFlags::EXCL);
@@ -131,7 +138,8 @@ pub(crate) fn check_open(
             flags.has(OpenFlags::DIRECTORY)
         };
         if fails { 0 } else { want }
-    })
+    })?;
+    Ok(fifo)
 }
 
 /// What an open with `flags` needs of a file that is there.

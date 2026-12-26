@@ -239,7 +239,7 @@ impl Process {
             nr::READV => return outcome(self.sys_readv(a0, a1, a2)),
             nr::WRITE => return outcome(self.sys_write(a0, a1, a2)),
             nr::WRITEV => return outcome(self.sys_writev(a0, a1, a2)),
-            nr::OPENAT => self.sys_openat(a0, a1, a2, a3),
+            nr::OPENAT => return outcome(self.sys_openat(a0, a1, a2, a3)),
             nr::PIPE2 => self.sys_pipe2(a0, a1),
             nr::EVENTFD2 => self.sys_eventfd2(a0, a1),
             nr::INOTIFY_INIT1 => self.sys_inotify_init1(a0),

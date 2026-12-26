@@ -49,10 +49,22 @@ const HOST_VISIBLE: u32 = 2;
 const PROPERTIES_SIZE: usize = 520;
 /// `VK_PIPELINE_STAGE_ALL_COMMANDS_BIT`.
 const ALL_COMMANDS: u32 = 0x1_0000;
+/// Android's `YV12`: a video's pixels in three planes.
+const YV12: i32 = 0x3231_5659;
+/// `VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709`,
+/// `VK_SAMPLER_YCBCR_RANGE_ITU_NARROW` and `VK_CHROMA_LOCATION_MIDPOINT`.
+const MODEL_709: u32 = 2;
+const NARROW: u32 = 1;
+const MIDPOINT: u32 = 1;
+/// `VK_COMPONENT_SWIZZLE_R` and `VK_COMPONENT_SWIZZLE_B`.
+const SWIZZLE_R: u32 = 3;
+const SWIZZLE_B: u32 = 5;
 /// `VK_IMAGE_TILING_LINEAR`.
 const LINEAR: u64 = 1;
 /// `VK_IMAGE_ASPECT_COLOR_BIT`.
 const COLOR: u32 = 1;
+/// `VK_IMAGE_ASPECT_PLANE_0_BIT`: the next planes' follow.
+const PLANE_0: u32 = 0x10;
 /// The longest chain to look for a graphics buffer in.
 const LONGEST_CHAIN: usize = 64;
 
@@ -70,12 +82,6 @@ impl Record {
     pub(crate) fn long(mut self, value: u64) -> Self {
         self.0.resize(self.0.len().next_multiple_of(8), 0);
         self.0.extend(value.to_ne_bytes());
-        self
-    }
-
-    /// `count` words of 0.
-    fn zeros(mut self, count: usize) -> Self {
-        self.0.resize(self.0.len() + 4 * count, 0);
         self
     }
 
@@ -169,20 +175,28 @@ impl Host {
     /// where every other user of `pixels` does: then, which types of memory
     /// the image can have.
     fn fits(self, device: u64, image: u64, pixels: &Pixels) -> Option<u32> {
-        let layout = Block::new(&[0; 40]);
-        let part = Record::default().int(COLOR).int(0).int(0).block();
+        for (plane, &(offset, row)) in (0..).zip(&pixels.planes) {
+            let layout = Block::new(&[0; 40]);
+            let aspect = if pixels.planes.len() == 1 {
+                COLOR
+            } else {
+                PLANE_0 << plane
+            };
+            let part = Record::default().int(aspect).int(0).int(0).block();
+            let name = "vkGetImageSubresourceLayout";
+            let asked = [device, image, part.address(), layout.address()];
+            // SAFETY: the image is a live, linear one of the device's, and each
+            // structure is of its size.
+            unsafe { self.call(name, &asked) }?;
+            if (layout.number(0, true), layout.number(16, true)) != (offset, row) {
+                return None;
+            }
+        }
         let requirements = Block::new(&[0; 24]);
-        let name = "vkGetImageSubresourceLayout";
-        let asked = [device, image, part.address(), layout.address()];
-        // SAFETY: the image is a live, linear one of the device's, and each
-        // structure is of its size.
-        unsafe { self.call(name, &asked) }?;
         let name = "vkGetImageMemoryRequirements";
         // SAFETY: as above.
         unsafe { self.call(name, &[device, image, requirements.address()]) }?;
-        let (offset, row) = (layout.number(0, true), layout.number(16, true));
-        let size = requirements.number(0, true);
-        let fits = offset == 0 && row == pixels.row && size <= pixels.host.size();
+        let fits = requirements.number(0, true) <= pixels.host.size();
         fits.then_some(u32::try_from(requirements.number(16, false)).ok()?)
     }
 
@@ -387,11 +401,14 @@ pub(crate) fn take(
     call.set(info, 16, pixels.host.size(), true)
 }
 
-/// Vulkan's number for Android's pixel `format`, or 0
-/// (`VK_FORMAT_UNDEFINED`): of buffers with several planes, the GPU takes
-/// none yet.
-const fn vulkan_format(format: i32) -> u32 {
-    match format {
+/// Vulkan's number for the format of `pixels`, or 0 (`VK_FORMAT_UNDEFINED`).
+fn vulkan_format(pixels: &Pixels) -> u32 {
+    match pixels.format {
+        // A video's: in two planes, or three; or two of 10 bits.
+        0x11 | 0x23 => 1_000_156_003,
+        0x22 if pixels.planes.len() == 2 => 1_000_156_003,
+        YV12 => 1_000_156_002,
+        0x36 => 1_000_156_013,
         // RGBA, with and without alpha; and where the program does not say.
         0x1 | 0x2 | 0x22 => 37,
         // RGB.
@@ -420,23 +437,35 @@ pub(crate) fn describe(
     to: u64,
 ) -> Result<(), Refused> {
     let pixels = hardware_buffer(memory, at)?;
-    let format = vulkan_format(pixels.format);
+    let format = vulkan_format(&pixels);
     let features = match format {
         0 => 0,
         _ => host.features(physical, format),
     };
     let about = Record::default().long(pixels.host.size()).int(types);
     let mut write = vec![(to, about)];
-    // Its colours are as they are, and all there. The program must be told
-    // some format of Android's, though that is never 0.
+    // How to have its colours: they are as they are, and all there; or as most
+    // video has them, in high definition's standard and from 16 to 235, each
+    // in the middle of its two by two pixels.
+    let mut colors = [0; 8];
+    if pixels.planes.len() > 1 {
+        colors[4..].copy_from_slice(&[MODEL_709, NARROW, MIDPOINT, MIDPOINT]);
+    }
+    // Red comes before blue, which Vulkan has first.
+    if matches!(pixels.format, 0x11 | YV12) {
+        (colors[0], colors[2]) = (SWIZZLE_B, SWIZZLE_R);
+    }
+    let colored = |record: Record| colors.iter().fold(record, |record, &word| record.int(word));
+    // The program must be told some format of Android's, though that is never
+    // 0.
     let external = u64::from(pixels.format.unsigned_abs());
     let common = || Record::default().int(format).long(external);
     if let Some(at) = chained(memory, to, HARDWARE_BUFFER_FORMAT)? {
         let features = u32::try_from(features).map_err(|_| Refused)?;
-        write.push((at, common().int(features).zeros(8)));
+        write.push((at, colored(common().int(features))));
     }
     if let Some(at) = chained(memory, to, HARDWARE_BUFFER_FORMAT_2)? {
-        write.push((at, common().long(features).zeros(8)));
+        write.push((at, colored(common().long(features))));
     }
     // Each after its type and its pointer to the next.
     let written = |(at, record): (u64, Record)| memory.write(at + 16, &record.0);

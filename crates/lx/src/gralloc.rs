@@ -26,9 +26,6 @@ const MAX_SIZE: u64 = 1 << 31;
 /// just those that Metal has in an image as wide, so that the GPU draws in
 /// buffers, and from them, where they are.
 const ROW_SIZE: u32 = 16;
-/// The rows of formats with several planes are a multiple of this many
-/// pixels, so those of every plane are a multiple of [`ROW_SIZE`] too.
-const PLANAR_ROW_PIXELS: u32 = 64;
 
 /// The start of each header.
 const MAGIC: [u8; 8] = *b"BWBUFFER";
@@ -340,11 +337,9 @@ impl Buffer {
         if self.descriptor.format == format::BLOB {
             return width;
         }
-        width.next_multiple_of(match &self.format().planes[..] {
-            // As few pixels as are whole in that many bytes.
-            [only] => ROW_SIZE >> (only.increment / 8).trailing_zeros(),
-            _ => PLANAR_ROW_PIXELS,
-        })
+        // As few pixels as are whole in that many bytes. Those of other planes
+        // follow from the first's.
+        width.next_multiple_of(ROW_SIZE >> (self.format().planes[0].increment / 8).trailing_zeros())
     }
 
     /// Where the first layer's planes lie, one after the other.
@@ -353,10 +348,15 @@ impl Buffer {
         let mut placed = Vec::new();
         for plane in self.format().planes {
             let sub = u64::from(plane.subsampling);
+            let stride = u64::from(self.stride()) / sub * u64::from(plane.increment) / 8;
             let plane = Placed {
                 plane,
                 offset,
-                stride: u64::from(self.stride()) / sub * u64::from(plane.increment) / 8,
+                stride: if sub == 1 {
+                    stride
+                } else {
+                    stride.next_multiple_of(ROW_SIZE.into())
+                },
                 width: u64::from(self.descriptor.width.unsigned_abs()).div_ceil(sub),
                 height: u64::from(self.descriptor.height.unsigned_abs()).div_ceil(sub),
             };
@@ -366,9 +366,10 @@ impl Buffer {
         placed
     }
 
-    /// The bytes in each row of its first plane.
-    pub fn row_size(&self) -> u64 {
-        self.planes()[0].stride
+    /// Of each plane, where it starts and the bytes in each of its rows.
+    pub fn rows(&self) -> Vec<(u64, u64)> {
+        let planes = self.planes();
+        planes.iter().map(|p| (p.offset, p.stride)).collect()
     }
 
     /// The size of every layer's pixels.
@@ -656,12 +657,13 @@ mod tests {
         assert_eq!(planes(RGBA_FP16, 1, 1), [(0, 2 * 8, 1)]);
         assert_eq!(planes(BLOB, 1001, 1), [(0, 1001, 1)]);
         // Half a pixel's row and column still take a sample.
-        let y = 128 * 11;
-        assert_eq!(planes(YCBCR_420_888, 101, 11), [(0, 128, 11), (y, 128, 6)]);
-        assert_eq!(planes(YCBCR_P010, 101, 11), [(0, 256, 11), (2 * y, 256, 6)]);
+        let y = 112 * 11;
+        assert_eq!(planes(YCBCR_420_888, 101, 11), [(0, 112, 11), (y, 112, 6)]);
+        assert_eq!(planes(YCBCR_P010, 101, 11), [(0, 208, 11), (2288, 208, 6)]);
+        // As Android has it: the rows of every plane are of 16 bytes each.
         assert_eq!(
             planes(YV12, 101, 11),
-            [(0, 128, 11), (y, 64, 6), (y + 64 * 6, 64, 6)]
+            [(0, 112, 11), (y, 64, 6), (y + 64 * 6, 64, 6)]
         );
         assert_eq!(buffer(YV12, 101, 11).planes()[1].width, 51);
     }
@@ -673,20 +675,21 @@ mod tests {
             let samples = Buffer::new(1, asked).unwrap().video()?;
             Some(samples.map(|s| (s.offset, s.stride, s.step)))
         };
-        // Rows of 128 pixels: five of them, and three of each two by two.
+        // Rows of 112 pixels, but of 104 in 16 bits: five of them, and three of
+        // each two by two.
         for (format, parts) in [
             (
                 format::YCBCR_420_888,
-                [(0, 128, 1), (640, 128, 2), (641, 128, 2)],
+                [(0, 112, 1), (560, 112, 2), (561, 112, 2)],
             ),
             (
                 format::YCRCB_420_SP,
-                [(0, 128, 1), (641, 128, 2), (640, 128, 2)],
+                [(0, 112, 1), (561, 112, 2), (560, 112, 2)],
             ),
-            (format::YV12, [(0, 128, 1), (832, 64, 1), (640, 64, 1)]),
+            (format::YV12, [(0, 112, 1), (752, 64, 1), (560, 64, 1)]),
             (
                 format::YCBCR_P010,
-                [(1, 256, 2), (1281, 256, 4), (1283, 256, 4)],
+                [(1, 208, 2), (1041, 208, 4), (1043, 208, 4)],
             ),
         ] {
             assert_eq!(video(format), Some(parts), "{format:x}");
@@ -895,8 +898,8 @@ mod tests {
                 put_long(&mut expected, field);
             }
         };
-        plane(&[[1, 0, 8]], [0, 8, 128, 100, 50, 6400, 1, 1]);
-        plane(&[[2, 0, 8], [4, 8, 8]], [6400, 16, 128, 50, 25, 3200, 2, 2]);
+        plane(&[[1, 0, 8]], [0, 8, 112, 100, 50, 5600, 1, 1]);
+        plane(&[[2, 0, 8], [4, 8, 8]], [5600, 16, 112, 50, 25, 2800, 2, 2]);
         assert_eq!(value[..8], 2u64.to_le_bytes());
         assert_eq!(value[8..], expected);
         // Red, green, blue, alpha and raw bytes, by Android's numbers.

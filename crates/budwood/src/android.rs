@@ -44,6 +44,9 @@ const PROPERTY_FILES: &[&str] = &[
 /// ashmem's ioctls, as Android's kernels' do, and it has no `/dev/ashmem`,
 /// so libcutils makes shared memory regions from memfds.
 const DEVICE_PROPERTIES: &[(&str, &str)] = &[
+    // Of Android's two ways to find what decodes sound and video, the one its
+    // own decoders are found by.
+    ("media.c2.hal.selection", "aidl"),
     // It has no camera service, which apps would wait for without end.
     ("config.disable_cameraservice", "true"),
     // Its processor runs 64-bit programs only, so of ART's two compilers it

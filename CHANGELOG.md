@@ -630,6 +630,11 @@ then beta.
 
 ### Fixed
 
+- Android's own decoders and encoders of sound and video run, so apps that leave
+  that to Android are heard. They were silent before, as `MediaCodec`,
+  `MediaPlayer` and `SoundPool` found no decoder. Programs get the buffers these
+  share from `/dev/dma_heap/system`
+  ([#510](https://github.com/gonokie/budwood/issues/510)).
 - Apps are told that there is OpenGL ES 3.1. Android said it had none, and games
   made with cocos2d-x closed as soon as they had opened
   ([#508](https://github.com/gonokie/budwood/issues/508)).

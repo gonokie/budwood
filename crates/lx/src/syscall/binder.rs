@@ -16,7 +16,7 @@ use crate::binder::{
     TransactionData,
 };
 use crate::errno::Errno;
-use crate::fs::{Description, OpenFlags};
+use crate::fs::{Description, Object, OpenFlags};
 use crate::layout::to_usize;
 use crate::mm::Placement;
 use crate::process::Process;
@@ -142,7 +142,14 @@ impl Process {
             && crate::binder::DEVICES.contains(&lexical_path(self.cwd(), path).as_slice())
     }
 
-    /// Opens `path` if it names a Binder or input device, as `openat` with
+    /// Whether `path`, from `dirfd`, names the heap for shared buffers.
+    pub(super) fn is_dma_heap(&self, dirfd: u64, path: &[u8]) -> bool {
+        (path.starts_with(b"/") || dirfd_arg(dirfd) == AT_FDCWD)
+            && lexical_path(self.cwd(), path) == super::DMA_HEAP
+    }
+
+    /// Opens `path` if it names a Binder or input device, or the heap for
+    /// shared buffers, as `openat` with
     /// `flags`, and returns the descriptor; `None` if it names none.
     pub(super) fn open_device(
         &mut self,
@@ -156,7 +163,8 @@ impl Process {
         let path = lexical_path(self.cwd(), path);
         let binder = self.kernel().binder_device(&path);
         let input = self.kernel().input_device(&path);
-        if binder.is_none() && input.is_none() {
+        let heap = path == super::DMA_HEAP;
+        if binder.is_none() && input.is_none() && !heap {
             return Ok(None);
         }
         if flags.has(OpenFlags::DIRECTORY) {
@@ -171,7 +179,7 @@ impl Process {
                 Description::binder(binder, flags.0)
             }
             (None, Some(device)) => Description::input(device.open(), flags.0),
-            (None, None) => return Ok(None),
+            (None, None) => Description::special(Object::DmaHeap, flags.0),
         };
         let fd = self
             .fds
@@ -602,7 +610,7 @@ impl Process {
 
 /// The Binder device open as `file`.
 fn binder_of(file: &Description) -> &Binder {
-    let Some(crate::fs::Object::Binder(binder)) = file.object_ref() else {
+    let Some(Object::Binder(binder)) = file.object_ref() else {
         unreachable!("a Binder device");
     };
     binder

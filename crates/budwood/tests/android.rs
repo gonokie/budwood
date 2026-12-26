@@ -808,6 +808,32 @@ fn opengl_es_draws_on_the_macs_gpu() {
 }
 
 #[test]
+fn sounds_are_decoded() {
+    let Some(root) = android_root() else { return };
+    let dir = root.join("data/local/tmp/budwood-tests");
+    std::fs::create_dir_all(&dir).expect("create the test directory in the root");
+    let libraries = [
+        "system/lib64/libmediandk.so",
+        "system/lib64/libbinder_ndk.so",
+        "apex/com.android.runtime/lib64/bionic/libc.so",
+    ];
+    support::android_guest(&root, "decode", &libraries, &dir.join("decode"));
+    let _held = ZYGOTE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Zygote's socket has the media services start.
+    let r = android_with(
+        &root,
+        &["--socket", "zygote"],
+        environment(&root),
+        "/data/local/tmp/budwood-tests/decode",
+        &["/product/media/audio/ui/KeypressStandard.ogg"],
+    )
+    .success();
+    assert_eq!(r.stdout, "audio/vorbis\na sound\n", "{}", r.stderr);
+}
+
+#[test]
 fn programs_share_graphics_buffers() {
     let Some(root) = android_root() else { return };
     let dir = root.join("data/local/tmp/budwood-tests");

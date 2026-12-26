@@ -1127,6 +1127,14 @@ impl Process {
                 Err(Errno::EACCES.into())
             };
         }
+        if self.is_dma_heap(dirfd, &path) {
+            const R_OK: u64 = 4;
+            return if mode & !R_OK == 0 {
+                Ok(0)
+            } else {
+                Err(Errno::EACCES.into())
+            };
+        }
         // Generated files are read-only, as `openat` opens them; the
         // directories among them may be searched.
         if path.starts_with(b"/") && self.is_generated(&path) {
@@ -1397,6 +1405,9 @@ impl Process {
                     let done = self.input_ioctl(device, request, arg);
                     return done.map(SyscallResult::Return);
                 }
+                Some(Object::DmaHeap) => {
+                    return self.dma_heap_ioctl(request, arg).map(SyscallResult::Return);
+                }
                 Some(Object::Fuse(device)) => {
                     // The number of a descriptor. Nothing else is known.
                     if request != crate::fuse::PASSTHROUGH_OPEN {
@@ -1418,6 +1429,11 @@ impl Process {
                 return self
                     .memfd_ashmem_ioctl(host, request, arg)
                     .map(SyscallResult::Return);
+            }
+            if file.host().is_some_and(|host| host.seals().is_some())
+                && super::dma_heap::is_buffer_request(request)
+            {
+                return self.dma_buf_ioctl(request, arg).map(SyscallResult::Return);
             }
         }
         let result = match request {

@@ -59,6 +59,7 @@ pub mod suspend;
 mod testing;
 pub mod transactions;
 pub mod turn;
+mod video;
 pub mod vold;
 pub mod vsync;
 pub mod vulkan;

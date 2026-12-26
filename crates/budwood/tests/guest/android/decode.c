@@ -1,9 +1,11 @@
-// Decodes a sound of Android's own, as SoundPool does for apps: mediaextractor
-// reads the file, and a decoder of media.swcodec's turns it into samples, in
-// buffers it shares with this program.
+// Decodes a sound, as SoundPool does for apps, or a video, as players do:
+// mediaextractor reads the file, and a decoder of media.swcodec's turns it into
+// samples in buffers it shares with this program, or into pictures in a
+// surface's graphics buffers.
 //
 // Linked to the image's libraries, as the NDK links a program. Prints what the
-// file holds, and whether anything can be heard in it. Exits with the number
+// file holds, and whether anything can be heard in it or how bright, blue and
+// red the middle of its last picture is. Exits with the number
 // of the first check that fails, or 0.
 
 typedef struct {
@@ -31,12 +33,23 @@ unsigned char *AMediaCodec_getOutputBuffer(void *, unsigned long, unsigned long 
 int AMediaCodec_releaseOutputBuffer(void *, unsigned long, _Bool);
 int AMediaCodec_stop(void *);
 int AMediaCodec_delete(void *);
+int AImageReader_new(int, int, int, int, void **);
+int AImageReader_getWindow(void *, void **);
+int AImageReader_acquireLatestImage(void *, void **);
+int AImage_getPlaneData(const void *, int, unsigned char **, int *);
+int AImage_getPlaneRowStride(const void *, int, int *);
+int AImage_getPlanePixelStride(const void *, int, int *);
+void AImage_delete(void *);
+void AImageReader_delete(void *);
 _Bool ABinderProcess_setThreadPoolMaxThreadCount(unsigned);
 void ABinderProcess_startThreadPool(void);
 
 int open(const char *, int, ...);
 long lseek(int, long, int);
 int puts(const char *);
+int printf(const char *, ...);
+int strncmp(const char *, const char *, unsigned long);
+int usleep(unsigned);
 void exit(int) __attribute__((noreturn));
 void __libc_init(void *, void (*)(void), int (*)(int, char **, char **), const void *);
 
@@ -46,8 +59,33 @@ void __libc_init(void *, void (*)(void), int (*)(int, char **, char **), const v
             return n;                                                          \
     } while (0)
 
-// AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM.
-enum { END = 4 };
+// AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM, and AIMAGE_FORMAT_YUV_420_888.
+enum { END = 4, YUV = 0x23 };
+// The sides of the video, and how many pictures it has.
+enum { SIDE = 64, PICTURES = 3 };
+
+// Tells the colours of the picture last given to `reader`.
+static int look(void *reader) {
+    void *image = 0;
+    // It may be on its way yet.
+    for (int turn = 0; AImageReader_acquireLatestImage(reader, &image); turn++) {
+        CHECK(20, turn < 500);
+        usleep(10000);
+    }
+    int parts[3];
+    for (int plane = 0; plane < 3; plane++) {
+        unsigned char *data = 0;
+        int size = 0, row = 0, pixel = 0, middle = SIDE / 2 / (plane ? 2 : 1);
+        CHECK(21, !AImage_getPlaneData(image, plane, &data, &size));
+        CHECK(22, !AImage_getPlaneRowStride(image, plane, &row));
+        CHECK(23, !AImage_getPlanePixelStride(image, plane, &pixel));
+        CHECK(24, middle * row + middle * pixel < size);
+        parts[plane] = data[middle * row + middle * pixel];
+    }
+    printf("%d %d %d\n", parts[0], parts[1], parts[2]);
+    AImage_delete(image);
+    return 0;
+}
 
 static int run(int argc, char **argv, char **envp) {
     (void)envp;
@@ -66,7 +104,13 @@ static int run(int argc, char **argv, char **envp) {
     CHECK(5, !AMediaExtractor_selectTrack(extractor, 0));
     void *codec = AMediaCodec_createDecoderByType(type);
     CHECK(6, codec);
-    CHECK(7, !AMediaCodec_configure(codec, format, 0, 0, 0));
+    _Bool video = !strncmp(type, "video/", 6);
+    void *reader = 0, *surface = 0;
+    if (video) {
+        CHECK(16, !AImageReader_new(SIDE, SIDE, YUV, PICTURES + 1, &reader));
+        CHECK(17, !AImageReader_getWindow(reader, &surface));
+    }
+    CHECK(7, !AMediaCodec_configure(codec, format, surface, 0, 0));
     CHECK(8, !AMediaCodec_start(codec));
     int read = 0, loudest = 0;
     // Until the end comes out. Each turn waits a little for either side.
@@ -88,18 +132,25 @@ static int run(int argc, char **argv, char **envp) {
         at = AMediaCodec_dequeueOutputBuffer(codec, &info, 1000);
         if (at < 0)
             continue;
-        const short *samples = (void *)AMediaCodec_getOutputBuffer(codec, at, 0);
+        const short *samples = video ? 0 : (void *)AMediaCodec_getOutputBuffer(codec, at, 0);
         for (int i = 0; samples && i < info.size / 2; i++) {
             int sample = samples[info.offset / 2 + i];
             loudest = sample > loudest ? sample : loudest;
         }
-        CHECK(12, !AMediaCodec_releaseOutputBuffer(codec, at, 0));
+        CHECK(12, !AMediaCodec_releaseOutputBuffer(codec, at, video && info.size));
         if (info.flags & END)
             break;
     }
-    puts(loudest > 100 ? "a sound" : "silence");
+    if (video) {
+        int wrong = look(reader);
+        CHECK(wrong, !wrong);
+    } else {
+        puts(loudest > 100 ? "a sound" : "silence");
+    }
     CHECK(13, !AMediaCodec_stop(codec));
     CHECK(14, !AMediaCodec_delete(codec));
+    if (video)
+        AImageReader_delete(reader);
     return 0;
 }
 

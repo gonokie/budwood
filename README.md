@@ -37,9 +37,9 @@ calls itself, in Rust, on macOS.
 
 <div align="center">
 
-<img src="docs/demo/windows.webp" width="820" alt="Three Android apps, each in a macOS window of its own: Settings, Calculator, which is wide, and Clock">
+<img src="docs/demo/windows.webp" width="820" alt="Three Android apps on a Mac, each in a window that looks like a phone: Settings, a calculator on its side, and Clock">
 
-<sub>Settings, Calculator and Clock from Android, each in a Mac window. The windows were put side by side for the picture.</sub>
+<sub>Settings, a calculator and Clock, each in a window of its own. The windows were put side by side for the picture.</sub>
 
 </div>
 

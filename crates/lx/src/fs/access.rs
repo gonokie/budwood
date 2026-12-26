@@ -218,6 +218,26 @@ fn check_directory(ids: IdMap, who: &Credentials, host: &Path) -> Result<Attribu
     }
 }
 
+/// Checks `fs.protected_hardlinks` (`may_linkat`): the owner or `CAP_FOWNER`
+/// may link anything, otherwise only a non-setuid, non-executable-setgid
+/// regular file that `who` may read and write.
+pub(crate) fn check_link(ids: IdMap, who: &Credentials, host: &Path) -> Result<(), Errno> {
+    if ids == IdMap::Identity {
+        return Ok(());
+    }
+    let Some((owner, mode)) = attributes_at(ids, host)? else {
+        return Ok(());
+    };
+    if acts_as_owner(who, owner) {
+        return Ok(());
+    }
+    let safe = mode & FILE_TYPE == REGULAR
+        && mode & SET_UID == 0
+        && !(mode & SET_GID != 0 && mode & GROUP_EXEC != 0)
+        && permits(who, owner, mode, READ + WRITE);
+    if safe { Ok(()) } else { Err(Errno::EPERM) }
+}
+
 /// Checks that `who` may make something at `host` (`may_create`). If it is
 /// there already this passes, for the host to say so.
 pub(crate) fn check_create(ids: IdMap, who: &Credentials, host: &Path) -> Result<(), Errno> {
@@ -983,14 +1003,35 @@ mod tests {
         g.directory("shut", 0o755, (0, 0));
         g.file("open/own", 0o400, (APP, APP));
         g.file("open/read", 0o644, (1000, 1000));
+        g.file("open/write", 0o622, (1000, 1000));
         g.file("open/shared", 0o666, (1000, 1000));
+        g.file("open/setuid", 0o4666, (1000, 1000));
+        g.file("open/setgid_exec", 0o2676, (1000, 1000));
+        g.file("open/setgid_noexec", 0o2666, (1000, 1000));
+        g.file("open/gexec", 0o0676, (1000, 1000));
+        // Symlink owned by root (0, 0) on both macOS and Linux.
+        let sym = g.dir.path().join("open/root_sym");
+        std::os::unix::fs::symlink("/open/shared", &sym).unwrap();
+        let app = user(APP, APP, &[]);
+        assert_eq!(check_link(IdMap::Identity, &app, &sym), Ok(()));
+        assert_eq!(
+            check_link(g.ids, &app, &g.dir.path().join("open/missing")),
+            Ok(())
+        );
         g.become_user(APP);
         assert_eq!(g.link("/open/own", "/open/1"), OK);
         assert_eq!(g.link("/open/read", "/open/2"), EPERM);
+        assert_eq!(g.link("/open/write", "/open/2"), EPERM);
+        assert_eq!(g.link("/open/setuid", "/open/2"), EPERM);
+        assert_eq!(g.link("/open/setgid_exec", "/open/2"), EPERM);
+        assert_eq!(g.link("/open/root_sym", "/open/2"), EPERM);
         assert_eq!(g.link("/open/shared", "/open/2"), OK);
+        assert_eq!(g.link("/open/setgid_noexec", "/open/2b"), OK);
+        assert_eq!(g.link("/open/gexec", "/open/2c"), OK);
         assert_eq!(g.link("/open/own", "/shut/3"), EACCES);
         g.become_user(0);
         assert_eq!(g.link("/open/read", "/shut/3"), OK);
+        assert_eq!(g.link("/open/root_sym", "/shut/4"), OK);
     }
 
     #[test]

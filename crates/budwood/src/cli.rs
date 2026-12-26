@@ -643,7 +643,8 @@ mod tests {
 
     #[test]
     fn guest_ram_follows_the_macs() {
-        assert!(mac_memory() >= 8 << 30, "every Apple silicon Mac has 8 GB");
+        // Macs have 8 GB or more, but virtual ones, as GitHub's are, may not.
+        assert!(mac_memory() >= 2 << 30, "it is known");
         assert_eq!(default_memory(24 << 30), 12 << 30);
         assert_eq!(
             default_memory((24 << 30) + (3 << 20)),

@@ -630,6 +630,9 @@ then beta.
 
 ### Fixed
 
+- Apps are told that there is OpenGL ES 3.1. Android said it had none, and games
+  made with cocos2d-x closed as soon as they had opened
+  ([#508](https://github.com/gonokie/budwood/issues/508)).
 - A program that opens a named pipe, or reads from one, no longer holds up its
   other threads until somebody opens the other end or writes. What goes through
   a named pipe stays among the programs budwood runs: one of the Mac's no longer

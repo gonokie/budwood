@@ -55,6 +55,8 @@ pub const BOOT: &[&str] = &[
     "mediametrics",
     "mediaextractor",
     "media",
+    // Decodes and encodes sound and video.
+    "media.swcodec",
     // Mixes sound, for the speaker budwood gives it.
     crate::audio::SERVER,
     "statsd",

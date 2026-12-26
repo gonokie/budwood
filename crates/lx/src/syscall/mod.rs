@@ -10,6 +10,7 @@ mod binder;
 mod bpf;
 mod creds;
 mod deliver;
+mod dma_heap;
 mod flush;
 mod fs;
 mod futex;
@@ -58,6 +59,7 @@ use crate::process::Process;
 use crate::procfs::ProcessFile;
 use crate::signal::Signal;
 use crate::vendor::{self, Answer, Rest};
+pub(crate) use dma_heap::DMA_HEAP;
 use pending::Sender;
 use table::nr;
 

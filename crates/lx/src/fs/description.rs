@@ -81,6 +81,8 @@ pub enum Object {
     Input(crate::input::Handle),
     /// The `/dev/fuse` of a program that keeps a file system.
     Fuse(crate::fuse::Device),
+    /// The heap that buffers devices share are allocated from.
+    DmaHeap,
 }
 
 /// `S_IFIFO`.
@@ -326,6 +328,7 @@ impl Description {
                 Object::Binder(binder) => binder.path().to_vec(),
                 Object::Input(device) => device.path().to_vec(),
                 Object::Fuse(_) => b"/dev/fuse".to_vec(),
+                Object::DmaHeap => crate::syscall::DMA_HEAP.to_vec(),
                 Object::Attr(attr) => attr.path().to_vec(),
                 Object::Cgroup(file) => file.path().to_vec(),
                 Object::Context(_) => b"/sys/fs/selinux/context".to_vec(),
@@ -396,6 +399,7 @@ impl Description {
             // Android's `/dev/binder` and `/dev/fuse` are open to everyone.
             Object::Binder(_) | Object::Fuse(_) => (to_mode(S_IFCHR + 0o666), 0),
             Object::Input(_) => (to_mode(S_IFCHR + 0o660), 0),
+            Object::DmaHeap => (to_mode(S_IFCHR + 0o444), 0),
             Object::Attr(_) | Object::Context(_) => (to_mode(S_IFREG + 0o666), 0),
             Object::Cgroup(_) => (to_mode(S_IFREG + 0o644), 0),
         };
@@ -421,9 +425,11 @@ impl Description {
                 Object::Input(device) => device.read(buf),
                 Object::Fuse(device) => device.read(buf),
                 Object::Userfaultfd(uffd) => uffd.read(buf),
-                Object::Epoll(_) | Object::Pid(_) | Object::Binder(_) | Object::Bpf(_) => {
-                    Err(Errno::EINVAL)
-                }
+                Object::Epoll(_)
+                | Object::Pid(_)
+                | Object::Binder(_)
+                | Object::Bpf(_)
+                | Object::DmaHeap => Err(Errno::EINVAL),
                 Object::KeySocket(socket) => socket.message(),
                 Object::Attr(attr) => Ok(attr.read(buf)),
                 Object::Cgroup(file) => file.read(buf),
@@ -453,6 +459,7 @@ impl Description {
                 | Object::Epoll(_)
                 | Object::Userfaultfd(_)
                 | Object::Binder(_)
+                | Object::DmaHeap
                 | Object::Bpf(_) => Err(Errno::EINVAL),
                 Object::Socket(socket) => socket.socket().send(data, Vec::new(), None),
                 Object::Internet(socket) => socket.send(data, None),
@@ -514,9 +521,11 @@ impl Description {
                 Object::Input(device) => device.poll(),
                 Object::Fuse(device) => device.poll(),
                 Object::Cgroup(file) => file.poll(),
-                Object::Attr(_) | Object::Context(_) | Object::Bpf(_) | Object::KeySocket(_) => {
-                    DEFAULT_POLLMASK
-                }
+                Object::Attr(_)
+                | Object::Context(_)
+                | Object::Bpf(_)
+                | Object::KeySocket(_)
+                | Object::DmaHeap => DEFAULT_POLLMASK,
             },
         }
     }
@@ -543,7 +552,7 @@ impl Description {
             Some(Object::Fuse(device)) => device.wait(waiter, events),
             Some(Object::Cgroup(file)) => file.wait(waiter, events),
             Some(Object::Epoll(_) | Object::Attr(_) | Object::Context(_))
-            | Some(Object::Bpf(_) | Object::KeySocket(_))
+            | Some(Object::Bpf(_) | Object::KeySocket(_) | Object::DmaHeap)
             | None => {}
         }
     }
@@ -582,7 +591,7 @@ impl Description {
             // Nothing it watches changes.
             None
             | Some(Object::KeySocket(_) | Object::Bpf(_) | Object::Context(_))
-            | Some(Object::Attr(_) | Object::Epoll(_)) => {}
+            | Some(Object::Attr(_) | Object::Epoll(_) | Object::DmaHeap) => {}
         }
     }
 

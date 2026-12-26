@@ -30,7 +30,7 @@ calls itself, in Rust, on macOS.
 
 | | |
 |---|---|
-| 🪟 **Apps in windows of their own**<br>Resized and closed like a Mac app's, each in the shape the app wants | 🚀 **Android apps as Mac apps**<br>Opened from Finder, Spotlight or the Dock, and sharing one Android |
+| 🪟 **Apps in windows of their own**<br>Each a phone, upright or on its side as the app wants, in three sizes or full screen | 🚀 **Android apps as Mac apps**<br>Opened from Finder, Spotlight or the Dock, and sharing one Android |
 | 🎨 **The Mac's GPU**<br>Android draws through Vulkan on Metal, at 60 frames a second | 🔊 **Sound**<br>What apps play comes out of the Mac |
 | 🖱️ **Mouse and keyboard**<br>The mouse is a finger, two scroll on the trackpad, and Escape is Back | 🌐 **Internet**<br>The Mac's own network, with Android's permissions enforced |
 | 📱 **Or the whole phone**<br>Android 16's launcher, Settings, a browser and more, from Google's own image | 🐧 **Linux programs**<br>Processes, threads, signals and job control, starting in milliseconds |

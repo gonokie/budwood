@@ -17,14 +17,14 @@ use crate::turn::Turn;
 
 /// How far the body goes around the screen, and the buttons around that, in
 /// points.
-const BODY: f64 = 12.0;
+pub(super) const BODY: f64 = 12.0;
 const OUT: f64 = 4.0;
 /// How far a pressed button still stands out.
 const PRESSED: f64 = 2.0;
 /// The radius of the screen's corners, as a phone's are round. It is as much
 /// as leaves what Android has in its status bar whole; the body's go around
 /// them.
-const ROUND: f64 = 20.0;
+pub(super) const ROUND: f64 = 20.0;
 
 /// `NSVisualEffectMaterialTitlebar`.
 const TITLE_BAR: i64 = 3;
@@ -120,7 +120,7 @@ fn contains(area: Rect, at: Point) -> bool {
 }
 
 /// `rect`, smaller by `by` on every side.
-fn inset(rect: Rect, by: f64) -> Rect {
+pub(super) fn inset(rect: Rect, by: f64) -> Rect {
     Rect {
         x: rect.x + by,
         y: rect.y + by,
@@ -158,26 +158,58 @@ unsafe impl Send for Stage {}
 // SAFETY: as above.
 unsafe impl Sync for Stage {}
 
-fn grey(white: f64) -> Id {
+pub(super) fn grey(white: f64) -> Id {
     let class = class(c"NSColor");
     let color = send!(class, c"colorWithWhite:alpha:", white => f64, 1.0 => f64; Id);
     send!(color, c"CGColor"; Id)
 }
 
 /// A new view in `content`.
-fn view(content: Id) -> Id {
+pub(super) fn view(content: Id) -> Id {
     let view = send!(class(c"NSView"), c"new"; Id);
     send!(content, c"addSubview:", view => Id; ());
     view
 }
 
 /// A new layer in `parent`, of a grey and with round corners.
-fn layer_in(parent: Id, white: f64, round: f64) -> Id {
+pub(super) fn layer_in(parent: Id, white: f64, round: f64) -> Id {
     let layer = send!(class(c"CALayer"), c"new"; Id);
     send!(layer, c"setBackgroundColor:", grey(white) => Id; ());
     send!(layer, c"setCornerRadius:", round => f64; ());
     send!(parent, c"addSublayer:", layer => Id; ());
     layer
+}
+
+/// A phone's body in `parent`, a layer.
+pub(super) fn body_in(parent: Id) -> Id {
+    let body = layer_in(parent, 0.09, ROUND + BODY);
+    send!(body, c"setBorderColor:", grey(0.32) => Id; ());
+    send!(body, c"setBorderWidth:", 1.5 => f64; ());
+    body
+}
+
+/// What is behind a title bar in `content`, whose window has no ground.
+pub(super) fn bar_ground(content: Id) -> Id {
+    // As other windows have it, light or dark.
+    let bar = send!(class(c"NSVisualEffectView"), c"new"; Id);
+    send!(bar, c"setMaterial:", TITLE_BAR => i64; ());
+    send!(bar, c"setWantsLayer:", true => bool; ());
+    let ground = send!(bar, c"layer"; Id);
+    send!(ground, c"setCornerRadius:", 12.0 => f64; ());
+    send!(ground, c"setMasksToBounds:", true => bool; ());
+    send!(content, c"addSubview:", bar => Id; ());
+    bar
+}
+
+/// Has the mouse that `event` pressed move `window`, if that is on the phone
+/// in it, which starts `out` from the edge, and not on its `screen`.
+pub(super) fn carry(window: Id, screen: Id, out: f64, event: Id) {
+    let at = send!(event, c"locationInWindow"; Point);
+    let content = send!(window, c"contentLayoutRect"; Rect);
+    let on_screen = contains(send!(screen, c"frame"; Rect), at);
+    if contains(inset(content, out), at) && !on_screen {
+        send!(window, c"performWindowDragWithEvent:", event => Id; ());
+    }
 }
 
 /// The size of the content of a window for a display of `size`, on a screen
@@ -221,9 +253,7 @@ impl Stage {
         let content = send!(window, c"contentView"; Id);
         send!(content, c"setWantsLayer:", true => bool; ());
         let phone = send!(class(c"CALayer"), c"new"; Id);
-        let body = layer_in(phone, 0.09, ROUND + BODY);
-        send!(body, c"setBorderColor:", grey(0.32) => Id; ());
-        send!(body, c"setBorderWidth:", 1.5 => f64; ());
+        let body = body_in(phone);
         let buttons = BUTTONS.map(|(_, says, ..)| {
             let view = view(content);
             send!(view, c"setToolTip:", string(says) => Id; ());
@@ -233,14 +263,7 @@ impl Stage {
         let glass = layer_in(phone, 0.0, ROUND);
         send!(glass, c"setMasksToBounds:", true => bool; ());
         send!(glass, c"addSublayer:", layer => Id; ());
-        // As other windows have it, light or dark.
-        let bar = send!(class(c"NSVisualEffectView"), c"new"; Id);
-        send!(bar, c"setMaterial:", TITLE_BAR => i64; ());
-        send!(bar, c"setWantsLayer:", true => bool; ());
-        let ground = send!(bar, c"layer"; Id);
-        send!(ground, c"setCornerRadius:", 12.0 => f64; ());
-        send!(ground, c"setMasksToBounds:", true => bool; ());
-        send!(content, c"addSubview:", bar => Id; ());
+        let bar = bar_ground(content);
         let stage = Self {
             window,
             screen: view(content),
@@ -415,13 +438,12 @@ impl Stage {
                 let at = send!(event, c"locationInWindow"; Point);
                 let frame = |view: Id| send!(view, c"frame"; Rect);
                 let on = |view: Id| contains(frame(view), at);
-                let content = send!(self.window, c"contentLayoutRect"; Rect);
                 *held = self.buttons.iter().position(|&(view, _)| on(view));
                 if let Some(i) = *held {
                     inputs.button(BUTTONS[i].0, true);
                     at_once(|| self.push(i, true, turned()));
-                } else if contains(inset(content, OUT), at) && !on(self.screen) {
-                    send!(self.window, c"performWindowDragWithEvent:", event => Id; ());
+                } else {
+                    carry(self.window, self.screen, OUT, event);
                 }
             }
             event::MOUSE_UP => release(held),

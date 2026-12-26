@@ -1,8 +1,10 @@
 //! The windows that apps have to themselves.
 //!
-//! Each shows a display Android has for one app ([`crate::apps`]), as large as
-//! the window: the app is laid out again as that is resized. Closing it ends
-//! the app, and once the app is over the window closes.
+//! Each shows a display Android has for one app ([`crate::apps`]) as a phone
+//! (`case.rs`), upright or on its side, in one of a few sizes. The app has the
+//! same display in all of them. It has one as large as the Mac's screen while
+//! the window fills that. Closing the window ends the app, and once the app is
+//! over the window closes.
 //!
 //! An app may be all there is to see (`--app`): its window is there from the
 //! start, the phone's is never shown, and budwood ends with the last window.
@@ -13,10 +15,12 @@ use std::ptr::{null_mut, without_provenance_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use super::case::{self, Case, Size};
 use super::controls::beep;
+use super::frame;
 use super::{
-    Ask, Face, Frames, Id, Point, Rect, STYLE, Surface, after, class, hear, image,
-    kCAGravityTopLeft, listener, new_window, now, objc_msgSend, observe, pooled, rate,
+    Ask, FULL_SIZE, Face, Frames, Id, Rect, STYLE, Surface, after, class, event, hear, image,
+    kCAGravityResizeAspect, listener, new_window, now, objc_msgSend, observe, pooled, rate,
     sel_registerName, soon, string,
 };
 use crate::apps::{Launcher, Manage, Task};
@@ -42,23 +46,13 @@ unsafe extern "C" {
 
 /// The first display's ID.
 const PHONE: i64 = FIRST - 1;
-/// `NSWindowStyleMaskResizable`.
+/// `NSWindowStyleMaskResizable`: only macOS resizes it, to fill the screen,
+/// which it does not do with others. Else it is held to its size.
 const RESIZABLE: u64 = 8;
-/// The smaller side of a tablet's display, in points: Android's are as large
-/// as the Mac's here ([`POINTS`]). For an app on
-/// one as large, Android may not turn the display
-/// (`WindowManager.LARGE_SCREEN_SMALLEST_SCREEN_WIDTH_DP`).
-const LARGE: f64 = 600.0;
-/// `NSWindowStyleMaskFullScreen`.
-const FILLS: u64 = 1 << 14;
-/// A new window's size, and the smallest one may have, in points: about a
-/// phone's, which every app has a layout for.
-const SIZE: (f64, f64) = (420.0, 760.0);
-const SMALLEST: (f64, f64) = (240.0, 240.0);
 /// Pixels to an inch where a point has one: Android's `DENSITY_MEDIUM`.
 const POINTS: f64 = 160.0;
-/// How long until Android hears of another size: it lays the app out anew for
-/// each.
+/// How long until Android hears of another size, of which a window has many as
+/// it comes to fill the screen: Android lays the app out anew for each.
 const PACE: f64 = 0.1;
 /// How long until Android has surely turned a display for that.
 const TURNS: f64 = 1.0;
@@ -87,10 +81,12 @@ struct App {
     spinner: Id,
     view: Id,
     layer: Id,
+    case: Case,
     /// The Back button, which is there while something covers the app.
     back: Id,
-    /// Pixels to a point.
-    scale: f64,
+    /// Pixels to a point of the Mac's, and to one of Android's.
+    backing: f64,
+    dots: f64,
     hertz: u16,
     id: OnceLock<i64>,
     frames: Mutex<Frames>,
@@ -100,15 +96,16 @@ struct App {
     /// main thread only.
     shaped: AtomicI32,
     /// Whether the display is on its side when the app is as usual: as it was
-    /// soon after the start, or after the user gave the window another shape.
-    /// None until then.
+    /// soon after the start, or after the user rotated it. None until then.
     usual: Mutex<Option<bool>>,
-    /// The sides it had before it was last made wide or tall, and has since.
-    sides: Mutex<Option<[(f64, f64); 2]>>,
+    /// Whether the window has the phone on its side.
+    wide: AtomicBool,
+    /// Whether the window fills the screen, or is about to.
+    full: AtomicBool,
     /// Whether the user has just rotated it, which the app may not take.
     rotated: AtomicBool,
     /// Whether its display stays as it is, whatever the app wants: the window
-    /// fills the screen, or is as large as a tablet.
+    /// fills the screen.
     stays: AtomicBool,
     /// Whether Android is to hear of a new size soon.
     resizing: AtomicBool,
@@ -351,9 +348,9 @@ pub(super) fn prepare(phone: Id) {
         &[
             (c"resized:", resized),
             (c"rests:", rests),
-            (c"formed:", formed),
             (c"fills:", fills),
             (c"unfills:", unfills),
+            (c"windowDidFailToEnterFullScreen:", stays_small),
             (c"used:", used),
             (c"closes:", closes),
         ],
@@ -377,8 +374,11 @@ fn said_by(notification: Id) -> Option<Arc<App>> {
 }
 
 unsafe extern "C" fn resized(_: Id, _: Id, notification: Id) {
-    if let Some(app) = said_by(notification)
-        && let Some(&id) = app.id.get()
+    let Some(app) = said_by(notification) else {
+        return;
+    };
+    app.arrange();
+    if let Some(&id) = app.id.get()
         && !app.resizing.swap(true, Ordering::Relaxed)
     {
         after(PACE, resize, without_provenance_mut(number(id)));
@@ -389,14 +389,6 @@ unsafe extern "C" fn resized(_: Id, _: Id, notification: Id) {
 unsafe extern "C" fn rests(_: Id, _: Id, notification: Id) {
     if let Some(app) = said_by(notification) {
         app.remember();
-    }
-}
-
-/// The user let go of a window's edge.
-unsafe extern "C" fn formed(_: Id, _: Id, notification: Id) {
-    if let Some(app) = said_by(notification) {
-        app.reshape();
-        app.has_new_shape();
     }
 }
 
@@ -412,19 +404,23 @@ unsafe extern "C" fn usual(id: *mut c_void) {
 /// A window is about to fill the screen, whose shape it has to take.
 unsafe extern "C" fn fills(_: Id, _: Id, notification: Id) {
     if let Some(app) = said_by(notification) {
+        app.full.store(true, Ordering::Relaxed);
+        app.case.hold(None);
         app.stay(true);
     }
 }
 
 unsafe extern "C" fn unfills(_: Id, _: Id, notification: Id) {
     if let Some(app) = said_by(notification) {
-        app.stay(app.is_large());
+        app.unfill();
     }
 }
 
-/// Whether a display with these sides, in points, is as large as a tablet's.
-fn is_large((width, height): (f64, f64)) -> bool {
-    width.min(height) >= LARGE
+/// macOS could not have `window` fill the screen after all.
+unsafe extern "C" fn stays_small(_: Id, _: Id, window: Id) {
+    if let Some(app) = of(window) {
+        app.unfill();
+    }
 }
 
 /// Android turned a display.
@@ -450,13 +446,7 @@ unsafe extern "C" fn closes(_: Id, _: Id, notification: Id) {
 
 /// What macOS keeps the place of `package`'s window as.
 fn place_name(package: &str) -> CString {
-    CString::new(format!("app {package}")).unwrap_or_default()
-}
-
-/// The sides that a window of these has once it is turned, in `room`.
-fn across((width, height): (f64, f64), room: (f64, f64)) -> (f64, f64) {
-    let scale = (room.0 / height).min(room.1 / width).min(1.0);
-    ((height * scale).round(), (width * scale).round())
+    CString::new(format!("phone {package}")).unwrap_or_default()
 }
 
 fn number(id: i64) -> usize {
@@ -483,7 +473,7 @@ unsafe extern "C" fn appear(id: *mut c_void) {
         pooled(|| {
             send!(app.spinner, c"removeFromSuperview"; ());
             // It may open as large as it was.
-            app.stay(app.is_full() || app.is_large());
+            app.stay(app.is_full());
             app.has_new_shape();
             // It is there already if it is alone, and may be behind others.
             if !is_alone() {
@@ -627,10 +617,23 @@ pub(super) fn rotate() -> bool {
     app.is_some() || is_alone()
 }
 
+/// Has all windows be of `size`, now and from now on.
+pub(super) fn scale(size: Size) {
+    size.choose();
+    for app in open_ones() {
+        if !app.is_full() {
+            app.shape();
+        }
+    }
+}
+
 /// Tells the app whose window `event` is in of it. Whether it is in any, and
 /// if so whether AppKit is not to have it too.
 pub(super) fn heard(event: Id) -> Option<bool> {
     let app = of(send!(event, c"window"; Id))?;
+    if send!(event, c"type"; u64) == event::MOUSE_DOWN && !app.is_full() {
+        frame::carry(app.window, app.view, 0.0, event);
+    }
     let Some(inputs) = app.id.get().and_then(|&id| inputs(id)) else {
         // Android has not come to it.
         return Some(false);
@@ -673,41 +676,17 @@ impl App {
             return None;
         }
         let screen = send!(class(c"NSScreen"), c"mainScreen"; Id);
-        let area = Rect {
-            x: 0.0,
-            y: 0.0,
-            width: SIZE.0,
-            height: SIZE.1,
-        };
-        let window = new_window(area, STYLE | RESIZABLE)?;
+        let backing = send!(screen, c"backingScaleFactor"; f64);
+        let dots = case::dots(case::scale(send!(screen, c"visibleFrame"; Rect)), backing);
+        let window = new_window(Rect::default(), STYLE | FULL_SIZE | RESIZABLE)?;
         // It is let go of with the app.
         send!(window, c"setReleasedWhenClosed:", false => bool; ());
-        let smallest = Point {
-            x: SMALLEST.0,
-            y: SMALLEST.1,
-        };
-        // An `NSSize` is as an `NSPoint`.
-        send!(window, c"setContentMinSize:", smallest => Point; ());
-        // As it was left.
-        let name = place_name(package);
-        if !send!(window, c"setFrameUsingName:", string(&name) => Id; bool) {
-            send!(window, c"center"; ());
-        }
-        let view = send!(window, c"contentView"; Id);
-        send!(view, c"setWantsLayer:", true => bool; ());
-        let scale = send!(screen, c"backingScaleFactor"; f64);
         let layer = send!(class(c"CALayer"), c"new"; Id);
         // SAFETY: a constant of the framework's, set when it is loaded.
-        let gravity = unsafe { kCAGravityTopLeft };
-        // Not stretched while it is of another size than the window.
+        let gravity = unsafe { kCAGravityResizeAspect };
         send!(layer, c"setContentsGravity:", gravity => Id; ());
-        send!(layer, c"setContentsScale:", scale => f64; ());
-        send!(layer, c"setMasksToBounds:", true => bool; ());
-        let bounds = send!(view, c"bounds"; Rect);
-        send!(layer, c"setFrame:", bounds => Rect; ());
-        // `kCALayerWidthSizable` and `kCALayerHeightSizable`.
-        send!(layer, c"setAutoresizingMask:", 2 | 16 => u32; ());
-        send!(send!(view, c"layer"; Id), c"addSublayer:", layer => Id; ());
+        let case = Case::new(window, layer);
+        let view = case.screen;
         // As far as is known before Android runs.
         let label = match bundle::name().filter(|_| is_alone()) {
             Some(name) => Some(Label {
@@ -730,14 +709,17 @@ impl App {
             spinner: add_spinner(view),
             view,
             layer,
-            scale,
+            case,
+            backing,
+            dots,
             hertz: rate(send!(screen, c"maximumFramesPerSecond"; i64)),
             id: OnceLock::new(),
             frames: Mutex::default(),
             turn: AtomicI32::new(0),
             shaped: AtomicI32::new(0),
             usual: Mutex::default(),
-            sides: Mutex::default(),
+            wide: AtomicBool::new(false),
+            full: AtomicBool::new(false),
             rotated: AtomicBool::new(false),
             stays: AtomicBool::new(false),
             resizing: AtomicBool::new(false),
@@ -748,17 +730,71 @@ impl App {
         for (method, what) in [
             (c"resized:", c"NSWindowDidResizeNotification"),
             (c"rests:", c"NSWindowDidMoveNotification"),
-            (c"formed:", c"NSWindowDidEndLiveResizeNotification"),
             (c"fills:", c"NSWindowWillEnterFullScreenNotification"),
+            (c"resized:", c"NSWindowDidEnterFullScreenNotification"),
             (c"unfills:", c"NSWindowDidExitFullScreenNotification"),
             (c"used:", c"NSWindowDidBecomeKeyNotification"),
             (c"closes:", c"NSWindowWillCloseNotification"),
         ] {
             observe(observer(), window, method, what);
         }
+        app.open(package);
+        // That it cannot fill the screen is said to no other.
+        send!(window, c"setDelegate:", observer() => Id; ());
         lock(&OPEN).push(Arc::clone(&app));
         app.describe(&label);
         Some(app)
+    }
+
+    /// Gives its window a size, where the one of `package` was left.
+    fn open(&self, package: &str) {
+        let name = place_name(package);
+        let known = send!(self.window, c"setFrameUsingName:", string(&name) => Id; bool);
+        if known {
+            let left = send!(self.window, c"frame"; Rect);
+            self.wide.store(left.width > left.height, Ordering::Relaxed);
+        }
+        self.shape();
+        if !known {
+            send!(self.window, c"center"; ());
+        }
+        self.arrange();
+    }
+
+    /// The part of its screen that windows may take.
+    fn visible(&self) -> Rect {
+        let screen = send!(self.window, c"screen"; Id);
+        let screen = if screen.is_null() {
+            send!(class(c"NSScreen"), c"mainScreen"; Id)
+        } else {
+            screen
+        };
+        send!(screen, c"visibleFrame"; Rect)
+    }
+
+    /// Gives the window the size and shape it is to have.
+    fn shape(&self) {
+        let visible = self.visible();
+        let wide = self.wide.load(Ordering::Relaxed);
+        let new = self.case.place(case::scale(visible), wide, visible);
+        self.case.hold(None);
+        // Android hears of another shape by the notification of this.
+        send!(self.window, c"setFrame:display:", new => Rect, true => bool; ());
+        self.case.hold(Some(new));
+    }
+
+    /// Its window is a phone again, after it filled the screen.
+    fn unfill(&self) {
+        self.full.store(false, Ordering::Relaxed);
+        self.shape();
+        self.arrange();
+        self.fit();
+    }
+
+    /// Puts what is in the window where it is, as large as that is now.
+    fn arrange(&self) {
+        self.case
+            .arrange(case::scale(self.visible()), self.is_full());
     }
 
     /// Makes a Mac app of it, and shows that in Finder.
@@ -869,7 +905,7 @@ impl App {
         let display = Display {
             width,
             height,
-            dpi: (POINTS * self.scale) as u16,
+            dpi: (POINTS * self.dots) as u16,
             hertz: self.hertz,
         };
         let id = apps.open(display, self.clone(), task);
@@ -880,12 +916,22 @@ impl App {
         }
     }
 
-    /// Its size in pixels.
+    /// Its display's size in pixels, as that is seen.
     #[expect(clippy::cast_possible_truncation, reason = "sides are small")]
     fn size(&self) -> (i32, i32) {
-        let bounds = send!(self.view, c"bounds"; Rect);
-        let side = |points: f64| (points * self.scale).round().max(1.0) as i32;
-        (side(bounds.width), side(bounds.height))
+        let side = |points: f64, pixels: f64| (points * pixels).round().max(1.0) as i32;
+        if self.is_full() {
+            let bounds = send!(self.view, c"bounds"; Rect);
+            let side = |points| side(points, self.backing);
+            return (side(bounds.width), side(bounds.height));
+        }
+        let (short, long) = case::SIDES;
+        let (short, long) = (side(short, self.dots), side(long, self.dots));
+        if self.wide.load(Ordering::Relaxed) {
+            (long, short)
+        } else {
+            (short, long)
+        }
     }
 
     /// How it is touched now.
@@ -902,15 +948,9 @@ impl App {
         }
     }
 
-    /// Whether it fills the screen, as macOS has windows do.
+    /// Whether its window fills the screen, as macOS has windows do.
     fn is_full(&self) -> bool {
-        send!(self.window, c"styleMask"; u64) & FILLS != 0
-    }
-
-    /// Whether its display is as large as a tablet's.
-    fn is_large(&self) -> bool {
-        let bounds = send!(self.view, c"bounds"; Rect);
-        is_large((bounds.width, bounds.height))
+        self.full.load(Ordering::Relaxed)
     }
 
     /// Has Android turn the display for the app, unless it `stays`.
@@ -928,8 +968,7 @@ impl App {
         let turn = self.turn.load(Ordering::Relaxed);
         let is_sideways = |turn| Turn::from_rotation(turn).unwrap_or_default().is_sideways();
         let is_shaped = is_sideways(self.shaped.load(Ordering::Relaxed)) == is_sideways(turn);
-        // What has hold of its edge does not let go of that.
-        if is_shaped || send!(self.window, c"inLiveResize"; bool) {
+        if is_shaped {
             return;
         }
         self.shaped.store(turn, Ordering::Relaxed);
@@ -969,39 +1008,13 @@ impl App {
         }
     }
 
-    /// Makes the window as wide as it is tall, and as tall as it is wide, on
-    /// the screen.
+    /// Turns the phone onto its side, or upright.
     fn swap_sides(&self) {
-        let screen = send!(self.window, c"screen"; Id);
-        let screen = if screen.is_null() {
-            send!(class(c"NSScreen"), c"mainScreen"; Id)
-        } else {
-            screen
-        };
-        let visible = send!(screen, c"visibleFrame"; Rect);
-        let old = send!(self.window, c"frame"; Rect);
-        let bounds = send!(self.view, c"bounds"; Rect);
-        let bar = old.height - bounds.height;
-        let is = (bounds.width, bounds.height);
-        let mut sides = lock(&self.sides);
-        let (width, height) = match *sides {
-            // It may have been larger than the screen lets it be this way.
-            Some([before, since]) if since == is => before,
-            _ => across(is, (visible.width, visible.height - bar)),
-        };
-        *sides = Some([is, (width, height)]);
-        drop(sides);
-        let new = Rect {
-            width,
-            height: height + bar,
-            ..old
-        };
-        let new = super::around(new, old, visible);
-        // Android hears of the size that this makes.
-        send!(self.window, c"setFrame:display:", new => Rect, true => bool; ());
+        self.wide.fetch_xor(true, Ordering::Relaxed);
+        self.shape();
     }
 
-    /// Keeps the window's size and place for the next time, unless it is only
+    /// Keeps the window's shape and place for the next time, unless it is only
     /// turned for a while, as for a film.
     fn remember(&self) {
         let turn = Turn::from_rotation(self.shaped.load(Ordering::Relaxed)).unwrap_or_default();
@@ -1015,9 +1028,9 @@ impl App {
         }
     }
 
-    /// Has the display be as large as the window is.
+    /// Has the display be as the window is.
     fn fit(&self) {
-        self.stay(self.is_full() || self.is_large());
+        self.stay(self.is_full());
         let turn = Turn::from_rotation(self.shaped.load(Ordering::Relaxed)).unwrap_or_default();
         // As it is before it is turned.
         let size = turn.size(self.size());
@@ -1101,6 +1114,10 @@ fn add_spinner(view: Id) -> Id {
     send!(spinner, c"setStyle:", 1 => u64; ());
     // As far from each edge: `NSViewMinXMargin`, `MaxX`, `MinY` and `MaxY`.
     send!(spinner, c"setAutoresizingMask:", 1 | 4 | 8 | 32 => u64; ());
+    // It is seen on the dark glass.
+    let dark = string(c"NSAppearanceNameDarkAqua");
+    let dark = send!(class(c"NSAppearance"), c"appearanceNamed:", dark => Id; Id);
+    send!(spinner, c"setAppearance:", dark => Id; ());
     send!(spinner, c"startAnimation:", null_mut() => Id; ());
     send!(view, c"addSubview:", spinner => Id; ());
     spinner
@@ -1146,27 +1163,5 @@ impl App {
         {
             soon(appear, without_provenance_mut(number(id)));
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_window_that_fills_the_screen_is_large() {
-        // A Mac's screen, filled, and what a wide app's window would be made
-        // there if its display turned.
-        assert!(is_large((1512.0, 918.0)));
-        assert!(!is_large(across((1512.0, 918.0), (1512.0, 918.0))));
-        assert!(is_large((600.0, 1000.0)));
-        assert!(!is_large(SIZE));
-    }
-
-    #[test]
-    fn a_turned_window_stays_on_the_screen() {
-        assert_eq!(across((420.0, 760.0), (1500.0, 900.0)), (760.0, 420.0));
-        assert_eq!(across((1400.0, 700.0), (1500.0, 700.0)), (350.0, 700.0));
-        assert_eq!(across((400.0, 1000.0), (800.0, 900.0)), (800.0, 320.0));
     }
 }

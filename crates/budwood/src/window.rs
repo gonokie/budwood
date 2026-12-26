@@ -80,7 +80,6 @@ unsafe extern "C" {
 #[link(name = "QuartzCore", kind = "framework")]
 unsafe extern "C" {
     static kCAGravityResizeAspect: Id;
-    static kCAGravityTopLeft: Id;
 }
 
 #[link(name = "IOSurface", kind = "framework")]
@@ -156,6 +155,7 @@ macro_rules! send {
 }
 
 pub mod app;
+mod case;
 mod controls;
 pub(crate) mod far;
 mod frame;

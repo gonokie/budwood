@@ -10,6 +10,7 @@ use std::ptr::null;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use super::case::Size;
 use super::{
     ASK, Id, Rect, TITLE, Window, app, class, frame, listener, objc_msgSend, pooled,
     sel_registerName, selector, string, turned,
@@ -62,6 +63,7 @@ enum Command {
     TurnRight,
     SaveScreen,
     ShowFrame,
+    Size(Size),
     OpenFront,
     MakeMacApp,
 }
@@ -91,7 +93,7 @@ const fn control(does: Command, name: &'static CStr, key: &'static CStr, with: u
 
 /// The menus' controls. The arrow keys are `NSUpArrowFunctionKey` and those
 /// after it. Those the Simulator has too have its keys.
-const CONTROLS: [Control; 14] = [
+const CONTROLS: [Control; 17] = [
     control(Command::Quit, c"Quit", c"q", 0),
     control(Command::OpenFront, c"Open App in New Window", c"n", 0),
     control(Command::MakeMacApp, c"Make Mac App", c"", 0),
@@ -121,6 +123,9 @@ const CONTROLS: [Control; 14] = [
     ),
     control(Command::Press(Button::Mute), c"Mute", c"", 0),
     control(Command::ShowFrame, c"Show Frame", c"b", 0),
+    control(Command::Size(Size::Small), c"Small", c"1", 0),
+    control(Command::Size(Size::Medium), c"Medium", c"2", 0),
+    control(Command::Size(Size::Large), c"Large", c"3", 0),
 ];
 impl Command {
     /// Whether it is for an app too, and not only for the phone.
@@ -131,6 +136,7 @@ impl Command {
             Self::Quit
                 | Self::MakeMacApp
                 | Self::TurnRight
+                | Self::Size(_)
                 | Self::Press(Back | VolumeUp | VolumeDown | Mute)
         )
     }
@@ -141,7 +147,7 @@ impl Command {
 const MENUS: [(&CStr, usize); 4] = [
     (TITLE, 1),
     (c"File", 4),
-    (c"Device", CONTROLS.len() - 1),
+    (c"Device", CONTROLS.len() - 4),
     (c"View", CONTROLS.len()),
 ];
 
@@ -203,6 +209,15 @@ fn act(command: Command, sender: Id) {
             inputs.button(button, false);
         }
         Command::ShowFrame => tick(sender, window.stage.toggle()),
+        Command::Size(size) => {
+            app::scale(size);
+            let menu = send!(sender, c"menu"; Id);
+            for other in [Size::Small, Size::Medium, Size::Large] {
+                let tag = tag_of(Command::Size(other));
+                let item = send!(menu, c"itemWithTag:", tag => i64; Id);
+                tick(item, other == size);
+            }
+        }
         Command::OpenFront => app::open_front(),
         Command::MakeMacApp => app::make_mac_app(),
         Command::TurnLeft => turn(true),
@@ -273,10 +288,12 @@ fn add_menus(app: Id, target: Id, action: Id) {
             send!(item, c"setKeyEquivalentModifierMask:", keys => u64; ());
             send!(item, c"setTarget:", target => Id; ());
             send!(item, c"setTag:", tag_of(control.does) => i64; ());
-            tick(
-                item,
-                control.does == Command::ShowFrame && frame::is_shown(),
-            );
+            let on = match control.does {
+                Command::ShowFrame => frame::is_shown(),
+                Command::Size(size) => size == Size::chosen(),
+                _ => false,
+            };
+            tick(item, on);
         }
         from = to;
         if empty {

@@ -319,8 +319,10 @@ impl Driver {
         let Some((returned, copies)) = build.and_then(Build::take) else {
             return Self::failed();
         };
-        // They go with the device, the first object given.
-        let device = copies.passed.first().map_or(0, |&(_, device)| device);
+        // They go with the device, and not with the shaders they are made of,
+        // which come before it: programs destroy those once they are made.
+        let device = copies.passed.iter().find(|(o, _)| *o == Object::Device);
+        let device = device.map_or(0, |&(_, device)| device);
         let finished = Call::again(memory, &mut self.objects, copies).finish(device);
         finished.map_or(Self::failed(), |()| returned & Gives::Result.mask())
     }
@@ -1622,7 +1624,7 @@ mod tests {
     fn pipelines_are_made_without_the_process() {
         let mut p = Program::new();
         let device = p.device();
-        let (_, to) = p.pipelines(device, &[0, 2, 0]);
+        let (module, to) = p.pipelines(device, &[0, 2, 0]);
         let (number, build) = p.driver.build().unwrap();
         assert!(p.driver.build().is_none(), "one call's");
         // The program may do anything meanwhile, and has nothing yet.
@@ -1641,7 +1643,11 @@ mod tests {
         assert_eq!(asked(), [""; 0]);
         // Once.
         assert_eq!(p.driver.finish(&mut p.memory, number), result(UNKNOWN));
-        // They go with the device.
+        // They go with the device, and stay without their shader.
+        p.call("vkDestroyShaderModule", &[device, module, 0]);
+        for made in [made[0], made[2]] {
+            assert!(p.driver.objects.host(Object::Pipeline, made).is_some());
+        }
         p.call("vkDestroyDevice", &[device, 0]);
         assert_eq!(p.driver.objects.host(Object::Pipeline, made[0]), None);
 

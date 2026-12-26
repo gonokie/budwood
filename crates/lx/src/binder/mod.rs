@@ -443,6 +443,18 @@ struct Copied {
 /// Why a transaction could not be sent: the return for it, and the error.
 type Failure = (u32, Errno);
 
+/// Outcome of reading one queued return item for a thread.
+enum ReadOne {
+    /// A transaction (or death notification) ended this read batch.
+    Done,
+    /// A non-transaction return was written; more returns may follow.
+    More,
+    /// No queued work remained.
+    Empty,
+    /// The next transaction carries more files than the receiver can install.
+    TooManyFiles,
+}
+
 impl State {
     fn new_id(&mut self) -> u64 {
         self.last_id += 1;
@@ -952,38 +964,63 @@ impl State {
     }
 
     /// The next return for thread `tid` of process `me`, if any, written
-    /// to `out`, and the files it carries to `files`; whether it was a
-    /// transaction.
+    /// to `out`, and the files it carries to `files`.
     fn read_one(
         &mut self,
         me: u64,
         tid: Tid,
         for_proc: bool,
+        free_fds: usize,
         out: &mut Vec<u8>,
         files: &mut Vec<(u64, Arc<Description>)>,
-    ) -> Option<bool> {
+    ) -> ReadOne {
         let proc = self.proc(me);
         let thread = proc.threads.get_mut(&tid).expect("a reading thread");
-        let work = match thread.todo.pop_front() {
-            Some(item) => item.work,
-            None if for_proc => proc.todo.pop_front()?,
-            None => return None,
+        let (from_thread, work) = match thread.todo.front() {
+            Some(item) => (true, item.work),
+            None if for_proc => match proc.todo.front() {
+                Some(&work) => (false, work),
+                None => return ReadOne::Empty,
+            },
+            None => return ReadOne::Empty,
         };
+        if let Work::Transaction(id) = work
+            && let Some(txn) = self.transactions.get(&id)
+            && txn.files.len() > free_fds
+        {
+            return ReadOne::TooManyFiles;
+        }
+        let proc = self.proc(me);
+        if from_thread {
+            proc.threads
+                .get_mut(&tid)
+                .expect("a reading thread")
+                .todo
+                .pop_front();
+        } else {
+            proc.todo.pop_front();
+        }
         let id = match work {
             Work::Return(command) => {
                 out.extend_from_slice(&command.to_le_bytes());
-                return Some(false);
+                return ReadOne::More;
             }
             Work::Node(node) => {
                 self.read_node(node, out);
-                return Some(false);
+                return ReadOne::More;
             }
-            Work::Death(death) => return Some(self.read_death(death, out)),
+            Work::Death(death) => {
+                return if self.read_death(death, out) {
+                    ReadOne::Done
+                } else {
+                    ReadOne::More
+                };
+            }
             Work::Transaction(id) => id,
         };
         // One that failed meanwhile is gone.
         let Some(txn) = self.transactions.get_mut(&id) else {
-            return Some(false);
+            return ReadOne::More;
         };
         let command = match (txn.reply, txn.security_ctx) {
             (true, _) => BR_REPLY,
@@ -1013,18 +1050,22 @@ impl State {
         } else {
             self.transactions.remove(&id);
         }
-        Some(true)
+        ReadOne::Done
     }
 
-    /// Reads for thread `tid` of process `me`: see [`Binder::read`].
+    /// Reads for thread `tid` of process `me`: see [`Binder::read_for`].
     fn read(
         &mut self,
         me: u64,
         tid: Tid,
         room: u64,
         first: bool,
+        free_fds: usize,
         waiter: Option<&Arc<Waiter>>,
-    ) -> Option<Read> {
+    ) -> Result<Option<Read>, Errno> {
+        if first && room < 4 {
+            return Err(Errno::EINVAL);
+        }
         let thread = self.thread(me, tid);
         thread.waiter = None;
         let for_proc = thread.for_proc();
@@ -1038,17 +1079,26 @@ impl State {
         }
         let has_work = need_return || own_work || proc_work;
         let mut ran_dry = false;
+        let mut too_many_files = false;
         if has_work {
             while room.saturating_sub(out.len() as u64) >= RETURN_ROOM {
-                match self.read_one(me, tid, for_proc, &mut out, &mut files) {
-                    Some(true) => break,
-                    Some(false) => {}
-                    None => {
+                match self.read_one(me, tid, for_proc, free_fds, &mut out, &mut files) {
+                    ReadOne::Done => break,
+                    ReadOne::More => {}
+                    ReadOne::Empty => {
                         ran_dry = true;
+                        break;
+                    }
+                    ReadOne::TooManyFiles => {
+                        too_many_files = true;
                         break;
                     }
                 }
             }
+        }
+        let prefix = if first { 4 } else { 0 };
+        if too_many_files && out.len() == prefix {
+            return Err(Errno::EMFILE);
         }
         // Nothing, or nothing after all (another thread took the call):
         // wait, as Linux does unless the thread is new.
@@ -1057,24 +1107,25 @@ impl State {
             if let Some(waiter) = waiter {
                 thread.waiter = Some((Arc::clone(waiter), thread.for_proc()));
             }
-            return None;
+            return Ok(None);
         }
         let proc = self.proc(me);
         let thread = proc.threads.get_mut(&tid).expect("a reading thread");
         thread.need_return = false;
         let is_looper = thread.is_looper();
-        let spawn_looper = proc.requested_threads == 0
+        let spawn_looper = first
+            && proc.requested_threads == 0
             && !proc.threads.values().any(Thread::waits_for_proc)
             && proc.requested_threads_started < proc.max_threads
             && is_looper;
         if spawn_looper {
             proc.requested_threads += 1;
         }
-        Some(Read {
+        Ok(Some(Read {
             bytes: out,
             spawn_looper,
             files,
-        })
+        }))
     }
 
     /// Readiness of process `me`, as `poll` reports it.
@@ -1351,7 +1402,24 @@ impl Binder {
         first: bool,
         waiter: Option<&Arc<Waiter>>,
     ) -> Option<Read> {
-        self.lock().read(self.id, tid, room, first, waiter)
+        self.read_for(tid, room, first, usize::MAX, waiter)
+            .ok()
+            .flatten()
+    }
+
+    /// Reads for thread `tid`, ensuring a delivered transaction needs at most
+    /// `free_fds` descriptor slots (`EMFILE` without consuming the transaction
+    /// if more are required) and `room >= 4` when `first` (`EINVAL` otherwise).
+    pub fn read_for(
+        &self,
+        tid: Tid,
+        room: u64,
+        first: bool,
+        free_fds: usize,
+        waiter: Option<&Arc<Waiter>>,
+    ) -> Result<Option<Read>, Errno> {
+        self.lock()
+            .read(self.id, tid, room, first, free_fds, waiter)
     }
 
     /// Writes descriptor `fd` at guest address `addr` of the receive
@@ -3948,5 +4016,105 @@ mod tests {
         bare.become_manager(EUID, 0xabc0, 0xdef0, 0).unwrap();
         bare.looper(40, Looper::Enter);
         assert!(context.lock().transactions.is_empty());
+    }
+
+    #[test]
+    fn read_for_checks_fd_room_small_buffers_and_non_first_spawn_looper() {
+        let context = Context::new(DEVICES[0]);
+        let manager = Side::new(&context, 10);
+        manager
+            .binder
+            .become_manager(EUID, 0x1, 0x2, FLAT_BINDER_FLAG_ACCEPTS_FDS)
+            .unwrap();
+        manager.looper(10);
+        let client = Side::new(&context, 20);
+        client.binder.seen(20);
+
+        // `first == true` with fewer than 4 bytes of room is EINVAL; 4 bytes is valid;
+        // `first == false` with 0 room does not return EINVAL.
+        assert_eq!(
+            manager
+                .binder
+                .read_for(10, 2, true, usize::MAX, None)
+                .unwrap_err(),
+            Errno::EINVAL
+        );
+        assert_eq!(
+            manager
+                .binder
+                .read_for(10, 3, true, usize::MAX, None)
+                .unwrap_err(),
+            Errno::EINVAL
+        );
+        assert!(
+            manager
+                .binder
+                .read_for(10, 4, true, usize::MAX, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            manager
+                .binder
+                .read_for(10, 0, false, usize::MAX, None)
+                .unwrap()
+                .is_none()
+        );
+
+        // Send a transaction carrying 2 file descriptors.
+        let (r, _w) = crate::fs::pipe();
+        let carried = Arc::new(Description::pipe(r, 0));
+        let files = |fd: u32| (fd == 3 || fd == 4).then(|| Arc::clone(&carried));
+        let fd_objs = [
+            [kind(BINDER_TYPE_FD, 0), 3, 0],
+            [kind(BINDER_TYPE_FD, 0), 4, 0],
+        ];
+        client.send_objects(20, &call(7, TF_ONE_WAY), false, &fd_objs, &files);
+
+        // With only 1 free fd slot, EMFILE is returned without consuming the transaction.
+        assert_eq!(
+            manager.binder.read_for(10, 256, true, 1, None).unwrap_err(),
+            Errno::EMFILE
+        );
+        // When a non-transaction return precedes the transaction, return it first
+        // and leave the transaction queued for the next read.
+        manager.send(10, &call(1, TF_ONE_WAY), false, b"");
+        let first_batch = manager
+            .binder
+            .read_for(10, 256, true, 1, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decode(&first_batch.bytes),
+            [Ret::Plain(BR_NOOP), Ret::Plain(BR_FAILED_REPLY)]
+        );
+        assert!(first_batch.files.is_empty());
+        // Still EMFILE for the queued 2-fd transaction with only 1 free slot.
+        assert_eq!(
+            manager
+                .binder
+                .read_for(10, 256, false, 1, None)
+                .unwrap_err(),
+            Errno::EMFILE
+        );
+        // With `first == false` and 2 free slots, exact boundary succeeds and
+        // `spawn_looper` does NOT fire (and does not increment `requested_threads`).
+        manager.binder.set_max_threads(1);
+        let second_batch = manager
+            .binder
+            .read_for(10, 256, false, 2, None)
+            .unwrap()
+            .unwrap();
+        assert!(!second_batch.spawn_looper);
+        assert_eq!(second_batch.files.len(), 2);
+        // Next `first == true` read with work still emits `spawn_looper` because the
+        // `!first` read above did not consume the spawn request.
+        client.send(20, &call(8, 0), false, b"");
+        let third_batch = manager
+            .binder
+            .read_for(10, 256, true, 0, None)
+            .unwrap()
+            .unwrap();
+        assert!(third_batch.spawn_looper);
     }
 }

@@ -21,7 +21,7 @@ use crate::layout::to_usize;
 use crate::mm::Placement;
 use crate::process::Process;
 use crate::vendor::Rest;
-use crate::vma::{ForkChange, Prot};
+use crate::vma::{Access, ForkChange, Prot};
 use crate::wait::{WaitEnd, Waiter};
 
 /// `_IOWR('b', 1, struct binder_write_read)`.
@@ -495,6 +495,19 @@ impl Process {
     ) -> Result<SyscallResult, SysError> {
         let binder = binder_of(&file);
         let first = bwr.read_consumed == 0;
+        let room = bwr.read_size.saturating_sub(bwr.read_consumed);
+        let Some(at) = bwr.read_buffer.checked_add(bwr.read_consumed) else {
+            self.put_write_read(arg, bwr)?;
+            return Err(Errno::EFAULT.into());
+        };
+        if let Err(errno) = self.mm.check_user(at, room, Access::Write) {
+            self.put_write_read(arg, bwr)?;
+            return Err(errno.into());
+        }
+        if first && room < 4 {
+            self.put_write_read(arg, bwr)?;
+            return Err(Errno::EINVAL.into());
+        }
         // Like Linux, it starts the buffer with `BR_NOOP` before it waits,
         // counting it as read only with something after it.
         if first && let Err(errno) = self.mm.write_user(bwr.read_buffer, &BR_NOOP.to_le_bytes()) {
@@ -504,25 +517,34 @@ impl Process {
         let nonblocking = file.is_nonblocking();
         let signalled = self.has_deliverable_signal();
         let waiter = (!nonblocking && !signalled).then(|| Arc::new(Waiter::new()));
-        let room = bwr.read_size.saturating_sub(bwr.read_consumed);
         let tid = self.current_tid();
-        if let Some(read) = binder.read(tid, room, first, waiter.as_ref()) {
+        let free_fds = self.fds.free_slots();
+        let read = match binder.read_for(tid, room, first, free_fds, waiter.as_ref()) {
+            Ok(read) => read,
+            Err(errno) => {
+                self.put_write_read(arg, bwr)?;
+                return Err(errno.into());
+            }
+        };
+        if let Some(mut read) = read {
             // The files it carried are the reader's now, closed on exec as
             // on Linux, their descriptors written where the data has them.
-            for (addr, file) in read.files {
-                let fd = self.fds.insert(file, true)?;
-                binder.put_fd(addr, u32::try_from(fd).map_err(|_| Errno::EMFILE)?)?;
-            }
-            let at = bwr.read_buffer.wrapping_add(bwr.read_consumed);
-            let written = self.mm.write_user(at, &read.bytes).and_then(|()| {
-                if read.spawn_looper {
-                    let spawn = BR_SPAWN_LOOPER.to_le_bytes();
-                    self.mm.write_user(bwr.read_buffer, &spawn)
-                } else {
-                    Ok(())
+            let mut installed = Vec::with_capacity(read.files.len());
+            let install = || -> Result<(), Errno> {
+                for (addr, file) in read.files {
+                    let fd = self.fds.insert(file, true)?;
+                    installed.push(fd);
+                    binder.put_fd(addr, u32::try_from(fd).map_err(|_| Errno::EMFILE)?)?;
                 }
-            });
-            if let Err(errno) = written {
+                if read.spawn_looper {
+                    read.bytes[..4].copy_from_slice(&BR_SPAWN_LOOPER.to_le_bytes());
+                }
+                self.mm.write_user(at, &read.bytes)
+            };
+            if let Err(errno) = install() {
+                for fd in installed {
+                    let _ = self.fds.close(fd);
+                }
                 self.put_write_read(arg, bwr)?;
                 return Err(errno.into());
             }
@@ -1261,6 +1283,181 @@ mod tests {
         assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
         // A thread's state goes on request.
         assert_eq!(ioctl(&mut p, fd, BINDER_THREAD_EXIT, 0), Ok(0));
+    }
+
+    #[test]
+    fn binder_read_preserves_work_fds_and_write_consumed_on_errors() {
+        use crate::binder::objects::{BINDER_TYPE_FD, FLAT_BINDER_FLAG_ACCEPTS_FDS};
+        use crate::binder::{BR_TRANSACTION, TF_ONE_WAY};
+        use crate::fs::MAX_FDS;
+        let (mut p, scratch) = process();
+        let fd = open(&mut p, scratch, b"/dev/binder", O_RDWR | O_NONBLOCK);
+        map_buffer(&mut p, fd);
+        let header = 0x7362_2a85u64 | (u64::from(FLAT_BINDER_FLAG_ACCEPTS_FDS) << 32);
+        let object: Vec<u8> = [header, 0x1234, 0x5678]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        p.mm.write_user(scratch + BWR, &object).unwrap();
+        assert_eq!(
+            ioctl(&mut p, fd, BINDER_SET_CONTEXT_MGR_EXT, scratch + BWR),
+            Ok(0)
+        );
+        p.mm.write_user(scratch + BWR, &1u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            ioctl(&mut p, fd, BINDER_SET_MAX_THREADS, scratch + BWR),
+            Ok(0)
+        );
+
+        // First read with read_size < 4 returns EINVAL without touching the buffer.
+        let bwr = write_read(&mut p, scratch, &[BC_ENTER_LOOPER], 3);
+        p.mm.write_user(scratch + READ, &0x1122_3344u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            ioctl(&mut p, fd, BINDER_WRITE_READ, bwr),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(bwr_at(&mut p, bwr).write_consumed, 4);
+        assert_eq!(u32_at(&mut p, scratch + READ), 0x1122_3344);
+        // Exactly 4 bytes of room is valid for the initial BR_NOOP.
+        let bwr4 = write_read(&mut p, scratch, &[], 4);
+        assert_eq!(
+            ioctl(&mut p, fd, BINDER_WRITE_READ, bwr4),
+            Err(Errno::EAGAIN)
+        );
+        assert_eq!(u32_at(&mut p, scratch + READ), BR_NOOP);
+        p.mm.write_user(scratch + READ, &0x1122_3344u32.to_le_bytes())
+            .unwrap();
+        // Overflowing read_buffer + read_consumed returns EFAULT and writes back bwr.
+        let mut overflow = bwr_at(&mut p, bwr);
+        overflow.write_size = 4;
+        overflow.write_consumed = 0;
+        overflow.read_buffer = u64::MAX - 3;
+        overflow.read_consumed = 8;
+        overflow.read_size = 16;
+        p.mm.write_user(bwr, &overflow.to_bytes()).unwrap();
+        assert_eq!(
+            ioctl(&mut p, fd, BINDER_WRITE_READ, bwr),
+            Err(Errno::EFAULT)
+        );
+        assert_eq!(bwr_at(&mut p, bwr).write_consumed, 4);
+        // Non-first read with 0 remaining room succeeds without EINVAL or overwriting offset 0.
+        let mut full = WriteRead {
+            write_size: 0,
+            write_consumed: 0,
+            write_buffer: scratch + WRITE,
+            read_size: 4,
+            read_consumed: 4,
+            read_buffer: scratch + READ,
+        };
+        p.mm.write_user(bwr, &full.to_bytes()).unwrap();
+        assert_eq!(
+            ioctl(&mut p, fd, BINDER_WRITE_READ, bwr),
+            Err(Errno::EAGAIN)
+        );
+        assert_eq!(u32_at(&mut p, scratch + READ), 0x1122_3344);
+
+        // Send a transaction carrying 2 fds from an outside client.
+        let (client, _client_file) = outside(&p, 77);
+        let (r, _w) = crate::fs::pipe();
+        let carried = Arc::new(Description::pipe(r, 0));
+        let mut data = Vec::new();
+        for sender_fd in [3u64, 4u64] {
+            data.extend_from_slice(&u64::from(BINDER_TYPE_FD).to_le_bytes());
+            data.extend_from_slice(&sender_fd.to_le_bytes());
+            data.extend_from_slice(&0u64.to_le_bytes());
+        }
+        let tr = TransactionData {
+            code: 42,
+            flags: TF_ONE_WAY,
+            ..TransactionData::default()
+        };
+        let files = |f: u32| (f == 3 || f == 4).then(|| Arc::clone(&carried));
+        client.transact(
+            OUTSIDE_THREAD,
+            &tr,
+            false,
+            Ok(Payload {
+                data,
+                offsets: vec![0, 24],
+                buffers: Vec::new(),
+                files: &files,
+            }),
+        );
+
+        // Partially unmapped read buffer (first 4 bytes mapped, tail unmapped) fails
+        // with EFAULT before consuming the transaction.
+        let bwr = write_read(&mut p, scratch, &[BC_ENTER_LOOPER], 256);
+        let mut partial = bwr_at(&mut p, bwr);
+        partial.read_buffer = scratch + 16 * PAGE_SIZE - 4;
+        p.mm.write_user(bwr, &partial.to_bytes()).unwrap();
+        assert_eq!(
+            ioctl(&mut p, fd, BINDER_WRITE_READ, bwr),
+            Err(Errno::EFAULT)
+        );
+        assert_eq!(bwr_at(&mut p, bwr).write_consumed, 4);
+
+        // Fill fd table until only 1 slot remains; reading the 2-fd transaction
+        // fails with EMFILE, preserves write_consumed, leaks 0 fds, and keeps the work.
+        let mut filler = Vec::new();
+        for slot in 0..MAX_FDS {
+            if p.fds.free_slots() <= 1 {
+                break;
+            }
+            if p.fds.get(slot).is_err() {
+                p.fds.insert_at(slot, Arc::clone(&carried), true).unwrap();
+                filler.push(slot);
+            }
+        }
+        let bwr = write_read(&mut p, scratch, &[BC_ENTER_LOOPER], 256);
+        assert_eq!(
+            ioctl(&mut p, fd, BINDER_WRITE_READ, bwr),
+            Err(Errno::EMFILE)
+        );
+        assert_eq!(bwr_at(&mut p, bwr).write_consumed, 4);
+        assert_eq!(p.fds.free_slots(), 1);
+
+        // Free one slot and read with `read_consumed = 4` (`first == false`):
+        // both fds are installed and offset 0 is not overwritten with BR_SPAWN_LOOPER.
+        p.fds.close(filler.pop().unwrap()).unwrap();
+        assert_eq!(p.fds.free_slots(), 2);
+        p.mm.write_user(scratch + READ, &0xdead_beefu32.to_le_bytes())
+            .unwrap();
+        full = WriteRead {
+            write_size: 0,
+            write_consumed: 0,
+            write_buffer: scratch + WRITE,
+            read_size: 256,
+            read_consumed: 4,
+            read_buffer: scratch + READ,
+        };
+        p.mm.write_user(bwr, &full.to_bytes()).unwrap();
+        assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
+        assert_eq!(p.fds.free_slots(), 0);
+        assert_eq!(u32_at(&mut p, scratch + READ), 0xdead_beef);
+        assert_eq!(u32_at(&mut p, scratch + READ + 4), BR_TRANSACTION);
+        for f in filler {
+            p.fds.close(f).unwrap();
+        }
+        assert!(p.fds.free_slots() <= MAX_FDS);
+
+        // Subsequent `first == true` read still gets BR_SPAWN_LOOPER since the
+        // non-first read did not consume the spawn request.
+        client.transact(
+            OUTSIDE_THREAD,
+            &TransactionData {
+                code: 43,
+                ..TransactionData::default()
+            },
+            false,
+            Ok(plain(b"")),
+        );
+        let bwr = write_read(&mut p, scratch, &[], 256);
+        assert_eq!(ioctl(&mut p, fd, BINDER_WRITE_READ, bwr), Ok(0));
+        assert_eq!(
+            returns(&mut p, scratch, bwr).0,
+            [BR_SPAWN_LOOPER, BR_TRANSACTION]
+        );
     }
 
     #[test]

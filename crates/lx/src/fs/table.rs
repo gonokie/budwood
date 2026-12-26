@@ -126,6 +126,12 @@ impl FdTable {
             .filter_map(|(fd, slot)| slot.as_ref().map(|_| fd))
     }
 
+    /// Number of free descriptor slots remaining below [`MAX_FDS`].
+    pub fn free_slots(&self) -> usize {
+        let used = self.entries.iter().filter(|slot| slot.is_some()).count();
+        MAX_FDS - used
+    }
+
     /// Closes every descriptor, as an exiting process does.
     pub fn close_all(&mut self) {
         self.entries.clear();
@@ -185,10 +191,12 @@ mod tests {
         let f = file(&dir);
         let mut t = FdTable::new();
         t.insert_at(5, Arc::clone(&f), true).unwrap();
+        assert_eq!(t.free_slots(), MAX_FDS - 1);
         assert_eq!(t.cloexec(5), Ok(true));
         t.set_cloexec(5, false).unwrap();
         assert_eq!(t.cloexec(5), Ok(false));
         assert_eq!(t.close(5), Ok(()));
+        assert_eq!(t.free_slots(), MAX_FDS);
         assert_eq!(t.close(5), Err(Errno::EBADF));
         assert_eq!(t.close(99_999), Err(Errno::EBADF));
         assert!(t.get(5).is_err());

@@ -16,7 +16,9 @@ use crate::displays::{Displays, FIRST_STACK, Named};
 use crate::installs;
 use crate::permissions::{self, Permission};
 use crate::scene::Screen;
+use crate::serving;
 use crate::transactions::Composer;
+use crate::web;
 use crate::windows::WINDOW_MANAGER_INTERFACE;
 
 /// Android's service for tasks, its name, and its calls.
@@ -27,6 +29,7 @@ const GET_FOCUSED_ROOT_TASK_INFO: u32 = 31;
 const FOCUS_TOP_TASK: u32 = 33;
 const MOVE_ROOT_TASK_TO_DISPLAY: u32 = 49;
 const GET_ALL_ROOT_TASK_INFOS_ON_DISPLAY: u32 = 55;
+const SET_ACTIVITY_CONTROLLER: u32 = 82;
 
 /// Android's service for the apps there are, its name, and its call.
 pub(crate) const PACKAGES: &str = "package";
@@ -368,6 +371,12 @@ impl Manage for Apps {
             on_start(reply.and_then(|(data, _)| read_started(data)).is_some());
             Parcel::new()
         });
+        if serving::is_on() {
+            // Each time, as another that takes over leaves none behind.
+            let mut control = call(TASKS_INTERFACE, &[]);
+            web::control(&mut control);
+            composer.tell_tasks(SET_ACTIVITY_CONTROLLER, control);
+        }
         composer.ask_tasks(START_ACTIVITY, start(launcher, number), on_reply);
     }
 

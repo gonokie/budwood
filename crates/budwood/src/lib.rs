@@ -62,5 +62,6 @@ pub mod turn;
 pub mod vold;
 pub mod vsync;
 pub mod vulkan;
+mod web;
 pub mod window;
 mod windows;

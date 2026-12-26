@@ -154,7 +154,10 @@ const BUTTONS: [(Command, &CStr, &CStr); 3] = [
 ];
 
 /// Those of an app's window, which is not held any way: it is wide or tall.
-const APP_BUTTONS: [(Command, &CStr, &CStr); 1] = [(Command::TurnRight, c"rotate.right", ROTATE)];
+const APP_BUTTONS: [(Command, &CStr, &CStr); 2] = [
+    (Command::Press(Button::Back), c"chevron.backward", c"Back"),
+    (Command::TurnRight, c"rotate.right", ROTATE),
+];
 const ROTATE: &CStr = c"Rotate";
 
 /// What hears of the controls, an Objective-C object by its address.

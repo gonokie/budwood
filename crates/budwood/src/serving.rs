@@ -28,6 +28,7 @@ use crate::permissions::Permission;
 use crate::port::Right;
 use crate::scene::{Frame, Screen};
 use crate::turn::Turn;
+use crate::web;
 use crate::window::Lender;
 
 /// How long Android runs on with no app: another opens at once meanwhile.
@@ -495,6 +496,9 @@ impl Client {
             return;
         };
         let link = self.link.clone();
+        if let Message::Fingers { .. } | Message::Key { .. } | Message::Button { .. } = message {
+            web::touched();
+        }
         match message {
             Message::Start {
                 asked,

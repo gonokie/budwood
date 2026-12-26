@@ -1,9 +1,10 @@
 //! What the guest's driver has budwood do, for each process.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::build::{Build, builds};
 use crate::host::{Arguments, Entry, Library};
 use crate::marshal::{Call, Handles, HostMemory, Memory};
 use crate::memory::{self, Host, Shared, has_memory};
@@ -73,6 +74,8 @@ struct Owned {
 #[derive(Debug, Default)]
 struct Objects {
     owned: HashMap<u64, Owned>,
+    /// Those that go with each, by its name.
+    children: HashMap<u64, HashSet<u64>>,
     /// How many were ever made.
     made: u64,
     /// Where the next object the program holds as a pointer goes, and how
@@ -121,6 +124,7 @@ impl Handles for Objects {
             parent,
         };
         self.owned.insert(guest, owned);
+        self.children.entry(parent).or_default().insert(guest);
         Some(guest)
     }
 }
@@ -129,22 +133,20 @@ impl Objects {
     /// Forgets `guest`, and all that went with it; those that have memory
     /// here are added to `gone`.
     fn forget(&mut self, guest: u64, gone: &mut Vec<u64>) {
-        if let Some(owned) = self.owned.remove(&guest)
-            && has_memory(owned.object)
-        {
-            gone.push(guest);
+        if let Some(owned) = self.owned.remove(&guest) {
+            if let Some(others) = self.children.get_mut(&owned.parent) {
+                others.remove(&guest);
+            }
+            if has_memory(owned.object) {
+                gone.push(guest);
+            }
         }
         self.empty(guest, gone);
     }
 
     /// Forgets all that goes with `parent`, as [`Objects::forget`] does.
     fn empty(&mut self, parent: u64, gone: &mut Vec<u64>) {
-        let children = self
-            .owned
-            .iter()
-            .filter(|(_, owned)| owned.parent == parent);
-        let children: Vec<u64> = children.map(|(&guest, _)| guest).collect();
-        for child in children {
+        for child in self.children.remove(&parent).unwrap_or_default() {
             self.forget(child, gone);
         }
     }
@@ -169,6 +171,12 @@ fn instance_of(owned: &HashMap<u64, Owned>, mut guest: u64) -> u64 {
         guest = own.parent;
     }
     0
+}
+
+/// Whether function `name` does what must wait until no pipelines are made
+/// with its objects.
+fn changes(name: &str) -> bool {
+    name.starts_with("vkDestroy") || name == "vkMergePipelineCaches"
 }
 
 /// The function `name`, by its index.
@@ -197,7 +205,13 @@ pub struct Driver {
     imports: HashMap<u64, Box<dyn HostMemory>>,
     /// What the last call has still to wait for.
     wait: Option<Wait>,
-    /// Those waits that go on.
+    /// The pipelines being made, by the number of the call.
+    builds: HashMap<u64, Arc<Build>>,
+    /// The number of the last such call, if it is still to be started.
+    build: Option<u64>,
+    /// How many there were.
+    built: u64,
+    /// Those waits and pipelines that go on.
     waits: Arc<Waits>,
 }
 
@@ -213,6 +227,9 @@ impl Driver {
             buffers: HashMap::new(),
             imports: HashMap::new(),
             wait: None,
+            builds: HashMap::new(),
+            build: None,
+            built: 0,
             waits: Arc::default(),
         }
     }
@@ -280,10 +297,33 @@ impl Driver {
         self.wait.take()
     }
 
-    /// Returns once no thread waits for the GPU.
+    /// The pipelines the last call is to make, if any, before it returns,
+    /// and its number. The process may go on meanwhile. What it gives is then
+    /// what [`Driver::finish`] does.
+    pub fn build(&mut self) -> Option<(u64, Arc<Build>)> {
+        let number = self.build.take()?;
+        Some((number, Arc::clone(self.builds.get(&number)?)))
+    }
+
+    /// Gives the program the pipelines of call `number`, which are made. No
+    /// other thread may have them still.
+    pub fn finish(&mut self, memory: &mut dyn Memory, number: u64) -> u64 {
+        // Gone, if the device is.
+        let build = self.builds.remove(&number).and_then(Arc::into_inner);
+        let Some((returned, copies)) = build.and_then(Build::take) else {
+            return Self::failed();
+        };
+        // They go with the device, the first object given.
+        let device = copies.passed.first().map_or(0, |&(_, device)| device);
+        let finished = Call::again(memory, &mut self.objects, copies).finish(device);
+        finished.map_or(Self::failed(), |()| returned & Gives::Result.mask())
+    }
+
+    /// Returns once no thread waits for the GPU or makes pipelines.
     fn end_waits(&mut self) {
         // One that nobody took ends as it goes.
         self.wait = None;
+        self.builds.clear();
         self.waits.end();
     }
 
@@ -400,6 +440,22 @@ impl Driver {
                 _,
             ) => about_buffers = memory::ask(&mut call, info).ok()?,
             _ => {}
+        }
+        if builds(function.name) {
+            let build = Build::new(host, (entry, arguments), call.leave(), &self.waits);
+            self.built += 1;
+            self.builds.insert(self.built, Arc::new(build));
+            self.build = Some(self.built);
+            return Some(result(SUCCESS));
+        }
+        if changes(function.name) {
+            // The device is what all pipelines are made with.
+            let passed = call.passed.iter().filter(|(o, _)| *o != Object::Device);
+            for &object in passed {
+                self.builds
+                    .values()
+                    .for_each(|build| build.end_with(object));
+            }
         }
         // SAFETY: the function is the host's, and its arguments are of its
         // own objects and of copies that live until `call` goes.
@@ -770,7 +826,8 @@ fn result(value: i32) -> u64 {
 mod tests {
     use std::cell::RefCell;
     use std::ffi::{CStr, c_char, c_void};
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::time::Duration;
 
     use super::*;
     use crate::marshal::{Pixels, Refused};
@@ -1200,6 +1257,56 @@ mod tests {
         ask(format!("destroy fence {fence:x} of {device:x}"));
     }
 
+    /// Whether pipelines are being made that [`HELD`] holds up.
+    static MAKING: AtomicBool = AtomicBool::new(false);
+    static HELD: AtomicBool = AtomicBool::new(true);
+
+    extern "C" fn create_module(_: u64, _: u64, _: u64, to: u64) -> i32 {
+        poke(to, 0x1_1000u64);
+        0
+    }
+
+    extern "C" fn create_layout(_: u64, _: u64, _: u64, to: u64) -> i32 {
+        poke(to, 0x1_2000u64);
+        0
+    }
+
+    /// Makes all but those whose stage has flags 2, and those with flags 1
+    /// only when they are no longer held up.
+    extern "C" fn pipelines(_: u64, _: u64, count: u32, infos: u64, _: u64, to: u64) -> i32 {
+        let mut failed = 0;
+        for i in 0..u64::from(count) {
+            let info = infos + 96 * i;
+            assert_eq!(peek::<u64>(info + 48), 0x1_1000);
+            assert_eq!(peek::<u64>(to + 8 * i), 0, "not the program's");
+            match peek::<u32>(info + 40) {
+                1 => {
+                    MAKING.store(true, Ordering::SeqCst);
+                    while HELD.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    MAKING.store(false, Ordering::SeqCst);
+                }
+                2 => {
+                    failed = -13;
+                    continue;
+                }
+                _ => {}
+            }
+            poke(to + 8 * i, 0x1_3000 + i);
+        }
+        failed
+    }
+
+    extern "C" fn destroy_pipeline(device: u64, pipeline: u64, _: u64) {
+        ask(format!("destroy pipeline {pipeline:x} of {device:x}"));
+    }
+
+    extern "C" fn destroy_module(_: u64, module: u64, _: u64) {
+        let making = MAKING.load(Ordering::SeqCst);
+        ask(format!("destroy module {module:x}, in use: {making}"));
+    }
+
     unsafe extern "C" fn get(instance: *const c_void, name: *const c_char) -> *const c_void {
         // SAFETY: the driver gives a C string.
         let name = unsafe { CStr::from_ptr(name) }.to_bytes();
@@ -1229,7 +1336,7 @@ mod tests {
             b"vkQueueSubmit" => submit as *const c_void,
             b"vkCreateFence" => create_fence as *const c_void,
             b"vkWaitForFences" => wait_for as *const c_void,
-            b"vkDestroyFence" => destroy_fence as *const c_void,
+            b"vkDestroyFence" | b"vkDestroyPipelineLayout" => destroy_fence as *const c_void,
             b"vkEnumerateInstanceVersion" => version as *const c_void,
             b"vkEnumeratePhysicalDeviceGroups" => groups as *const c_void,
             b"vkResetDescriptorPool" => reset as *const c_void,
@@ -1251,6 +1358,11 @@ mod tests {
             b"vkDestroyInstance" => destroy_instance as *const c_void,
             b"vkCmdSetDepthBias" => bias as *const c_void,
             b"vkCmdPipelineBarrier" => barrier as *const c_void,
+            b"vkCreateShaderModule" => create_module as *const c_void,
+            b"vkCreatePipelineLayout" => create_layout as *const c_void,
+            b"vkCreateComputePipelines" => pipelines as *const c_void,
+            b"vkDestroyPipeline" => destroy_pipeline as *const c_void,
+            b"vkDestroyShaderModule" => destroy_module as *const c_void,
             _ => std::ptr::null(),
         }
     }
@@ -1377,6 +1489,31 @@ mod tests {
             [self.long(to), self.long(to + 8)]
         }
 
+        /// Calls for a pipeline of a new shader for each of `flags`. Gives
+        /// the shader, and where the pipelines go.
+        fn pipelines(&mut self, device: u64, flags: &[u64]) -> (u64, u64) {
+            let (info, to) = (self.put(&[0; 48]), self.words(&[0, 0]));
+            for (name, kind, to) in [
+                ("vkCreateShaderModule", 16u8, to),
+                ("vkCreatePipelineLayout", 30, to + 8),
+            ] {
+                assert!(self.memory.write(info, &[kind]));
+                assert_eq!(self.call(name, &[device, info, 0, to]), 0);
+            }
+            let (module, layout) = (self.long(to), self.long(to + 8));
+            let main = self.text("main");
+            let infos: Vec<u64> = (flags.iter())
+                .flat_map(|flags| {
+                    let stage = [18, 0, 0x20 << 32 | flags, module, main, 0];
+                    [&[29, 0, 0], &stage[..], &[layout, 0, 0]].concat()
+                })
+                .collect();
+            let (infos, to) = (self.words(&infos), self.words(&vec![7; flags.len()]));
+            let args = [device, 0, flags.len() as u64, infos, 0, to];
+            assert_eq!(self.call("vkCreateComputePipelines", &args), 0);
+            (module, to)
+        }
+
         fn offered(&mut self, of: u64, name: &str) -> bool {
             let name = self.text(name);
             self.driver.offered(&mut self.memory, of, name).is_some()
@@ -1408,6 +1545,105 @@ mod tests {
             assert_eq!(call, result(UNKNOWN));
         }
         assert_eq!(asked(), [""; 0]);
+    }
+
+    #[test]
+    fn pipelines_are_made_without_the_process() {
+        let mut p = Program::new();
+        let device = p.device();
+        let (_, to) = p.pipelines(device, &[0, 2, 0]);
+        let (number, build) = p.driver.build().unwrap();
+        assert!(p.driver.build().is_none(), "one call's");
+        // The program may do anything meanwhile, and has nothing yet.
+        p.pool(device);
+        build.run();
+        assert_eq!([p.long(to), p.long(to + 8)], [7, 7]);
+        drop(build);
+        asked();
+        // Those that were made are its, though not all could be.
+        assert_eq!(p.driver.finish(&mut p.memory, number), result(UNKNOWN));
+        let made = [p.long(to), p.long(to + 8), p.long(to + 16)];
+        assert!(made[0] != made[2] && made[1] == 0);
+        for (made, host) in [(made[0], 0x1_3000), (made[2], 0x1_3002)] {
+            assert_eq!(p.driver.objects.host(Object::Pipeline, made), Some(host));
+        }
+        assert_eq!(asked(), [""; 0]);
+        // Once.
+        assert_eq!(p.driver.finish(&mut p.memory, number), result(UNKNOWN));
+        // They go with the device.
+        p.call("vkDestroyDevice", &[device, 0]);
+        assert_eq!(p.driver.objects.host(Object::Pipeline, made[0]), None);
+
+        let device = p.device();
+        let (_, to) = p.pipelines(device, &[0]);
+        let (number, build) = p.driver.build().unwrap();
+        build.run();
+        drop(build);
+        assert_eq!(p.driver.finish(&mut p.memory, number), 0);
+        assert_ne!(p.long(to), 7);
+    }
+
+    #[test]
+    fn pipelines_nobody_takes_are_destroyed() {
+        let mut p = Program::new();
+        let device = p.device();
+        p.pipelines(device, &[0, 0]);
+        let (number, build) = p.driver.build().unwrap();
+        build.run();
+        drop(build);
+        asked();
+        p.call("vkDestroyDevice", &[device, 0]);
+        assert_eq!(
+            asked(),
+            [
+                "destroy pipeline 13000 of 3000",
+                "destroy pipeline 13001 of 3000",
+                "destroy device 3000",
+            ]
+        );
+        assert_eq!(p.driver.finish(&mut p.memory, number), result(UNKNOWN));
+        // Nor is there anything of those that were never made.
+        let device = p.device();
+        p.pipelines(device, &[0]);
+        asked();
+        p.call("vkDestroyDevice", &[device, 0]);
+        assert_eq!(asked(), ["destroy device 3000"]);
+    }
+
+    #[test]
+    fn a_shader_stays_while_a_pipeline_is_made_with_it() {
+        let mut p = Program::new();
+        let device = p.device();
+        let (module, _) = p.pipelines(device, &[1]);
+        let (_, build) = p.driver.build().unwrap();
+        let making = std::thread::spawn(move || build.run());
+        while !MAKING.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        asked();
+        // Another object can go.
+        let pool = p.pool(device);
+        p.call("vkDestroyCommandPool", &[device, pool, 0]);
+        assert!(MAKING.load(Ordering::SeqCst));
+        asked();
+        let freeing = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            HELD.store(false, Ordering::SeqCst);
+        });
+        p.call("vkDestroyShaderModule", &[device, module, 0]);
+        assert_eq!(asked(), ["destroy module 11000, in use: false"]);
+        making.join().unwrap();
+        freeing.join().unwrap();
+    }
+
+    #[test]
+    fn what_changes_objects_waits_for_pipelines() {
+        for name in ["vkDestroyShaderModule", "vkMergePipelineCaches"] {
+            assert!(changes(name), "{name}");
+        }
+        for name in ["vkCreateShaderModule", "vkGetPipelineCacheData"] {
+            assert!(!changes(name), "{name}");
+        }
     }
 
     #[test]

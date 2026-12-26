@@ -20,11 +20,28 @@ impl Waits {
         self.count.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// One more, until what this gives is dropped.
+    pub(crate) fn start(waits: &Arc<Self>) -> Going {
+        *waits.count() += 1;
+        Going(Arc::clone(waits))
+    }
+
     /// Returns once there are none. Each ends when the GPU is done, and
     /// needs nothing of the process's.
     pub(crate) fn end(&self) {
         let waiting = |count: &mut usize| *count > 0;
         drop(self.fewer.wait_while(self.count(), waiting));
+    }
+}
+
+/// One that goes on.
+#[derive(Debug)]
+pub(crate) struct Going(Arc<Waits>);
+
+impl Drop for Going {
+    fn drop(&mut self) {
+        *self.0.count() -= 1;
+        self.0.fewer.notify_all();
     }
 }
 
@@ -35,7 +52,8 @@ pub struct Wait {
     host: Host,
     device: u64,
     fence: u64,
-    waits: Arc<Waits>,
+    /// Dropped after all else is done.
+    _going: Going,
 }
 
 impl Wait {
@@ -65,12 +83,11 @@ impl Wait {
             unsafe { host.call("vkDestroyFence", &[device, fence, 0]) };
             return None;
         }
-        *waits.count() += 1;
         Some(Self {
             host,
             device,
             fence,
-            waits: Arc::clone(waits),
+            _going: Waits::start(waits),
         })
     }
 
@@ -91,8 +108,6 @@ impl Drop for Wait {
         let whole = [self.device, self.fence, 0];
         // SAFETY: both are live, and nothing uses the fence after.
         unsafe { self.host.call("vkDestroyFence", &whole) };
-        *self.waits.count() -= 1;
-        self.waits.fewer.notify_all();
     }
 }
 

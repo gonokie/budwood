@@ -694,6 +694,21 @@ impl Process {
         Some(vendor.call(caller, number, args))
     }
 
+    /// Finishes the vendor's call whose [`Rest`] gave `value`, and gives what
+    /// it returns.
+    ///
+    /// [`Rest`]: crate::vendor::Rest
+    pub fn finish_vendor_call(&mut self, value: u64) -> u64 {
+        let Some(vendor) = self.vendor.as_mut() else {
+            return value;
+        };
+        let caller = Caller {
+            mm: &mut self.mm,
+            fds: &self.fds,
+        };
+        vendor.finish(caller, value)
+    }
+
     /// Creates a child process by copy-on-write forking this address space and
     /// duplicating descriptors, signal dispositions, and calling-thread state.
     pub(crate) fn fork_process(

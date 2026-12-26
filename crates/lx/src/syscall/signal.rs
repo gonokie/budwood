@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use super::pending::{Pending, Sender, SigInfo};
 use super::{SysError, SysResult, SyscallResult};
+use crate::alarm::Due;
 use crate::creds::{Credentials, cap};
 use crate::errno::Errno;
 use crate::process::{Process, Tid};
@@ -64,6 +65,9 @@ pub struct ExternalSignal {
     /// Outcome for the calling process when it was also targeted (e.g. `kill(0, sig)`).
     pub self_outcome: SignalOutcome,
     pub(crate) info: SigInfo,
+    /// The timer it comes from, if a process made it, and the thread it is
+    /// for if not the process.
+    pub(super) timer: Option<(i32, Option<Tid>)>,
 }
 
 impl ExternalSignal {
@@ -74,21 +78,31 @@ impl ExternalSignal {
             targets,
             self_outcome: SignalOutcome::Delivered,
             info: SigInfo::sent(signal, super::pending::SI_USER, 0, 0),
+            timer: None,
         }
     }
 
-    /// `SIGALRM` for process `pid`, whose timer went off: from the kernel.
-    pub fn alarm(pid: u32) -> Self {
+    /// The signal of a timer that went off: `SIGALRM` from the kernel, or
+    /// what the process made the timer with.
+    pub fn alarm(due: &Due) -> Self {
+        let info = match &due.made {
+            None => SigInfo::sent(Signal::SIGALRM, SI_KERNEL, 0, 0),
+            Some((id, event)) => SigInfo::timer(*id, event, due.missed),
+        };
         Self {
-            targets: vec![pid],
+            targets: vec![due.pid],
             self_outcome: SignalOutcome::Delivered,
-            info: SigInfo::sent(Signal::SIGALRM, SI_KERNEL, 0, 0),
+            info,
+            timer: due.made.map(|(id, event)| (id, event.thread)),
         }
     }
 
     /// Delivers this signal to `target` (caller must not hold the sender's lock).
     pub fn deliver(&self, target: &mut Process) -> SignalOutcome {
-        target.receive_signal(self.info.clone())
+        match self.timer {
+            None => target.receive_signal(self.info.clone()),
+            Some((id, thread)) => target.receive_timer(id, thread, self.info.clone()),
+        }
     }
 }
 
@@ -404,7 +418,7 @@ impl Process {
 
     /// Applies a generated signal `info` to `target` in this process,
     /// handling job-control discard rules (`SIGCONT` vs stop signals).
-    fn deliver_to_target(
+    pub(super) fn deliver_to_target(
         &mut self,
         target: Target,
         info: SigInfo,
@@ -483,6 +497,7 @@ impl Process {
             targets: others,
             self_outcome,
             info,
+            timer: None,
         }))
     }
 

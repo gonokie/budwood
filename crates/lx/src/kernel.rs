@@ -369,7 +369,7 @@ pub struct Kernel {
     bpf_pins: Mutex<BTreeMap<FileId, bpf::Object>>,
     /// The control groups, and which each process is in.
     cgroups: Arc<Cgroups>,
-    /// The processes' `setitimer` timers.
+    /// The processes' timers that send signals.
     alarms: Alarms,
 }
 
@@ -983,7 +983,7 @@ impl Kernel {
         tree.nodes.get(&pid).map(|node| Arc::clone(&node.ending))
     }
 
-    /// The timers that send processes `SIGALRM`.
+    /// The timers that send processes signals.
     pub fn alarms(&self) -> &Alarms {
         &self.alarms
     }

@@ -7,6 +7,13 @@
 #include "rt.h"
 
 #define NR_getitimer 102
+#define NR_timer_create 107
+#define NR_timer_gettime 108
+#define NR_timer_getoverrun 109
+#define NR_timer_settime 110
+#define NR_timer_delete 111
+#define NR_gettid 178
+#define NR_rt_sigtimedwait 137
 #define NR_setitimer 103
 #define NR_pipe2 59
 #define NR_read 63
@@ -26,6 +33,9 @@
 #define SIGALRM 14
 #define SIGCHLD 17
 #define SI_KERNEL 0x80
+#define SI_TIMER (-2)
+#define SIGEV_THREAD_ID 4
+#define SIGRTMIN 32
 #define SA_SIGINFO 4
 #define P_PIDFD 3
 #define WNOHANG 1
@@ -108,6 +118,45 @@ static int timer(void) {
     return 0;
 }
 
+struct sigevent {
+    u64 value;
+    i32 signal, notify, thread, pad[11];
+};
+
+/* A timer as C libraries make one: a thread waits for its signal. */
+static int own_timers(void) {
+    struct sigevent event = {77, SIGRTMIN, SIGEV_THREAD_ID, 0, {0}};
+    event.thread = (i32)syscall0(NR_gettid);
+    u64 set = 1ull << (SIGRTMIN - 1);
+    CHECK(syscall4(NR_rt_sigprocmask, 0, (i64)&set, 0, 8) == 0);
+    i32 timer = -1, info[32] = {0};
+    CHECK(syscall3(NR_timer_create, 1, &event, &timer) == 0 && timer == 0);
+    /* Every 2 ms: the interval, and the first time. */
+    i64 every[4] = {0, 2000000, 0, 2000000}, now[4];
+    CHECK(syscall4(NR_timer_settime, timer, 0, every, 0) == 0);
+    for (int i = 0; i < 3; i++) {
+        CHECK(syscall4(NR_rt_sigtimedwait, &set, info, 0, 8) == SIGRTMIN);
+        CHECK(info[2] == SI_TIMER && info[4] == timer && info[6] == 77);
+        CHECK(syscall1(NR_timer_getoverrun, timer) == info[5]);
+    }
+    CHECK(syscall2(NR_timer_gettime, timer, now) == 0);
+    CHECK(now[1] == 2000000 && now[2] == 0 && now[3] > 0);
+    i64 child = fork_process();
+    if (child == 0) {
+        CHECK(syscall2(NR_timer_gettime, timer, now) == -EINVAL);
+        exit_group(0);
+    }
+    CHECK(wait_for(child) == 0);
+    CHECK(syscall1(NR_timer_delete, timer) == 0);
+    CHECK(syscall1(NR_timer_delete, timer) == -EINVAL);
+    /* One sent before it went may wait still; no other comes. */
+    i64 soon[2] = {0, 0}, later[2] = {0, 10000000};
+    (void)syscall4(NR_rt_sigtimedwait, &set, info, soon, 8);
+    CHECK(syscall4(NR_rt_sigtimedwait, &set, info, later, 8) == -EAGAIN);
+    put("timed\n");
+    return 0;
+}
+
 static int pidfd(void) {
     i64 child = fork_process();
     if (child == 0) {
@@ -181,6 +230,7 @@ int main(int argc, char **argv, char **envp) {
     CHECK(argc == 2);
     const char *what = argv[1];
     if (str_eq(what, "timer")) return timer();
+    if (str_eq(what, "own-timers")) return own_timers();
     if (str_eq(what, "pidfd")) return pidfd();
     if (str_eq(what, "memory")) return memory();
     put_fd(2, "unknown scenario\n");

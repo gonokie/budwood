@@ -80,9 +80,9 @@ impl Process {
         Ok(fd as u64)
     }
 
-    /// `timerfd_create(clockid, flags)`.
-    pub(super) fn sys_timerfd_create(&mut self, clock: u64, flags: u64) -> SysResult {
-        let clock = match clock & 0xffff_ffff {
+    /// The host clock of a timer on Linux's `clock`.
+    pub(super) fn timer_clock(&self, clock: u64) -> Result<libc::clockid_t, Errno> {
+        Ok(match clock & 0xffff_ffff {
             linux @ (CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME) => {
                 host_clock(linux).expect("a clock budwood has")
             }
@@ -90,7 +90,7 @@ impl Process {
             // one due while it sleeps expires once it is awake.
             alarm @ (CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM) => {
                 if !self.credentials().capable(cap::WAKE_ALARM) {
-                    return Err(Errno::EPERM.into());
+                    return Err(Errno::EPERM);
                 }
                 let same = if alarm == CLOCK_REALTIME_ALARM {
                     CLOCK_REALTIME
@@ -99,8 +99,13 @@ impl Process {
                 };
                 host_clock(same).expect("a clock budwood has")
             }
-            _ => return Err(Errno::EINVAL.into()),
-        };
+            _ => return Err(Errno::EINVAL),
+        })
+    }
+
+    /// `timerfd_create(clockid, flags)`.
+    pub(super) fn sys_timerfd_create(&mut self, clock: u64, flags: u64) -> SysResult {
+        let clock = self.timer_clock(clock)?;
         let allowed = OpenFlags::CLOEXEC | OpenFlags::NONBLOCK;
         let (cloexec, status) = creation_flags(flags, allowed.into())?;
         let timer = Description::timer(TimerFd::new(clock), status);
@@ -153,7 +158,11 @@ impl Process {
     }
 
     /// Writes a `struct itimerspec`: the interval, then the value.
-    fn write_itimerspec(&mut self, addr: u64, setting: TimerSetting) -> Result<(), Errno> {
+    pub(super) fn write_itimerspec(
+        &mut self,
+        addr: u64,
+        setting: TimerSetting,
+    ) -> Result<(), Errno> {
         self.write_timespec(addr, setting.interval)?;
         self.write_timespec(addr + 16, setting.value)
     }

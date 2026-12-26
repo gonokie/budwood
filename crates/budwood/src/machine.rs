@@ -833,10 +833,10 @@ impl Shared<'_> {
         }
     }
 
-    /// Sends processes `SIGALRM` as their timers go off, until the VM ends.
+    /// Sends processes signals as their timers go off, until the VM ends.
     fn send_alarms(&self) {
-        while let Some(pid) = self.kernel.alarms().next_due() {
-            match self.deliver_external_signal(&ExternalSignal::alarm(pid)) {
+        while let Some(due) = self.kernel.alarms().next_due() {
+            match self.deliver_external_signal(&ExternalSignal::alarm(&due)) {
                 Ok(None) => {}
                 Ok(Some(outcome)) => self.finish(Ok(outcome)),
                 Err(error) => self.finish(Err(error)),

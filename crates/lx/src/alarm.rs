@@ -1,15 +1,21 @@
-//! Processes' real-time interval timers (`setitimer(2)`'s `ITIMER_REAL`,
-//! which `alarm(3)` uses too), each of which sends its process `SIGALRM`.
+//! Processes' timers that send signals: the real-time interval timer that
+//! each has (`setitimer(2)`'s `ITIMER_REAL`, which `alarm(3)` uses too), and
+//! those they make (`timer_create(2)`).
 //!
 //! One thread of the runtime sleeps until the next goes off
-//! ([`Alarms::next_due`]) and sends the signal. As on Linux, a program that
-//! the process runs keeps its timer, and a forked child has none.
+//! ([`Alarms::next_due`]) and sends its signal. As on Linux, a program that
+//! the process runs keeps the first and not the others, and a forked child
+//! has none.
 
 use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::clock::Deadline;
+use crate::errno::Errno;
 use crate::fs::TimerSetting;
+use crate::process::Tid;
+use crate::signal::Signal;
 
 /// The shortest period a timer goes off with. A process sees signals of a
 /// kind that come faster than it takes them as one, so all that shorter ones
@@ -48,16 +54,76 @@ impl Alarm {
             ..self
         })
     }
+
+    /// How often it should have gone off by `now` after it first did.
+    fn missed(self, now: Instant) -> i32 {
+        let late = now.saturating_duration_since(self.at).as_nanos();
+        let missed = late.checked_div(self.interval.as_nanos()).unwrap_or(0);
+        i32::try_from(missed).unwrap_or(i32::MAX)
+    }
+}
+
+/// Whose timer: a process's, and which of those it made, if it is one.
+type Key = (u32, Option<i32>);
+
+/// The signal a timer sends that a process made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Event {
+    pub signal: Signal,
+    /// The thread to send it to, or none for the process.
+    pub thread: Option<Tid>,
+    /// `sigev_value`, or none for the timer's number.
+    pub value: Option<u64>,
+}
+
+/// A timer that a process made.
+#[derive(Debug, Clone, Copy)]
+struct Made {
+    /// The host clock it runs on.
+    clock: libc::clockid_t,
+    /// None if it only counts down.
+    event: Option<Event>,
+    /// How often it went off while the signal last taken waited.
+    overrun: i32,
+}
+
+/// A timer that went off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Due {
+    pub(crate) pid: u32,
+    /// Its number and signal, if the process made it.
+    pub(crate) made: Option<(i32, Event)>,
+    /// How often it should have gone off besides, had it not been late.
+    pub(crate) missed: i32,
 }
 
 #[derive(Debug, Default)]
 struct State {
-    /// The timers that are running, by process.
-    running: BTreeMap<u32, Alarm>,
+    /// The timers that are running.
+    running: BTreeMap<Key, Alarm>,
+    /// Those that processes made, by process and number.
+    made: BTreeMap<(u32, i32), Made>,
     closed: bool,
 }
 
-/// Every process's timer.
+impl State {
+    /// Has timer `key` go off as `alarm` says, or not at all. Gives how it
+    /// was set.
+    fn start(&mut self, key: Key, alarm: Option<Alarm>, now: Instant) -> TimerSetting {
+        let previous = match alarm {
+            Some(alarm) => self.running.insert(key, alarm),
+            None => self.running.remove(&key),
+        };
+        previous.map_or_else(TimerSetting::default, |alarm| alarm.setting(now))
+    }
+
+    fn get(&self, key: Key) -> TimerSetting {
+        let alarm = self.running.get(&key);
+        alarm.map_or_else(TimerSetting::default, |alarm| alarm.setting(Instant::now()))
+    }
+}
+
+/// Every process's timers.
 #[derive(Debug, Default)]
 pub struct Alarms {
     state: Mutex<State>,
@@ -74,39 +140,121 @@ impl Alarms {
     /// time is zero. Gives how it was set.
     pub(crate) fn set(&self, pid: u32, setting: TimerSetting) -> TimerSetting {
         let now = Instant::now();
-        let mut state = self.lock();
-        let previous = if setting.value.is_zero() {
-            state.running.remove(&pid)
-        } else {
-            let alarm = Alarm {
-                at: now + setting.value.min(LONGEST),
-                interval: setting.interval,
-            };
-            state.running.insert(pid, alarm)
-        };
-        drop(state);
+        let alarm = (!setting.value.is_zero()).then(|| Alarm {
+            at: now + setting.value.min(LONGEST),
+            interval: setting.interval,
+        });
+        let previous = self.lock().start((pid, None), alarm, now);
         self.changed.notify_all();
-        previous.map_or_else(TimerSetting::default, |alarm| alarm.setting(now))
+        previous
     }
 
     /// How process `pid`'s timer is set.
     pub(crate) fn get(&self, pid: u32) -> TimerSetting {
+        self.lock().get((pid, None))
+    }
+
+    /// Makes a timer of process `pid`, on host clock `clock`, that sends
+    /// `event`, if any, and gives its number.
+    pub(crate) fn make(
+        &self,
+        pid: u32,
+        clock: libc::clockid_t,
+        event: Option<Event>,
+    ) -> Result<i32, Errno> {
+        let mut state = self.lock();
+        let last = state.made.range((pid, 0)..=(pid, i32::MAX)).next_back();
+        let id = last.map_or(Some(0), |(&(_, id), _)| id.checked_add(1));
+        let id = id.ok_or(Errno::EAGAIN)?;
+        let made = Made {
+            clock,
+            event,
+            overrun: 0,
+        };
+        state.made.insert((pid, id), made);
+        Ok(id)
+    }
+
+    /// Starts timer `id` of process `pid` as `setting` says, whose time is
+    /// one on the timer's clock if it is `absolute`, or stops it if that is
+    /// zero. Gives how it was set, or `None` if there is no such timer.
+    pub(crate) fn set_made(
+        &self,
+        (pid, id): (u32, i32),
+        setting: TimerSetting,
+        absolute: bool,
+    ) -> Option<TimerSetting> {
+        let mut state = self.lock();
+        let made = state.made.get_mut(&(pid, id))?;
+        made.overrun = 0;
+        let time = setting.value;
+        let deadline = if absolute {
+            let clock = made.clock;
+            Deadline::At { clock, time }
+        } else {
+            Deadline::After(time)
+        };
         let now = Instant::now();
-        let alarm = self.lock().running.get(&pid).copied();
-        alarm.map_or_else(TimerSetting::default, |alarm| alarm.setting(now))
+        let alarm = (!time.is_zero()).then(|| Alarm {
+            at: now + deadline.remaining().min(LONGEST),
+            interval: setting.interval,
+        });
+        let previous = state.start((pid, Some(id)), alarm, now);
+        drop(state);
+        self.changed.notify_all();
+        Some(previous)
     }
 
-    /// Stops the timer of process `pid`, which ended.
+    /// How timer `id` of process `pid` is set, if there is one.
+    pub(crate) fn get_made(&self, (pid, id): (u32, i32)) -> Option<TimerSetting> {
+        let state = self.lock();
+        let _made = state.made.get(&(pid, id))?;
+        Some(state.get((pid, Some(id))))
+    }
+
+    /// How often timer `id` of process `pid` went off while the signal last
+    /// taken waited, if there is such a timer.
+    pub(crate) fn overrun(&self, timer: (u32, i32)) -> Option<i32> {
+        self.lock().made.get(&timer).map(|made| made.overrun)
+    }
+
+    /// The process took a signal of `timer`, which had gone off `overrun`
+    /// times more while it waited.
+    pub(crate) fn taken(&self, timer: (u32, i32), overrun: i32) {
+        if let Some(made) = self.lock().made.get_mut(&timer) {
+            made.overrun = overrun;
+        }
+    }
+
+    /// Whether process `pid` had timer `id`, which it has no more.
+    pub(crate) fn delete(&self, (pid, id): (u32, i32)) -> bool {
+        let mut state = self.lock();
+        state.running.remove(&(pid, Some(id)));
+        state.made.remove(&(pid, id)).is_some()
+    }
+
+    /// Deletes the timers that process `pid` made, as it runs a program.
+    pub(crate) fn delete_all(&self, pid: u32) {
+        let mut state = self.lock();
+        state.made.retain(|&(of, _), _| of != pid);
+        state
+            .running
+            .retain(|&(of, id), _| of != pid || id.is_none());
+    }
+
+    /// Stops the timers of process `pid`, which ended.
     pub(crate) fn remove(&self, pid: u32) {
-        self.lock().running.remove(&pid);
+        self.delete_all(pid);
+        self.lock().running.remove(&(pid, None));
     }
 
-    /// Sleeps until a timer goes off, and gives whose; `None` once closed.
-    pub fn next_due(&self) -> Option<u32> {
+    /// Sleeps until a timer goes off that sends a signal, and gives which;
+    /// `None` once closed.
+    pub fn next_due(&self) -> Option<Due> {
         let mut state = self.lock();
         while !state.closed {
             let next = state.running.iter().min_by_key(|(_, alarm)| alarm.at);
-            let Some((&pid, &alarm)) = next else {
+            let Some((&key, &alarm)) = next else {
                 state = self
                     .changed
                     .wait(state)
@@ -115,11 +263,17 @@ impl Alarms {
             };
             let now = Instant::now();
             if alarm.at <= now {
-                match alarm.after(now) {
-                    Some(again) => state.running.insert(pid, again),
-                    None => state.running.remove(&pid),
+                state.start(key, alarm.after(now), now);
+                let (pid, id) = key;
+                let made = match id {
+                    None => None,
+                    Some(id) => match state.made.get(&(pid, id)).and_then(|made| made.event) {
+                        None => continue,
+                        Some(event) => Some((id, event)),
+                    },
                 };
-                return Some(pid);
+                let missed = alarm.missed(now);
+                return Some(Due { pid, made, missed });
             }
             state = self
                 .changed
@@ -145,6 +299,11 @@ mod tests {
         TimerSetting { value, interval }
     }
 
+    /// Whose timer goes off next.
+    fn next(alarms: &Alarms) -> Option<u32> {
+        alarms.next_due().map(|due| due.pid)
+    }
+
     #[test]
     fn timers_go_off_in_turn_once_or_again() {
         let alarms = Alarms::default();
@@ -153,16 +312,16 @@ mod tests {
         let start = Instant::now();
         alarms.set(1, setting(ms(40), Duration::ZERO));
         alarms.set(2, setting(ms(10), ms(20)));
-        assert_eq!(alarms.next_due(), Some(2));
+        assert_eq!(next(&alarms), Some(2));
         assert!(start.elapsed() >= ms(10));
         // Next in step: 30 ms after the start, before the other.
         assert_eq!(alarms.get(2).interval, ms(20));
         assert!(alarms.get(2).value <= ms(20));
-        assert_eq!(alarms.next_due(), Some(2));
+        assert_eq!(next(&alarms), Some(2));
         assert!(start.elapsed() >= ms(30));
         alarms.remove(2);
         assert_eq!(alarms.get(2), TimerSetting::default());
-        assert_eq!(alarms.next_due(), Some(1));
+        assert_eq!(next(&alarms), Some(1));
         assert!(start.elapsed() >= ms(40));
         assert_eq!(alarms.get(1), TimerSetting::default(), "it went off once");
     }
@@ -211,10 +370,82 @@ mod tests {
     }
 
     #[test]
+    fn processes_make_timers_of_their_own() {
+        let alarms = Alarms::default();
+        let ms = Duration::from_millis;
+        let clock = crate::clock::CLOCK_MONOTONIC;
+        let event = Event {
+            signal: Signal::SIGALRM,
+            thread: Some(9),
+            value: Some(5),
+        };
+        assert_eq!(alarms.make(1, clock, None), Ok(0));
+        assert_eq!(alarms.make(1, clock, Some(event)), Ok(1));
+        assert_eq!(alarms.make(2, clock, Some(event)), Ok(0), "each its own");
+        let once = |value| setting(value, Duration::ZERO);
+        // One that sends nothing runs out all the same, and one whose time
+        // is past goes off at once.
+        assert!(alarms.set_made((1, 0), once(ms(1)), false).is_some());
+        let past = setting(ms(1), Duration::from_secs(60));
+        assert_eq!(
+            alarms.set_made((1, 1), past, true),
+            Some(TimerSetting::default())
+        );
+        let due = Due {
+            pid: 1,
+            made: Some((1, event)),
+            missed: 0,
+        };
+        assert_eq!(alarms.next_due(), Some(due));
+        assert_eq!(alarms.get_made((1, 1)).unwrap().interval, past.interval);
+        std::thread::sleep(ms(2));
+        assert!(alarms.set_made((2, 0), once(ms(1)), false).is_some());
+        assert_eq!(next(&alarms), Some(2));
+        assert_eq!(alarms.get_made((1, 0)), Some(TimerSetting::default()));
+        // A program that a process runs keeps the timer it did not make.
+        alarms.set(1, once(ms(1000)));
+        alarms.delete_all(1);
+        assert_eq!(alarms.get_made((1, 1)), None);
+        assert!(alarms.get(1).value > Duration::ZERO);
+        assert!(alarms.get_made((2, 0)).is_some(), "another's");
+        assert_eq!(alarms.lock().running.len(), 1);
+        assert!(alarms.delete((2, 0)));
+        assert!(!alarms.delete((2, 0)));
+        assert_eq!(alarms.set_made((2, 0), once(ms(1)), false), None);
+        alarms.remove(1);
+        assert!(alarms.lock().running.is_empty());
+    }
+
+    #[test]
+    fn a_late_timer_counts_what_it_missed() {
+        let start = Instant::now();
+        let us = Duration::from_micros;
+        let missed = |interval, late| {
+            Alarm {
+                at: start,
+                interval,
+            }
+            .missed(start + late)
+        };
+        assert_eq!(missed(us(0), us(50)), 0);
+        assert_eq!(missed(us(10), us(9)), 0);
+        assert_eq!(missed(us(10), us(35)), 3);
+        assert_eq!(missed(Duration::from_nanos(1), us(5_000_000)), i32::MAX);
+        let alarms = Alarms::default();
+        let clock = crate::clock::CLOCK_MONOTONIC;
+        assert_eq!(alarms.make(1, clock, None), Ok(0));
+        assert_eq!(alarms.overrun((1, 0)), Some(0));
+        alarms.taken((1, 0), 4);
+        alarms.taken((1, 1), 5);
+        assert_eq!(alarms.overrun((1, 0)), Some(4));
+        assert_eq!(alarms.overrun((1, 1)), None);
+    }
+
+    #[test]
     fn a_sleeper_hears_of_new_timers_and_the_end() {
         let alarms = Alarms::default();
         std::thread::scope(|scope| {
-            let sleeper = scope.spawn(|| (alarms.next_due(), alarms.next_due()));
+            let sleeper = scope.spawn(|| (next(&alarms), next(&alarms)));
             std::thread::sleep(Duration::from_millis(20));
             alarms.set(7, setting(Duration::from_millis(1), Duration::ZERO));
             std::thread::sleep(Duration::from_millis(20));

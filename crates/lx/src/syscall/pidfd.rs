@@ -97,6 +97,7 @@ impl Process {
             targets: vec![pid],
             self_outcome: SignalOutcome::Delivered,
             info: self.siginfo(signal, sender),
+            timer: None,
         }))
     }
 }

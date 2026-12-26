@@ -639,6 +639,9 @@ then beta.
   own on the screen, as most players do, and in those that draw it with the
   GPU, as Firefox does. It was black
   ([#514](https://github.com/gonokie/budwood/issues/514)).
+- Android no longer stops when an app draws after it destroyed the shaders of a
+  Vulkan pipeline, as games do once they have made it
+  ([#518](https://github.com/gonokie/budwood/issues/518)).
 - Android's own decoders and encoders of sound and video run, so apps that leave
   that to Android are heard. They were silent before, as `MediaCodec`,
   `MediaPlayer` and `SoundPool` found no decoder. Programs get the buffers these

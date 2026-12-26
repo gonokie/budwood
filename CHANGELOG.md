@@ -3,10 +3,15 @@
 Notable changes to budwood. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/); before 1.0, any minor version may
-change behaviour. Releases are alpha (`-alpha.N`) until the first APK runs,
-then beta.
+change behaviour. Releases are alpha (`-alpha.N`) for now.
 
 ## [Unreleased]
+
+## [0.1.0-alpha.2] - 2026-12-26
+
+Android apps run, each in a macOS window of its own, with graphics on the Mac's
+GPU, sound and the internet. It is for developers and testers: Android comes
+from Google's emulator image, whose terms say that it is for developing apps.
 
 ### Added
 
@@ -850,5 +855,6 @@ yet.
 - A program with more than 64 threads stops
   ([#37](https://github.com/gonokie/budwood/issues/37)).
 
-[Unreleased]: https://github.com/gonokie/budwood/compare/v0.1.0-alpha.1...HEAD
+[Unreleased]: https://github.com/gonokie/budwood/compare/v0.1.0-alpha.2...HEAD
+[0.1.0-alpha.2]: https://github.com/gonokie/budwood/compare/v0.1.0-alpha.1...v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/gonokie/budwood/releases/tag/v0.1.0-alpha.1

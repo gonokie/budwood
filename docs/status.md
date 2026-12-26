@@ -1,7 +1,6 @@
 # What works
 
-budwood is **alpha**: for trying out and contributing, not yet for everyday app
-use. It grows one milestone and system call at a time, and today runs:
+budwood is **alpha**: for developers and testers, not yet for everyday app use. It grows one milestone and system call at a time, and today runs:
 
 - **Android apps in macOS windows of their own**, from Google's Android 16 image
   or installed from an APK. Up to eight share one Android, which is not seen.
@@ -22,9 +21,8 @@ use. It grows one milestone and system call at a time, and today runs:
   [benchmark](design/0003-networking.md#steps) compares its speed with a
   native program's;
 - APKs: Android's own installer installs them, and its own permissions hold: an
-  app asks before it may read contacts, say. Tried so far are small open-source
-  apps, a game that draws with OpenGL ES, and a large one, TikTok, which gets
-  online and shows its sign-up page; nothing past that is tried;
+  app asks before it may read contacts, say. 58 open-source apps were tested,
+  games among them: the [list](../catalog/catalog.json) has each with its version;
 - AArch64 Linux programs, static or position-independent;
 - Android's own binaries, unmodified, through Android's dynamic linker
   (`linker64`): `toybox`, `getprop`, and `/system/bin/sh` running scripts and
@@ -53,7 +51,8 @@ Google's image once you accept its terms.
   HEVC, which the image's decoder does not take.
 - **A camera and Wi-Fi.** Apps find a wired network rather than Wi-Fi
   ([#285](https://github.com/gonokie/budwood/issues/285)).
-- **Most third-party apps and games** are untested. Expect many to stop at
+- **Filling the screen.** Apps are shown as on a phone, in three sizes.
+- **Most other apps and games** are untested. Expect many to stop at
   something budwood lacks.
 
 An unimplemented system call stops the program with a message naming it (or

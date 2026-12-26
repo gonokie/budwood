@@ -67,7 +67,7 @@ struct Held {
 }
 
 impl Tracee {
-    fn new(tracer: u32, options: u64) -> Self {
+    pub(crate) fn new(tracer: u32, options: u64) -> Self {
         Self {
             tracer,
             options,
@@ -75,6 +75,10 @@ impl Tracee {
             held: None,
             message: 0,
         }
+    }
+
+    pub(crate) fn tracer(&self) -> u32 {
+        self.tracer
     }
 
     /// The register set `kind`, as `PTRACE_GETREGSET` gives it.

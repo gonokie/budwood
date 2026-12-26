@@ -529,6 +529,21 @@ static void sleeper_main(void) {
 
 static void spawn_sleeper(void) { spawn_thread(sleeper_main); }
 
+static const char *nonleader_exec_program;
+static volatile u32 nonleader_exec_go;
+
+static void nonleader_exec_main(void) {
+    while (__atomic_load_n(&nonleader_exec_go, __ATOMIC_SEQ_CST) == 0) {
+        syscall6(NR_futex, (i64)&nonleader_exec_go, FUTEX_WAIT | FUTEX_PRIVATE, 0, 0, 0, 0);
+    }
+    i64 ts[2] = {0, 2000000};
+    syscall2(NR_nanosleep, ts, 0);
+    const char *argv[3] = {nonleader_exec_program, "29", 0};
+    const char *envp[1] = {0};
+    syscall3(NR_execve, nonleader_exec_program, argv, envp);
+    exit_group(96);
+}
+
 static int test_mt_fork_exec(const char *program) {
     spawn_sleeper();
     while (__atomic_load_n(&mt_ready, __ATOMIC_SEQ_CST) == 0) {
@@ -553,6 +568,34 @@ static int test_mt_fork_exec(const char *program) {
     CHECK(syscall4(NR_wait4, child, &st, 0, 0) == child);
     CHECK((st & 0x7f) == 0);
     CHECK(((st >> 8) & 0xff) == 23);
+
+    /* Non-leader calling execve while the original leader is blocked on futex
+     * (woken by exec's interrupt_all) or running must retire the old leader
+     * cleanly instead of letting it resume with freed page tables. */
+    nonleader_exec_program = program;
+    for (int mode = 0; mode < 2; mode++) {
+        i64 child2 = do_fork();
+        CHECK(child2 >= 0);
+        if (child2 == 0) {
+            nonleader_exec_go = 0;
+            u32 parked = 0;
+            spawn_thread(nonleader_exec_main);
+            __atomic_store_n(&nonleader_exec_go, 1, __ATOMIC_SEQ_CST);
+            syscall6(NR_futex, (i64)&nonleader_exec_go, FUTEX_WAKE | FUTEX_PRIVATE, 1, 0, 0, 0);
+            if (mode == 0) {
+                syscall6(NR_futex, (i64)&parked, FUTEX_WAIT | FUTEX_PRIVATE, 0, 0, 0, 0);
+                exit_group(88);
+            }
+            for (;;) {
+                syscall0(NR_getpid);
+            }
+        }
+        st = 0;
+        CHECK(syscall4(NR_wait4, child2, &st, 0, 0) == child2);
+        CHECK((st & 0x7f) == 0);
+        CHECK(((st >> 8) & 0xff) == 29);
+    }
+
     __atomic_store_n(&mt_stop, 1, __ATOMIC_SEQ_CST);
     syscall6(NR_futex, (i64)&mt_stop, FUTEX_WAKE | FUTEX_PRIVATE, 1, 0, 0, 0);
     put("mt-fork-exec ok\n");

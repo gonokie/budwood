@@ -3,11 +3,10 @@
 //!
 //! The app is laid out for one phone, whatever the size: that only scales what
 //! is seen. Unlike the phone's own window (`frame.rs`), it has no buttons at
-//! its side, as it is one app and not a whole phone. It is not there while the
-//! app fills the screen.
+//! its side, as it is one app and not a whole phone.
 
 use super::frame::{BODY, ROUND, bar_ground, bar_height, body_in, inset, layer_in, view};
-use super::{Id, Point, Rect, at_once, class, objc_msgSend, sel_registerName, string};
+use super::{Id, Rect, at_once, class, objc_msgSend, sel_registerName, string};
 
 /// The app's display as it is upright, in Android's own points: about that of
 /// most phones, which every app has a layout for.
@@ -130,6 +129,9 @@ impl Case {
         send!(layer, c"setAutoresizingMask:", 2 | 16 => u32; ());
         let bounds = send!(glass, c"bounds"; Rect);
         send!(layer, c"setFrame:", bounds => Rect; ());
+        let clear = send!(class(c"NSColor"), c"clearColor"; Id);
+        send!(window, c"setBackgroundColor:", clear => Id; ());
+        send!(window, c"setOpaque:", false => bool; ());
         Self {
             window,
             bar: bar_ground(content),
@@ -139,73 +141,39 @@ impl Case {
         }
     }
 
-    /// Where its window is with a phone drawn at `scale`, `wide` or not: its
-    /// middle stays, if that fits `visible`.
-    pub(super) fn place(&self, scale: f64, wide: bool, visible: Rect) -> Rect {
-        let (width, height) = content(scale, wide, bar_height());
-        let content = Rect {
+    /// Gives its window the size for a phone drawn at `scale`, `wide` or not,
+    /// and puts everything in its place. The window's middle stays, if that
+    /// fits `visible`.
+    pub(super) fn shape(&self, scale: f64, wide: bool, visible: Rect) {
+        let bar = bar_height();
+        let (width, height) = content(scale, wide, bar);
+        let all = Rect {
             width,
             height,
             ..Rect::default()
         };
-        let new = send!(self.window, c"frameRectForContentRect:", content => Rect; Rect);
-        super::around(new, send!(self.window, c"frame"; Rect), visible)
-    }
-
-    /// Has the window keep the size of `frame`, or take any.
-    pub(super) fn hold(&self, frame: Option<Rect>) {
-        let size = |rect: Rect| Point {
-            x: rect.width,
-            y: rect.height,
-        };
-        let most = Point {
-            x: f64::from(f32::MAX),
-            y: f64::from(f32::MAX),
-        };
-        let (least, most) = frame.map_or((Point { x: 0.0, y: 0.0 }, most), |f| (size(f), size(f)));
-        // An `NSSize` is as an `NSPoint`.
-        send!(self.window, c"setMinSize:", least => Point; ());
-        send!(self.window, c"setMaxSize:", most => Point; ());
-    }
-
-    /// Puts everything where it is in the window as large as it is now, for a
-    /// phone drawn at `scale`, or for the app alone if it is `full`.
-    pub(super) fn arrange(&self, scale: f64, full: bool) {
-        let content = send!(self.window, c"contentView"; Id);
-        let all = send!(content, c"bounds"; Rect);
-        let bar = bar_height();
+        let new = send!(self.window, c"frameRectForContentRect:", all => Rect; Rect);
+        let new = super::around(new, send!(self.window, c"frame"; Rect), visible);
         let body = Rect {
-            height: all.height - bar,
+            height: height - bar,
             ..all
         };
-        let (screen, round) = if full {
-            (all, 0.0)
-        } else {
-            (inset(body, BODY), ROUND * scale)
+        let bar = Rect {
+            y: body.height,
+            height: bar,
+            ..all
         };
+        let screen = inset(body, BODY);
+        let round = ROUND * scale;
         at_once(|| {
-            let bar = Rect {
-                y: body.height,
-                height: bar,
-                ..all
-            };
+            send!(self.window, c"setFrame:display:", new => Rect, true => bool; ());
             send!(self.bar, c"setFrame:", bar => Rect; ());
-            send!(self.bar, c"setHidden:", full => bool; ());
             send!(self.body, c"setFrame:", body => Rect; ());
             send!(self.body, c"setCornerRadius:", round + BODY => f64; ());
-            send!(self.body, c"setHidden:", full => bool; ());
             send!(self.glass, c"setFrame:", screen => Rect; ());
             send!(self.glass, c"setCornerRadius:", round => f64; ());
             send!(self.screen, c"setFrame:", screen => Rect; ());
         });
-        let colors = class(c"NSColor");
-        let ground = if full {
-            send!(colors, c"blackColor"; Id)
-        } else {
-            send!(colors, c"clearColor"; Id)
-        };
-        send!(self.window, c"setBackgroundColor:", ground => Id; ());
-        send!(self.window, c"setOpaque:", full => bool; ());
         send!(self.window, c"invalidateShadow"; ());
     }
 }

@@ -2,8 +2,7 @@
 //!
 //! Each shows a display Android has for one app ([`crate::apps`]) as a phone
 //! (`case.rs`), upright or on its side, in one of a few sizes. The app has the
-//! same display in all of them. It has one as large as the Mac's screen while
-//! the window fills that. Closing the window ends the app, and once the app is
+//! same display in all of them. Closing the window ends the app, and once the app is
 //! over the window closes.
 //!
 //! An app may be all there is to see (`--app`): its window is there from the
@@ -19,9 +18,9 @@ use super::case::{self, Case, Size};
 use super::controls::beep;
 use super::frame;
 use super::{
-    Ask, FULL_SIZE, Face, Frames, Id, Rect, STYLE, Surface, after, class, event, hear, image,
-    kCAGravityResizeAspect, listener, new_window, now, objc_msgSend, observe, pooled, rate,
-    sel_registerName, soon, string,
+    Ask, FULL_SIZE, Face, Frames, Id, Pixels, Rect, STYLE, Surface, after, blink, class, copy,
+    event, hear, image, kCAGravityResizeAspect, listener, new_window, now, objc_msgSend, observe,
+    pooled, rate, sel_registerName, soon, string,
 };
 use crate::apps::{Launcher, Manage, Task};
 use crate::bundle::{self, Setup};
@@ -46,14 +45,11 @@ unsafe extern "C" {
 
 /// The first display's ID.
 const PHONE: i64 = FIRST - 1;
-/// `NSWindowStyleMaskResizable`: only macOS resizes it, to fill the screen,
-/// which it does not do with others. Else it is held to its size.
-const RESIZABLE: u64 = 8;
+/// `NSWindowCollectionBehaviorFullScreenNone`: it cannot fill the screen, where
+/// the app would be laid out as on no phone.
+const NOT_FULL: u64 = 1 << 9;
 /// Pixels to an inch where a point has one: Android's `DENSITY_MEDIUM`.
 const POINTS: f64 = 160.0;
-/// How long until Android hears of another size, of which a window has many as
-/// it comes to fill the screen: Android lays the app out anew for each.
-const PACE: f64 = 0.1;
 /// How long until Android has surely turned a display for that.
 const TURNS: f64 = 1.0;
 /// How long an app may take to show something, and to go from one of its
@@ -84,8 +80,7 @@ struct App {
     case: Case,
     /// The Back button, which is there while something covers the app.
     back: Id,
-    /// Pixels to a point of the Mac's, and to one of Android's.
-    backing: f64,
+    /// Pixels to a point of Android's.
     dots: f64,
     hertz: u16,
     id: OnceLock<i64>,
@@ -100,15 +95,8 @@ struct App {
     usual: Mutex<Option<bool>>,
     /// Whether the window has the phone on its side.
     wide: AtomicBool,
-    /// Whether the window fills the screen, or is about to.
-    full: AtomicBool,
     /// Whether the user has just rotated it, which the app may not take.
     rotated: AtomicBool,
-    /// Whether its display stays as it is, whatever the app wants: the window
-    /// fills the screen.
-    stays: AtomicBool,
-    /// Whether Android is to hear of a new size soon.
-    resizing: AtomicBool,
     /// Whether it shows anything, and how often that changed.
     filled: AtomicBool,
     changes: AtomicU32,
@@ -345,15 +333,7 @@ fn of(window: Id) -> Option<Arc<App>> {
 pub(super) fn prepare(phone: Id) {
     let observer = listener(
         c"BudwoodApps",
-        &[
-            (c"resized:", resized),
-            (c"rests:", rests),
-            (c"fills:", fills),
-            (c"unfills:", unfills),
-            (c"windowDidFailToEnterFullScreen:", stays_small),
-            (c"used:", used),
-            (c"closes:", closes),
-        ],
+        &[(c"rests:", rests), (c"used:", used), (c"closes:", closes)],
     );
     OBSERVER.store(observer.expose_provenance(), Ordering::Relaxed);
     observe(
@@ -373,18 +353,6 @@ fn said_by(notification: Id) -> Option<Arc<App>> {
     of(send!(notification, c"object"; Id))
 }
 
-unsafe extern "C" fn resized(_: Id, _: Id, notification: Id) {
-    let Some(app) = said_by(notification) else {
-        return;
-    };
-    app.arrange();
-    if let Some(&id) = app.id.get()
-        && !app.resizing.swap(true, Ordering::Relaxed)
-    {
-        after(PACE, resize, without_provenance_mut(number(id)));
-    }
-}
-
 /// A window has moved.
 unsafe extern "C" fn rests(_: Id, _: Id, notification: Id) {
     if let Some(app) = said_by(notification) {
@@ -398,28 +366,6 @@ unsafe extern "C" fn usual(id: *mut c_void) {
         let turn = Turn::from_rotation(app.shaped.load(Ordering::Relaxed)).unwrap_or_default();
         *lock(&app.usual) = Some(turn.is_sideways());
         pooled(|| app.remember());
-    }
-}
-
-/// A window is about to fill the screen, whose shape it has to take.
-unsafe extern "C" fn fills(_: Id, _: Id, notification: Id) {
-    if let Some(app) = said_by(notification) {
-        app.full.store(true, Ordering::Relaxed);
-        app.case.hold(None);
-        app.stay(true);
-    }
-}
-
-unsafe extern "C" fn unfills(_: Id, _: Id, notification: Id) {
-    if let Some(app) = said_by(notification) {
-        app.unfill();
-    }
-}
-
-/// macOS could not have `window` fill the screen after all.
-unsafe extern "C" fn stays_small(_: Id, _: Id, window: Id) {
-    if let Some(app) = of(window) {
-        app.unfill();
     }
 }
 
@@ -461,19 +407,10 @@ fn on(context: *mut c_void) -> Option<Arc<App>> {
         .find(|app| app.id.get() == Some(&id))
 }
 
-unsafe extern "C" fn resize(id: *mut c_void) {
-    if let Some(app) = on(id) {
-        app.resizing.store(false, Ordering::Relaxed);
-        pooled(|| app.fit());
-    }
-}
-
 unsafe extern "C" fn appear(id: *mut c_void) {
     if let Some(app) = on(id) {
         pooled(|| {
             send!(app.spinner, c"removeFromSuperview"; ());
-            // It may open as large as it was.
-            app.stay(app.is_full());
             app.has_new_shape();
             // It is there already if it is alone, and may be behind others.
             if !is_alone() {
@@ -617,13 +554,27 @@ pub(super) fn rotate() -> bool {
     app.is_some() || is_alone()
 }
 
+/// What the app whose window is used shows: its name, and the picture's pixels
+/// and size, unless it shows nothing. None if no app's is used.
+pub(super) fn picture() -> Option<(String, Option<Pixels>)> {
+    let mac = send!(class(c"NSApplication"), c"sharedApplication"; Id);
+    let used = of(send!(mac, c"keyWindow"; Id));
+    let app = used.or_else(|| open_ones().first().filter(|_| is_alone()).cloned())?;
+    let shown = send!(app.layer, c"contents"; Id);
+    let pixels = (!shown.is_null() && app.filled.load(Ordering::Relaxed)).then(|| copy(shown));
+    let pixels = pixels.flatten();
+    if pixels.is_some() {
+        blink(app.layer);
+    }
+    let name = lock(&app.label).name.clone();
+    Some((name, pixels))
+}
+
 /// Has all windows be of `size`, now and from now on.
 pub(super) fn scale(size: Size) {
     size.choose();
     for app in open_ones() {
-        if !app.is_full() {
-            app.shape();
-        }
+        app.shape();
     }
 }
 
@@ -631,7 +582,7 @@ pub(super) fn scale(size: Size) {
 /// if so whether AppKit is not to have it too.
 pub(super) fn heard(event: Id) -> Option<bool> {
     let app = of(send!(event, c"window"; Id))?;
-    if send!(event, c"type"; u64) == event::MOUSE_DOWN && !app.is_full() {
+    if send!(event, c"type"; u64) == event::MOUSE_DOWN {
         frame::carry(app.window, app.view, 0.0, event);
     }
     let Some(inputs) = app.id.get().and_then(|&id| inputs(id)) else {
@@ -678,9 +629,10 @@ impl App {
         let screen = send!(class(c"NSScreen"), c"mainScreen"; Id);
         let backing = send!(screen, c"backingScaleFactor"; f64);
         let dots = case::dots(case::scale(send!(screen, c"visibleFrame"; Rect)), backing);
-        let window = new_window(Rect::default(), STYLE | FULL_SIZE | RESIZABLE)?;
+        let window = new_window(Rect::default(), STYLE | FULL_SIZE)?;
         // It is let go of with the app.
         send!(window, c"setReleasedWhenClosed:", false => bool; ());
+        send!(window, c"setCollectionBehavior:", NOT_FULL => u64; ());
         let layer = send!(class(c"CALayer"), c"new"; Id);
         // SAFETY: a constant of the framework's, set when it is loaded.
         let gravity = unsafe { kCAGravityResizeAspect };
@@ -710,7 +662,6 @@ impl App {
             view,
             layer,
             case,
-            backing,
             dots,
             hertz: rate(send!(screen, c"maximumFramesPerSecond"; i64)),
             id: OnceLock::new(),
@@ -719,28 +670,19 @@ impl App {
             shaped: AtomicI32::new(0),
             usual: Mutex::default(),
             wide: AtomicBool::new(false),
-            full: AtomicBool::new(false),
             rotated: AtomicBool::new(false),
-            stays: AtomicBool::new(false),
-            resizing: AtomicBool::new(false),
             filled: AtomicBool::new(false),
             changes: AtomicU32::new(0),
             gestures: Mutex::default(),
         });
         for (method, what) in [
-            (c"resized:", c"NSWindowDidResizeNotification"),
             (c"rests:", c"NSWindowDidMoveNotification"),
-            (c"fills:", c"NSWindowWillEnterFullScreenNotification"),
-            (c"resized:", c"NSWindowDidEnterFullScreenNotification"),
-            (c"unfills:", c"NSWindowDidExitFullScreenNotification"),
             (c"used:", c"NSWindowDidBecomeKeyNotification"),
             (c"closes:", c"NSWindowWillCloseNotification"),
         ] {
             observe(observer(), window, method, what);
         }
         app.open(package);
-        // That it cannot fill the screen is said to no other.
-        send!(window, c"setDelegate:", observer() => Id; ());
         lock(&OPEN).push(Arc::clone(&app));
         app.describe(&label);
         Some(app)
@@ -758,7 +700,6 @@ impl App {
         if !known {
             send!(self.window, c"center"; ());
         }
-        self.arrange();
     }
 
     /// The part of its screen that windows may take.
@@ -772,29 +713,13 @@ impl App {
         send!(screen, c"visibleFrame"; Rect)
     }
 
-    /// Gives the window the size and shape it is to have.
+    /// Gives the window the size and shape it is to have, and the display.
     fn shape(&self) {
         let visible = self.visible();
         let wide = self.wide.load(Ordering::Relaxed);
-        let new = self.case.place(case::scale(visible), wide, visible);
-        self.case.hold(None);
-        // Android hears of another shape by the notification of this.
-        send!(self.window, c"setFrame:display:", new => Rect, true => bool; ());
-        self.case.hold(Some(new));
-    }
-
-    /// Its window is a phone again, after it filled the screen.
-    fn unfill(&self) {
-        self.full.store(false, Ordering::Relaxed);
-        self.shape();
-        self.arrange();
+        let scale = case::scale(visible);
+        self.case.shape(scale, wide, visible);
         self.fit();
-    }
-
-    /// Puts what is in the window where it is, as large as that is now.
-    fn arrange(&self) {
-        self.case
-            .arrange(case::scale(self.visible()), self.is_full());
     }
 
     /// Makes a Mac app of it, and shows that in Finder.
@@ -920,11 +845,6 @@ impl App {
     #[expect(clippy::cast_possible_truncation, reason = "sides are small")]
     fn size(&self) -> (i32, i32) {
         let side = |points: f64, pixels: f64| (points * pixels).round().max(1.0) as i32;
-        if self.is_full() {
-            let bounds = send!(self.view, c"bounds"; Rect);
-            let side = |points| side(points, self.backing);
-            return (side(bounds.width), side(bounds.height));
-        }
         let (short, long) = case::SIDES;
         let (short, long) = (side(short, self.dots), side(long, self.dots));
         if self.wide.load(Ordering::Relaxed) {
@@ -948,21 +868,6 @@ impl App {
         }
     }
 
-    /// Whether its window fills the screen, as macOS has windows do.
-    fn is_full(&self) -> bool {
-        self.full.load(Ordering::Relaxed)
-    }
-
-    /// Has Android turn the display for the app, unless it `stays`.
-    fn stay(&self, stays: bool) {
-        if self.stays.swap(stays, Ordering::Relaxed) == stays {
-            return;
-        }
-        if let Some((apps, &id)) = APPS.get().zip(self.id.get()) {
-            apps.turns(id, !stays);
-        }
-    }
-
     /// Has the window be wide or tall, as the display was turned to be.
     fn reshape(&self) {
         let turn = self.turn.load(Ordering::Relaxed);
@@ -972,12 +877,6 @@ impl App {
             return;
         }
         self.shaped.store(turn, Ordering::Relaxed);
-        if self.stays.load(Ordering::Relaxed) {
-            // It is not to be: the display takes its shape again.
-            self.fit();
-            self.has_new_shape();
-            return;
-        }
         self.swap_sides();
         self.remember();
         if self.rotated.swap(false, Ordering::Relaxed) {
@@ -990,7 +889,7 @@ impl App {
     fn rotate(&self) {
         let turn = Turn::from_rotation(self.turn.load(Ordering::Relaxed)).unwrap_or_default();
         // The app has it turned already, and would again.
-        if turn.is_sideways() || self.is_full() || !self.filled.load(Ordering::Relaxed) {
+        if turn.is_sideways() || !self.filled.load(Ordering::Relaxed) {
             return beep();
         }
         self.rotated.store(true, Ordering::Relaxed);
@@ -1018,7 +917,7 @@ impl App {
     /// turned for a while, as for a film.
     fn remember(&self) {
         let turn = Turn::from_rotation(self.shaped.load(Ordering::Relaxed)).unwrap_or_default();
-        if !self.filled.load(Ordering::Relaxed) || self.is_full() {
+        if !self.filled.load(Ordering::Relaxed) {
             return;
         }
         let usual = *lock(&self.usual);
@@ -1030,7 +929,6 @@ impl App {
 
     /// Has the display be as the window is.
     fn fit(&self) {
-        self.stay(self.is_full());
         let turn = Turn::from_rotation(self.shaped.load(Ordering::Relaxed)).unwrap_or_default();
         // As it is before it is turned.
         let size = turn.size(self.size());

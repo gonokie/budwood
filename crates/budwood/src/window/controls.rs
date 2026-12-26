@@ -12,8 +12,8 @@ use std::sync::{Arc, OnceLock};
 
 use super::case::Size;
 use super::{
-    ASK, Id, Rect, TITLE, Window, app, class, frame, listener, objc_msgSend, pooled,
-    sel_registerName, selector, string, turned,
+    ASK, Id, Pixels, Point, Rect, TITLE, Window, app, blink, class, frame, listener, objc_msgSend,
+    pooled, sel_registerName, selector, string, turned,
 };
 use crate::bundle;
 use crate::input::{Button, Input};
@@ -64,6 +64,8 @@ enum Command {
     SaveScreen,
     ShowFrame,
     Size(Size),
+    /// Has a menu of the sizes at the button.
+    Sizes,
     OpenFront,
     MakeMacApp,
 }
@@ -136,11 +138,14 @@ impl Command {
             Self::Quit
                 | Self::MakeMacApp
                 | Self::TurnRight
+                | Self::SaveScreen
                 | Self::Size(_)
                 | Self::Press(Back | VolumeUp | VolumeDown | Mute)
         )
     }
 }
+
+const SIZE_ORDER: [Size; 3] = [Size::Small, Size::Medium, Size::Large];
 
 /// The menus: their titles, and where in [`CONTROLS`] each ends. macOS gives
 /// the first the app's name.
@@ -160,11 +165,19 @@ const BUTTONS: [(Command, &CStr, &CStr); 3] = [
 ];
 
 /// Those of an app's window, which is not held any way: it is wide or tall.
-const APP_BUTTONS: [(Command, &CStr, &CStr); 2] = [
+const APP_BUTTONS: [(Command, &CStr, &CStr); 4] = [
     (Command::Press(Button::Back), c"chevron.backward", c"Back"),
+    (Command::SaveScreen, c"camera", c"Save Screen"),
+    (
+        Command::Sizes,
+        c"arrow.up.left.and.arrow.down.right",
+        c"Size",
+    ),
     (Command::TurnRight, c"rotate.right", ROTATE),
 ];
 const ROTATE: &CStr = c"Rotate";
+/// The tag of [`Command::Sizes`], which is in no menu.
+const SIZES: i64 = -1;
 
 /// What hears of the controls, an Objective-C object by its address.
 static TARGET: AtomicUsize = AtomicUsize::new(0);
@@ -180,7 +193,11 @@ pub(super) fn act_on(window: Arc<Window>, inputs: Arc<dyn Input>) {
 
 /// A control's action: `sender` has its place in [`CONTROLS`] for its tag.
 unsafe extern "C" fn acts(_: Id, _: Id, sender: Id) {
-    let tag = usize::try_from(send!(sender, c"tag"; i64)).ok();
+    let tag = send!(sender, c"tag"; i64);
+    if tag == SIZES {
+        return act(Command::Sizes, sender);
+    }
+    let tag = usize::try_from(tag).ok();
     if let Some(control) = tag.and_then(|tag| CONTROLS.get(tag)) {
         act(control.does, sender);
     }
@@ -211,18 +228,19 @@ fn act(command: Command, sender: Id) {
         Command::ShowFrame => tick(sender, window.stage.toggle()),
         Command::Size(size) => {
             app::scale(size);
-            let menu = send!(sender, c"menu"; Id);
-            for other in [Size::Small, Size::Medium, Size::Large] {
-                let tag = tag_of(Command::Size(other));
-                let item = send!(menu, c"itemWithTag:", tag => i64; Id);
-                tick(item, other == size);
-            }
+            tick_sizes(size);
         }
+        Command::Sizes => offer_sizes(sender),
         Command::OpenFront => app::open_front(),
         Command::MakeMacApp => app::make_mac_app(),
         Command::TurnLeft => turn(true),
         Command::TurnRight => turn(false),
         Command::SaveScreen => {
+            if let Some((name, pixels)) = app::picture() {
+                // It writes a file, for which macOS may ask the user.
+                std::thread::spawn(move || save(pixels, &name));
+                return;
+            }
             let window = Arc::clone(window);
             // The thread that shows frames may wait for this one.
             std::thread::spawn(move || save_screen(&window));
@@ -235,7 +253,54 @@ fn tick(item: Id, on: bool) {
     send!(item, c"setState:", on.into() => i64; ());
 }
 
+/// The sizes' items in the menu bar say which is chosen.
+fn tick_sizes(chosen: Size) {
+    let app = send!(class(c"NSApplication"), c"sharedApplication"; Id);
+    let bar = send!(app, c"mainMenu"; Id);
+    for i in 0..send!(bar, c"numberOfItems"; i64) {
+        let item = send!(bar, c"itemAtIndex:", i => i64; Id);
+        let menu = send!(item, c"submenu"; Id);
+        for size in SIZE_ORDER {
+            let tag = tag_of(Command::Size(size));
+            let item = send!(menu, c"itemWithTag:", tag => i64; Id);
+            tick(item, size == chosen);
+        }
+    }
+}
+
+/// Lets the user choose a size, in a menu under `button`.
+fn offer_sizes(button: Id) {
+    let menu = send!(send!(class(c"NSMenu"), c"new"; Id), c"autorelease"; Id);
+    let target = std::ptr::with_exposed_provenance_mut(TARGET.load(Ordering::Relaxed));
+    for size in SIZE_ORDER {
+        let does = Command::Size(size);
+        let control = CONTROLS.iter().find(|control| control.does == does);
+        add_item(
+            menu,
+            control.expect("in a menu too"),
+            target,
+            selector(c"acts:"),
+        );
+    }
+    // Below it: a button counts down from its top.
+    let at = Point {
+        x: 0.0,
+        y: send!(button, c"bounds"; Rect).height + 4.0,
+    };
+    send!(
+        menu,
+        c"popUpMenuPositioningItem:atLocation:inView:",
+        std::ptr::null_mut() => Id,
+        at => Point,
+        button => Id;
+        bool
+    );
+}
+
 fn tag_of(command: Command) -> i64 {
+    if command == Command::Sizes {
+        return SIZES;
+    }
     let at = CONTROLS.iter().position(|control| control.does == command);
     i64::try_from(at.expect("in a menu too")).expect("few")
 }
@@ -257,9 +322,35 @@ pub(super) fn add_to_app(window: Id) -> Id {
     back
 }
 
-fn add_menus(app: Id, target: Id, action: Id) {
+/// Adds `control` to `menu`.
+fn add_item(menu: Id, control: &Control, target: Id, action: Id) {
     /// `NSEventModifierFlagCommand`.
     const COMMAND: u64 = 1 << 20;
+    let name = match control.does {
+        Command::TurnRight if app::is_alone() => ROTATE,
+        _ => control.name,
+    };
+    let item = send!(
+        menu,
+        c"addItemWithTitle:action:keyEquivalent:",
+        string(name) => Id,
+        action => Id,
+        string(control.key) => Id;
+        Id
+    );
+    let keys = COMMAND | control.with;
+    send!(item, c"setKeyEquivalentModifierMask:", keys => u64; ());
+    send!(item, c"setTarget:", target => Id; ());
+    send!(item, c"setTag:", tag_of(control.does) => i64; ());
+    let on = match control.does {
+        Command::ShowFrame => frame::is_shown(),
+        Command::Size(size) => size == Size::chosen(),
+        _ => false,
+    };
+    tick(item, on);
+}
+
+fn add_menus(app: Id, target: Id, action: Id) {
     let bar = send!(class(c"NSMenu"), c"new"; Id);
     let mut from = 0;
     for (title, to) in MENUS {
@@ -272,28 +363,7 @@ fn add_menus(app: Id, target: Id, action: Id) {
                 continue;
             }
             empty = false;
-            let name = match control.does {
-                Command::TurnRight if app::is_alone() => ROTATE,
-                _ => control.name,
-            };
-            let item = send!(
-                menu,
-                c"addItemWithTitle:action:keyEquivalent:",
-                string(name) => Id,
-                action => Id,
-                string(control.key) => Id;
-                Id
-            );
-            let keys = COMMAND | control.with;
-            send!(item, c"setKeyEquivalentModifierMask:", keys => u64; ());
-            send!(item, c"setTarget:", target => Id; ());
-            send!(item, c"setTag:", tag_of(control.does) => i64; ());
-            let on = match control.does {
-                Command::ShowFrame => frame::is_shown(),
-                Command::Size(size) => size == Size::chosen(),
-                _ => false,
-            };
-            tick(item, on);
+            add_item(menu, control, target, action);
         }
         from = to;
         if empty {
@@ -356,20 +426,26 @@ fn add_buttons(window: Id, all: &[(Command, &CStr, &CStr)]) -> Vec<Id> {
     buttons
 }
 
-/// Saves what `window` shows on the desktop, and blinks as a camera does. It
-/// beeps if it cannot.
+/// Saves what `window` shows on the desktop, and blinks as a camera does.
 fn save_screen(window: &Window) {
-    let saved = window.picture().zip(std::env::home_dir());
+    if save(window.picture(), "Android") {
+        blink(window.stage.layer);
+    }
+}
+
+/// Saves a picture of what `name` shows on the desktop. It beeps if it cannot.
+/// Whether it could.
+fn save(pixels: Option<Pixels>, name: &str) -> bool {
+    let saved = pixels.zip(std::env::home_dir());
     let saved = saved.is_some_and(|((pixels, size), home)| {
-        let path = free_name(&home.join("Desktop"), &time());
+        let path = free_name(&home.join("Desktop"), name, &time());
         pooled(|| write_png(pixels, size, &path))
     });
-    if saved {
-        window.blink();
-    } else {
+    if !saved {
         eprintln!("budwood: warning: cannot save the screen on the desktop");
         beep();
     }
+    saved
 }
 
 /// Says that something cannot be done.
@@ -378,11 +454,15 @@ pub(super) fn beep() {
     unsafe { NSBeep() };
 }
 
-/// A name for a picture taken at `time` that nothing in `directory` has.
-fn free_name(directory: &Path, time: &str) -> PathBuf {
+/// A name for a picture of what `of` showed at `time` that nothing in
+/// `directory` has.
+fn free_name(directory: &Path, of: &str, time: &str) -> PathBuf {
+    // An app may have any name, and a file not.
+    let of = of.replace(['/', ':', '\0'], "-");
+    let of = of.trim_start_matches('.');
     let name = |n: u32| match n {
-        1 => directory.join(format!("Android {time}.png")),
-        n => directory.join(format!("Android {time} ({n}).png")),
+        1 => directory.join(format!("{of} {time}.png")),
+        n => directory.join(format!("{of} {time} ({n}).png")),
     };
     (1..)
         .map(name)
@@ -466,19 +546,27 @@ mod tests {
     }
 
     #[test]
+    fn any_apps_name_can_be_a_pictures() {
+        let nowhere = Path::new("/nowhere");
+        let name = |of| free_name(nowhere, of, "now");
+        assert_eq!(name("Clock"), nowhere.join("Clock now.png"));
+        assert_eq!(name("../a/b: c"), nowhere.join("-a-b- c now.png"));
+    }
+
+    #[test]
     fn a_picture_is_saved_under_a_name_of_its_own() {
         let directory = std::env::temp_dir().join(format!("budwood-png-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
         let time = time();
         assert_eq!(time.len(), "2026-12-25 at 11.36.01".len());
-        let first = free_name(&directory, &time);
+        let first = free_name(&directory, "Android", &time);
         assert!(first.ends_with(format!("Android {time}.png")));
         assert!(pooled(|| write_png(vec![0xff_00_00_ff; 6], (3, 2), &first)));
         let png = std::fs::read(&first).unwrap();
         assert!(png.starts_with(b"\x89PNG"));
         // Its size.
         assert_eq!(png[16..24], [0, 0, 0, 3, 0, 0, 0, 2]);
-        let second = free_name(&directory, &time);
+        let second = free_name(&directory, "Android", &time);
         assert!(second.ends_with(format!("Android {time} (2).png")));
         let nowhere = directory.join("none/a.png");
         assert!(!pooled(|| write_png(vec![0], (1, 1), &nowhere)));

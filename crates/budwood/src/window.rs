@@ -92,6 +92,8 @@ unsafe extern "C" {
     fn IOSurfaceLock(surface: Id, options: u32, seed: *mut u32) -> i32;
     fn IOSurfaceUnlock(surface: Id, options: u32, seed: *mut u32) -> i32;
     fn IOSurfaceGetBaseAddress(surface: Id) -> *mut c_void;
+    fn IOSurfaceGetWidth(surface: Id) -> usize;
+    fn IOSurfaceGetHeight(surface: Id) -> usize;
     fn IOSurfaceGetBytesPerRow(surface: Id) -> usize;
     fn IOSurfaceIsInUse(surface: Id) -> bool;
     fn IOSurfaceCreateMachPort(surface: Id) -> u32;
@@ -503,44 +505,55 @@ impl Window {
     /// What it shows, pixel by pixel, and its size. `None` before Android has
     /// drawn, and while the display is off. Not for the main thread, which the one that shows frames may
     /// wait for while it holds them.
-    fn picture(&self) -> Option<(Vec<u32>, (usize, usize))> {
-        /// `kIOSurfaceLockReadOnly`.
-        const TO_READ: u32 = 1;
+    fn picture(&self) -> Option<Pixels> {
         let shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
         if !shown.lit || shown.frames.last.is_empty() {
             return None;
         }
-        let (width, height) = shown.turn.size(self.size);
-        let surface = shown.frames.shown();
-        // SAFETY: a surface; nothing draws in it while `shown` is locked.
-        if unsafe { IOSurfaceLock(surface, TO_READ, null_mut()) } != 0 {
-            return None;
-        }
-        // SAFETY: as above.
-        let row = unsafe { IOSurfaceGetBytesPerRow(surface) } / 4;
-        // SAFETY: as above.
-        let base = unsafe { IOSurfaceGetBaseAddress(surface) }.cast::<u32>();
-        // SAFETY: it has `height` rows of `row` pixels.
-        let pixels = unsafe { std::slice::from_raw_parts(base, row * height) };
-        let rows = pixels.chunks(row).flat_map(|row| &row[..width]);
-        let copy = rows.copied().collect();
-        // SAFETY: locked above.
-        unsafe { IOSurfaceUnlock(surface, TO_READ, null_mut()) };
-        Some((copy, (width, height)))
+        // Nothing draws in it while `shown` is locked.
+        copy(shown.frames.shown())
     }
+}
 
-    /// Fades in what it shows, as when a picture is taken of it.
-    fn blink(&self) {
-        pooled(|| {
-            let path = string(c"opacity");
-            let fade = send!(class(c"CABasicAnimation"), c"animationWithKeyPath:", path => Id; Id);
-            let from = send!(class(c"NSNumber"), c"numberWithDouble:", 0.2 => f64; Id);
-            send!(fade, c"setFromValue:", from => Id; ());
-            send!(self.stage.layer, c"addAnimation:forKey:", fade => Id, path => Id; ());
-            // No event loop runs on this thread to do it.
-            send!(class(c"CATransaction"), c"flush"; ());
-        });
+/// A picture's pixels, row by row, and its size.
+type Pixels = (Vec<u32>, (usize, usize));
+
+/// What `surface`, an `IOSurface`, has in it.
+fn copy(surface: Id) -> Option<Pixels> {
+    /// `kIOSurfaceLockReadOnly`.
+    const TO_READ: u32 = 1;
+    // SAFETY: a surface.
+    let width = unsafe { IOSurfaceGetWidth(surface) };
+    // SAFETY: as above.
+    let height = unsafe { IOSurfaceGetHeight(surface) };
+    // SAFETY: as above; it is unlocked below.
+    if unsafe { IOSurfaceLock(surface, TO_READ, null_mut()) } != 0 {
+        return None;
     }
+    // SAFETY: as above.
+    let row = unsafe { IOSurfaceGetBytesPerRow(surface) } / 4;
+    // SAFETY: as above.
+    let base = unsafe { IOSurfaceGetBaseAddress(surface) }.cast::<u32>();
+    // SAFETY: it has `height` rows of `row` pixels.
+    let pixels = unsafe { std::slice::from_raw_parts(base, row * height) };
+    let rows = pixels.chunks(row).flat_map(|row| &row[..width]);
+    let copy = rows.copied().collect();
+    // SAFETY: locked above.
+    unsafe { IOSurfaceUnlock(surface, TO_READ, null_mut()) };
+    Some((copy, (width, height)))
+}
+
+/// Fades in what `layer` shows, as when a picture is taken of it.
+fn blink(layer: Id) {
+    pooled(|| {
+        let path = string(c"opacity");
+        let fade = send!(class(c"CABasicAnimation"), c"animationWithKeyPath:", path => Id; Id);
+        let from = send!(class(c"NSNumber"), c"numberWithDouble:", 0.2 => f64; Id);
+        send!(fade, c"setFromValue:", from => Id; ());
+        send!(layer, c"addAnimation:forKey:", fade => Id, path => Id; ());
+        // No event loop runs on this thread to do it.
+        send!(class(c"CATransaction"), c"flush"; ());
+    });
 }
 
 impl Screen for Window {

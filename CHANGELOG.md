@@ -10,6 +10,10 @@ then beta.
 
 ### Added
 
+- Programs can say which CPUs a thread is to run on, with `sched_setaffinity`,
+  and are told the same after. macOS still chooses. .NET apps for Android that
+  use CoreCLR need it to start
+  ([#477](https://github.com/gonokie/budwood/issues/477)).
 - Programs can update Vulkan descriptors by template, which the driver said it
   could do but had no function for. Games made with Unity need it
   ([#476](https://github.com/gonokie/budwood/issues/476)).

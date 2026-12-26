@@ -340,6 +340,7 @@ impl Process {
             }
             nr::SCHED_SETPARAM => return outcome(self.sys_sched_setscheduler(a0, None, a1)),
             nr::SCHED_GETPARAM => self.sys_sched_getparam(a0, a1),
+            nr::SCHED_SETAFFINITY => return outcome(self.sys_sched_setaffinity(a0, a1, a2)),
             nr::SCHED_GETAFFINITY => self.sys_sched_getaffinity(a0, a1, a2),
             // Each guest thread has a host thread of its own, so yielding
             // never keeps another guest thread from running.

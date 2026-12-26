@@ -2,11 +2,10 @@
 # pushed: checks the tag against the crate version, tests, builds budwood for
 # Apple silicon, signs it ad hoc with the hypervisor entitlement, and
 # attaches it with its SHA-256 and a build provenance attestation. The notes
-# are the tag's section of CHANGELOG.md. Whoever publishes the draft adds the
-# budwood app to it first, which is not built here, and publishes every
-# release, alpha ones included, as the latest: GitHub never makes a pre-release the latest
-# release, the one the repository page shows, and the version itself says
-# it is alpha.
+# are the tag's section of CHANGELOG.md. Whoever publishes the draft first
+# adds the budwood app, which is not built here, and publishes it as the
+# latest, alpha or not: GitHub never makes a pre-release the latest release,
+# the one the repository page shows, and the version itself says it is alpha.
 name: Release
 
 on:

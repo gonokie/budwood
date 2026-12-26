@@ -552,6 +552,11 @@ then beta.
 
 ### Changed
 
+- An app's window is a phone, with a thin body and round corners. It comes in
+  three sizes, in the View menu and at a button, instead of any, and no longer
+  fills the screen: apps are always laid out as on a phone. A button beside that
+  saves a screenshot
+  ([#523](https://github.com/gonokie/budwood/issues/523)).
 - Games start faster, and pause less when they draw something for the first
   time: shaders are compiled as Metal 3.0 where that will do, which takes a
   third of the time that Metal 4.0 does

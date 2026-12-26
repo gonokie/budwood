@@ -42,10 +42,12 @@ starts, which is not seen itself. Closing the window quits the app.
 
 ![Three Android apps, each in a macOS window of its own: Settings, Calculator, which is wide, and Clock](demo/windows.webp)
 
-- **The window's shape** is the app's to choose. A game made for a wide screen
-  opens wide. Others are laid out anew as you resize the window, and one that is
-  dragged to a shape its app does not take goes back. Each app opens again with
-  the size and place it had.
+- **The window** is a phone. A game made for a wide screen opens on its side, and
+  Rotate turns other apps, if they take it. The View menu has three sizes, which
+  leave the app's layout as it is; Large is smaller where the screen has no room
+  for it. The title bar has buttons for a screenshot, the size and Rotate. Drag
+  it or the phone's edge to move the window. Each app opens again in the place it
+  had.
 - **The mouse** is a finger. On a trackpad, two fingers scroll, a pinch zooms,
   and two fingers that tap twice are a double tap, which zooms where an app has
   it. **Escape** is Back. So is a button in the title bar, which is there while a
@@ -106,9 +108,10 @@ have all of these:
 | Volume Up, Volume Down | Command-Up, Command-Down |
 | Rotate Left, Rotate Right | Command-Left, Command-Right |
 | Rotate, in an app's window | Command-Right |
+| Small, Medium, Large: the size of apps' windows | Command-1, Command-2, Command-3 |
 | Open App in New Window: the app in front, by itself | Command-N |
 | Make Mac App, of the app whose window is in front | |
-| Save Screen, on the desktop | Command-S |
+| Save Screen, or an app's, on the desktop | Command-S |
 | Show Frame: the phone, or the screen alone | Command-B |
 
 Android's display stays on until Power turns it off, and the windows dark. Press

@@ -221,10 +221,14 @@ impl PipeEnd {
     /// another process may have changed the pipe in between, notifying no
     /// one.
     pub fn wait(&self, waiter: &Arc<Waiter>, wanted: u32) {
+        self.wait_for_room(waiter, wanted, 1);
+    }
+
+    /// Like [`PipeEnd::wait`], counting the write end ready only when at least
+    /// `room` bytes are free (for atomic writes up to `PIPE_BUF`).
+    pub fn wait_for_room(&self, waiter: &Arc<Waiter>, wanted: u32, room: usize) {
         let (state, watched) = self.watch_locked(waiter, wanted);
-        // Writable with room for any atomic write, as Linux wakes writers
-        // for a free page: a writer woken for less would try in vain.
-        if self.readiness(&state, PIPE_BUF) & watched != 0 {
+        if self.readiness(&state, room) & watched != 0 {
             waiter.wake();
         }
     }
@@ -310,7 +314,7 @@ mod tests {
         r.wait(&reader, events::IN);
         w.write(&[1; CAPACITY - 1], false).unwrap();
         assert_eq!(reader.ended(), Some(WaitEnd::Woken));
-        w.wait(&writer, events::OUT);
+        w.watch(&writer, events::OUT);
         w.write(b"x", true).unwrap();
         assert_eq!(writer.ended(), None, "writing does not make room");
         r.read(&mut [0]).unwrap();
@@ -334,16 +338,26 @@ mod tests {
         r.wait(&reader, events::IN);
         assert_eq!(reader.ended(), Some(WaitEnd::Woken), "data came first");
 
-        // A writer waits for room for any atomic write, as Linux's page.
+        // `wait` matches `poll`: a single free byte is writable for poll and
+        // non-atomic writes, while `wait_for_room` checks the exact atomic size.
         w.write(&[1; CAPACITY], false).unwrap();
-        r.read(&mut [0; PIPE_BUF - 1]).unwrap();
+        let full = Arc::new(Waiter::new());
+        w.wait(&full, events::OUT);
+        assert_eq!(full.ended(), None, "full pipe");
+        r.read(&mut [0; 1]).unwrap();
+        assert_eq!(full.ended(), Some(WaitEnd::Woken));
+        let poll_writer = Arc::new(Waiter::new());
+        w.wait(&poll_writer, events::OUT);
+        assert_eq!(poll_writer.ended(), Some(WaitEnd::Woken), "1 byte free");
+
+        r.read(&mut [0; PIPE_BUF - 2]).unwrap();
         let writer = Arc::new(Waiter::new());
-        w.wait(&writer, events::OUT);
+        w.wait_for_room(&writer, events::OUT, PIPE_BUF);
         assert_eq!(writer.ended(), None, "less than PIPE_BUF free");
         r.read(&mut [0; 1]).unwrap();
         assert_eq!(writer.ended(), Some(WaitEnd::Woken));
         let writer = Arc::new(Waiter::new());
-        w.wait(&writer, events::OUT);
+        w.wait_for_room(&writer, events::OUT, PIPE_BUF);
         assert_eq!(writer.ended(), Some(WaitEnd::Woken), "PIPE_BUF free");
 
         // A peer gone first is reported too.

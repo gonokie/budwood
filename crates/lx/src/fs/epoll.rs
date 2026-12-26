@@ -62,15 +62,6 @@ impl Edge {
     fn is_news(&self) -> bool {
         self.changed.ended().is_some() || self.due.is_some_and(|due| Instant::now() >= due)
     }
-
-    /// Records a look at `file`, and watches for the next change.
-    fn looked(&mut self, file: &Description, events: u32) {
-        if self.changed.ended().is_some() {
-            *self = Self::new(file, events);
-        } else {
-            self.due = file.next_instant();
-        }
-    }
 }
 
 impl Drop for Edge {
@@ -138,13 +129,18 @@ impl Item {
             return 0;
         }
         let watched = self.watched();
-        let ready = file.poll() & watched;
         let Some(edge) = &mut self.edge else {
-            return ready;
+            return file.poll() & watched;
         };
-        let news = edge.is_news();
-        edge.looked(file, watched);
-        if news { ready } else { 0 }
+        if !edge.is_news() {
+            edge.due = file.next_instant();
+            return 0;
+        }
+        // Watch for future changes before polling so a concurrent peer
+        // transition either shows up in `poll()` or marks the new `Edge` as
+        // news for the next wait.
+        *edge = Edge::new(file, watched);
+        file.poll() & watched
     }
 }
 
@@ -542,5 +538,40 @@ mod tests {
         assert_eq!(waiter.ended(), None);
         write.write(b"y", false).unwrap();
         assert_eq!(waiter.ended(), Some(WaitEnd::Woken), "new data");
+    }
+
+    #[test]
+    fn edge_triggered_concurrent_writes_never_lose_a_wakeup() {
+        let (read, write) = pipe_files();
+        let epoll = Epoll::new();
+        epoll.add(3, &read, events::IN | EPOLLET, 7).unwrap();
+        let rounds = 200;
+        let writer = std::thread::spawn(move || {
+            for _ in 0..rounds {
+                write.write(b"a", false).unwrap();
+                std::thread::yield_now();
+            }
+        });
+        let mut received = 0;
+        let mut buf = [0u8; 64];
+        while received < rounds {
+            if !epoll.collect(8).is_empty() {
+                loop {
+                    match read.read(&mut buf) {
+                        Ok(n) if n > 0 => received += n,
+                        _ => break,
+                    }
+                }
+                continue;
+            }
+            let waiter = Arc::new(Waiter::new());
+            epoll.wait(&waiter);
+            assert_eq!(
+                waiter.wait(Some(Instant::now() + std::time::Duration::from_secs(2))),
+                WaitEnd::Woken,
+                "lost EPOLLET wakeup after {received}/{rounds} bytes"
+            );
+        }
+        writer.join().unwrap();
     }
 }

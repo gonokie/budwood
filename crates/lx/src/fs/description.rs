@@ -25,7 +25,7 @@ use crate::errno::Errno;
 use crate::network::own_addresses;
 use crate::selinux::{AttrFile, ContextQuery};
 use crate::userfaultfd::Userfaultfd;
-use crate::wait::Waiter;
+use crate::wait::{Waiter, events};
 
 /// An open file description, shared by duplicated descriptors.
 #[derive(Debug)]
@@ -526,6 +526,16 @@ impl Description {
             Some(Object::Epoll(_) | Object::Attr(_) | Object::Context(_))
             | Some(Object::Bpf(_) | Object::KeySocket(_))
             | None => {}
+        }
+    }
+
+    /// Like [`Description::wait`] for `events::OUT`, checking for at least
+    /// `needed` bytes of room on a pipe write end so atomic writes do not wake
+    /// early while non-atomic writes wake as soon as any byte fits.
+    pub fn wait_for_write(&self, waiter: &Arc<Waiter>, needed: usize) {
+        match self.object_ref() {
+            Some(Object::Pipe(end)) => end.wait_for_room(waiter, events::OUT, needed),
+            _ => self.wait(waiter, events::OUT),
         }
     }
 

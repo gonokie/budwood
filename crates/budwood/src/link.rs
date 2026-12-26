@@ -12,7 +12,7 @@ use std::sync::mpsc::{Sender, channel};
 use crate::port::Right;
 
 /// Changes when the messages do: apps made by another budwood may differ.
-pub(crate) const PROTOCOL: u32 = 4;
+pub(crate) const PROTOCOL: u32 = 5;
 /// The longest message.
 const LONGEST: usize = 1 << 16;
 
@@ -218,6 +218,8 @@ messages! {
     30 May(asked: u32, known: Vec<(String, (bool, bool))>, why: Option<String>);
     /// The answer to `Permit`: why not, if it was not done.
     31 Permitted(asked: u32, why: Option<String>);
+    /// Whether something covers the app's first activity.
+    32 Covered(is: bool);
 }
 
 /// What is to be written.

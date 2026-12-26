@@ -346,6 +346,7 @@ impl Shows {
                     on_done(why.map_or(Ok(()), Err));
                 }
             }
+            Message::Covered { is } => app::cover(is),
             Message::Lent { number, first } => {
                 if first {
                     // The layer keeps the one it shows.

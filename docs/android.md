@@ -48,7 +48,12 @@ starts, which is not seen itself. Closing the window quits the app.
   the size and place it had.
 - **The mouse** is a finger. On a trackpad, two fingers scroll, a pinch zooms,
   and two fingers that tap twice are a double tap, which zooms where an app has
-  it. **Escape** is Back.
+  it. **Escape** is Back. So is a button in the title bar, which is there while a
+  page or another screen covers the app's first. Many apps quit if they are told
+  to go back from that.
+- **Links** to web pages open in the Mac's browser, if you clicked or typed in an
+  app within the last ten seconds. Others open in Android's, over the app, and so
+  do pages that look like ones to sign in at, which have to lead back to it.
 - **The network** is the Mac's. `--no-network` keeps Android offline.
 
 Apps opened so share one Android for each root. The first starts it, unseen, and

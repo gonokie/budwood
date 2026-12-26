@@ -154,7 +154,10 @@ const BUTTONS: [(Command, &CStr, &CStr); 3] = [
 ];
 
 /// Those of an app's window, which is not held any way: it is wide or tall.
-const APP_BUTTONS: [(Command, &CStr, &CStr); 1] = [(Command::TurnRight, c"rotate.right", ROTATE)];
+const APP_BUTTONS: [(Command, &CStr, &CStr); 2] = [
+    (Command::Press(Button::Back), c"chevron.backward", c"Back"),
+    (Command::TurnRight, c"rotate.right", ROTATE),
+];
 const ROTATE: &CStr = c"Rotate";
 
 /// What hears of the controls, an Objective-C object by its address.
@@ -231,9 +234,12 @@ pub(super) fn add(app: Id, window: Id) {
     add_buttons(window, &BUTTONS);
 }
 
-/// Gives the `window` of an app its buttons.
-pub(super) fn add_to_app(window: Id) {
-    add_buttons(window, &APP_BUTTONS);
+/// Gives the `window` of an app its buttons. Gives the one for Back, which is
+/// hidden: many apps quit if there is nothing to go back from.
+pub(super) fn add_to_app(window: Id) -> Id {
+    let back = add_buttons(window, &APP_BUTTONS)[0];
+    send!(back, c"setHidden:", true => bool; ());
+    back
 }
 
 fn add_menus(app: Id, target: Id, action: Id) {
@@ -283,7 +289,7 @@ fn add_menus(app: Id, target: Id, action: Id) {
     send!(app, c"setMainMenu:", bar => Id; ());
 }
 
-fn add_buttons(window: Id, all: &[(Command, &CStr, &CStr)]) {
+fn add_buttons(window: Id, all: &[(Command, &CStr, &CStr)]) -> Vec<Id> {
     /// `NSLayoutAttributeRight`: beside the title, on that side.
     const RIGHT: i64 = 2;
     /// A button's side, in points.
@@ -323,13 +329,14 @@ fn add_buttons(window: Id, all: &[(Command, &CStr, &CStr)]) {
         right += SIDE;
     }
     let row = send!(row, c"initWithFrame:", area(0.0, right + SIDE / 4.0) => Rect; Id);
-    for button in buttons {
+    for &button in &buttons {
         send!(row, c"addSubview:", button => Id; ());
     }
     let bar = send!(class(c"NSTitlebarAccessoryViewController"), c"new"; Id);
     send!(bar, c"setView:", row => Id; ());
     send!(bar, c"setLayoutAttribute:", RIGHT => i64; ());
     send!(window, c"addTitlebarAccessoryViewController:", bar => Id; ());
+    buttons
 }
 
 /// Saves what `window` shows on the desktop, and blinks as a camera does. It

@@ -648,6 +648,8 @@ from Google's emulator image, whose terms say that it is for developing apps.
 
 ### Fixed
 
+- A program can rename a directory of its own that it may not write to, on
+  macOS 15 too, which refuses that. Newer versions do not.
 - Mac apps that a downloaded budwood makes are not marked as downloads
   themselves. macOS could refuse to open them
   ([#527](https://github.com/gonokie/budwood/issues/527)).

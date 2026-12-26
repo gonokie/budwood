@@ -309,20 +309,21 @@ mod tests {
         let alarms = Alarms::default();
         let ms = Duration::from_millis;
         assert_eq!(alarms.get(1), TimerSetting::default());
+        // Far enough apart for a Mac that is busy.
         let start = Instant::now();
-        alarms.set(1, setting(ms(40), Duration::ZERO));
-        alarms.set(2, setting(ms(10), ms(20)));
+        alarms.set(1, setting(ms(400), Duration::ZERO));
+        alarms.set(2, setting(ms(100), ms(200)));
         assert_eq!(next(&alarms), Some(2));
-        assert!(start.elapsed() >= ms(10));
-        // Next in step: 30 ms after the start, before the other.
-        assert_eq!(alarms.get(2).interval, ms(20));
-        assert!(alarms.get(2).value <= ms(20));
+        assert!(start.elapsed() >= ms(100));
+        // Next in step: 300 ms after the start, before the other.
+        assert_eq!(alarms.get(2).interval, ms(200));
+        assert!(alarms.get(2).value <= ms(200));
         assert_eq!(next(&alarms), Some(2));
-        assert!(start.elapsed() >= ms(30));
+        assert!(start.elapsed() >= ms(300));
         alarms.remove(2);
         assert_eq!(alarms.get(2), TimerSetting::default());
         assert_eq!(next(&alarms), Some(1));
-        assert!(start.elapsed() >= ms(40));
+        assert!(start.elapsed() >= ms(400));
         assert_eq!(alarms.get(1), TimerSetting::default(), "it went off once");
     }
 

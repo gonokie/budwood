@@ -162,8 +162,30 @@ fn few_files() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Raises the test runner's soft `RLIMIT_NOFILE` up to `wanted` so
+/// `echo_server` can hold 300 concurrent connections even under macOS's
+/// default shell limit of 256.
+fn raise_files(wanted: libc::rlim_t) {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid place for the limits.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+        return;
+    }
+    let target = wanted.min(limit.rlim_max);
+    if limit.rlim_cur >= target {
+        return;
+    }
+    limit.rlim_cur = target;
+    // SAFETY: `limit` holds valid limits.
+    unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
+}
+
 #[test]
 fn one_thread_waits_for_many_sockets() {
+    raise_files(4096);
     let exe = guest("network", Link::Static);
     let (port, connections) = echo_server();
     let allowed = format!("127.0.0.1:{port}");

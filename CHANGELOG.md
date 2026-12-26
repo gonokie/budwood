@@ -635,9 +635,9 @@ then beta.
 
 ### Fixed
 
-- Video that Android decodes is seen in apps that give it a place of its own on
-  the screen, as most players do. It was black. Apps that draw it themselves
-  with the GPU still show none
+- Video that Android decodes is seen, both in apps that give it a place of its
+  own on the screen, as most players do, and in those that draw it with the
+  GPU, as Firefox does. It was black
   ([#514](https://github.com/gonokie/budwood/issues/514)).
 - Android's own decoders and encoders of sound and video run, so apps that leave
   that to Android are heard. They were silent before, as `MediaCodec`,

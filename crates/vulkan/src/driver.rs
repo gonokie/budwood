@@ -883,6 +883,8 @@ mod tests {
         /// Whether there is no more to share.
         full: bool,
         buffer: Option<(u64, [u64; 3], usize)>,
+        /// The number of its format, and the planes after its first.
+        video: (i32, Vec<(u64, u64)>),
     }
 
     /// Memory for the host, which says when it goes.
@@ -954,10 +956,10 @@ mod tests {
         fn buffer(&mut self, handle: u64) -> Option<Pixels> {
             let (at, [width, height, row], size) = self.buffer?;
             (at == handle).then(|| Pixels {
-                format: 1,
+                format: self.video.0,
                 width,
                 height,
-                row,
+                planes: [&[(0, row)], &self.video.1[..]].concat(),
                 host: lend(size),
             })
         }
@@ -1231,11 +1233,18 @@ mod tests {
         0
     }
 
-    /// Images are of 4-byte pixels, tightly.
+    /// Images are of 4-byte pixels, tightly. The planes of others start 5000
+    /// bytes apart, and each has rows half as long as the one before.
     extern "C" fn layout(_: u64, image: u64, part: u64, to: u64) {
-        assert_eq!(peek::<u32>(part), 1);
-        poke(to, 0u64);
-        poke(to + 16, 4 * (image >> 32));
+        let (plane, row) = match peek::<u32>(part) {
+            1 => (0, 4 * (image >> 32)),
+            aspect => {
+                let plane = u64::from(aspect.trailing_zeros()) - 4;
+                (plane, (image >> 32) >> plane)
+            }
+        };
+        poke(to, 5000 * plane);
+        poke(to + 16, row);
     }
 
     extern "C" fn requirements(_: u64, image: u64, to: u64) {
@@ -1443,6 +1452,7 @@ mod tests {
                     used: 0,
                     full: false,
                     buffer: None,
+                    video: (1, Vec::new()),
                 },
                 driver: Driver::new(Library::with(get)),
             }
@@ -2218,6 +2228,46 @@ mod tests {
         // Not a buffer.
         let other = p.words(&[0; 15]);
         assert_eq!(p.call(about, &[device, other, to]), result(UNKNOWN));
+    }
+
+    #[test]
+    fn programs_have_images_of_videos() {
+        let mut p = Program::new();
+        let device = p.device();
+        let buffer = p.hardware_buffer();
+        let two = vec![(5000, 50)];
+        let three = vec![(5000, 50), (10000, 25)];
+        for (format, planes, vulkan, swapped) in [
+            (0x23, &two, 1_000_156_003, false),
+            (0x22, &two, 1_000_156_003, false),
+            (0x11, &two, 1_000_156_003, true),
+            (0x3231_5659, &three, 1_000_156_002, true),
+            (0x36, &two, 1_000_156_013, false),
+        ] {
+            p.memory.buffer = Some((0x500, [100, 50, 100], 0x8000));
+            p.memory.video = (format, planes.clone());
+            let second = p.words(&[1_000_129_006, 0, 9, 9, 9, 9, 9, 9, 9]);
+            let first = p.words(&[1_000_129_002, second, 9, 9, 9, 9, 9, 9, 9]);
+            let to = p.words(&[1_000_129_001, first, 9, 9]);
+            let about = "vkGetAndroidHardwareBufferPropertiesANDROID";
+            assert_eq!(p.call(about, &[device, buffer, to]), 0);
+            // Red for blue; then high definition's colours, of 16 to 235, in
+            // the middle.
+            let (blue, red) = if swapped { (5, 3) } else { (0, 0) };
+            for (at, colors) in [(first, 36), (second, 40)] {
+                assert_eq!(p.word(at + 16), vulkan, "{format:x}");
+                let colors = [0, 4, 8, 12, 16, 20, 24, 28].map(|i| p.word(at + colors + i));
+                assert_eq!(colors, [blue, 0, red, 0, 2, 1, 1, 1], "{format:x}");
+            }
+            // Each plane has to be where the host has it.
+            let (image, _) = p.unbound(device, 100, 1);
+            assert_eq!(p.import(device, buffer, image, 1).1, 0, "{format:x}");
+            for wrong in [(5000, 64), (5008, 50)] {
+                p.memory.video.1[0] = wrong;
+                let refused = (0, result(UNKNOWN));
+                assert_eq!(p.import(device, buffer, image, 1), refused, "{format:x}");
+            }
+        }
     }
 
     #[test]

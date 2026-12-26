@@ -281,7 +281,7 @@ impl Memory for Guest<'_> {
             format: buffer.descriptor.format,
             width: buffer.stride().into(),
             height: buffer.descriptor.height.unsigned_abs().into(),
-            row: buffer.row_size(),
+            planes: buffer.rows(),
             host: Box::new(Mapped(host)),
         })
     }

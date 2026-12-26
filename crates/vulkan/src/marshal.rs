@@ -92,8 +92,10 @@ pub struct Pixels {
     pub width: u64,
     /// Its height.
     pub height: u64,
-    /// The bytes in each row.
-    pub row: u64,
+    /// Where each plane starts, and the bytes in each of its rows. There is
+    /// one, but for a video's: how bright its pixels are, and then their
+    /// colours, in one or two.
+    pub planes: Vec<(u64, u64)>,
     /// The memory, which starts with the first pixel.
     pub host: Box<dyn HostMemory>,
 }

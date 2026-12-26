@@ -1,6 +1,6 @@
 {
  "format": 1,
- "serial": 1,
+ "serial": 2,
  "announcements": [
   {
    "title": "Welcome to budwood",
@@ -22,19 +22,8 @@
    "summary": "The best video and music player. Fast and “just works”, plays any file",
    "about": "Video and audio player that supports a wide range of formats, for both local and\nremote playback.\n\nAudio:\n\n* Adaptive Transform Acoustic Coding (ATRAC1, ATRAC3, ATRAC3Plus and ATRAC9) and PSX ADPCM\n* Adobe SWF ADPCM and Nellymoser Asao\n* ALAC\n* AMR-NB, AMR-WB (a.k.a. G.722.2)\n* DK ADPCM Audio 3/4, On2 AVC and iLBC\n* DSS-SP\n* DTS Coherent Acoustics (a.k.a. DTS or DCA), DTS Extended Surround (a.k.a. DTS-ES), DTS 96/24, DTS-HD High Resolution Audio, DTS Express (a.k.a. DTS-HD LBR), DTS-HD Master Audio, QDesign Music Codec 1 and 2\n* DVI4 audio codec\n* Full Rate (GSM 06.10), AC-3 (Dolby Digital), Enhanced AC-3 (Dolby Digital Plus) and DTS Coherent Acoustics (a.k.a. DTS or DCA)\n* iLBC, Opus and Comfort noise\n* IMA ADPCM\n* MLP / Dolby TrueHD\n* MP1, MP2, MP3, AAC, HE-AAC, MPEG-4 ALS, G.711 µ-law, G.711 A-law, G.721 (a.k.a. G.726 32k), G.722, G.722.2 (a.k.a. AMR-WB), G.723 (a.k.a. G.726 24k and 40k), G.723.1, G.726, G.729, G.729D, IEC DV audio and Direct Stream Transfer\n* QCELP-8 (a.k.a. SmartRate or IS-96C), QCELP-13 (a.k.a. PureVoice or IS-733) and Enhanced Variable Rate Codec (EVRC. a.k.a. IS-127)\n* RealAudio v1 – v10\n* SMPTE 302M\n* Speex, Vorbis, Opus and FLAC\n* Truespeech\n* TwinVQ\n* Windows Media Audio (WMA1, WMA2, WMA Pro and WMA Lossless), XMA (XMA1 and XMA2), MS-GSM and MS-ADPCM\n\nContainers and muxers:\n\n* 3GP (.3gp)\n* AIFF (.asf, .wmv)\n* ASF (.asf, .wmv)\n* AU (.au)\n* AVI (.avi)\n* DivX (.divx)\n* FLV (.flv)\n* MOV (.mov)\n* MP4 (.mp4)\n* OGG (.ogm, .ogg)\n* MKV (.mkv, .mka)\n* MPEG-2 / TS (.ts, .mpg)\n* MPEG-2 / ES, PS, PVA, MP3 (.mpg, .mp3, .mp2)\n* NSC (.nsc)\n* NSV (.nsv)\n* Nut (.nut)\n* Real (.ra, .ram, .rm, .rv , .rmbv)\n* Raw (a52, dts, aac, flac, .dv, .vid) (.a52, .dts, .aac, .flac, .dv, .vid)\n* True Audio Codec (.tta, .tac)\n* Ty Tivo (.ty)\n* Wav (.wav, .dts)\n* WebM (.webm)\n* Xa (.xa)\n\nVideo:\n\n* Animated GIF\n* APNG\n* ASUS V1/V2 codec\n* ATI VCR1/VCR2\n* Autodesk Animator Studio Codec and FLIC\n* Avid 1:1x, Avid Meridien, Avid DNxHD and DNxHR\n* AVS video\n* Cinepak (Apple Compact Video), ProRes, Sorenson 3 Codec, QuickTime Animation (Apple Animation), QuickTime Graphics (Apple Graphics), Apple Video, Apple Intermediate Codec and Pixlet\n* Divx, DIV1, DIV2, DIV3, mp41, mp42, MPG4, MPG3\n* Duck TrueMotion 1, Duck TrueMotion 2, Duck TrueMotion 2.0 Real Time, VP3, VP5, and animated WebP\n* HQ, HQA, HQX and Lossless\n* IBM UltiMotion\n* Matrox Uncompressed SD (M101) / HD (M102)\n* Microsoft RLE, Microsoft Video 1, Cinepak, Indeo (v2, v3 and v5), Microsoft MPEG-4 v1, v2 and v3, Windows Media Video (WMV1, WMV2, WMV3/VC-1), WMV Screen and Mimic codec\n* MPEG-1 Part 2, H.261 (Px64), (MPEG-H Part 2), Motion JPEG, IEC DV video and CD+G\n* RealVideo Fractal Codec (a.k.a. Iterated Systems ClearVideo), 1, 2, 3 and 4\n* RTV 2.1 (Intel Indeo 2)\n* Screen video, Screen video 2, Sorenson Spark and VP6\n* Silicon Graphics RLE 8-bit video, Silicon Graphics MVC1/2\n* Smacker video and Bink video\n* SMPTE 314M (a.k.a. DVCAM and DVCPRO), SMPTE 370M (a.k.a. DVCPRO HD), VC-1 (a.k.a. WMV3), VC-2 (a.k.a. Dirac Pro), VC-3 (a.k.a. AVID DNxHD)\n* SpeedHQ\n* Theora\n* TXD\n* AV1",
    "category": "Entertainment",
-   "version": "3.7.2",
-   "code": 13070206,
-   "signers": [
-    "80535be61eedb9a03b0476a6f493d496c3498770404339ea7a8000f5e61d22c0"
-   ],
    "license": "GPL-3.0-only",
    "page": "https://f-droid.org/packages/org.videolan.vlc/",
-   "tested": "2026-12-25",
-   "apk": {
-    "url": "https://f-droid.org/repo/org.videolan.vlc_13070206.apk",
-    "sha256": "e748c3e0bb9ec447f3e49f71d5c73e0b48c2c0309faa7fb79806d3afb5601b66",
-    "size": 49645764
-   },
    "icon": {
     "url": "https://f-droid.org/repo/org.videolan.vlc/en-US/icon_yAfSvPRJukZzMMfUzvbYqwaD1XmHXNtiPBtuPVHW-6s=.png",
     "sha256": "c807d2bcf449ba467330c7d4cef6d8ab0683d579875cdb623c1b6e3d51d6fbab",
@@ -76,7 +65,18 @@
      "sha256": "ad94580009ced475b931381ec6b1809350aa6749645bbb0e368bdf5b7fbcb4f4",
      "size": 93923
     }
-   ]
+   ],
+   "version": "3.7.2",
+   "code": 13070206,
+   "signers": [
+    "80535be61eedb9a03b0476a6f493d496c3498770404339ea7a8000f5e61d22c0"
+   ],
+   "tested": "2026-12-25",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.videolan.vlc_13070206.apk",
+    "sha256": "e748c3e0bb9ec447f3e49f71d5c73e0b48c2c0309faa7fb79806d3afb5601b66",
+    "size": 49645764
+   }
   },
   {
    "package": "com.shatteredpixel.shatteredpixeldungeon",
@@ -84,19 +84,8 @@
    "summary": "A roguelike dungeon crawler RPG that's simple to get into but hard to master!",
    "about": "Shattered Pixel Dungeon is a traditional roguelike dungeon crawler RPG that's simple to get into but hard to master! Every game is a unique challenge, with six different heroes, randomized levels and enemies, and hundreds of items to collect and use. ShatteredPD is also updated with new content roughly every three months, so there's always something new.\n\nChoose Your Hero\nEach of ShatteredPD's six playable heroes has their own unique mechanics and gameplay style. Cut down foes as the durable Warrior or deadly Duelist, fry your enemies as the arcane Mage or divine Cleric, or use terrain to your advantage as the stealthy Rogue or the markswoman Huntress!\n\nAs you progress through the dungeon you'll earn points to spend on talents, choose a subclass, and gain powerful lategame abilities. You can turn the Duelist into a dual-wielding Champion, the Cleric into a righteous Paladin, the Huntress into a precise Sniper, or explore loads of other possibilities!\n\nExplore the Dungeon\nShatteredPD's dungeon is procedurally generated with random layouts, room types, items, traps, and enemies. In each game you'll find equipment and collect or craft consumable items to power you up or help you out in a pinch. There is a huge variety to what you might see from run to run and region to region.\n\nAs you progress through the dungeon you'll find equipment that can be enchanted, upgraded, and augmented as you outfit your hero. Set foes ablaze with an enchanted weapon, wade through enemies with upgraded armor, or gain powerful damage, defensive, or utility benefits from one of the many magical wands, rings, artifacts, or trinkets.\n\nSucceed or Die Trying\nThe Dungeon is filled with enemies, traps, hazards, and bosses intent on ending your run! Battle hostile wildlife in the sewers and caves, mad thieves and guards in the prison, occult servants in the fallen dwarven city, and maybe something even worse further down...\n\nAll these hazards can make the game quite tough, but don't be discouraged! You probably won't win on your first try, but there are many tricks and strategies to discover and learn on the path to getting your first win. Afterward, there are optional challenges and achivements if you want to put your skills to the test!\n\nOver A Decade in the Making\nShattered Pixel Dungeon is an open source game based on the source code of Pixel Dungeon by Watabou (first released in late 2012). It started in 2014 as a project to rebalance Pixel Dungeon but has steadily grown into its own game over the last 10 years!\n\nFeatures Include:\n• 6 Heroes, each with 2 subclasses, 3 endgame abilities, and over 25 talents.\n• Over 300 items including equipment, consumables, and items crafted via alchemy.\n• 5 dungeon regions, 26 floors, over 100 room types, and trillions of possible floor layouts.\n• Over 60 regular enemy types, 30 traps, and 10 bosses to test your skills.\n• An in-game catalog to fill in, with just over 500 entries.\n• 9 stackable challenges and over 100 achievements for completionists.\n• Interface modes for large and small screens, and support for multiple input types.\n• Updates roughly every 3 months with new content, fixes, and improvements.\n• Support for many languages thanks to the game's dedicated communities.",
    "category": "Games",
-   "version": "4.0.4",
-   "code": 937,
-   "signers": [
-    "d45f760b89608b4b253a3b160dc2707f1ff4e8dd8ca4d2e8e1b81c2c72d81753"
-   ],
    "license": "GPL-3.0-only",
    "page": "https://f-droid.org/packages/com.shatteredpixel.shatteredpixeldungeon/",
-   "tested": "2026-12-25",
-   "apk": {
-    "url": "https://f-droid.org/repo/com.shatteredpixel.shatteredpixeldungeon_937.apk",
-    "sha256": "04660408c27e9bcb8d30f209d08c18d830aea172b63a382ad48647658c2e7eba",
-    "size": 30575830
-   },
    "icon": {
     "url": "https://f-droid.org/repo/com.shatteredpixel.shatteredpixeldungeon/en-US/icon_sGrA1aakL86yLytAeV0fds7P_nAq5FZvoABR78V9p0Y=.png",
     "sha256": "b06ac0d5a6a42fceb22f2b40795d1f76cecffe702ae4566fa00051efc57da746",
@@ -138,7 +127,18 @@
      "sha256": "dcf5a184ba4b5842facf11f33bc068a36868fde1baaa09e27e83b345f6120d02",
      "size": 66237
     }
-   ]
+   ],
+   "version": "4.0.4",
+   "code": 937,
+   "signers": [
+    "d45f760b89608b4b253a3b160dc2707f1ff4e8dd8ca4d2e8e1b81c2c72d81753"
+   ],
+   "tested": "2026-12-25",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.shatteredpixel.shatteredpixeldungeon_937.apk",
+    "sha256": "04660408c27e9bcb8d30f209d08c18d830aea172b63a382ad48647658c2e7eba",
+    "size": 30575830
+   }
   },
   {
    "package": "org.tasks",
@@ -146,21 +146,9 @@
    "by": "Alex Baker",
    "summary": "Private, ad-free task lists! Optional sync with Google Tasks, CalDAV or EteSync!",
    "about": "Tasks is libre open-source software, based on the original source code from the popular Astrid Tasks & To Do List!\n\nTasks can be used entirely offline, or synchronized with Google Tasks, CalDAV, or EteSync. It is your data, you should get to choose where it is stored!\n\n* Nested subtasks with unlimited depth\n* Powerful repeating task options\n* End-to-end encryption with EteSync\n* List sharing available when synchronized with CalDAV or EteSync\n* Location-based arrival and departure notifications\n* Tag, filter, and search your tasks\n* Drag and drop manual sorting for Google Tasks\n* Customize your lists with different icons and colors\n* Hide tasks until a later date\n* Automatically add tasks to your calendar\n* Create new tasks and list reminders with Tasker\n* And much more!\n\nTasks respects your privacy!\n  - No advertisements\n  - No ad or location tracking\n  - Opt-out of crash reporting and anonymous statistics\n  - Developer has no access to your data under any circumstances\n\nIn order to support development some features require a subscription\n  - 7-day free trial\n  - Choose your subscription price, starting at $1 per year\n\nDocumentation available at https://tasks.org\nSource code available at https://github.com/tasks\nContact support@tasks.org for help",
-   "news": "* Hide duplicated DAVx5 and CalDAV accounts\n* Fix parsing all day dates for Microsoft To Do\n* Fix importing subtasks for Microsoft To Do\n* Fix date-time calculation bugs\n* Fix hanging Tasks.org Cloud and CalDAV synchronization",
    "category": "Productivity",
-   "version": "15.14.2",
-   "code": 151414,
-   "signers": [
-    "a038a055bf43b2659cbaf862808afd5e447d4d0e2749a10391910009cbd8dcfa"
-   ],
    "license": "GPL-3.0-only",
    "page": "https://f-droid.org/packages/org.tasks/",
-   "tested": "2026-12-25",
-   "apk": {
-    "url": "https://f-droid.org/repo/org.tasks_151414.apk",
-    "sha256": "fdd4218676647140275706018a5e8f7ef94047d73bd40a25c4db75cfc0a11611",
-    "size": 25790505
-   },
    "icon": {
     "url": "https://f-droid.org/repo/org.tasks/en-US/icon_hj4Uw7qW4b2sruhcSPVU6kuNoHV4QGWgIXjyUqJ36KA=.png",
     "sha256": "863e14c3ba96e1bdacaee85c48f554ea4b8da075784065a02178f252a277e8a0",
@@ -197,28 +185,28 @@
      "sha256": "f64df15a063db86a4a931e6a9266ae61f0089fc1e31cbc636bc23a3471a02413",
      "size": 85122
     }
-   ]
+   ],
+   "news": "* Hide duplicated DAVx5 and CalDAV accounts\n* Fix parsing all day dates for Microsoft To Do\n* Fix importing subtasks for Microsoft To Do\n* Fix date-time calculation bugs\n* Fix hanging Tasks.org Cloud and CalDAV synchronization",
+   "version": "15.14.2",
+   "code": 151414,
+   "signers": [
+    "a038a055bf43b2659cbaf862808afd5e447d4d0e2749a10391910009cbd8dcfa"
+   ],
+   "tested": "2026-12-25",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.tasks_151414.apk",
+    "sha256": "fdd4218676647140275706018a5e8f7ef94047d73bd40a25c4db75cfc0a11611",
+    "size": 25790505
+   }
   },
   {
    "package": "org.joinmastodon.android",
    "name": "Mastodon",
    "summary": "Where conversations happen",
    "about": "Mastodon is the best way to keep up with what’s happening. Follow anyone across the fediverse and see it all in chronological order. No algorithms, ads, or clickbait in sight.\n\nThis is the official Android app for Mastodon. It is blazing fast and stunningly beautiful, designed to be not just powerful but also easy to use. In our app, you can:\n\nEXPLORE\n\n■ Discover new writers, journalists, artists, photographers, scientists and more\n■ See what’s happening in the world\n\nREAD\n\n■ Keep up with people you care about in a chronological feed with no interruptions\n■ Follow hashtags to keep up with specific topics in real time\n\nCREATE\n\n■ Post to your followers or the whole world, with polls, high quality images and videos\n■ Participate in interesting conversations with other people\n\nCURATE\n\n■ Create lists of people to never miss a post\n■ Filter words or phrases to control what you do and don’t want to see\n\nAND MORE!\n\n■ A beautiful theme that adapts to your personalized color scheme, light or dark\n■ Share and scan QR codes to quickly exchange Mastodon profiles with others\n■ Login and switch between multiple accounts\n■ Get notified when a specific person posts with the bell button\n■ No spoilers! You can put your posts behind content warnings\n\nA POWERFUL PUBLISHING PLATFORM\n\nYou no longer have to try and appease an opaque algorithm that decides if your friends are going to see what you posted. If they follow you, they’ll see it.\n\nIf you publish it to the open web, it’s accessible on the open web. You can safely share links to Mastodon in the knowledge that anyone will be able to read them without logging in.\n\nBetween threads, polls, high quality images, videos, audio, and content warnings, Mastodon offers plenty of ways to express yourself in a way that suits you.\n\nA POWERFUL READING PLATFORM\n\nWe don’t need to show you ads, so we don’t need to keep you in our app. Mastodon has the richest selection of 3rd party apps and integrations so you can choose the experience that fits you best.\n\nThanks to the chronological home feed, it’s easy to tell when you’ve caught up on all updates and can move on to something else.\n\nNo need to worry that a misclick will ruin your recommendations forever. We don’t guess what you want to see, we let you control it.\n\nPROTOCOLS, NOT PLATFORMS\n\nMastodon is not like a traditional social media platform, but is built on a decentralized protocol. You can sign up on our official server, or choose a 3rd party to host your data and moderate your experience.\n\nThanks to the common protocol, no matter what you choose, you can communicate seamlessly with people on other Mastodon servers. But there’s more: With just one account, you can communicate with people from other fediverse platforms.\n\nNot happy with your choice? You can always switch to a different Mastodon server while taking your followers with you. For advanced users, you can even host your data on your own infrastructure, since Mastodon is open-source.\n\nNON-PROFIT IN NATURE\n\nMastodon is a registered non-profit in the US and Germany. We are not motivated by extracting monetary value from the platform, but by what’s best for the platform.\n\nAS FEATURED IN: TIME, Forbes, Wired, The Guardian, CNN, The Verge, TechCrunch, Financial Times, Gizmodo, PCMAG.com, and more.",
-   "news": "- Added support for displaying Collections if your server supports it\n- Reworked push notifications under the hood. It should not change anything for you, but it's now more modern",
    "category": "Social",
-   "version": "2.13.8",
-   "code": 199,
-   "signers": [
-    "83cb2cd2bdd51031044cd276852324b2e96fbe3d87298df7b6794c9dea345504"
-   ],
    "license": "GPL-3.0-only",
    "page": "https://f-droid.org/packages/org.joinmastodon.android/",
-   "tested": "2026-12-25",
-   "apk": {
-    "url": "https://f-droid.org/repo/org.joinmastodon.android_199.apk",
-    "sha256": "93871723fd37caa2fc563962e45659bc5cd012da556e0e6224ff63f94b0f9ce3",
-    "size": 4869943
-   },
    "icon": {
     "url": "https://f-droid.org/repo/org.joinmastodon.android/en-US/icon_te-MFDC5l8l08UoJQJc9rV1kmkZHdMR7OB02cCV3sCA=.png",
     "sha256": "b5ef8c1430b997c974f14a0940973dad5d649a464774c47b381d36702577b020",
@@ -260,7 +248,19 @@
      "sha256": "5a988c055d9493034c881434d8ab6fad9a1fdbc135b5dfc8bdf7551c2ef7b731",
      "size": 1122758
     }
-   ]
+   ],
+   "news": "- Added support for displaying Collections if your server supports it\n- Reworked push notifications under the hood. It should not change anything for you, but it's now more modern",
+   "version": "2.13.8",
+   "code": 199,
+   "signers": [
+    "83cb2cd2bdd51031044cd276852324b2e96fbe3d87298df7b6794c9dea345504"
+   ],
+   "tested": "2026-12-25",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.joinmastodon.android_199.apk",
+    "sha256": "93871723fd37caa2fc563962e45659bc5cd012da556e0e6224ff63f94b0f9ce3",
+    "size": 4869943
+   }
   },
   {
    "package": "net.gsantner.markor",
@@ -269,19 +269,8 @@
    "summary": "Text editor - Notes & ToDo. Lightweight. Markdown and todo.txt support.",
    "about": "📝 Create notes and manage your to-do list using simple markup formats\n🌲 Work completely offline - whenever, wherever\n👌 Compatible with any other plaintext software on any platform -- edit with notepad or vim, filter with grep, convert to PDF or create a zip archive\n\n🖍 Syntax Highlighting and format related actions -- quick insert pictures and to-do\n👀 Convert, preview, and share documents as HTML and PDF\n\n📚 Notebook: Store all documents on a common filesystem folder\n📓 QuickNote: Fast accessible for keeping notes\n☑️ To-Do: Write down your to-do\n🖍 Markup formats: Markdown, todo.txt and Zim wiki\n📋 Share-Into: Share any text to Markor to save to a note, to clipboard, to reshare or to open a contained link in browser\n💡 Notebook is the root folder of documents and can be changed to any location on filesystem. QuickNote and ToDo are textfiles\n\n🎨 Highly customizable, dark theme available\n💾 Auto-Save with options for undo/redo\n👌 No ads or unnecessary permissions\n🌎 Language selection -- use other language than on the system\n\n💡 Unlike other office suites (like LibreOffice) or to-do apps (like Wunderlist), Markor has one streamlined text editor with no other editing UI. Markor shows how powerful and expressive simple text can be. View, edit, manipulate and convert plaintext!\n\n🔃 Markor works with sync apps, but they have to do syncing respectively. Sync clients known to work in combination include BitTorrent Sync, Dropbox, FolderSync, OwnCloud, NextCloud, Seafile, Syncthing, Syncopoli\n\n👀 These apps may also be in your interest if you like Markor: OneNote, EverNote, Google Keep, Wunderlist, Read-It-Later, Pocket, Epsilon Notes, iA Writer, Todoist, Shaarli, Wallabag, Simple Notes, Simpletask, Share to clipboard, NextCloud Bookmarks, Easy Open Link\n\nSupport the project:\nReport ideas and issues | Join community discussion | Translate | More information about contributions",
    "category": "Productivity",
-   "version": "2026.10.0",
-   "code": 164,
-   "signers": [
-    "9c70033237dc46fe5052e420c665708de8b3105b89842843818981826b7eec9c"
-   ],
    "license": "Apache-2.0",
    "page": "https://f-droid.org/packages/net.gsantner.markor/",
-   "tested": "2026-12-25",
-   "apk": {
-    "url": "https://f-droid.org/repo/net.gsantner.markor_164.apk",
-    "sha256": "c29412e02d03e4f0511746a1bcef48c6b73fc1f70c1024fbf04903b0b3f4c485",
-    "size": 11849016
-   },
    "icon": {
     "url": "https://f-droid.org/repo/net.gsantner.markor/en-US/icon_jm7Yt2QTE4iuxQp_T98o-PSJ4m6GPzmawSrx99KYiE8=.png",
     "sha256": "8e6ed8b764131388aec50a7f4fdf28f8f489e26e863f399ac12af1f7d298884f",
@@ -323,7 +312,18 @@
      "sha256": "54c0850896d26d7dd0368370df8998ae18d1e93e8bf89655cb25098ce8916e17",
      "size": 26808
     }
-   ]
+   ],
+   "version": "2026.10.0",
+   "code": 164,
+   "signers": [
+    "9c70033237dc46fe5052e420c665708de8b3105b89842843818981826b7eec9c"
+   ],
+   "tested": "2026-12-25",
+   "apk": {
+    "url": "https://f-droid.org/repo/net.gsantner.markor_164.apk",
+    "sha256": "c29412e02d03e4f0511746a1bcef48c6b73fc1f70c1024fbf04903b0b3f4c485",
+    "size": 11849016
+   }
   },
   {
    "package": "org.fossify.calendar",
@@ -331,21 +331,9 @@
    "by": "Fossify",
    "summary": "Securely plan, schedule, and set reminders with our private calendar app.",
    "about": "Tired of cluttered calendars and privacy concerns?\n\nFossify Calendar is here to change that. Your open-source powerhouse for managing life, designed with privacy as its core and packed with powerful features to keep you organized.\n\nHere's what makes Fossify Calendar different:\n\n🚫 AD-FREE AND PRIVATE:\nYour events remain yours. No ads, no tracking, no intrusive permissions.\n\n⏰ FLEXIBLE AND CUSTOMIZABLE:\nCraft events precisely with times, durations, reminders, and advanced repetition rules.\n\n🔄 SEAMLESS SYNCING:\nSync effortlessly with Google Calendar, Outlook, Nextcloud, Exchange, and more.\n\n🎨 PERSONALIZE YOUR PLANNER:\nSet custom sounds, looping audio streams, vibrations, and themes to match your preferences.\n\n🌈 VIBRANT WIDGETS:\nBrighten your day with beautiful calendar widgets and themes for your home screen.\n\n📅 EFFORTLESS DAY MANAGEMENT:\nPlan your day with ease, whether you're a busy professional or a family organizer.\n\n🎉 IMPORT CELEBRATIONS:\nNever miss a birthday or anniversary! Easily import holidays and special dates.\n\n🔍 FILTER VIEWS:\nQuickly find what you're looking for with event filters.\n\n📆 MULTIPLE VIEWS:\nSwitch between daily, weekly, monthly, yearly, and event views effortlessly.\n\n✨ MATERIAL DESIGN ELEGANCE:\nEnjoy an intuitive and user-friendly interface with dynamic themes.\n\nPlus, Fossify Calendar is open-source! Join the vibrant community on GitHub, contribute to the project, and make it uniquely yours.\n\nDownload Fossify Calendar now and experience the power of a private and customizable schedule.\n\nExplore more Fossify apps: https://www.fossify.org\nOpen-Source Code: https://www.github.com/FossifyOrg\nJoin the community on Reddit: https://www.reddit.com/r/Fossify\nConnect on Telegram: https://t.me/Fossify",
-   "news": "Changed:\n\n• Updated holiday data\n• Updated translations",
    "category": "Productivity",
-   "version": "1.12.2",
-   "code": 25,
-   "signers": [
-    "affdb124d3f4720c2f98dbca9eacba0514fba4306e20a2786c861c3c0d6ff292"
-   ],
    "license": "GPL-3.0-only",
    "page": "https://f-droid.org/packages/org.fossify.calendar/",
-   "tested": "2026-12-25",
-   "apk": {
-    "url": "https://f-droid.org/repo/org.fossify.calendar_25.apk",
-    "sha256": "2825816d0a972bd85eb289e556221293fadecfd3179a4a2531bde6f89c6f0238",
-    "size": 8228441
-   },
    "icon": {
     "url": "https://f-droid.org/repo/org.fossify.calendar/en-US/icon_BAhUc7CcTB0Q-Lko-Vlp3ywXIZoeMf7r2gkDB8fIyRM=.png",
     "sha256": "04085473b09c4c1d10f8b928f95969df2c17219a1e31feebda090307c7c8c913",
@@ -387,28 +375,28 @@
      "sha256": "39a0838c39a486c1313c2f28504eb9b130ce6e76c47eef33a814110bc6474140",
      "size": 505934
     }
-   ]
+   ],
+   "news": "Changed:\n\n• Updated holiday data\n• Updated translations",
+   "version": "1.12.2",
+   "code": 25,
+   "signers": [
+    "affdb124d3f4720c2f98dbca9eacba0514fba4306e20a2786c861c3c0d6ff292"
+   ],
+   "tested": "2026-12-25",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.fossify.calendar_25.apk",
+    "sha256": "2825816d0a972bd85eb289e556221293fadecfd3179a4a2531bde6f89c6f0238",
+    "size": 8228441
+   }
   },
   {
    "package": "de.danoeh.antennapod",
    "name": "AntennaPod",
    "summary": "Easy-to-use, flexible and open-source podcast manager and player",
    "about": "AntennaPod is a podcast manager and player that gives you instant access to millions of free and paid podcasts, from independent podcasters to large publishing houses such as the BBC, NPR and CNN. Add, import and export their feeds hassle-free using the Apple Podcasts database, OPML files or simple RSS URLs.\nDownload, stream or queue episodes and enjoy them the way you like with adjustable playback speeds, chapter support and a sleep timer.\nSave effort, battery power and mobile data usage with powerful automation controls for downloading episodes (specify times, intervals and WiFi networks) and deleting episodes (based on your favourites and delay settings).\n\nMade by podcast-enthusiasts, AntennaPod is free in all senses of the word: open source, no costs, no ads.\n\nImport, organize and play\n• Manage playback from anywhere: homescreen widget, system notification and earplug and bluetooth controls\n• Add and import feeds via the Apple Podcasts, gPodder.net, fyyd or Podcast Index directories, OPML files and RSS or Atom links\n• Enjoy listening your way with adjustable playback speed, chapter support, remembered playback position and an advanced sleep timer (shake to reset, lower volume)\n• Access password-protected feeds and episodes\n\nKeep track, share & appreciate\n• Keep track of the best of the best by marking episodes as favourites\n• Find that one episode through the playback history or by searching titles and shownotes\n• Share episodes and feeds through advanced social media and email options, the gPodder.net services and via OPML export\n\nControl the system\n• Take control over automated downloading: choose feeds, exclude mobile networks, select specific WiFi networks, require the phone to be charging and set times or intervals\n• Manage storage by setting the amount of cached episodes, smart deletion and selecting your preferred location\n• Adapt to your environment using the light and dark theme\n• Back-up your subscriptions with the gPodder.net integration and OPML export\n\nJoin the AntennaPod community!\nAntennaPod is under active development by volunteers. You can contribute too, with code or with comment!\n\nOur friendly forum members are happy to help with every question you have. You are invited to discuss features and podcasting in general, too.\nhttps://forum.antennapod.org/\n\nAntennaPod is translated on Weblate by volunteers like you:\nhttps://hosted.weblate.org/engage/antennapod",
-   "news": "∙ Enable bottom navigation for all existing users (@ByteHamster)\n∙ Add metadata support for additional file formats (@ByteHamster)\n∙ Allow to protect ‘add feed’ screen with a password (parental control) (@mpollmeier, @ByteHamster)\n∙ Add swipe in queue actions: move to top/bottom and share (@edmondlafay)\n∙ Support widget resizing (@ByteHamster)\n∙ Improve filter dialog (@thiagotpadrao) and synchronization setup UX (@Manoj19636)\n∙ Plus the usual assortment of bug fixes & improvements!",
    "category": "Entertainment",
-   "version": "3.13.0",
-   "code": 3130095,
-   "signers": [
-    "179430565a4a04bfe7827483243099bd10870410800cd7c4c7b48d8d3226df55"
-   ],
    "license": "GPL-3.0-only",
    "page": "https://f-droid.org/packages/de.danoeh.antennapod/",
-   "tested": "2026-12-25",
-   "apk": {
-    "url": "https://f-droid.org/repo/de.danoeh.antennapod_3130095.apk",
-    "sha256": "61ebc5e7fba80c671e227363dd43b62ee0a1b572a5dcb66593877a9131765b95",
-    "size": 16592245
-   },
    "icon": {
     "url": "https://f-droid.org/repo/de.danoeh.antennapod/en-US/icon_w44b41PyuNt3pI7Gh8zYHJrWgu__3HT7YSWZtttfenk=.png",
     "sha256": "c38e1be353f2b8db77a48ec687ccd81c9ad682efffdc74fb612599b6db5f7a79",
@@ -450,7 +438,19 @@
      "sha256": "be54469c57dae11ebbc5170ecdff97d3e6c6a35b2dcb5f9742c55f3410d3e013",
      "size": 1059196
     }
-   ]
+   ],
+   "news": "∙ Enable bottom navigation for all existing users (@ByteHamster)\n∙ Add metadata support for additional file formats (@ByteHamster)\n∙ Allow to protect ‘add feed’ screen with a password (parental control) (@mpollmeier, @ByteHamster)\n∙ Add swipe in queue actions: move to top/bottom and share (@edmondlafay)\n∙ Support widget resizing (@ByteHamster)\n∙ Improve filter dialog (@thiagotpadrao) and synchronization setup UX (@Manoj19636)\n∙ Plus the usual assortment of bug fixes & improvements!",
+   "version": "3.13.0",
+   "code": 3130095,
+   "signers": [
+    "179430565a4a04bfe7827483243099bd10870410800cd7c4c7b48d8d3226df55"
+   ],
+   "tested": "2026-12-25",
+   "apk": {
+    "url": "https://f-droid.org/repo/de.danoeh.antennapod_3130095.apk",
+    "sha256": "61ebc5e7fba80c671e227363dd43b62ee0a1b572a5dcb66593877a9131765b95",
+    "size": 16592245
+   }
   },
   {
    "package": "name.boyle.chris.sgtpuzzles",
@@ -459,19 +459,8 @@
    "summary": "40 single-player logic games",
    "about": "A port of Simon Tatham's Portable Puzzle Collection, a collection of 40\nsingle-player logic games.\n\nVarious control options for small screens: on-screen arrow keys (can be enabled\nin Settings), pinch to zoom, and a button to swap press/long-press.\n\nContains the following 40 games: Black Box, Bridges, Cube, Dominosa, Fifteen,\nFilling, Flip, Flood, Galaxies, Guess, Inertia, Keen, Light Up, Loopy, Magnets,\nMap, Mines (Minesweeper), Mosaic, Net, Netslide, Palisade, Pattern, Pearl, Pegs\n(Solitaire), Range, Rectangles, Same Game, Signpost, Singles, Sixteen, Slant,\nSolo (Sudoku), Tents, Towers, Tracks, Twiddle, Undead, Unequal, Unruly, Untangle",
    "category": "Games",
-   "version": "2025-09-12-1919-23762278-fdroid",
-   "code": 149,
-   "signers": [
-    "9e8a696693c6cd0873455f80d406f84dc15951fdb23e5f2499c596909c2fd44f"
-   ],
    "license": "MIT",
    "page": "https://f-droid.org/packages/name.boyle.chris.sgtpuzzles/",
-   "tested": "2026-12-25",
-   "apk": {
-    "url": "https://f-droid.org/repo/name.boyle.chris.sgtpuzzles_149.apk",
-    "sha256": "6b36d5537984523c57984a784156eb853a92c940fded286483687484f3d652e4",
-    "size": 10576188
-   },
    "screenshots": [
     {
      "url": "https://f-droid.org/repo/name.boyle.chris.sgtpuzzles/en-US/phoneScreenshots/01_net_1653039452438.png",
@@ -503,7 +492,18 @@
      "sha256": "e9ee34b4b3aea0391e436b2b0fd1ff8654d081c94565783265ea515a49bfb07e",
      "size": 57517
     }
-   ]
+   ],
+   "version": "2025-09-12-1919-23762278-fdroid",
+   "code": 149,
+   "signers": [
+    "9e8a696693c6cd0873455f80d406f84dc15951fdb23e5f2499c596909c2fd44f"
+   ],
+   "tested": "2026-12-25",
+   "apk": {
+    "url": "https://f-droid.org/repo/name.boyle.chris.sgtpuzzles_149.apk",
+    "sha256": "6b36d5537984523c57984a784156eb853a92c940fded286483687484f3d652e4",
+    "size": 10576188
+   }
   },
   {
    "package": "org.secuso.privacyfriendly2048",
@@ -512,19 +512,8 @@
    "summary": "(SECUSO) Try to reach 2048 in this puzzle game",
    "about": "The Android application Privacy Friendly 2048 is an exciting puzzle game. The game is considered to be won if you reach the number 2048 by sliding the same numbers together.\n\nThe statistic function is also part of the app. This makes it possible to get information about for example the required number of swipes and the highest achieved number of points.\n\nThe Privacy Friendly 2048 has four different game modes:\n\nclassic: 4x4\nlarge: 5x5\nbigger: 6x6\nhuge: 7x7\n\nA generator in the background randomly displays one number per round (2 or 4). With the help of these numbers, the number 2048 and even higher powers of two can be gradually reached. For help and tips, please take a look at this website.\n\nThis app also offers the possibility to save a game in the respective mode, which allows a total of up to four saved games. Undoing a move has also been implemented in this app. Additionally, a summary of their performance in the different modes can be found in the statistic function.\n\nOur Privacy Friendly App differs from other, similar applications with respect to two aspects:\n\n1. No permissions:\nThe Privacy Friendly 2048 does not use any permissions\n2. No adertisement:\nMany other free apps in the Google Play Store dazzle annoying advertising which also shortens battery life.\n\nFeel free to contact us via:\nBluesky - @secusoresearch.bsky.social https://bsky.app/profile/secusoresearch.bsky.social\nMastodon - @SECUSO_Research@bawü.social https://xn--baw-joa.social/@SECUSO_Research/\nJob opening - https://secuso.aifb.kit.edu/english/Job_Offers.php",
    "category": "Games",
-   "version": "1.4.2",
-   "code": 100,
-   "signers": [
-    "917ce5bf72c61e0777513a6b18fbda957fa7712ac250e99854d598419b699585"
-   ],
    "license": "GPL-3.0-or-later",
    "page": "https://f-droid.org/packages/org.secuso.privacyfriendly2048/",
-   "tested": "2026-12-25",
-   "apk": {
-    "url": "https://f-droid.org/repo/org.secuso.privacyfriendly2048_100.apk",
-    "sha256": "02c799d3d582669daf2acf920093c68d2933f60aa937bb72fa2a805557233fe8",
-    "size": 9294779
-   },
    "icon": {
     "url": "https://f-droid.org/repo/org.secuso.privacyfriendly2048/en-US/icon__EtkwPp725lQQYnzjkzDUiOqD2X5nnY1CiZSIYN9TVU=.png",
     "sha256": "fc4b64c0fa7bdb99504189f38e4cc35223aa0f65f99e76350a265221837d4d55",
@@ -546,7 +535,18 @@
      "sha256": "ce018a638a84f8dd1b38db1481e8ea81f763fb1038d8a44486c7e969b17a5dbb",
      "size": 268638
     }
-   ]
+   ],
+   "version": "1.4.2",
+   "code": 100,
+   "signers": [
+    "917ce5bf72c61e0777513a6b18fbda957fa7712ac250e99854d598419b699585"
+   ],
+   "tested": "2026-12-25",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.secuso.privacyfriendly2048_100.apk",
+    "sha256": "02c799d3d582669daf2acf920093c68d2933f60aa937bb72fa2a805557233fe8",
+    "size": 9294779
+   }
   },
   {
    "package": "org.fossify.gallery",
@@ -554,21 +554,9 @@
    "by": "Fossify",
    "summary": "Gallery with Photo editor. No Ads, Open-source, Private. No strings attached.",
    "about": "Unleash memories, not personal data. Fossify Gallery is the ultimate photo and video app that's as powerful as it is private. No ads, no unnecessary permissions – just a seamless experience tailored for you.\n\n🖼️ PHOTO EDITING AT YOUR FINGERTIPS:\nEnhance your photos with our basic yet powerful photo editor. Crop, resize, rotate, flip, draw, and apply stunning filters, all without compromising your privacy. Take control of your memories like never before.\n\n🌐 PRIVACY FIRST, ALWAYS:\nYour privacy matters. Ditch the data-hungry giants. Fossify Gallery puts you in control. Strip away EXIF metadata like GPS coordinates and camera details, keeping your memories yours, and yours alone.\n\n🔒 SUPERIOR SECURITY:\nLock down your memories with pin, pattern, or fingerprint protection. Secure specific photos, videos, or the entire app – you decide who gets access. Peace of mind, guaranteed.\n\n🔄 RECOVER WITH EASE:\nBreathe easy, accidents happen! Fossify Gallery's built-in recycle bin lets you recover deleted photos and videos in seconds. No more lost treasures, just pure relief.\n\n🎨 YOUR GALLERY, YOUR STYLE:\nCustomize the look, feel, and functionality to match your style. From UI themes to function buttons, Fossify Gallery gives you the creative freedom you crave.\n\n📷 UNIVERSAL FORMAT FREEDOM:\nJPEG, JPEG XL, PNG, MP4, MKV, RAW, SVG, GIF, videos, and more – we've got your memories covered, in any format you choose. No restrictions, just limitless possibilities.\n\n✨ MATERIAL DESIGN WITH DYNAMIC THEMES:\nExperience the beauty of intuitive material design with dynamic themes. Want more? Dive into custom themes and make your gallery truly unique.\n\nExplore more apps by Fossify: https://www.fossify.org\nOpen-Source Code: https://www.github.com/FossifyOrg\nJoin the community on Reddit: https://www.reddit.com/r/Fossify\nConnect on Telegram: https://t.me/Fossify",
-   "news": "Changed:\n\n• Updated translations",
    "category": "Photos",
-   "version": "1.14.3",
-   "code": 50,
-   "signers": [
-    "affdb124d3f4720c2f98dbca9eacba0514fba4306e20a2786c861c3c0d6ff292"
-   ],
    "license": "GPL-3.0-only",
    "page": "https://f-droid.org/packages/org.fossify.gallery/",
-   "tested": "2026-12-25",
-   "apk": {
-    "url": "https://f-droid.org/repo/org.fossify.gallery_50.apk",
-    "sha256": "2d330eda61579d2ae499bc2accab6e4d6bb77de96d2877ff90e481fac96e1b76",
-    "size": 38543199
-   },
    "icon": {
     "url": "https://f-droid.org/repo/org.fossify.gallery/en-US/icon_PacTnoui8YxLsg0xPUkfzomGKFZemSHSr4p2qqrTn1Q=.png",
     "sha256": "3da7139e8ba2f18c4bb20d313d491fce898628565e9921d2af8a76aaaad39f54",
@@ -610,7 +598,19 @@
      "sha256": "317324d8dfee7d49d18ca40810f54b8e0567460027bcbaded179941784176e65",
      "size": 495463
     }
-   ]
+   ],
+   "news": "Changed:\n\n• Updated translations",
+   "version": "1.14.3",
+   "code": 50,
+   "signers": [
+    "affdb124d3f4720c2f98dbca9eacba0514fba4306e20a2786c861c3c0d6ff292"
+   ],
+   "tested": "2026-12-25",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.fossify.gallery_50.apk",
+    "sha256": "2d330eda61579d2ae499bc2accab6e4d6bb77de96d2877ff90e481fac96e1b76",
+    "size": 38543199
+   }
   },
   {
    "package": "com.capyreader.app",
@@ -618,21 +618,9 @@
    "by": "jocmp",
    "summary": "A smallish RSS reader",
    "about": "Just like its namesake, Capy Reader is a small RSS reader focused on approachability and simplicity.\n\nSome features include:\n\n• Syncing via Feedbin, FreshRSS, or directly to your device\n• Track read and starred articles\n• Article search\n• Headlines widget\n• Notifications\n• Full content mode\n• Dark mode\n• Big screen support\n• Import and export your saved feeds",
-   "news": "Hotfix: ensure fonts change automatically when selecting new settings",
    "category": "News",
-   "version": "2026.12.1219",
-   "code": 1219,
-   "signers": [
-    "67437375a161f420219ddff1f281df292ccb5f057aa0caf56568a782b2816465"
-   ],
    "license": "GPL-3.0-only",
    "page": "https://f-droid.org/packages/com.capyreader.app/",
-   "tested": "2026-12-25",
-   "apk": {
-    "url": "https://f-droid.org/repo/com.capyreader.app_1219.apk",
-    "sha256": "b2c6586432d35f60fcdddacd8dc931008bcba3306ed2fdef7472a47ad2f7d3e7",
-    "size": 14814168
-   },
    "icon": {
     "url": "https://f-droid.org/repo/com.capyreader.app/en-US/icon_tQ3CVaQ8UOUmrdhIo_o8srR1mcj_7d7vDDNjcYnDBgw=.png",
     "sha256": "b50dc255a43c50e526add848a3fa3cb2b47599c8ffeddeef0c33637189c3060c",
@@ -674,28 +662,28 @@
      "sha256": "ac10e4158069500fce45bc6cbf4dad9b8dcbb99fca92791bcce972db3dd8f0d8",
      "size": 571734
     }
-   ]
+   ],
+   "news": "Hotfix: ensure fonts change automatically when selecting new settings",
+   "version": "2026.12.1219",
+   "code": 1219,
+   "signers": [
+    "67437375a161f420219ddff1f281df292ccb5f057aa0caf56568a782b2816465"
+   ],
+   "tested": "2026-12-25",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.capyreader.app_1219.apk",
+    "sha256": "b2c6586432d35f60fcdddacd8dc931008bcba3306ed2fdef7472a47ad2f7d3e7",
+    "size": 14814168
+   }
   },
   {
    "package": "app.organicmaps",
    "name": "Organic Maps",
    "summary": "Get reliable offline maps with GPS navigation for hiking, cycling, and travel.",
    "about": "Organic Maps is a fast, detailed offline map and GPS navigation app for travel, hiking, trekking, and cycling adventures. Plan, import, and record routes, and enjoy smooth guidance without draining your battery or using an internet connection. Explore places and navigate safely during your outdoor adventures and travels around the world. The app offers unlimited map downloads and updates every two weeks. OpenStreetMap-based, volunteer-made, privacy-first, 100% offline, and 100% free.\n\nOFFLINE: The app works 100% offline — including search and navigation. You can explore the map and navigate without an internet connection, saving on mobile data and roaming fees. And with no background data transfers, your battery lasts much longer.\n\nFAST: Zooming, search, and route calculations work noticeably fast.\n\nDETAILED & UPDATED: The maps are rich in detail and refreshed twice a month to reflect real-world conditions. Unlike many well-known competitors, they include building labels, benches, hiking paths, and other helpful information.\n\nOPENSTREETMAP-BASED: OpenStreetMap is a wiki-style world map built and maintained by millions of volunteers — locals who know their areas best. This community effort results in highly detailed maps, often more accurate than commercial ones in less-mapped regions. Organic Maps updates its data from OpenStreetMap every two weeks, keeping your maps fresh and reliable. And if you notice something missing, you can add it to OpenStreetMap and help improve the map for everyone.\n\nPRIVACY-FIRST: We don’t collect any data or identifiers. This means there’s no risk of data leaks and no distractions like ads or noisy notifications — just a clean, private map experience.\n\nIMPORTANT FEATURES\n\nEXPLORE PLACES: Search by address, name, or category, discover millions of POIs, and view detailed information such as opening hours, Wikipedia articles, wheelchair accessibility, and other helpful details.\n\nGPS NAVIGATION: Enjoy voice-guided, turn-by-turn directions. Create walking, hiking, cycling, or driving routes — including routes between cities, countries, and multiple waypoints. Plan public transport journeys and daily commutes. Android Auto is supported.\n\nHIKING & CYCLING TRAILS FROM AROUND THE WORLD: Enable special map layers to discover popular hiking and cycling routes worldwide, all sourced from OpenStreetMap. Switch between layers to see colored bike and MTB routes, as well as official hiking paths.\n\n3D TERRAIN & DEPTHS: See shaded relief, sea depths and detailed contour lines. Tap anywhere on the map to see elevation.\n\nPUBLIC TRANSPORT: Plan subway, light rail, bus and tram routes; see line numbers at stops. Live timetables are in development.\n\nMAP STYLES: Choose map layers that fit your activity — Outdoors, Contour Lines, Hiking, Cycling, or Metro/Subway.\n\nTRACK RECORDER: Record, import, export, and share your routes and favorite places. Supports KML, KMZ, GPX, and GeoJSON formats.\n\nWIKIPEDIA ARTICLES: Explore Wikipedia articles for places you discover on the map. Type “?wiki” in the search to find all places with Wikipedia articles.\n\nMAP EDITOR: Contribute to OpenStreetMap by adding missing places or editing the map directly from Organic Maps.\n\nDARK MODE: Switch to a dark theme for comfortable viewing at night.\n\nTry the app — it’s 100% free, ad-free, fast, and fully offline.\n\nOrganic Maps is an indie, community-driven, open-source project with hundreds of contributors who help develop new features, fix issues, translate, and move the project forward.\n\nOr learn other ways to support the project: https://organicmaps.app/contribute/\n\nYour honest feedback and reviews in the store motivate us! We love hearing from you there. Have questions? Please visit the organicmaps.app website for additional details and FAQ\n\nInstagram: @organicmaps.app\nTelegram: @OrganicMapsApp",
-   "news": "• Pick a starting point on the map or elevation chart and follow a saved track in either direction\n• Improved address search in the US and Canada. Search is faster everywhere\n• OpenStreetMap data as of December 2\n• Avoid stairs when walking or cycling. Cyclists can also avoid unpaved roads\n• Walking routes mark difficult trails so you can choose to avoid them\n• Improved track recording and GPS recovery\n• Android Auto fixes\n• Faster, smoother map animations\nMore at omaps.org/news",
    "category": "Travel",
-   "version": "2026.12.02-5-FDroid",
-   "code": 26120205,
-   "signers": [
-    "e216fc386c327ec88d056026f1dea27be2bc3f9d7ee956e4361c4b64ec459fe9"
-   ],
    "license": "Apache-2.0",
    "page": "https://f-droid.org/packages/app.organicmaps/",
-   "tested": "2026-12-25",
-   "apk": {
-    "url": "https://f-droid.org/repo/app.organicmaps_26120205.apk",
-    "sha256": "87c274574c7428bd7e6c8b9fe5d47645f9b877a00621570146e0f692b1ec20e1",
-    "size": 65986077
-   },
    "icon": {
     "url": "https://f-droid.org/repo/app.organicmaps/en-US/icon_dE7f4P95-uKZwu7cI89Q0xSi_-gvU4DD-XnLoDG9RLg=.png",
     "sha256": "744edfe0ff79fae299c2eedc23cf50d314a2ffe82f5380c3f979cba031bd44b8",
@@ -722,7 +710,19 @@
      "sha256": "24bc61da63d5e1a651728837f3b784c364c33365ccd27503f7710bb0ba412a93",
      "size": 415058
     }
-   ]
+   ],
+   "news": "• Pick a starting point on the map or elevation chart and follow a saved track in either direction\n• Improved address search in the US and Canada. Search is faster everywhere\n• OpenStreetMap data as of December 2\n• Avoid stairs when walking or cycling. Cyclists can also avoid unpaved roads\n• Walking routes mark difficult trails so you can choose to avoid them\n• Improved track recording and GPS recovery\n• Android Auto fixes\n• Faster, smoother map animations\nMore at omaps.org/news",
+   "version": "2026.12.02-5-FDroid",
+   "code": 26120205,
+   "signers": [
+    "e216fc386c327ec88d056026f1dea27be2bc3f9d7ee956e4361c4b64ec459fe9"
+   ],
+   "tested": "2026-12-25",
+   "apk": {
+    "url": "https://f-droid.org/repo/app.organicmaps_26120205.apk",
+    "sha256": "87c274574c7428bd7e6c8b9fe5d47645f9b877a00621570146e0f692b1ec20e1",
+    "size": 65986077
+   }
   },
   {
    "package": "org.fossify.math",
@@ -730,21 +730,9 @@
    "by": "Fossify",
    "summary": "Simple and open-source calculator for quick and easy calculations",
    "about": "Introducing Fossify Calculator – your versatile and efficient tool for all your calculation needs. Enjoy a stylish, modern design paired with powerful functionality, perfect for both simple calculations and more complex tasks.\n\n📶 OFFLINE FUNCTIONALITY:\n\nFossify Calculator operates entirely offline without needing internet permissions. Use it anytime, anywhere, and experience enhanced privacy, security, and stability.\n\n🌐 MULTIPLE FUNCTIONS:\n\nWhether you need to multiply, divide, or calculate roots and powers, Fossify Calculator has got you covered. It's designed for everyday calculations and more advanced operations, making it a reliable tool for a variety of mathematical needs.\n\n📳 CUSTOMIZABLE SETTINGS:\n\nTailor your experience with customizable settings. Toggle vibrations on button presses, prevent your phone from sleeping while using the app, and adjust the interface to your liking.\n\n🔒 PRIVACY AND SECURITY:\n\nYour privacy is paramount. Fossify Calculator does not collect or share any user information with third parties. Use the app with peace of mind, knowing your data is secure.\n\n📊 OPERATIONS HISTORY:\n\nAccess a history of your calculations for quick reference. Easily browse through recent operations to review or continue your work.\n\n🎨 PERSONALIZED EXPERIENCE:\n\nPersonalize your calculator with customizable colors. Adjust text and background colors to match your style and preferences, creating a visually appealing and easy-to-use interface.\n\n🌐 OPEN-SOURCE TRANSPARENCY:\n\nFossify Calculator is fully open-source, offering transparency and security. Access the source code for audits, ensuring a trustworthy and reliable tool.\n\nExperience a new level of efficiency and customization with Fossify Calculator. Download now and elevate your calculation experience.\n\nExplore more Fossify apps: https://www.fossify.org\n\nOpen-Source Code: https://www.github.com/FossifyOrg\n\nJoin the community on Reddit: https://www.reddit.com/r/Fossify\n\nConnect on Telegram: https://t.me/Fossify",
-   "news": "Added:\n\n• Added support for custom fonts\n\nChanged:\n\n• Updated translations",
    "category": "Utilities",
-   "version": "1.4.0",
-   "code": 10,
-   "signers": [
-    "affdb124d3f4720c2f98dbca9eacba0514fba4306e20a2786c861c3c0d6ff292"
-   ],
    "license": "GPL-3.0-only",
    "page": "https://f-droid.org/packages/org.fossify.math/",
-   "tested": "2026-12-25",
-   "apk": {
-    "url": "https://f-droid.org/repo/org.fossify.math_10.apk",
-    "sha256": "7c5443c22d6d62c67dfe80df33ea9161ff0fa440f92590bcb45d7008b57613ed",
-    "size": 7047681
-   },
    "icon": {
     "url": "https://f-droid.org/repo/org.fossify.math/en-US/icon_Ck-pz2KmdAej-o4SvEzXLHWxs8jVqBaNJz4-4N4FXxE=.png",
     "sha256": "0a4fa9cf62a67407a3fa8e12bc4cd72c75b1b3c8d5a8168d273e3ee0de055f11",
@@ -781,28 +769,28 @@
      "sha256": "f2c90dfe7a8808b0aa9cd14fcc76df7c0cff12e53e2dc6f78416f2ba1daee455",
      "size": 65965
     }
-   ]
+   ],
+   "news": "Added:\n\n• Added support for custom fonts\n\nChanged:\n\n• Updated translations",
+   "version": "1.4.0",
+   "code": 10,
+   "signers": [
+    "affdb124d3f4720c2f98dbca9eacba0514fba4306e20a2786c861c3c0d6ff292"
+   ],
+   "tested": "2026-12-25",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.fossify.math_10.apk",
+    "sha256": "7c5443c22d6d62c67dfe80df33ea9161ff0fa440f92590bcb45d7008b57613ed",
+    "size": 7047681
+   }
   },
   {
    "package": "org.breezyweather",
    "name": "Breezy Weather",
    "summary": "A feature-rich weather app with good visualizations and many sources.",
    "about": "Breezy Weather is a feature-rich free and open source Material 3 Expressive weather app with well-thought-out visualizations, supporting forecast, real-time weather conditions, nowcasting, air quality, pollen, alerts, from more than 50 weather sources, such as NWS, Met Office UK, Met Éireann, ECCC and Open-Meteo.\n\nFeatures\n\n- Daily and hourly forecasts up to 16 days\n- Precipitation in the next hour\n- Real-time weather conditions\n- Air quality, allergen and ephemeris information\n- Severe weather and precipitation alerts\n- Opt-in data sharing with other apps (such as Gadgetbridge)\n- Focus on accessibility for screen readers and other locales\n\nDesign\n\n- Material 3 Expressive\n- Detailed 24-hour charts\n- Automatic dark mode\n- Custom icon packs\n- Large selection of widgets\n- Live wallpaper\n\nSources\n\n- In all flavors: Open-Meteo, ANAM-BF, Bright Sky (DWD), DCCMS, DMN, DWR, EMI, FOSS Public Alert Server, GMet, IGEBU, INM, KNMI, Mali-Météo, Météo Benin, Météo Tchad, Météo Togo, Mettelsat, MSD, Pirate Weather, SMA (Seychelles), SMA (Sudan), SSMS\n- Not libre/self-hostable (not included in versions with suffix _freenet): AccuWeather, AEMET, Atmo Auvergne-Rhône-Alpes, Atmo France, ATMO GrandEst, Atmo Hauts-de-France, AtmoSud, Baidu IP location, BMD, BMKG, CWA, DMI, ECCC, EKUK, EPD (Hong Kong), GeoNames, GeoSphere AT, HERE, HKO, Ilmateenistus, IMD, IMS, IP.SB, IPMA, LHMT, LVĢMC, JMA, MET Éireann, MET Norway, Met Office UK, Meteo AM, Météo-France, MeteoLux, MGM, Mixed China sources, NAMEM, NCDR, NCEI, NLSC, NWS, OpenWeather, PAGASA, SMG, Veðurstofa Íslands, WMO Severe Weather\n\nPermissions\n\nRequired:\n\n- Network (ACCESS_NETWORK_STATE, ACCESS_WIFI_STATE, INTERNET): fetch weather data from sources over the Internet\n\nOptional:\n\n- Background services (RECEIVE_BOOT_COMPLETED, WAKE_LOCK, SET_ALARM, FOREGROUND_SERVICE, FOREGROUND_SERVICE_DATA_SYNC, FOREGROUND_SERVICE_SPECIAL_USE): weather updates in the background and scheduled forecast notifications\n- Ignore battery optimizations (REQUEST_IGNORE_BATTERY_OPTIMIZATIONS): help preventing the app from being killed on some devices\n- Send notifications (POST_NOTIFICATIONS): alerts, precipitation, today/tomorrow forecast, notification-widget, update progress of background updates, etc\n- Location (ACCESS_COARSE_LOCATION, ACCESS_FINE_LOCATION, ACCESS_BACKGROUND_LOCATION): to show weather in your current location\n- Storage (READ_EXTERNAL_STORAGE, WRITE_EXTERNAL_STORAGE): helps setting the live weather wallpaper and/or widgets on some devices\n- Tile (EXPAND_STATUS_BAR): allow to launch the app from Quick Settings\n\nLicense\n\n- GNU Lesser General Public License v3.0\n- This License does not grant any rights in the trademarks, service marks, or logos of any Contributor.\n- Misrepresentation of the origin of that material is prohibited, and modified versions of such material must be marked in reasonable ways as different from the original version.",
-   "news": "Release notes are available on GitHub:\nhttps://github.com/breezy-weather/breezy-weather/releases",
    "category": "Utilities",
-   "version": "6.2.3_freenet",
-   "code": 60203,
-   "signers": [
-    "29d435f70aa9aec3c1faff7f7ffa6e15785088d87f06ecfcab9c3cc62dc269d8"
-   ],
    "license": "LGPL-3.0-only",
    "page": "https://f-droid.org/packages/org.breezyweather/",
-   "tested": "2026-12-25",
-   "apk": {
-    "url": "https://f-droid.org/repo/org.breezyweather_60203.apk",
-    "sha256": "ed3bc7369704dded7382a68e69171eb91becc1037e99df512b424bb1680ad128",
-    "size": 20897130
-   },
    "icon": {
     "url": "https://f-droid.org/repo/org.breezyweather/en-US/icon_e18rWq0tKc__3173BVXmiiasM_F7yrUbs6kh7lQffto=.png",
     "sha256": "7b5f2b5aad2d29cfffdf5ef70555e68a26ac33f17bcab51bb3a921ee541f7eda",
@@ -839,7 +827,2270 @@
      "sha256": "35ed2c59be7981682f6bbcbdb677d2ff96b554ebbdf184a8bf536ecc3ec90ea0",
      "size": 88971
     }
-   ]
+   ],
+   "news": "Release notes are available on GitHub:\nhttps://github.com/breezy-weather/breezy-weather/releases",
+   "version": "6.2.3_freenet",
+   "code": 60203,
+   "signers": [
+    "29d435f70aa9aec3c1faff7f7ffa6e15785088d87f06ecfcab9c3cc62dc269d8"
+   ],
+   "tested": "2026-12-25",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.breezyweather_60203.apk",
+    "sha256": "ed3bc7369704dded7382a68e69171eb91becc1037e99df512b424bb1680ad128",
+    "size": 20897130
+   }
+  },
+  {
+   "package": "io.anuke.mindustry",
+   "name": "Mindustry",
+   "summary": "An open-ended factory management game with RTS and tower defense elements",
+   "about": "Mindustry is a factory-building game with tower defense and RTS elements. Create elaborate supply chains to feed ammo into your turrets, produce materials to use for building, and construct units. Command units to capture enemy bases, and expand your production. Defend your core from waves of enemies.\n\nGameplay Features\n\n- Use production blocks to create a wide variety of advanced materials\n- Defend your structures from waves of enemies\n- Play with your friends in cross-platform multiplayer co-op games, or challenge them in team-based PvP matches\n- Distribute liquids and fight constant challenges, like outbreaks of fire or enemy flier raids\n- Get the most out of your production by supplying optional coolant and lubricant\n- Produce a wide variety of units for automatic management of your base or assault on enemy bases\n- Set up assembly lines to construct armies of mechanized units\n- Use your units to square up against fully functional enemy bases\n\nCampaign\n\n- Conquer the planets Serpulo and Erekir as you advance through 35 hand-made maps and 250+ procedurally generated sectors\n- Capture territory and set up factories to produce resources while you play other sectors\n- Defend your sectors from periodic invasions\n- Coordinate resource distribution between sectors via launch pads\n- Research new blocks to fuel progress\n- Invite your friends to complete missions together\n- 250+ technology blocks to master\n- 50+ different types of drones, mechs and ships\n\nCustom Games & Cross-Platform Multiplayer\n\n- 16+ built in maps for custom games, in addition to two entire campaigns\n- Play co-op, PvP or sandbox\n- Join a public dedicated server, or invite friends to your own private session\n- Customizable game rules: Change block costs, enemy stats, starting items, wave timing and more\n- Full functional map editor with scripting support\n- Built-in mod browser & mod support",
+   "category": "Games",
+   "license": "GPL-3.0-or-later",
+   "page": "https://f-droid.org/packages/io.anuke.mindustry/",
+   "icon": {
+    "url": "https://f-droid.org/repo/io.anuke.mindustry/en-US/icon_Eno3XvqCZUcHRm3eMjiUleAxgzLopPe6-hkI7BHx1lU=.png",
+    "sha256": "127a375efa82654707466dde32389495e0318332e8a4f7bafa1908ec11f1d655",
+    "size": 62649
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/io.anuke.mindustry/en-US/featureGraphic_hqU2OhqY7KTn6e34OZXqZk2zcWCqUgQ4O22nW6OM6Zg=.png",
+    "sha256": "86a5363a1a98eca4e7e9edf83995ea664db37160aa5204383b6da75ba38ce998",
+    "size": 652122
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/io.anuke.mindustry/en-US/phoneScreenshots/1.png",
+     "sha256": "3ab61407612fbfe63bebf6f1769b4cc8ee675de326764a6059e41969dbe02551",
+     "size": 572401
+    },
+    {
+     "url": "https://f-droid.org/repo/io.anuke.mindustry/en-US/phoneScreenshots/2.png",
+     "sha256": "a691c682cfbaa35ceaa952d0fdf241cf875f556e1a2cdd7a8df8a1b54fe18fcf",
+     "size": 1097549
+    },
+    {
+     "url": "https://f-droid.org/repo/io.anuke.mindustry/en-US/phoneScreenshots/3.png",
+     "sha256": "65b56a0aeb9dbb7fedf9d707bd9bc2ff8b7808412d2432cb9775c1bebe6302e6",
+     "size": 708265
+    },
+    {
+     "url": "https://f-droid.org/repo/io.anuke.mindustry/en-US/phoneScreenshots/4.png",
+     "sha256": "39839d2e67b31f0df5a7ffbd93b6dcfa8a16f3e31399f86b637ea7a3b39ba5bf",
+     "size": 962207
+    },
+    {
+     "url": "https://f-droid.org/repo/io.anuke.mindustry/en-US/phoneScreenshots/5.png",
+     "sha256": "d54f5dd28bf23a94232d29354116efedc1b22288f0a263a37907b911f5db42b3",
+     "size": 642373
+    },
+    {
+     "url": "https://f-droid.org/repo/io.anuke.mindustry/en-US/phoneScreenshots/6.png",
+     "sha256": "e06e526dc737a31f3650b21220353b2a4731eccd8f92e67193a683e06cd2fabc",
+     "size": 230060
+    }
+   ],
+   "version": "8-fdroid-160.8",
+   "code": 1116,
+   "signers": [
+    "fbd07935ef2e2ada5d918aea62ec25dd7dda7407492c6c3d1582b59b6cb84bed"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/io.anuke.mindustry_1116.apk",
+    "sha256": "fca4c9d9d2218eb6f9d0a810abb0f8bf66863abcc5362319882e5a7c3cee0290",
+    "size": 78190876
+   }
+  },
+  {
+   "package": "org.supertuxkart.stk",
+   "name": "SuperTuxKart",
+   "summary": "A 3D arcade racer with a variety of characters, tracks, and modes to play.",
+   "about": "Karts. Nitro. Action! SuperTuxKart is a 3D open-source arcade racer with a\nvariety of characters, tracks, and modes to play. Our aim is to create a\ngame that is more fun than realistic, and provide an enjoyable experience\nfor all ages.\n\nDiscover the mystery of an underwater world, or drive through the jungles\nof Val Verde and visit the famous Cocoa Temple. Race underground or in a\nspaceship, through a rural farmland or a strange alien planet.\nOr rest under the palm trees on the beach, watching the other karts\novertake you. But don't eat the bananas! Watch for bowling balls,\nplungers, bubble gum, and cakes thrown by your opponents.\n\nYou can do a single race against other karts, compete in one of several\nGrand Prix, try to beat the high score in time trials on your own, play\nbattle mode against the computer or your friends, and more! For a greater\nchallenge, race online against players from all over the world and prove\nyour racing prowess!",
+   "category": "Games",
+   "license": "GPL-3.0-only",
+   "page": "https://f-droid.org/packages/org.supertuxkart.stk/",
+   "version": "1.4",
+   "code": 312,
+   "signers": [
+    "e9147d446f9133a2be900b30d0a7fbec5f702deffff3de07933b6ba90a2ec0f7"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.supertuxkart.stk_312.apk",
+    "sha256": "b6469d2888970b0c87df0c9eb472ea7d12f331f57f7623c6769986209e830a2f",
+    "size": 165323629
+   }
+  },
+  {
+   "package": "org.openttd.fdroid",
+   "name": "OpenTTD",
+   "summary": "A simulation game based on the popular game \"Transport Tycoon Deluxe\"",
+   "about": "NOTE: This is a fork of https://github.com/pelya/openttd-android since development there is on hold currently.\n\nOpenTTD is an open source reimplementation of the Microprose game Transport Tycoon Deluxe (TTD). As president of a start-up transportation company in (typically) 1950, you have a choice of building rail, road, air and maritime transportation routes to build up your transportation empire. Outsmart your competition by beating them to attractive passenger and commodities routes to become the game's highest-ranking transport company by the year 2050.\n\nOpenTTD is based on Chris Sawyer's Transport Tycoon Deluxe and introduces a whole set of new features, including multiplayer support, better stations and vehicles, larger maps and a host of other options.\n\nPosting a full list of features would be futile as it would mean updating this page almost daily, and even then some things might be forgotten. Play with the game to experience all the features yourself, or take a look at the Manual for a more thorough listing and explanation of the features and possibilities available.\n\nTips:\n* Scroll the map with two fingers, when you are building roads or stations.\n* Close dialogs by dragging them to the screen edge.",
+   "category": "Games",
+   "license": "LGPL-2.1-or-later",
+   "page": "https://f-droid.org/packages/org.openttd.fdroid/",
+   "icon": {
+    "url": "https://f-droid.org/repo/org.openttd.fdroid/en-US/icon_ymrS616qpAn2i33fU14so-yR6oBfVl87tgmI5wtA5gA=.png",
+    "sha256": "ca6ad2eb5eaaa409f68b7ddf535e2ca3ec91ea805f565f3bb60988e70b40e600",
+    "size": 78879
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/org.openttd.fdroid/en-US/phoneScreenshots/01.jpg",
+     "sha256": "489149bb8e23a7ef77586dfb6320b7fbe5431247193593bf31ace7cc3760846c",
+     "size": 351809
+    },
+    {
+     "url": "https://f-droid.org/repo/org.openttd.fdroid/en-US/phoneScreenshots/02.jpg",
+     "sha256": "03d16b6b284cade76e502f7e1135667546f6f149ad32a6ce0ab1c0cdf46a2339",
+     "size": 228775
+    },
+    {
+     "url": "https://f-droid.org/repo/org.openttd.fdroid/en-US/phoneScreenshots/03.jpg",
+     "sha256": "0d4b628145a1ad28f8c4dabea58061d48bd57c45fd13be6bb12e97a20cd0755d",
+     "size": 250662
+    },
+    {
+     "url": "https://f-droid.org/repo/org.openttd.fdroid/en-US/phoneScreenshots/04.jpg",
+     "sha256": "7d2a881c6a62fb714f034c8d527a6c23e71f08f5925f565a62ac69381781f1c1",
+     "size": 462229
+    },
+    {
+     "url": "https://f-droid.org/repo/org.openttd.fdroid/en-US/phoneScreenshots/05.jpg",
+     "sha256": "41ee3df8449ed174d8aacbea9932d758f6db44946b02bd6179f3fb40e89b3649",
+     "size": 321907
+    }
+   ],
+   "version": "14.1.rev128",
+   "code": 1410128,
+   "signers": [
+    "4bd2acb6c3925d1741133e090bf90a32090e2ace116266d2bf7fb1597234835b"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.openttd.fdroid_1410128.apk",
+    "sha256": "355cc302a892fa8c62459b6ae6d0f2940868b9fea5221f784f36f90677b34610",
+    "size": 75972249
+   }
+  },
+  {
+   "package": "net.minetest.minetest",
+   "name": "Luanti",
+   "summary": "Voxel-based multiplayer game platform",
+   "about": "Luanti is a voxel-based game platform with multiplayer capabilities.\n\nThe objective of the available games varies, from sandbox games where you can explore, dig and build in a very large voxel world, to arcade-style games.\n\nThere is a wide range of built-in map generators for procedurally generated terrain, and voxel-based lighting that adapts to the environment and light sources.\n\nAll games and mods are written in Lua with a scripting API that is easy to use and makes it easy for modders to get started.",
+   "category": "Games",
+   "license": "LGPL-2.1-or-later",
+   "page": "https://f-droid.org/packages/net.minetest.minetest/",
+   "icon": {
+    "url": "https://f-droid.org/repo/net.minetest.minetest/en-US/icon_3pxoIlzJ_qVQcZm_B8IMT9n_tzwE6mUa81ifVOdGbB0=.png",
+    "sha256": "de9c68225cc9fea5507199bf07c20c4fd9ffb73c04ea651af3589f54e7466c1d",
+    "size": 11443
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/net.minetest.minetest/en-US/phoneScreenshots/1.jpg",
+     "sha256": "71e89758e40000260b35384fee387dba5df7d3b9bc6348d20de4584eba66c8ac",
+     "size": 98155
+    },
+    {
+     "url": "https://f-droid.org/repo/net.minetest.minetest/en-US/phoneScreenshots/2.jpg",
+     "sha256": "6060805e9ca0e81625d376a6e477fd927e9a82733c6c12f6965b8570754fefba",
+     "size": 113659
+    },
+    {
+     "url": "https://f-droid.org/repo/net.minetest.minetest/en-US/phoneScreenshots/3.jpg",
+     "sha256": "ddd4c17bc27640848e15a1ee4158accb5137670e598b2b5311940ea197f4943d",
+     "size": 106086
+    },
+    {
+     "url": "https://f-droid.org/repo/net.minetest.minetest/en-US/phoneScreenshots/4.jpg",
+     "sha256": "67eafc829290c361621cd57cd613efecd3d6b9f51eb332f9d1118b05d20703fa",
+     "size": 149865
+    },
+    {
+     "url": "https://f-droid.org/repo/net.minetest.minetest/en-US/phoneScreenshots/5.jpg",
+     "sha256": "debe93540920e78133db1c3aedd6e10bfaede3d1a78cb4401853b595c0fa9c25",
+     "size": 100275
+    },
+    {
+     "url": "https://f-droid.org/repo/net.minetest.minetest/en-US/phoneScreenshots/6.jpg",
+     "sha256": "aa7a72d9e2ca542600a81e54c52d25f0630ff6e44eec9a6b6f864f64977f8d44",
+     "size": 90036
+    }
+   ],
+   "version": "5.18.1",
+   "code": 5180001,
+   "signers": [
+    "e7d6047c1d75719811b317964a4ab1c0ad3b003bc3b8b3d72925b4d605ca45ee"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/net.minetest.minetest_5180001.apk",
+    "sha256": "6244e68e0d40caec7864b852aea1a15b8b43d650a6ea21d2e76b925b4d89dfac",
+    "size": 43564723
+   }
+  },
+  {
+   "package": "com.unciv.app",
+   "name": "Unciv",
+   "by": "Yair Morgenstern",
+   "summary": "Open source 4X civilization-building game",
+   "about": "An open-source reimplementation of the most famous civilization-building game ever - fast, small, no ads, free forever!\n\nBuild your civilization, research technologies, expand your cities and defeat your foes!\n\nRequests? Bugs? Want to help development? Todo list for the application is https://github.com/yairm210/Unciv/issues\n\nQuestions? Comments? Join us on discord at https://discord.gg/bjrB4Xw ;)\n\nWant to help translating the game into your language? See https://yairm210.github.io/Unciv/Translating/Translating/\n\nThe world awaits! Will you build your civilization into an empire that will stand the test of time?\n\nThe 'have full network access' permission is required for user-initiated downloads and the multiplayer feature. All other listed permissions are included automatically by the API used to implement multiplayer turn notifications. Network permissions are used to list mods, download mods, download music and to upload/download multiplayer games. No other internet communication is initiated by Unciv.",
+   "category": "Games",
+   "license": "MPL-2.0",
+   "page": "https://f-droid.org/packages/com.unciv.app/",
+   "icon": {
+    "url": "https://f-droid.org/repo/com.unciv.app/en-US/icon_sZApOXTOdudh1zFJUN27SZ-DHeo2Pf1WHAKLDWBB4oA=.png",
+    "sha256": "b190293974ce76e761d7314950ddbb499f831dea363dfd561c028b0d6041e280",
+    "size": 27811
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/com.unciv.app/en-US/featureGraphic_Y40CRopFFlWpIHxl_v8nk-u5KzVQ0TCHJgh2Cs4qy0s=.png",
+    "sha256": "638d02468a451655a9207c65feff2793ebb92b3550d130872608760ace2acb4b",
+    "size": 449288
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/com.unciv.app/en-US/phoneScreenshots/01-WorldScreen.jpg",
+     "sha256": "be2782ffbc1fe61614c88c14aa48f97202c0e286b03194e71984017809a07d8f",
+     "size": 356677
+    },
+    {
+     "url": "https://f-droid.org/repo/com.unciv.app/en-US/phoneScreenshots/02-CityScreen.jpg",
+     "sha256": "f3ccd2104b427093f51a25e3975e244b5e078f38399be8162c00687e33e26e55",
+     "size": 230179
+    },
+    {
+     "url": "https://f-droid.org/repo/com.unciv.app/en-US/phoneScreenshots/03-NationPicker.jpg",
+     "sha256": "aaa9986ae24631a8b17540ce11b20a9e2e7ca005b7204c9838e2e047a45f191c",
+     "size": 135673
+    },
+    {
+     "url": "https://f-droid.org/repo/com.unciv.app/en-US/phoneScreenshots/04-PolicyScreen.jpg",
+     "sha256": "868aa1d6b48b6da5db2a908d6ffceb53f3e434bd1b126caf08e1aacd2266be6d",
+     "size": 110576
+    },
+    {
+     "url": "https://f-droid.org/repo/com.unciv.app/en-US/phoneScreenshots/05-TechTree.jpg",
+     "sha256": "f23275ef9d2dd1669532c40d41be50f0cc938b018ed7841efc48c7a889baccb5",
+     "size": 161887
+    },
+    {
+     "url": "https://f-droid.org/repo/com.unciv.app/en-US/phoneScreenshots/06-DiplomacyScreen.jpg",
+     "sha256": "dbab205998a0871160e839a0524cd6905de5910d9ed1b23fc31e84c93e6708e8",
+     "size": 79501
+    }
+   ],
+   "news": "International projects - By O-spin\n\nBy christophermancini:\n- fix AI exploration at map edges\n- CPU performance improvement\n\nBy Kilo-cy:\n- Let players defer incoming trade requests until they use Next Turn\n- Resize top bar when the selected civilization changes\n\nTrigger triggerable uniques from city-state friend/ally bonuses - By sanketpatel32\n\nMinor LLM changes - By Qualia-Li\n\nBy SomeTroglodyte:\n- AI buys more tiles if it has tons of gold",
+   "version": "5.0.8",
+   "code": 1293,
+   "signers": [
+    "cd16e386469f23988fc9cdeca01bfefbd0deaed13a4907bce76e91acc9662c68"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.unciv.app_1293.apk",
+    "sha256": "349679f5c2b798d621b4022fd0abbac92acbd89cdb774904caee781d8ddb6c99",
+    "size": 27679009
+   }
+  },
+  {
+   "package": "com.agateau.tinywheels.android",
+   "name": "Pixel Wheels",
+   "by": "Aurélien Gâteau",
+   "summary": "A top-down retro racing game",
+   "about": "Pixel Wheels is a top-down retro racing game: race for the first place on various tracks. Pick up bonuses to boost your position or slow down competitors!",
+   "category": "Games",
+   "license": "GPL-3.0-or-later",
+   "page": "https://f-droid.org/packages/com.agateau.tinywheels.android/",
+   "icon": {
+    "url": "https://f-droid.org/repo/com.agateau.tinywheels.android/en-US/icon_tXyk1Nmlkxw9IFl-ExHp98cG0O0IEGx6I9FA_LvVfRU=.png",
+    "sha256": "b57ca4d4d9a5931c3d20597e1311e9f7c706d0ed08106c7a23d140fcbbd57d15",
+    "size": 1463
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/com.agateau.tinywheels.android/en-US/featureGraphic_451JDteJaeKwsc84UH25TQMBevCh2hCebk1ETdkHupQ=.png",
+    "sha256": "e39d490ed78969e2b0b1cf38507db94d03017af0a1da109e6e4d444dd907ba94",
+    "size": 12368
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/com.agateau.tinywheels.android/en-US/phoneScreenshots/1-go.png",
+     "sha256": "8146f0be811d8a99f164c0fe4d3c6ea22524b37ef19cef2d1e584ba57566aefa",
+     "size": 664932
+    },
+    {
+     "url": "https://f-droid.org/repo/com.agateau.tinywheels.android/en-US/phoneScreenshots/2-a-rocket-for-rocket.png",
+     "sha256": "9330426e06f4cbe71734e9c8710c27ff7a6e66bd974e23a0b425f0c54f3494c8",
+     "size": 464958
+    },
+    {
+     "url": "https://f-droid.org/repo/com.agateau.tinywheels.android/en-US/phoneScreenshots/2-shooting-dark-m.png",
+     "sha256": "c4b16821781b5bf66a91529c5fcfde5638d0f76d6043be459919c78df0df65f7",
+     "size": 447840
+    },
+    {
+     "url": "https://f-droid.org/repo/com.agateau.tinywheels.android/en-US/phoneScreenshots/3-turbo.png",
+     "sha256": "3b89db6a56dfb1b5fce3e0f9e226eea7643df233714878a206367e88a75b7640",
+     "size": 467938
+    },
+    {
+     "url": "https://f-droid.org/repo/com.agateau.tinywheels.android/en-US/phoneScreenshots/4-gun.png",
+     "sha256": "ce16dcb6a5c3f89c5a7fd2989ededbb3b2ad6df041251b9834a97fd0d9c3d465",
+     "size": 289723
+    },
+    {
+     "url": "https://f-droid.org/repo/com.agateau.tinywheels.android/en-US/phoneScreenshots/5-championship-finished.png",
+     "sha256": "ba7f90c38cc8aa40d2b287cdfeb493bf4c77c16235a516035ba13cf6021a08f1",
+     "size": 103023
+    }
+   ],
+   "news": "Pixel Wheels now speaks Indonesian, thanks to Neko Nekowazarashi.\n\nIt is now possible to zoom the HUD buttons if they are too small. They are also easier to use and no longer look totally flat.\n\nCollision sound effects are now more varied.\n\nPlugged a hole at the start of Tiny-sur-mer where small vehicles like the BGRP42 could sneak and get stuck.",
+   "version": "1.0.1",
+   "code": 33,
+   "signers": [
+    "d24912992e85d99daa175dbdc14561d2287b253dd656fbbb14bd8fd4a86138cc"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.agateau.tinywheels.android_33.apk",
+    "sha256": "61a50936e728518ce90e7191f8454a98ff24a80b866fa58292a0b474d2dabcd1",
+    "size": 29443763
+   }
+  },
+  {
+   "package": "com.dozingcatsoftware.bouncy",
+   "name": "Vector Pinball",
+   "by": "Dozing Cat Software",
+   "summary": "Pinball game",
+   "about": "Pinball game with simple vector graphics and seven table layouts, using a physics library for accurate simulation.\n\nSee the GitHub project page at https://github.com/dozingcat/Vector-Pinball if you'd like to help with coding or designing tables.",
+   "category": "Games",
+   "license": "GPL-3.0-only",
+   "page": "https://f-droid.org/packages/com.dozingcatsoftware.bouncy/",
+   "icon": {
+    "url": "https://f-droid.org/repo/com.dozingcatsoftware.bouncy/en-US/icon_LCN_OECV-fBHC-WNoBRQ39REnkPq8T8w_4X9aQ5uRAc=.png",
+    "sha256": "2c237f384095f9f0470be58da01450dfd4449e43eaf13f30ff85fd690e6e4407",
+    "size": 46524
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/com.dozingcatsoftware.bouncy/en-US/phoneScreenshots/1.png",
+     "sha256": "5e2a81b1e171faba416f8c5dd6d2121da572cb320f135a47c2d48f03b4c80489",
+     "size": 504942
+    },
+    {
+     "url": "https://f-droid.org/repo/com.dozingcatsoftware.bouncy/en-US/phoneScreenshots/10.png",
+     "sha256": "5072c465a6c9baea3c4e5f7b65033c8e0c3a7e29e2607e54ee6feff513237b7d",
+     "size": 115952
+    },
+    {
+     "url": "https://f-droid.org/repo/com.dozingcatsoftware.bouncy/en-US/phoneScreenshots/2.png",
+     "sha256": "f8c9ddc7bbc076d22bca5c8e9087b60a28a98da4f1e433a2372563aea6351c4b",
+     "size": 292584
+    },
+    {
+     "url": "https://f-droid.org/repo/com.dozingcatsoftware.bouncy/en-US/phoneScreenshots/3.png",
+     "sha256": "201741ba59144e9de933adb13c75dec1980e3ff7e792cbf85c118427fe14137f",
+     "size": 310826
+    },
+    {
+     "url": "https://f-droid.org/repo/com.dozingcatsoftware.bouncy/en-US/phoneScreenshots/4.png",
+     "sha256": "60ead2338883056a157f3cadb1833369e40f0b060a2f37b7436d29ab7fc0c4e9",
+     "size": 191999
+    },
+    {
+     "url": "https://f-droid.org/repo/com.dozingcatsoftware.bouncy/en-US/phoneScreenshots/5.png",
+     "sha256": "806b09ede2f7a3ad3f647a65d8b7a322de04d8c330983d0c54d637d4d21c808a",
+     "size": 175308
+    }
+   ],
+   "news": "- Added poker-themed table.\n- Added grid UI to choose the table to play.",
+   "version": "1.16.0",
+   "code": 43,
+   "signers": [
+    "0e7b403c101bc1f619ba55382931eef8cf0b694eb3c419db3db17c7f72e8dfa3"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.dozingcatsoftware.bouncy_43.apk",
+    "sha256": "ffda0d9cb0b1b2aa58be9559dda891c4fa24391bc481d297a8e3d96c31f62721",
+    "size": 3233743
+   }
+  },
+  {
+   "package": "com.github.thewierdnut.endless_mobile",
+   "name": "Endless Sky",
+   "summary": "Android port of endless-sky space trading game.",
+   "about": "This is a port of the endless-sky space trading game available at https://endless-sky.github.io/\n\nExplore other star systems. Earn money by trading, carrying passengers, or completing missions. Use your earnings to buy a better ship or to upgrade the weapons and engines on your current one. Blow up pirates. Take sides in a civil war. Or leave human space behind and hope to find some friendly aliens whose culture is more civilized than your own...\n\nEndless Sky is a sandbox-style space exploration game similar to Elite, Escape Velocity, or Star Control. You start out as the captain of a tiny space ship and can choose what to do from there. The game includes a major plot line and many minor missions, but you can choose whether you want to play through the plot or strike out on your own as a merchant or bounty hunter or explorer.\n\nThis port only supports english for now.",
+   "category": "Games",
+   "license": "GPL-3.0-only",
+   "page": "https://f-droid.org/packages/com.github.thewierdnut.endless_mobile/",
+   "icon": {
+    "url": "https://f-droid.org/repo/com.github.thewierdnut.endless_mobile/en-US/icon_leuASCWfUlmhnrKpAymRxL03l2xSiqBPAVqN6w8anuE=.png",
+    "sha256": "95eb8048259f5259a19eb2a9032991c4bd37976c528aa04f015a8deb0f1a9ee1",
+    "size": 267406
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/com.github.thewierdnut.endless_mobile/en-US/featureGraphic_KC-QVzwZVKzxXPYGKBWe2SbWrlqDb2SBT2K4P8sk9sE=.png",
+    "sha256": "282f90573c1954acf15cf60628159ed926d6ae5a836f64814f62b83fcb24f6c1",
+    "size": 282312
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/com.github.thewierdnut.endless_mobile/en-US/phoneScreenshots/1.png",
+     "sha256": "d928519f9b36153b845e03163356e17d5529f492ef759e5c2cf33f7bff62ddce",
+     "size": 260556
+    },
+    {
+     "url": "https://f-droid.org/repo/com.github.thewierdnut.endless_mobile/en-US/phoneScreenshots/2.png",
+     "sha256": "f99dbd10b46eac460f50fd0d43d7f817fa905065251272bc9fca3b6f807011f7",
+     "size": 657811
+    },
+    {
+     "url": "https://f-droid.org/repo/com.github.thewierdnut.endless_mobile/en-US/phoneScreenshots/3.png",
+     "sha256": "90f11dae953c4cf09a4927f20d7f4069624d605df9f2a4f1b49a2a8c7dec0b12",
+     "size": 750147
+    }
+   ],
+   "news": "* Fixed broken flying controls",
+   "version": "0.11.4-64",
+   "code": 64,
+   "signers": [
+    "d94e2a75421d8466ecdbea45a5e7d9c488e5d8ff5caa2695e3527f63032b9df6"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.github.thewierdnut.endless_mobile_64.apk",
+    "sha256": "77bbf9e465d08cfd73802c2b40b47f343ad4585435c14318659a6ff1141fbe4d",
+    "size": 93100531
+   }
+  },
+  {
+   "package": "net.nullsum.freedoom",
+   "name": "Freedoom",
+   "summary": "Doom engine source port bundled with Freedoom 1 & 2",
+   "about": "GZDoom is a feature centric port for all Doom\nengine games, based on ZDoom, adding an OpenGL\nrenderer and powerful scripting capabilities.\n\nIn addition to Doom, GZDoom supports Heretic,\nHexen, Strife, Chex Quest, and other games\nbased on the Doom engine.\n\nThe Freedoom project aims to create a complete\nfree content game based on the Doom engine.\n\nCombined with the engine, Freedoom is also\ncompatible with game modifications (“mods”) made\nfor the original Doom games, made by Doom fans\nand artists over the decades.\n\nIn addition to Freedoom 1 & 2 WADs, this app\ncomes with more level packs: Sigil, 10 sectors\nand 10 sectors part 2.\n\nNote: this is an unofficial port of GZDoom and\nFreeDoom to android and it's not affiliated with\nthese projects.",
+   "category": "Games",
+   "license": "GPL-2.0-only",
+   "page": "https://f-droid.org/packages/net.nullsum.freedoom/",
+   "icon": {
+    "url": "https://f-droid.org/repo/icons/net.nullsum.freedoom.20.png",
+    "sha256": "dcf2e6a4cb00bc17a233e7d86dd9dcebd0dd5d1d9ef7f02b80a8d1bbbb594226",
+    "size": 2289
+   },
+   "version": "0.4.3",
+   "code": 20,
+   "signers": [
+    "74f81fad48202cee84d2bd74f2a25325350989d1d5caa998ee8454178a2ce31f"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/net.nullsum.freedoom_20.apk",
+    "sha256": "84023dcb1fe1aebccb854e9cf4ebe2fe435ccf61a5a873af4e52235663fdad30",
+    "size": 38872985
+   }
+  },
+  {
+   "package": "org.pgnapps.pk2",
+   "name": "Pekka Kana 2",
+   "summary": "a jump'n'run game - bring the rooster to the exit",
+   "about": "Pekka Kana 2 (Pekka the Rooster 2) is a jump 'n run game made in the spirit of old classic platformers such as Super Mario, Sonic the Hedgehog, Jazz Jackrabbit, Super Frog and so on.\n\nThe simple goal in each level is to find the exit sign, which is usually not that simple as it sounds because of enemies, traps, and quirky puzzles.",
+   "category": "Games",
+   "license": "MIT",
+   "page": "https://f-droid.org/packages/org.pgnapps.pk2/",
+   "icon": {
+    "url": "https://f-droid.org/repo/org.pgnapps.pk2/en-US/icon_FByroU6m8XaSFxXZNi_nsb2vRi0fTrhf1G0GlKe4_4g=.png",
+    "sha256": "141caba14ea6f176921715d9362fe7b1bdaf462d1f4eb85fd46d0694a7b8ff88",
+    "size": 4794
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/org.pgnapps.pk2/en-US/phoneScreenshots/1.png",
+     "sha256": "ae836e388253f57c5654ab0bc421d4635438f99ea1aef32d3572bd19dd6996b0",
+     "size": 2491723
+    },
+    {
+     "url": "https://f-droid.org/repo/org.pgnapps.pk2/en-US/phoneScreenshots/2.png",
+     "sha256": "6f3ff05224ce689ac0822e061d0e6d61b2e15d377bc9d2f9bd1e64fedeb64cb2",
+     "size": 2319847
+    },
+    {
+     "url": "https://f-droid.org/repo/org.pgnapps.pk2/en-US/phoneScreenshots/3.png",
+     "sha256": "85928a7e5d1862a2dbbda88ee756d2b8cc45eba557361fe737a78436e604d5b7",
+     "size": 2479308
+    }
+   ],
+   "version": "1.4.5",
+   "code": 1029,
+   "signers": [
+    "c98d8f8efcaed74ed6428db9dcf16eb20dc217eaf36fc55e38997b5892cf0593"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.pgnapps.pk2_1029.apk",
+    "sha256": "b508320625e95a32b2c863ddaf69f04fa9d5485cc1765e38c8460d4acd788659",
+    "size": 14804912
+   }
+  },
+  {
+   "package": "de.sesu8642.feudaltactics",
+   "name": "Feudal Tactics",
+   "by": "Sesu8642",
+   "summary": "Strategy game with countless unique and challenging levels.",
+   "about": "A medieval strategy game with countless unique and challenging levels.\n\nYou play on a randomly generated island made of hexagons. Your goal is to conquer all of it. To do so, you attack the enemy with your units while trying to protect your own kingdoms.",
+   "category": "Games",
+   "license": "GPL-3.0-or-later",
+   "page": "https://f-droid.org/packages/de.sesu8642.feudaltactics/",
+   "icon": {
+    "url": "https://f-droid.org/repo/de.sesu8642.feudaltactics/en-US/icon_2RDvScMVvlLNDy5zc1jnOywxESu1F3allTUCf3UCKvc=.png",
+    "sha256": "d910ef49c315be52cd0f2e737358e73b2c31112bb51776a59535027f75022af7",
+    "size": 234110
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/de.sesu8642.feudaltactics/en-US/featureGraphic_T4RO1LyJgSwBc6Jf3d3wy2OiTATFbb6wZvzi6zLtgFU=.png",
+    "sha256": "4f844ed4bc89812c0173a25fddddf0cb63a24c04c56dbeb066fce2eb32ed8055",
+    "size": 398439
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/de.sesu8642.feudaltactics/en-US/phoneScreenshots/1.png",
+     "sha256": "dbbe9a20baf7b53e1e638d35986e8229f50577c3754a27a8412ffdf4be48cc7c",
+     "size": 819068
+    },
+    {
+     "url": "https://f-droid.org/repo/de.sesu8642.feudaltactics/en-US/phoneScreenshots/2.png",
+     "sha256": "47dd6d203199c7e9c86ded19f91a2062d64e2c230df73e4f0a052e4d402dbb91",
+     "size": 871302
+    },
+    {
+     "url": "https://f-droid.org/repo/de.sesu8642.feudaltactics/en-US/phoneScreenshots/3.png",
+     "sha256": "1a410769b1dc8521c02e075f3b4b3aa693c698d8ff92b31e5bac3f085f4afce6",
+     "size": 438980
+    },
+    {
+     "url": "https://f-droid.org/repo/de.sesu8642.feudaltactics/en-US/phoneScreenshots/4.png",
+     "sha256": "b482b17889babc96837602eee1d01c7fb0c0f9c538cff0c2b29f530009721f00",
+     "size": 186001
+    }
+   ],
+   "news": "Feudal Tactics 1.5.5\n\nBugfix release:\n- fix map not being centered when re-generated",
+   "version": "1.5.5",
+   "code": 20,
+   "signers": [
+    "71e7d6c60f79446fca877e9a5c7a948027b925c4f5ae693c26315f7944a1c1d2"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/de.sesu8642.feudaltactics_20.apk",
+    "sha256": "29936ee82d344022fb11d2317aba54e8b9ea1a88987c45c882165664abcb9d9e",
+    "size": 9855266
+   }
+  },
+  {
+   "package": "com.gitlab.ardash.appleflinger.android",
+   "name": "Apple Flinger",
+   "by": "Andreas Redmer",
+   "summary": "Funny single- and multiplayer game - Use a slingshot to shoot with apples",
+   "about": "Funny round based single/multiplayer game for awesome times. New,\nchallenging and addictive.\n\nFeatures:\n\n* high resolution quality graphics\n* realistic physics\n* lag-free and smooth gameplay (even on old devices)\n* fine detailed animations and particle systems\n* brand new and innovative game concept\n* single/multiplayer\n* 100% open source (GPL3)\n\nYou use a slingshot to shoot with apples. Be first to destroy the whole enemy\nbase, but be aware, the other side shoots back. This game has a balanced mix of\npuzzle, strategy, patience and action.\n\nThis is for one or two players! You can play this against anyone who sits next\nto you - or against yourself. You can also play against a computer controlled\nopponent. More features, more fun and more levels will come soon.\n\ninternational age ratings:\n\n* ACB: G (general)\n* ClassInd: L\n* ESRB: E (everyone)\n* PEGI:3\n* USK: 0\n* IARC: 3",
+   "category": "Games",
+   "license": "GPL-3.0-or-later",
+   "page": "https://f-droid.org/packages/com.gitlab.ardash.appleflinger.android/",
+   "icon": {
+    "url": "https://f-droid.org/repo/com.gitlab.ardash.appleflinger.android/en-US/icon_1qrade_iShH0gWVCU9azsheuC26ue63JCBObcYOGUn0=.png",
+    "sha256": "d6aada75efe24a11f481654253d6b3b217ae0b6eae7badc908139b718386527d",
+    "size": 219104
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/com.gitlab.ardash.appleflinger.android/en-US/featureGraphic_c-GQfgjOw3u-Uxx0sxuryDOh2scWcO2lPtw6KiFIdxA=.png",
+    "sha256": "73e1907e08cec37bbe531c74b31babc833a1dac71670eda53edc3a2a21487710",
+    "size": 267931
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/com.gitlab.ardash.appleflinger.android/en-US/phoneScreenshots/M_1_1.png",
+     "sha256": "0623a79923f0c3148c72ab562e134f0a47009ef16d5ef363ae10aa22cb8cd5da",
+     "size": 272510
+    },
+    {
+     "url": "https://f-droid.org/repo/com.gitlab.ardash.appleflinger.android/en-US/phoneScreenshots/M_1_11.png",
+     "sha256": "1e7d29da69226b91277f67956b7eb581dd1ce6100f047491caede591a411423e",
+     "size": 387177
+    },
+    {
+     "url": "https://f-droid.org/repo/com.gitlab.ardash.appleflinger.android/en-US/phoneScreenshots/M_1_14.png",
+     "sha256": "e6a6889f9881f30d965e6f255b7ead9dce0a11a7ccb25bc7e4e12c1d05e56d6d",
+     "size": 450908
+    },
+    {
+     "url": "https://f-droid.org/repo/com.gitlab.ardash.appleflinger.android/en-US/phoneScreenshots/M_1_3.png",
+     "sha256": "d5c894533ac5c4149293cc392624873a979839198cdcb1a70e5d2431a94a014c",
+     "size": 351514
+    },
+    {
+     "url": "https://f-droid.org/repo/com.gitlab.ardash.appleflinger.android/en-US/phoneScreenshots/M_1_4.png",
+     "sha256": "6d3414240650ad829dff65609aaa0c21303df97b46de3e5bf8c7b6e76d93f1a9",
+     "size": 368983
+    },
+    {
+     "url": "https://f-droid.org/repo/com.gitlab.ardash.appleflinger.android/en-US/phoneScreenshots/M_1_5.png",
+     "sha256": "f69bdf91b059f34b4cda54a2f944215b6c26f0e56c6be2173dd7c0e71ca2374b",
+     "size": 425158
+    }
+   ],
+   "news": "removed some slingshot-platforms that obstructed in normal gameplay",
+   "version": "1.6.1",
+   "code": 1006001,
+   "signers": [
+    "f572db59c31d9ac980ca20b0bfe7b51a1be9f3762a46bee7562ed7e2e0d2ccfc"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.gitlab.ardash.appleflinger.android_1006001.apk",
+    "sha256": "ed44fd844d7ce7afa84f7902b68233b08a6b82c137de117bcf6ad19c1fa4ef6f",
+    "size": 11081961
+   }
+  },
+  {
+   "package": "com.serwylo.retrowars",
+   "name": "Super Retro Mega Wars",
+   "by": "Peter Serwylo",
+   "summary": "Play retro games against each other in any combination.",
+   "about": "Enjoy retro games? Enjoy multiplayer games? Ever wanted to play one retro game against a different game in real time?\n\nWelcome to Super Retro Mega Wars!\n\nPlay against your friends, with each of you can competing by playing a different game. Score points in your game and every other game will be handicapped in their own unique way. But watch out, as others score, your game will become more difficult too.\n\nSix different single and multi-player versions of games based on classic retro titles, with more in the pipeline!\n\nNo ads. No in game purchases. Just retro games and good times.\n\nAny feedback is very welcome at GitHub.\n\nKnown limitations:\n\n* Thorough play testing required to balance the games and identify and remove bugs from the server.\n* Untested on multiple screen sizes.\n\nPlease support further development at GitHub sponsors or Liberapay.",
+   "category": "Games",
+   "license": "GPL-3.0-only",
+   "page": "https://f-droid.org/packages/com.serwylo.retrowars/",
+   "icon": {
+    "url": "https://f-droid.org/repo/com.serwylo.retrowars/en-US/icon_Qg7W0cKliOAjfHCK8H-7eZz69LulJFZ117nZE2A4YmE=.png",
+    "sha256": "420ed6d1c2a588e0237c708af07fbb799cfaf4bba5245675d7b9d91360386261",
+    "size": 189804
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/com.serwylo.retrowars/en-US/featureGraphic_PemwPHqaQOZ_d0wpCS_W6B45Bcra82lNpJlLxuz6TtE=.png",
+    "sha256": "3de9b03c7a9a40e67f774c29092fd6e81e3905cadaf3694da4994bc6ecfa4ed1",
+    "size": 31850
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/com.serwylo.retrowars/en-US/phoneScreenshots/01_in_game.png",
+     "sha256": "c56b16b4f6068a72e5bf82469c0af3557bd68c0ed88e5e2abc69d5b9687a27b8",
+     "size": 138695
+    },
+    {
+     "url": "https://f-droid.org/repo/com.serwylo.retrowars/en-US/phoneScreenshots/02_game_select.png",
+     "sha256": "6cba488da473ef9d59325bc661bfdde0d17d13a9d7dea5aef4716927a66a34dd",
+     "size": 380516
+    },
+    {
+     "url": "https://f-droid.org/repo/com.serwylo.retrowars/en-US/phoneScreenshots/03_multiplayer_lobby.png",
+     "sha256": "6876de577e0cb85274d2fca52771fa59b1521aea339d8d4e375b7220b59874da",
+     "size": 53766
+    },
+    {
+     "url": "https://f-droid.org/repo/com.serwylo.retrowars/en-US/phoneScreenshots/04_game_a.png",
+     "sha256": "4d1fc1f57e2049c32392ded8bfee7a6dc8270ff0f6dab00b19abef020e135c92",
+     "size": 157873
+    },
+    {
+     "url": "https://f-droid.org/repo/com.serwylo.retrowars/en-US/phoneScreenshots/04_game_b.png",
+     "sha256": "fe7ed735fc47518c18e31d2cb9f134ece6b6524d4924784b631fe5c8a2d96a16",
+     "size": 115329
+    },
+    {
+     "url": "https://f-droid.org/repo/com.serwylo.retrowars/en-US/phoneScreenshots/04_game_c.png",
+     "sha256": "183f47d0863705d50a13763798ad7ee5ddc934ad400ba35861270d219eb3a08c",
+     "size": 111189
+    }
+   ],
+   "news": "Translations:\n * New translation: Czech (thanks @Fjuro).\n * Updated various translations.\n\nMisc:\n * Bump target SDK\n\nWant to see this game in your language? Please join us on Weblate to contribute a translation.",
+   "version": "0.32.5",
+   "code": 70,
+   "signers": [
+    "1f69b6ad3b9042188edfffed0fee79e7cdd879408764b10f083ab1a9f0c9f780"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.serwylo.retrowars_70.apk",
+    "sha256": "8886269ac43e8f2f7f884fa1db8e2e7c1694db6cbc26311fe2323cef845eb3ec",
+    "size": 15364501
+   }
+  },
+  {
+   "package": "org.moire.opensudoku",
+   "name": "Open Sudoku",
+   "by": "Open Sudoku developers",
+   "summary": "Open Sudoku is an Open Source Sudoku game.",
+   "about": "Open Sudoku is an Open Source Sudoku game.\n\nFeatures:\n\t• Without ads\n\t• Puzzles can be downloaded from web, entered by hand or generated on the project's homepage\n\t• Game stats (time spent, mistakes)\n\t• Next step hints with multiple strategies suggestions\n\t• Import to and export from a file\n\t• Visual themes including custom theme editor\n\t• Several input modes (finger-friendly numpad, popup, keyboard etc.)\n\t• Secondary pencil marks\n…and much more.\n\nMore information (including how to report ideas and issues) can be found on the project's home page: http://opensudoku.moire.org.",
+   "category": "Games",
+   "license": "GPL-3.0-or-later",
+   "page": "https://f-droid.org/packages/org.moire.opensudoku/",
+   "icon": {
+    "url": "https://f-droid.org/repo/org.moire.opensudoku/en-US/icon_bsqk6CwD3zJMF59UMK0v4STUwLUbabQG2iWXX2ZF6ds=.png",
+    "sha256": "6ecaa4e82c03df324c179f5430ad2fe124d4c0b51b69b406da25975f6645e9db",
+    "size": 9165
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/org.moire.opensudoku/en-US/featureGraphic_G9EdQ_7M2aROpnfSKGdtS9RCDhoLtPHq1y6kuQd5hLA=.png",
+    "sha256": "1bd11d43feccd9a44ea677d228676d4bd4420e1a0bb4f1ead72ea4b9077984b0",
+    "size": 132472
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/org.moire.opensudoku/en-US/phoneScreenshots/1_en-US.png",
+     "sha256": "cafe3b0cbdb5b81812981e9ffc5a8861488a920a6fd241ee6cb6d72c884a98f9",
+     "size": 198609
+    },
+    {
+     "url": "https://f-droid.org/repo/org.moire.opensudoku/en-US/phoneScreenshots/2_en-US.png",
+     "sha256": "8d7ead596c71c0f854ee7c8c0f50ee4fbe630eccd2800b0bfbb298e4aa612ca9",
+     "size": 168807
+    },
+    {
+     "url": "https://f-droid.org/repo/org.moire.opensudoku/en-US/phoneScreenshots/3_en-US.png",
+     "sha256": "ccec95758c0d5d0f22468eb0bdef3fdd31a7090ceffd948360a4609b28852f05",
+     "size": 179424
+    },
+    {
+     "url": "https://f-droid.org/repo/org.moire.opensudoku/en-US/phoneScreenshots/4_en-US.png",
+     "sha256": "45bc078f261eb91aa45ad0c80f96eb5e31082479425e18c38c4cbde5099d0351",
+     "size": 134108
+    },
+    {
+     "url": "https://f-droid.org/repo/org.moire.opensudoku/en-US/phoneScreenshots/5_en-US.png",
+     "sha256": "8a7639846d56ea387ec54b62f7398f36cd04e2c52754c5a733bc4265e30f011d",
+     "size": 128830
+    },
+    {
+     "url": "https://f-droid.org/repo/org.moire.opensudoku/en-US/phoneScreenshots/6_en-US.png",
+     "sha256": "3848fb9d3b090a5ca5f9288297b0399c13e06634880e8e4e5650b3251ed45a32",
+     "size": 189280
+    }
+   ],
+   "news": "- Fixed puzzle scanning support for x86_64 devices with 16 KB memory pages [Bart Uliasz]",
+   "version": "5.0.6",
+   "code": 20261215,
+   "signers": [
+    "a54ce29ebb02fcb9b478620572f7c4dd39b903736fe6199687471ba729f4613a"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.moire.opensudoku_20261215.apk",
+    "sha256": "729b877415f6b04bf40a057ea7567f3c84fbdffe98ce11ce8ea2761a79188365",
+    "size": 62217874
+   }
+  },
+  {
+   "package": "net.sourceforge.solitaire_cg",
+   "name": "SolitaireCG",
+   "summary": "Solitaire Card Games",
+   "about": "Play Klondike (regular solitaire), Spider, Freecell, Forty Thieves and more.  Free software, no ads, and no device permissions required.\n\nFeatures include multi-level undo, animated card movement, statistics/score tracking, and large card art option.\n\nCard Games include:\n\n* Forty Thieves\n* Freecell - build by alternate color\n* Double Freecell - 2 decks\n* Baker's Game - build by suit\n* Golf - no build on king, wrap cards\n* Klondike (regular solitaire) - unlimited passes through deck, deal 3 or 1 card\n* Vegas Solitaire - one pass through deck, deal 1 or 3 cards\n* Spider - four suits\n* Tarantula - two suits\n* Black Widow - one suit\n* TriPeaks - no build on king, wrap cards\n\nSolitaireCG is an adaptation of Ken Magic's \"Solitaire\" for devices with few hardware buttons.\n\nChanges against the original Ken Magic solitaire-for-android fix bugs, add games and portrait mode, and enable card dealing and playability in spider.  New hi-res graphics have been added to the original card graphics to take advantage of today's larger, higher resolution screens.\n\nSee News for changes against the original code, and project updates.",
+   "category": "Games",
+   "license": "Apache-2.0",
+   "page": "https://f-droid.org/packages/net.sourceforge.solitaire_cg/",
+   "icon": {
+    "url": "https://f-droid.org/repo/net.sourceforge.solitaire_cg/en-US/icon_V_2dbktkIznk0v7SI2z1bqLgkm4RTetOtRM6nu8H4_A=.png",
+    "sha256": "57fd9d6e4b642339e4d2fed2236cf56ea2e0926e114deb4eb5133a9eef07e3f0",
+    "size": 29375
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/net.sourceforge.solitaire_cg/en-US/featureGraphic_IBUHLzBlR_cfMzfFxZyx2zk0pFN1gNSE7o7ZkdR9s8k=.png",
+    "sha256": "2015072f306547f71f3337c5c59cb1db3934a4537580d484ee8ed991d47db3c9",
+    "size": 58758
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/net.sourceforge.solitaire_cg/en-US/phoneScreenshots/1-solitairecg-klondike.png",
+     "sha256": "93587b88fa05233d69d512a67528ce21db4aa9ffb88d83ef0a2ceaf6d14ac156",
+     "size": 112325
+    },
+    {
+     "url": "https://f-droid.org/repo/net.sourceforge.solitaire_cg/en-US/phoneScreenshots/2-solitairecg-forty-thieves-with-large-card-art.png",
+     "sha256": "f2a1e70d7288f7972398b323968c3f7b8342b3752e340ba75d2e90d79cec371b",
+     "size": 103432
+    },
+    {
+     "url": "https://f-droid.org/repo/net.sourceforge.solitaire_cg/en-US/phoneScreenshots/3-solitairecg-freecell.png",
+     "sha256": "3d65064e1eff4d0c27b53211ac3e132527e8a097daecabaf526cbc8294564674",
+     "size": 167018
+    }
+   ],
+   "news": "Changes with Release v4.1 on Apr 27, 2025\n\n* Add Double Freecell game as implemented by Neil Burgin",
+   "version": "4.1",
+   "code": 4010,
+   "signers": [
+    "2698bcbaef8cf9162406e4f49290989e2271648bc51dd6c5698ae60607e8271d"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/net.sourceforge.solitaire_cg_4010.apk",
+    "sha256": "39411dd82b0f2b274ef803f48d501fc102ab10bcb19bb7894433d17454765825",
+    "size": 552677
+   }
+  },
+  {
+   "package": "dev.lonami.klooni",
+   "name": "1010! Klooni",
+   "summary": "A libGDX game based on 1010",
+   "about": "Introducing Klooni\n------------------\n\n1010! Klooni is a free, libre and open source klooni of\nthe original minimalistic puzzle game by Gram Games.\n\nFill Up the Board\n-----------------\n\nDrag the pieces on the board and try to clear as many\nstrips as you can! Beware though, it is not that easy o:)\n\nHack It\n-------\n\nMake the game yours! Collaborate! Add new themes, pieces,\nsounds or even explosions!\n\nHave Fun :)\n-----------\n\nOverall, remember to have fun while playing the game. Also\nshare the love with the original developers if you like it!",
+   "category": "Games",
+   "license": "GPL-3.0-or-later",
+   "page": "https://f-droid.org/packages/dev.lonami.klooni/",
+   "icon": {
+    "url": "https://f-droid.org/repo/icons/dev.lonami.klooni.860.png",
+    "sha256": "407750b65c292d2cd676bc7b611063fe682fecc90193e9e6af310948686a6585",
+    "size": 2425
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/dev.lonami.klooni/en-US/phoneScreenshots/1-game.jpg",
+     "sha256": "bf4f51c81c6932c9aa36df546babbfc7690d57a8a4c85c5687c972ac4b7f1982",
+     "size": 32027
+    },
+    {
+     "url": "https://f-droid.org/repo/dev.lonami.klooni/en-US/phoneScreenshots/2-pause.jpg",
+     "sha256": "864a30d37f870647a001975aa4ec2b0c8c56bb951191766b4ec58d51d99b7d1b",
+     "size": 36195
+    },
+    {
+     "url": "https://f-droid.org/repo/dev.lonami.klooni/en-US/phoneScreenshots/3-themes.jpg",
+     "sha256": "59e8f4fa995f9c2f8772a79e7867c930bc211d53089f34ad3b3d01e26283f341",
+     "size": 46551
+    }
+   ],
+   "version": "0.8.6",
+   "code": 860,
+   "signers": [
+    "ffd3fddf93a87e5c661bfcc5df4116e672f1f5f9e685c3deb520691c045fa60c"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/dev.lonami.klooni_860.apk",
+    "sha256": "55641cdb5dba7f30c1d229cf8a34f390a8ff6b3f60cdff9b45d277919f33ce24",
+    "size": 2735506
+   }
+  },
+  {
+   "package": "ch.logixisland.anuto",
+   "name": "Anuto TD",
+   "by": "LogixIsland.ch",
+   "summary": "Another Ugly Tower Defense",
+   "about": "Anuto is yet another tower defense game for android. It features astonishing\nhand-drawn graphics and a smooth gameplay.",
+   "category": "Games",
+   "license": "GPL-2.0-only",
+   "page": "https://f-droid.org/packages/ch.logixisland.anuto/",
+   "version": "0.13",
+   "code": 34,
+   "signers": [
+    "65197484d51b46703badc7ca3e45b3b3232fbfb483a6f5a20b5eff4e0583d5a5"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/ch.logixisland.anuto_34.apk",
+    "sha256": "3b57a70201d631d081ff480e8b958a6a7dd6fdc116d611bd1b66e76e3f06ccd9",
+    "size": 6297049
+   }
+  },
+  {
+   "package": "de.justquitstudios.fluttermcsweepy",
+   "name": "Flutter McSweepy",
+   "by": "Linda Koine, Eric Schricker, Marco Groß",
+   "summary": "A simple Minesweeper clone",
+   "about": "A simple Minesweeper clone",
+   "category": "Games",
+   "license": "GPL-3.0-or-later",
+   "page": "https://f-droid.org/packages/de.justquitstudios.fluttermcsweepy/",
+   "icon": {
+    "url": "https://f-droid.org/repo/de.justquitstudios.fluttermcsweepy/en-US/icon_ezrllwycI2iOABVOB1BOXqTkWl-tDr_FWqArhaaBGMU=.png",
+    "sha256": "7b3ae5970c9c23688e00154e07504e5ea4e45a5fad0ebfc55aa02b85a68118c5",
+    "size": 230094
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/de.justquitstudios.fluttermcsweepy/en-US/phoneScreenshots/flutter_01.png",
+     "sha256": "17b722a358e6b7cb30df1c84a6e6d19d9e52ac98c6d550ad822557608eedf04d",
+     "size": 79647
+    }
+   ],
+   "version": "1.1.0",
+   "code": 4,
+   "signers": [
+    "e43501a973d74c1a5c44bc26e69891eba08346b031f3c259e8585a43685f7eea"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/de.justquitstudios.fluttermcsweepy_4.apk",
+    "sha256": "c701af040deb2d3ae73c0cdc01a2dacbe637056e68f37e40dd1570c115258fde",
+    "size": 19700385
+   }
+  },
+  {
+   "package": "org.bobstuff.bobball",
+   "name": "BobBall",
+   "summary": "Jezzball style clone",
+   "about": "BobBall is a simple version of the old game Jezzball.\n\nFeatures:\n\n* Easy to play, hard to master\n* Infinite levels\n* Top scores table",
+   "category": "Games",
+   "license": "BSD-2-Clause",
+   "page": "https://f-droid.org/packages/org.bobstuff.bobball/",
+   "version": "1.17",
+   "code": 26,
+   "signers": [
+    "417e2b14847e9b15442c18cd391d888691b5770e347bad627c81a7180793936e"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.bobstuff.bobball_26.apk",
+    "sha256": "fd43009a7ffdfaf84963487e2b3502bef63775a4eedd60d7040da70e658b3241",
+    "size": 1305540
+   }
+  },
+  {
+   "package": "com.nicobrailo.pianoli",
+   "name": "PianOli",
+   "summary": "Baby game to keep your device safe from random baby-taps",
+   "about": "Have a baby curious about shiny tablets and phones? Use this app as a\nbaby-game and, more importantly, to prevent random taps of a baby from\ndoing anything you may not want. This app will show a small piano a baby\ncan use to explore sounds in a mobile device. At the same time, it will\nblock any naive attempts at closing the app. The back, home and apps-menu\nbuttons will be blocked, and Android's top menu won't be available. This\nensures a baby can't accidentally close the game, preventing any actions on\nthe device you may not want.",
+   "category": "Games",
+   "license": "GPL-3.0-only",
+   "page": "https://f-droid.org/packages/com.nicobrailo.pianoli/",
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/com.nicobrailo.pianoli/en-US/phoneScreenshots/01_keys.png",
+     "sha256": "00c430a757ae18f8aa914af8eaf6c41e999e22c2aa27987e8197c47b8aa4d41a",
+     "size": 7777
+    },
+    {
+     "url": "https://f-droid.org/repo/com.nicobrailo.pianoli/en-US/phoneScreenshots/01_keys_black_and_white.png",
+     "sha256": "97bbc881c67aa39b3c18054204015843f56c645de6b3b6cc4ff1077666b38e5a",
+     "size": 7655
+    },
+    {
+     "url": "https://f-droid.org/repo/com.nicobrailo.pianoli/en-US/phoneScreenshots/02_config.png",
+     "sha256": "6e52e31206955fe56d82f16e182bab5b46df1d4f97a35a0d30a5477bce0e1806",
+     "size": 143276
+    },
+    {
+     "url": "https://f-droid.org/repo/com.nicobrailo.pianoli/en-US/phoneScreenshots/03_keys_pastel.png",
+     "sha256": "abc0479daaf777e6a9fbfdebc0c0a8270b0f7af30631cb372cdccc81fff71a4f",
+     "size": 7759
+    },
+    {
+     "url": "https://f-droid.org/repo/com.nicobrailo.pianoli/en-US/phoneScreenshots/03_keys_rainbow.png",
+     "sha256": "4aa912e937ddda2d05344cfcc9b6642f83ec9e555361fa2d55360dad3438b13e",
+     "size": 7775
+    }
+   ],
+   "news": "New features:\n * Optional setting to disable app pinning, so PianOli can be used without locking the device\n\nImprovements:\n * More natural multi-touch behaviour when several keys are pressed at once\n * Unlock sequence now waits briefly before opening settings, reducing accidental triggers\n * Targets latest Android SDK\n * Internal rendering rewrite for better compatibility\n\nTranslations:\n * New Portuguese, Russian, Tamil translations. Updated Spanish.\n\nWant to help contribute or translate PianOli",
+   "version": "1.27",
+   "code": 27,
+   "signers": [
+    "f670c9407cbe7cee3e26ed29cbb82a700c49e993759498b6eb97c1f277feb5d9"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.nicobrailo.pianoli_27.apk",
+    "sha256": "45ae187fffe912503f2af1afa5d891f256bf091627bc587b72b0ef547c165da2",
+    "size": 7268614
+   }
+  },
+  {
+   "package": "com.nesbox.tic",
+   "name": "TIC-80",
+   "by": "Vadim Grigoruk (Nesbox)",
+   "summary": "Make, play and share tiny games",
+   "about": "TIC-80 is a fantasy video game console for making,\nplaying, and sharing games on a limited platform\nthat mimics the 8-bit systems of the 1980s.\nIt has built-in code, sprite, map, music, and sound\neffect editors, as well as a command line interface\nthat allow users to develop and edit games within\nthe console.\n\nThe games made in TIC-80 can be exported as virtual\ngame cartridges and bundled for different platforms.\nIt supports programming languages including JavaScript,\nMoonScript, Lua, Ruby, Wren, Fennel, Squirrel and D.",
+   "category": "Games",
+   "license": "MIT",
+   "page": "https://f-droid.org/packages/com.nesbox.tic/",
+   "version": "1.01.00",
+   "code": 10100,
+   "signers": [
+    "3df5526142254bed90c8ff73c7f6891393551ee47ba05cb806a7bac28baea979"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.nesbox.tic_10100.apk",
+    "sha256": "42c078a05dedcef2fad5ba608db8240cb751598b49714217b0f67cb219f28f69",
+    "size": 7639897
+   }
+  },
+  {
+   "package": "com.ichi2.anki",
+   "name": "AnkiDroid",
+   "by": "AnkiDroid Open Source Team",
+   "summary": "Memorize anything with AnkiDroid!",
+   "about": "AnkiDroid lets you learn flashcards very efficiently by showing them just before you will forget. It is fully compatible with the spaced repetition software Anki (including synchronization), which is available for Windows, Linux and macOS.\n\nStudy all sorts of things wherever and whenever you want. Make good use of idle times on bus trips, in supermarket queues or any other waiting situation!\n\nCreate your own flashcard decks or download free decks compiled for many languages and topics (more than 6000 available).\n\nAdd material through the desktop application Anki or directly through AnkiDroid. The application even supports adding material automatically from a dictionary!\n\n★ Key features:\n - supported flashcard contents: text, images, sounds, video, mathjax, LaTeX\n - spaced repetition\n - text-to-speech integration\n - more than 6000 premade decks\n - progress widget\n - detailed statistics\n - syncing with AnkiWeb\n - open source\n\n★ Additional features:\n - write answers (optional)\n - whiteboard\n - card editor/adder\n - card browser\n - tablet layout\n - import existing collection files\n - dictionary integration (ColorDict, GoldenDict, Leo.org, Aedict, diverse web dictionaries)\n - add cards by intent from other applications like dictionaries\n - custom font support\n - full backup system\n - navigation by swipe, tap, shake\n - fully customisable\n - dynamic deck handling\n - night mode\n - dozens of localisations\n - all previous AnkiDroid versions can be downloaded from the website\n\nNOTE:\nOpt-in synchronization uses the non-libre AnkiWeb service by default, but this can be changed in the settings to use an instance of the unofficial Anki Sync Server).\n\nOpt-in / off-by-default crash reporting will send data to a private / AnkiDroid open source team controlled crash reporting server if enabled. This data is only used to help fix crash bugs.\n\nOpt-in / off-by-default analytics will send data to Google Analytics via an an open-source implementation of the analytics API if enabled. This data is only used to focus developer efforts on popular features.",
+   "category": "Productivity",
+   "license": "AGPL-3.0-or-later",
+   "page": "https://f-droid.org/packages/com.ichi2.anki/",
+   "icon": {
+    "url": "https://f-droid.org/repo/com.ichi2.anki/en-US/icon_VE0ysf8rdK-8bnOG2EmdljR6CgRc0tru3v1tCFCTy0c=.png",
+    "sha256": "544d32b1ff2b74afbc6e7386d8499d96347a0a045cd2daeedefd6d085093cb47",
+    "size": 49914
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/com.ichi2.anki/en-US/featureGraphic_XcwE3CrUPWkhRLh6V2vAVvuRAFp5XKgo6lRPSwZFGdk=.png",
+    "sha256": "5dcc04dc2ad43d692144b87a576bc056fb91005a795ca828ea544f4b064519d9",
+    "size": 106857
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/com.ichi2.anki/en-US/phoneScreenshots/1.png",
+     "sha256": "e6fc143ca1d4117a92f4128ef4c1b3e17cc6b16941d234d116b89a3c4d5552b0",
+     "size": 446475
+    },
+    {
+     "url": "https://f-droid.org/repo/com.ichi2.anki/en-US/phoneScreenshots/2.png",
+     "sha256": "7075c144c7f100b2f05ed7fdc5433694450006a2c2dafe6d211ab9e1bddd8d24",
+     "size": 334460
+    },
+    {
+     "url": "https://f-droid.org/repo/com.ichi2.anki/en-US/phoneScreenshots/3.png",
+     "sha256": "e329a4aab52c0fd8685fe53b31157dd4cad7e579d38e27c8eb37bb9da6fe7b5e",
+     "size": 350623
+    },
+    {
+     "url": "https://f-droid.org/repo/com.ichi2.anki/en-US/phoneScreenshots/4.png",
+     "sha256": "a13e650acbff3732f3f3a652eb032d76e54d28d6bfde8265524985468b81f142",
+     "size": 493680
+    }
+   ],
+   "version": "2.25.3",
+   "code": 225033003,
+   "signers": [
+    "24a3d4756c62dd69c86df69aa7fa327b2a6bf55f55c4a1749f99bd1da75906bb"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.ichi2.anki_225033003.apk",
+    "sha256": "55410a07397a0e15e7096e61dde41ca03ab88ebf38754cff0cdf00ad91b7b258",
+    "size": 41336958
+   }
+  },
+  {
+   "package": "net.cozic.joplin",
+   "name": "Joplin",
+   "summary": "A note taking and to-do app with sync between Linux, macOS, Windows, and mobile",
+   "about": "Note: This release can lag significantly behind the official release which can be an issue when a timely update is needed. It may be less secure because the app might have a known security vulnerability for several days, even if the official app has been patched. It does not have camera capabilities nor location functions. Issues with this version might be raised on https://gitlab.com/fdroid/fdroiddata for user @muelli\n\nJoplin is a note taking and to-do application, which can handle a large number of notes organised into notebooks. The notes are searchable, can be copied, tagged and modified either from the applications directly or from your own text editor. The notes are in Markdown format.\n\nNotes exported from Evernote and other applications can be imported into Joplin, including the formatted content (which is converted to Markdown), resources (images, attachments, etc.) and complete metadata (geolocation, updated time, created time, etc.). Plain Markdown files can also be imported.\n\nThe notes can be securely synchronised using end-to-end encryption with various cloud services including Nextcloud, Dropbox, OneDrive and Joplin Cloud.\n\nFull text search is available on all platforms to quickly find the information you need. The app can be customised using plugins and themes, and you can also easily create your own.\n\nThe application is available for Windows, Linux, macOS, Android and iOS. A Web Clipper, to save web pages and screenshots from your browser, is also available for Firefox and Chrome.",
+   "category": "Productivity",
+   "license": "MIT",
+   "page": "https://f-droid.org/packages/net.cozic.joplin/",
+   "icon": {
+    "url": "https://f-droid.org/repo/net.cozic.joplin/en-US/icon_4ZwOYOFQVDhqRaKMUYxpj6hJJLijV8EYZJ7gWBML6ZM=.png",
+    "sha256": "e19c0e60e15054386a45a28c518c698fa84924b8a357c118649ee058130be993",
+    "size": 3257
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/net.cozic.joplin/en-US/phoneScreenshots/01.png",
+     "sha256": "01e5c0658fbbd81988fd11f0da33edf2ef116ac3a214dd16e59591e2939b4e8e",
+     "size": 285810
+    },
+    {
+     "url": "https://f-droid.org/repo/net.cozic.joplin/en-US/phoneScreenshots/02.png",
+     "sha256": "7a71631afa4d1f2211076db70bfec33ad4a1e9b29b371ff41e637c1871894490",
+     "size": 78076
+    }
+   ],
+   "version": "3.7.14",
+   "code": 2097823,
+   "signers": [
+    "48a1cf9201b9079a6e0d5b33693e496db3c5cbec64a85afccd75e16d7a6cd54d"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/net.cozic.joplin_2097823.apk",
+    "sha256": "e5139520d9d7d735389f2c85fc0f527ac2b9f2c7e9abfa59a66b1021cccb8e1f",
+    "size": 155073833
+   }
+  },
+  {
+   "package": "com.adilhanney.saber",
+   "name": "Saber",
+   "by": "Adil Hanney",
+   "summary": "The notes app built for handwriting",
+   "about": "Saber is the notes app built for handwriting.\n\nIt's designed to be as simple and intuitive as possible, while still delivering unique features that you'll actually use. Additionally, Saber is available across all your devices, large and small, and syncs between them seamlessly.\n\nNotably, it can invert your notes when you're in dark mode. This allows you to write with white ink on a black background, which is much easier on the eyes in low-light environments like when the teacher turns off the lights in class.\nImages and PDFs are also inverted, so you can still use a digital printout or a textbook without the fuss.\n\nSaber uses a dual-password system to protect your notes from anyone but you, even if they have complete control over the server. You can safely store your notes on the official Saber server, another server, or even host your own!\n\nThe app is completely open-source so that anyone can view the source code and see exactly what it's doing and how it handles your data. Many other note-taking apps are closed-source and proprietary, meaning that their inner workings are a mystery to the public.\n\nAs someone who studies maths, highlighting multi-line equations was always a hassle with other apps, where the highlighter would change color when it overlapped with itself. Another problem I had was that in some apps, the highlighter would render on top of the text, fading it out and making it hard to read.\nSaber's highlighter has no such issues. It utilizes canvas compositing to render the highlighter in a way that is consistent with/better than traditional paper, where it handles overlaps and maintains color consistency.\n\nSaber has everything you need to keep your notes organized. Create folders inside folders inside folders to your heart's content with no limit on the number of nested folders. And even though a note may be buried deep within a nested folder, you can still access it easily with your most recent notes always available on the home screen.\n\nDiscover a whole new way to capture and organize your thoughts with Saber. Whether you're a student, professional, or creative mind, Saber is your trusted companion for digital handwriting. Download now and let your ideas flow freely!",
+   "category": "Productivity",
+   "license": "GPL-3.0-only",
+   "page": "https://f-droid.org/packages/com.adilhanney.saber/",
+   "icon": {
+    "url": "https://f-droid.org/repo/com.adilhanney.saber/en-US/icon_UUwDbjN3ATfP5KaLCDsrxueCTUCp96iXB401Y-Qalog=.png",
+    "sha256": "514c036e33770137cfe4a68b083b2bc6e7824d40a9f7a897078d3563e41a9688",
+    "size": 34539
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/com.adilhanney.saber/en-US/phoneScreenshots/1_home.png",
+     "sha256": "a06be80a2678331b091e82a833cd1108a47c6fac772505d87d323de0fd4236c5",
+     "size": 1560051
+    },
+    {
+     "url": "https://f-droid.org/repo/com.adilhanney.saber/en-US/phoneScreenshots/2_editor.png",
+     "sha256": "429a00dacf3f632735ee548dc0de9fe6b0f64bbc927a0bb155f25165cffd24cd",
+     "size": 346429
+    },
+    {
+     "url": "https://f-droid.org/repo/com.adilhanney.saber/en-US/phoneScreenshots/3_login.png",
+     "sha256": "86addbd88dad6f7c4d293b74817c79f341ca69b2f3159d3e3b60879577dc0769",
+     "size": 203821
+    },
+    {
+     "url": "https://f-droid.org/repo/com.adilhanney.saber/en-US/phoneScreenshots/4_settings.png",
+     "sha256": "cea636db39ad36b400d8294a74115c1e6c349fe113b7726b15af5d3d804b15e3",
+     "size": 200043
+    },
+    {
+     "url": "https://f-droid.org/repo/com.adilhanney.saber/en-US/phoneScreenshots/editor.png",
+     "sha256": "f22512031aa7a85302472060937faf61b6275a0f25d0f0095f40d9a886022e14",
+     "size": 1045178
+    },
+    {
+     "url": "https://f-droid.org/repo/com.adilhanney.saber/en-US/phoneScreenshots/home.png",
+     "sha256": "e750d6f4fe99884f1364364c83865588ef51c625fc548163b01d30663edc0398",
+     "size": 1695273
+    }
+   ],
+   "version": "1.37.1",
+   "code": 1370102,
+   "signers": [
+    "07cbce38536206e629fecb4ef14fc66861ca0965556878ad6b636d77a6ab895a"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.adilhanney.saber_1370102.apk",
+    "sha256": "1ffa80ce2a7adf8d7116a575778dce23c99ec64c0c11a34d9760e713b96b2410",
+    "size": 40228316
+   }
+  },
+  {
+   "package": "org.fossify.notes",
+   "name": "Fossify Notes",
+   "by": "Fossify",
+   "summary": "To do list widget with a notebook organizer, checklist, simple shopping list",
+   "about": "Introducing Fossify Notes – your ultimate tool for effortless note-taking, organization, and planning. Simplify your life with this intuitive organizer designed to streamline your tasks and ideas effortlessly.\n\n🗒️ SIMPLE NOTE-TAKING:\nFossify Notes lets you quickly jot down shopping lists, address reminders, or brilliant startup ideas with just a tap. Say goodbye to clutter and hello to efficient note creation. No more fussing over complex setups.\n\n📋 REMARKABLE ORGANIZATION:\nStay on top of your duties with ease using Fossify Notes' simple-to-use organizer and colorful note-taking widget. Never forget crucial information or shopping lists again – it's all at your fingertips.\n\n💾 AUTOMATIC SAVING:\nForget about losing your work. Fossify Notes automatically saves your edits, ensuring that your changes are always preserved. Create multiple independent notes and lists effortlessly.\n\n🖼️ CUSTOMIZABLE WIDGET:\nAccess your lists and manage your to-do tasks in a flash with Fossify Notes' customizable widget. Enjoy seamless organization on the go with just a tap.\n\n🚫 AD-FREE AND PRIVACY-FOCUSED:\nEnjoy a clutter-free experience with Fossify Notes – no ads or unnecessary permissions. Fossify Notes operates offline without internet permission ensuring a stable and secure environment for your notes.\n\n🔓 OPEN-SOURCE FREEDOM:\nFossify Notes is fully open-source, offering customizable colors and providing transparency and flexibility for users. Experience the freedom of customization and peace of mind with a community-driven note-taking solution.\n\nExperience the simplicity and efficiency of note-taking with Fossify Notes. Download now and unlock the power of organized thinking.\n\nExplore more Fossify apps: https://www.fossify.org\nOpen-Source Code: https://www.github.com/FossifyOrg\nJoin the community on Reddit: https://www.reddit.com/r/Fossify\nConnect on Telegram: https://t.me/Fossify",
+   "category": "Productivity",
+   "license": "GPL-3.0-only",
+   "page": "https://f-droid.org/packages/org.fossify.notes/",
+   "icon": {
+    "url": "https://f-droid.org/repo/org.fossify.notes/en-US/icon_kEEs7KNI8HGTavwTVK1l2bC02mkgB5LAdWTi54Z6Psc=.png",
+    "sha256": "90412ceca348f071936afc1354ad65d9b0b4da69200792c07564e2e7867a3ec7",
+    "size": 11310
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/org.fossify.notes/en-US/featureGraphic_e-LMmnU3_EyZBnsdQQAsd37RdE2a-mlQatZqvVXWJec=.png",
+    "sha256": "7be2cc9a7537fc4c99067b1d41002c777ed1744d9afa69506ad66abd55d625e7",
+    "size": 349681
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/org.fossify.notes/en-US/phoneScreenshots/1_en-US.png",
+     "sha256": "f4112b557a033a06fa81c0a4f1ada46df8e9d41606243bd4adaf6277b9207e15",
+     "size": 228266
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.notes/en-US/phoneScreenshots/2_en-US.png",
+     "sha256": "156effdf1f6bc54066900180da4b2c48d1754bd756878bb2f5dce153880dda41",
+     "size": 98884
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.notes/en-US/phoneScreenshots/3_en-US.png",
+     "sha256": "46e2ea77464c6ad5b45ba3546e632bd36a795791a016e3c9579e0d0b2066a7ff",
+     "size": 2285513
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.notes/en-US/phoneScreenshots/4_en-US.png",
+     "sha256": "4588c0e999addf1612885ff1095373057c74c58a2f59915c7c9342349cf1ff7a",
+     "size": 111823
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.notes/en-US/phoneScreenshots/5_en-US.png",
+     "sha256": "48f9b1b87b2148e1ce73f510b4074171073a98f2d23d4100b6c5a08cb04eea93",
+     "size": 109554
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.notes/en-US/phoneScreenshots/6_en-US.png",
+     "sha256": "bb57851571bb55c33a3c8b8f368efe5a8318bf54551299f827dccb2c13d55c75",
+     "size": 65808
+    }
+   ],
+   "news": "Added:\n\n• Added support for custom fonts\n\nChanged:\n\n• Checklists are now shared as plain text\n• Disabled touch outside the checklist dialog to prevent loss of content\n• Updated translations\n\nFixed:\n\n• Fixed inconsistent checklist sorting when the \"Move checked items to the bottom\" option is enabled",
+   "version": "1.7.0",
+   "code": 13,
+   "signers": [
+    "affdb124d3f4720c2f98dbca9eacba0514fba4306e20a2786c861c3c0d6ff292"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.fossify.notes_13.apk",
+    "sha256": "5a56e0e39cc488e1f3b947d3801006d3b7450ec73c67f03195c64c5fd3b6bced",
+    "size": 9528948
+   }
+  },
+  {
+   "package": "org.wikipedia",
+   "name": "Wikipedia",
+   "by": "Wikimedia",
+   "summary": "The official app for Wikipedia, the world’s largest source of information.",
+   "about": "The best Wikipedia experience on your Mobile device. Ad-free and free of charge, forever. With the official Wikipedia app, you can search and explore 40+ million articles in 300+ languages, no matter where you are.\n\n== Why you'll love the this app ==\n\n1. It's free and open\nWikipedia is the encyclopedia that anyone can edit. Articles on Wikipedia are freely licensed and the app code is 100% open source. The heart and soul of Wikipedia is a community of people working to bring you unlimited access to free, reliable and neutral information.\n\n2. No ads\nWikipedia is a place to learn, not a place for advertising. This app is made by the Wikimedia Foundation, a nonprofit organization that supports and operates Wikipedia. We provide this service in the pursuit of open knowledge that’s always ad-free and never tracks your data.\n\n3. Read in your language\nSearch 40 million articles in over 300 languages in the world’s largest source of information. Set your preferred languages in the app and easily switch between them when browsing or reading.\n\n4. Use it offline\nSave your favorite articles and read Wikipedia offline with “My lists“. Name lists as you like and collect articles across different languages. Saved articles and reading lists are synced across all your devices and are available even when you do not have internet connectivity.\n\n5. Attention to detail and night mode\nThe app embraces Wikipedia’s simplicity and adds delight to it. A beautiful and distraction-free interface lets you focus on the essential: reading articles. With text size adjustment and themes in pure black, dark, sepia or light, you can choose the most pleasant reading experience for you.\n\n== Broaden your horizon with these features ==\n\n1. Customize your Explore feed\n\"Explore\" lets you see recommended Wikipedia content including current events, popular articles, captivating freely-licensed photos, events on this day in history, suggested articles based on your reading history, and more.\n\n2. Find and search\nQuickly find what you're looking for by searching within articles or with the search bar at the top of the app. You can even search using your favorite emojis or voice-enabled search.\n\n== We'd love your feedback ==\n\n1. To send feedback from the app:\nIn the menu, press \"Settings\", then, in the \"About\" section, tap \"Send app feedback\".\n\n2. If you have experience with Java and the Android SDK, then we look forward to your contributions! More info: https://mediawiki.org/wiki/Wikimedia_Apps/Team/Android/App_hacking\n\n3. Explanation of permissions needed by the app: https://mediawiki.org/wiki/Wikimedia_Apps/Android_FAQ#Security_and_Permissions\n\n4. Privacy policy: https://m.wikimediafoundation.org/wiki/Privacy_policy\n\n5. Terms of Use: https://m.wikimediafoundation.org/wiki/Terms_of_Use\n\n6. About the Wikimedia Foundation:\nThe Wikimedia Foundation is a charitable nonprofit organization that supports and operates Wikipedia and the other Wiki projects. It is funded mainly through donations. For more information, please visit our website: https://wikimediafoundation.org/",
+   "category": "Productivity",
+   "license": "Apache-2.0",
+   "page": "https://f-droid.org/packages/org.wikipedia/",
+   "icon": {
+    "url": "https://f-droid.org/repo/org.wikipedia/en-US/icon_Z9wprwa6ZGVuIVGDvXIrqKTMPNP-9xliVcQ9RN9eOvs=.png",
+    "sha256": "67dc29af06ba64656e215183bd722ba8a4cc3cd3fef7196255c43d44df5e3afb",
+    "size": 17375
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/org.wikipedia/en-US/featureGraphic_dxv3SzKJjgChO_rPJaDWtLJTTrtLExDAYriG8ih02cs=.png",
+    "sha256": "771bf74b32898e00a13bfacf25a0d6b4b2534ebb4b1310c062b886f22874d9cb",
+    "size": 126704
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/org.wikipedia/en-US/phoneScreenshots/1_en-US.png",
+     "sha256": "2315a2fe50b8e534c796674a27891269de3db2ff4a221c7764179c6f075f0458",
+     "size": 394450
+    },
+    {
+     "url": "https://f-droid.org/repo/org.wikipedia/en-US/phoneScreenshots/2_en-US.png",
+     "sha256": "42783a89eab6363c0829a32efce5342b21ac7a2851286da572e453ceeecc9a2d",
+     "size": 652611
+    },
+    {
+     "url": "https://f-droid.org/repo/org.wikipedia/en-US/phoneScreenshots/3_en-US.png",
+     "sha256": "cec9b8c2eacdb1e78821ca0933e8c15227cde2ba0cf5a5b117d8846ddb512ad6",
+     "size": 638365
+    },
+    {
+     "url": "https://f-droid.org/repo/org.wikipedia/en-US/phoneScreenshots/4_en-US.png",
+     "sha256": "4393e50f7d3b4e5fada7be2512d3fc64a0448a23daf6d52243e31960dd6ee0b9",
+     "size": 627739
+    },
+    {
+     "url": "https://f-droid.org/repo/org.wikipedia/en-US/phoneScreenshots/5_en-US.png",
+     "sha256": "b078064a0bc25139d8c74dad35d1d98871e8083329e6cf7499cd6194e6bf806b",
+     "size": 791604
+    },
+    {
+     "url": "https://f-droid.org/repo/org.wikipedia/en-US/phoneScreenshots/6_en-US.png",
+     "sha256": "57b5b127f891f8825de67822d690772132ca718e940c8864cb7bef0bc802a38f",
+     "size": 408362
+    }
+   ],
+   "version": "r/50625-r-2026-12-14",
+   "code": 50625,
+   "signers": [
+    "1c3ddb0e8f3258b0ff3b7b6a608d19e7cdeed38a5897bbda23bac155923b1267"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.wikipedia_50625.apk",
+    "sha256": "6a616834514bd524392398f6bc10439307bae4a5698ee6fb16034e5562e6f596",
+    "size": 108973522
+   }
+  },
+  {
+   "package": "org.fossify.musicplayer",
+   "name": "Fossify Music Player",
+   "by": "Fossify",
+   "summary": "Open-source and Ad-free Music Player with customizable widget & sleep timer",
+   "about": "Introducing Fossify Music Player – your gateway to uninterrupted musical enjoyment. Say goodbye to intrusive ads and hello to a seamless music experience designed to accompany you wherever you go.\n\n🚫 AD-FREE LISTENING:\nWe understand the value of your time and the sanctity of your music experience. That's why Fossify Music Player is completely ad-free. No distractions, just pure musical bliss. Whether you're at home, on the go, or exploring the great outdoors, enjoy your music without interruptions.\n\n📶 OFFLINE ACCESS:\nTake your music with you wherever you go, even to mars. Fossify Music Player operates offline, ensuring you can enjoy your favorite tracks anytime, anywhere, without needing an internet connection.\n\n🚀 LIGHTNING-FAST AND EFFICIENT:\nWorried about draining your battery while indulging in your favorite tunes? Despite its rich features, Fossify Music Player maintains a small app size, ensuring quick and hassle-free download and installation. Experience swift navigation and seamless performance while indulging in your favorite melodies.\n\n🎚️ POWERFUL EQUALIZER:\nElevate your listening experience with our powerful equalizer, offering a range of presets to suit every genre and audio preference. Adjust the music effects based on your mood, genre, or even your audio setup for an immersive sound experience.\n\n🌙 SLEEP TIMER FOR RELAXING NIGHTS:\nSoothe your nights with the Sleep Timer feature. Choose your favorite tunes and let them gently fade away as you drift off to sleep. Enjoy a peaceful night's rest without worrying about the music playing on.\n\n📜 PLAYLIST MANAGEMENT:\nCreate and manage your playlists effortlessly. Organize your music library, customize track labels, and even edit song information to your liking. Shuffle, repeat, skip, and forward your tracks with ease.\n\n🔒 PRIVACY ASSURED:\nYour privacy is our top priority. Fossify Music Player does not collect or share any user information with third parties. Enjoy peace of mind knowing that your musical journey remains private and secure.\n\n🌈 MODERN DESIGN & USER-FRIENDLY INTERFACE:\nEnjoy a clean, modern design with a user-friendly interface. The app features a material design and a dark theme option, providing a visually appealing and comfortable user experience.\n\n🎨 CUSTOMIZABLE INTERFACE:\nPersonalize your music experience with customizable widgets and interface colors. Control your music effortlessly from the status bar, widget, or headphone buttons, all tailored to your preferences.\n\n🌐 OPEN-SOURCE TRANSPARENCY:\nYour privacy is a top priority. Fossify Music Player operates completely offline, completely free of ads and does not request unnecessary permissions. Moreover, it is fully open-source, providing you with peace of mind, as you have access to the source code for security and privacy audits.\n\nExperience music the way it's meant to be – uninterrupted, personalized, and immersive. Download Fossify Music Player now and embark on a musical journey like never before.\n\nExplore more Fossify apps: https://www.fossify.org\nOpen-Source Code: https://www.github.com/FossifyOrg\nJoin the community on Reddit: https://www.reddit.com/r/Fossify\nConnect on Telegram: https://t.me/Fossify",
+   "category": "Entertainment",
+   "license": "GPL-3.0-only",
+   "page": "https://f-droid.org/packages/org.fossify.musicplayer/",
+   "icon": {
+    "url": "https://f-droid.org/repo/org.fossify.musicplayer/en-US/icon_zzf2uvu5LZyKQfhABXa1teA7OM6nT8AP73RNxobt6xs=.png",
+    "sha256": "cf37f6bafbb92d9c8a41f8400576b5b5e03b38cea74fc00fef744dc686edeb1b",
+    "size": 7617
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/org.fossify.musicplayer/en-US/featureGraphic_1K85ir3nQoTLvj-jJirFE5hXZGrxJ2JnbvuGOq8301k=.png",
+    "sha256": "d4af398abde74284cbbe3fa3262ac5139857646af12762676efb863aaf37d359",
+    "size": 363045
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/org.fossify.musicplayer/en-US/phoneScreenshots/1_en-US.png",
+     "sha256": "bbaeb08f3a3f1b18f3cbc279d2f88f5a76e889eba81bcf822a7246c3e6abf56e",
+     "size": 555311
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.musicplayer/en-US/phoneScreenshots/2_en-US.png",
+     "sha256": "b4fc910e2abc533dc1d0f859c2ed818d0b01e7f1835f021a4b28ccf3cc90a73d",
+     "size": 1182171
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.musicplayer/en-US/phoneScreenshots/3_en-US.png",
+     "sha256": "983bbfccc102a729ed7e6627cb5dc78d251258a0ef118f20a1c0ad9583e0acfb",
+     "size": 446018
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.musicplayer/en-US/phoneScreenshots/4_en-US.png",
+     "sha256": "7e0ec5626ea4807a1f25ada7cb65ea6a334bc4495543145b71512604c51f68ee",
+     "size": 114037
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.musicplayer/en-US/phoneScreenshots/5_en-US.png",
+     "sha256": "c84aafa6aa5534db578464c3a9c7cd6e7922cafeecdb0551d035ae51dc4ca096",
+     "size": 65876
+    }
+   ],
+   "news": "Changed:\n\n• Updated translations",
+   "version": "1.8.6",
+   "code": 19,
+   "signers": [
+    "affdb124d3f4720c2f98dbca9eacba0514fba4306e20a2786c861c3c0d6ff292"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.fossify.musicplayer_19.apk",
+    "sha256": "bdc2adc4e75399838eebda71b53906902ab7db2df8674d9f8700bb85b17c7b92",
+    "size": 11115855
+   }
+  },
+  {
+   "package": "org.koreader.launcher.fdroid",
+   "name": "KOReader",
+   "summary": "Ebook reader",
+   "about": "KOReader is an ebook reader optimized for e-ink screens. It can open many formats and provides advanced text adjustments.\n\nSee below for a selection of its many features:\n\n• Supports both fixed page formats (PDF, DjVu, CBT, CBZ) and reflowable e-book formats (EPUB, FB2, Mobi, DOC, CHM, TXT, HTML). Scanned PDF/DjVu documents can be reflowed. Special flow directions for reading double column PDFs and manga.\n\n• Multi-lingual user interface optimized for e-ink screens. Highly customizable reader view with complete typesetting options. Multi-lingual hyphenation dictionaries are bundled in.\n\n• Non-Latin script support for books, including the Hebrew, Arabic, Persian, Russian, Chinese, Japanese and Korean languages.\n\n• Unique Book Map and Page Browser features to navigate your book.\n\n• Special multi-page highlight mode with many local and online export options.\n\n• Can synchronize your reading progress across all your KOReader running devices.\n\n• Integrated with Calibre, Wallabag, Wikipedia, Google Translate and other content providers.",
+   "category": "Entertainment",
+   "license": "AGPL-3.0-only",
+   "page": "https://f-droid.org/packages/org.koreader.launcher.fdroid/",
+   "icon": {
+    "url": "https://f-droid.org/repo/org.koreader.launcher.fdroid/en-US/icon_950Exj3O0279uwJDC5-JoCOH4m6toAw6lqyyhIv8LuA=.png",
+    "sha256": "f79d04c63dced36efdbb02430b9f89a02387e26eada00c3a96acb2848bfc2ee0",
+    "size": 25824
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/org.koreader.launcher.fdroid/en-US/phoneScreenshots/1.png",
+     "sha256": "000741686d4e2a20fbf55a85390c5fd6fae6a04c325f600cb6a39e7d8be755d2",
+     "size": 198711
+    },
+    {
+     "url": "https://f-droid.org/repo/org.koreader.launcher.fdroid/en-US/phoneScreenshots/2.png",
+     "sha256": "23c73219c9946a9159597786270def0df238f6a3038782b64efe50c0ccc18a0b",
+     "size": 216864
+    },
+    {
+     "url": "https://f-droid.org/repo/org.koreader.launcher.fdroid/en-US/phoneScreenshots/3.png",
+     "sha256": "bf701ffdde00c24bde7eddc0035ed375a2dbbb67d02fae284294207cafb5f6c0",
+     "size": 431597
+    },
+    {
+     "url": "https://f-droid.org/repo/org.koreader.launcher.fdroid/en-US/phoneScreenshots/4.png",
+     "sha256": "f5ff9693b36047460b7e1738bb82a994b39e6a5fefe852f65011c154f011036a",
+     "size": 137362
+    }
+   ],
+   "version": "v2026.07.1",
+   "code": 119462,
+   "signers": [
+    "8c86266c9e9191b7d02329606a5ecea7460958515462642ffec8664bb919da4d"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.koreader.launcher.fdroid_119462.apk",
+    "sha256": "1e740b6a964032f67bd8235f98a3f12d229f3427d23e2486d6a0ede6dd3dba7c",
+    "size": 30121616
+   }
+  },
+  {
+   "package": "org.fossify.paint",
+   "name": "Fossify Paint",
+   "by": "Fossify",
+   "summary": "Quick, easy and open source drawing app",
+   "about": "Fossify Paint is your go-to app for effortless sketching and creative expression. Whether you want to doodle something fun or craft detailed digital art, Fossify Paint is built to give you complete control while respecting your privacy.\n\n✏️ QUICK & EASY SKETCHING:\n\nStart drawing immediately—no complicated setup or advanced tools needed. Just choose your brush size, pick your color, and bring your ideas to life on a clean digital canvas.\n\n🎨 FULLY CUSTOMIZABLE ART SPACE:\n\nCustomize every aspect of your drawing experience. Change the canvas background, adjust brush size, and fine-tune colors with precision using hex codes.\n\n🖼️ VERSATILE FILE FORMATS:\n\nFossify Paint supports popular formats like PNG, JPG, and SVG. Whether you’re saving a simple sketch or sharing detailed artwork, you can easily export your creations in the format that suits your needs.\n\n🛡️ PRIVACY & SECURITY BUILT-IN:\n\nAs with all Fossify apps, Fossify Paint works completely offline with no intrusive permissions. Your artwork stays secure on your device, ensuring peace of mind.\n\n🌐 OPEN-SOURCE COMMITMENT:\n\nFossify Paint is open-source and transparent. Explore the code on GitHub, contribute to the project, and be part of a community that values privacy and creativity.\n\nFossify Paint caters to artists of all ages and skill levels—create, customize, and share your art, all while keeping your privacy intact.\n\nExplore more Fossify apps: https://www.fossify.org\n\nOpen-Source Code: https://www.github.com/FossifyOrg\n\nJoin the community on Reddit: https://www.reddit.com/r/Fossify\n\nConnect on Telegram: https://t.me/Fossify",
+   "category": "Photos",
+   "license": "GPL-3.0-only",
+   "page": "https://f-droid.org/packages/org.fossify.paint/",
+   "icon": {
+    "url": "https://f-droid.org/repo/org.fossify.paint/en-US/icon_LckUGzxdMizikCDZXuz63MjOjLaDPVRfrFp6mSCWqdE=.png",
+    "sha256": "2dc9141b3c5d322ce29020d95eecfadcc8ce8cb6833d545fac5a7a992096a9d1",
+    "size": 16469
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/org.fossify.paint/en-US/featureGraphic_9KVQMpSBOvnb__qSjMKtYbKNax2dRUIEVzCoy6kBELI=.png",
+    "sha256": "f4a5503294813af9dbfffa928cc2ad61b28d6b1d9d4542045730a8cba90110b2",
+    "size": 234842
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/org.fossify.paint/en-US/phoneScreenshots/1_en-US.png",
+     "sha256": "9ebc315e6bb9fe0c6c807c93f8e363b5270b3aa4fdd615a5dcdb6361073aa14f",
+     "size": 376875
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.paint/en-US/phoneScreenshots/2_en-US.png",
+     "sha256": "490868e2455eb8da829732cd94f1ea2891b19ee55379dffacb2e8b8bfda32a29",
+     "size": 73813
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.paint/en-US/phoneScreenshots/3_en-US.png",
+     "sha256": "98a41933ed1f9824ae2daeb746d314bc850aae7ded9a770e570f60c7a00629a0",
+     "size": 77422
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.paint/en-US/phoneScreenshots/4_en-US.png",
+     "sha256": "16cf1bde923a1e504b2d5e53c75a4856f782373ddc0edaa9270a85a23d16defb",
+     "size": 112868
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.paint/en-US/phoneScreenshots/5_en-US.png",
+     "sha256": "50ade918517f26989dcb07c2e08773bcb36210b9cea5b5a229280e341666ca98",
+     "size": 70424
+    }
+   ],
+   "news": "Added:\n\n• Added support for custom fonts\n\nChanged:\n\n• Updated translations",
+   "version": "1.4.0",
+   "code": 7,
+   "signers": [
+    "affdb124d3f4720c2f98dbca9eacba0514fba4306e20a2786c861c3c0d6ff292"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.fossify.paint_7.apk",
+    "sha256": "b949ad0a1eafce616e9e6c6f5fa5b265e4b8ad426303a245be921a6e0c0def5e",
+    "size": 7608967
+   }
+  },
+  {
+   "package": "com.nononsenseapps.feeder",
+   "name": "Feeder",
+   "by": "Space Cowboy",
+   "summary": "An awesome Libre and Open Source RSS feed reader",
+   "about": "Feeder is an open source feed reader (RSS/Atom/JSONFeed) for Android created in 2014.\n\nWith Feeder you can read the latest news and posts from your favorite sites.\n\nFeeder does NOT sync with usual remote backends so no account registration of any kind is necessary.\n\nFeeder is free to use and runs locally on your device. Your data is 100% private.\n\nFeatures\n\n• Parses HTML and displays it in a native TextView\n\n• Offline reading\n\n• Background synchronization\n\n• Notifications\n\n• OPML Import/Export\n\n• Handy access to enclosure links\n\n• Material design\n\nFull changelog is available on GitHub.",
+   "category": "News",
+   "license": "GPL-3.0-only",
+   "page": "https://f-droid.org/packages/com.nononsenseapps.feeder/",
+   "icon": {
+    "url": "https://f-droid.org/repo/com.nononsenseapps.feeder/en-US/icon_Ab31f6rFiG70NRqjyOH87znJd2y38yiEg2Tz_lY791w=.png",
+    "sha256": "01bdf57faac5886ef4351aa3c8e1fcef39c9776cb7f328848364f3fe563bf75c",
+    "size": 37485
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/com.nononsenseapps.feeder/en-US/featureGraphic_RIprmsTpSGNuN9t47aeiRjeRsmhWjtAvE_aeQm0kL-g=.png",
+    "sha256": "448a6b9ac4e948636e37db78eda7a2463791b268568ed02f13f69e426d242fe8",
+    "size": 44675
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/com.nononsenseapps.feeder/en-US/phoneScreenshots/1_en-US.png",
+     "sha256": "39df08a9e2640c84d72b43f31015ebc9fdb8544874de27de34d82e435419854b",
+     "size": 1807315
+    },
+    {
+     "url": "https://f-droid.org/repo/com.nononsenseapps.feeder/en-US/phoneScreenshots/1_en-US_phone_portrait_light_list.png",
+     "sha256": "38d2b7c0d807082459f8683075b1a48ec04668627bd1a508842c971da1107326",
+     "size": 1467766
+    },
+    {
+     "url": "https://f-droid.org/repo/com.nononsenseapps.feeder/en-US/phoneScreenshots/2_en-US.png",
+     "sha256": "f0eec34616f32c42fa51e4dc4c0b08ec571ea83f1742445b3099d8be8772e53e",
+     "size": 1801214
+    },
+    {
+     "url": "https://f-droid.org/repo/com.nononsenseapps.feeder/en-US/phoneScreenshots/2_en-US_phone_portrait_dark_list.png",
+     "sha256": "234241af22b8ff7cea2e31dcb7321fbeff00df3515b95d5bdedbb92cdff5a640",
+     "size": 1459708
+    },
+    {
+     "url": "https://f-droid.org/repo/com.nononsenseapps.feeder/en-US/phoneScreenshots/3_en-US.png",
+     "sha256": "d81cacbef23a7c1518ea8dd9eb5d56844ba096a6d4bfbafcbff6eea889940587",
+     "size": 1061571
+    },
+    {
+     "url": "https://f-droid.org/repo/com.nononsenseapps.feeder/en-US/phoneScreenshots/3_en-US_phone_portrait_light_article.png",
+     "sha256": "93ef07c43414fb89cc6cebed8c081182d973f16b5e3ff6cab06e936e81ba7d77",
+     "size": 775934
+    }
+   ],
+   "news": "* Bug fixes and performance improvements.\n* See link to full changelog in app description.",
+   "version": "2.26.0",
+   "code": 4243,
+   "signers": [
+    "a80df8170d6c891ec9a055211df640a855d451052307bf29cdce3fef9afa94fd"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.nononsenseapps.feeder_4243.apk",
+    "sha256": "56524056e4888c3bdb8baca4933d241bd3a96b090c7fd712f9d71d34a89ed5b7",
+    "size": 65057689
+   }
+  },
+  {
+   "package": "org.mozilla.fennec_fdroid",
+   "name": "Fennec",
+   "summary": "Browse the web",
+   "about": "• Wide collection of addons, including ad blockers.\n\n• Improved tracking protection.\n\n• Private mode available in a single tap.\n\n• Customizable start screen layout and navigation bar position (top or bottom).\n\n• Dark theme.\n\n• Collections of tabs.\n\n• Synchronization of tabs, bookmarks, passwords, etc. across multiple devices via Firefox Sync.\n\n• Picture-in-picture mode.\n\nFennec F-Droid browser is based on the latest Mozilla Firefox release. It has proprietary bits and telemetry removed, but still connects to various Mozilla services that can track users.",
+   "category": "Utilities",
+   "license": "MPL-2.0",
+   "page": "https://f-droid.org/packages/org.mozilla.fennec_fdroid/",
+   "icon": {
+    "url": "https://f-droid.org/repo/org.mozilla.fennec_fdroid/en-US/icon_RCxqbONQXgoTeWvoYAQjC0nmDVTlBoCXvzZ1Rx27gRM=.png",
+    "sha256": "442c6a6ce3505e0a13796be86004230b49e60d54e5068097bf3675471dbb8113",
+    "size": 41859
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/org.mozilla.fennec_fdroid/en-US/phoneScreenshots/1.png",
+     "sha256": "aa594e9baf44b0909d2e8d7fe55d04d5fd201bc7103f78a21437580db7262be6",
+     "size": 210735
+    },
+    {
+     "url": "https://f-droid.org/repo/org.mozilla.fennec_fdroid/en-US/phoneScreenshots/2.png",
+     "sha256": "51d77a5b66936b31d46064942f74e1502e232d4d0f8f98c14fc2dff37f484187",
+     "size": 377790
+    },
+    {
+     "url": "https://f-droid.org/repo/org.mozilla.fennec_fdroid/en-US/phoneScreenshots/3.png",
+     "sha256": "b36a2d2891ad3589617e5fcf7167d3db5ef951d32f5a772a83c8e6b099e9e801",
+     "size": 277603
+    }
+   ],
+   "version": "162.0.1",
+   "code": 1620120,
+   "signers": [
+    "06665358efd8ba05be236a47a12cb0958d7d75dd939d77c2b31f5398537ebdc5"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.mozilla.fennec_fdroid_1620120.apk",
+    "sha256": "5d1bdc02b568f6532473331f21c4f7a7a0d0902fbdf8057fd2237fb9e1c02d51",
+    "size": 133514124
+   }
+  },
+  {
+   "package": "com.duckduckgo.mobile.android",
+   "name": "DuckDuckGo",
+   "by": "DuckDuckGo",
+   "summary": "Privacy, simplified",
+   "about": "At DuckDuckGo, we believe the Internet shouldn't feel so creepy, and getting the\nprivacy you deserve online should be as simple as closing the blinds.\n\nOur app provides the privacy essentials you need to seamlessly take control of\nyour personal information as you search and browse the web, no matter where the\nInternet takes you:\n\n* Escape Advertising Tracker Networks — Our Privacy Protection will block all the hidden third-party trackers we can find, exposing the major advertising networks tracking you over time, so that you can track who's trying to track you.\n* Increase Encryption Protection — We force sites to use an encrypted connection where available, protecting your data from prying eyes, like ISPs.\n* Search Privately — You share your most personal information with your search engine, like your financial, medical, and political questions. What you search for is your own business, which is why DuckDuckGo search doesn't track you. Ever.\n* Decode Privacy Policies — We've partnered with Terms of Service Didn't Read to include their scores and labels of website terms of service and privacy policies, where available.\n\nAs you search and browse, the DuckDuckGo Privacy Browser shows you a Privacy\nGrade rating when you visit a website (A-F). This rating lets you see how\nprotected you are at a glance, dig into the details to see who we caught trying\nto track you, and learn how we enhanced the underlying site's privacy measures.\nThe Privacy Grade is scored automatically based on the prevalence of hidden\ntracker networks, encryption availability, and website privacy practices.\n\nOur app provides standard browsing functionality including tabs, bookmarks, and\nautocomplete. In addition to strong Privacy Protection as described above, we\nalso packed in some extra privacy features into the browser itself:\n\n* Fire Button — Clear all your tabs and data with one tap.\n* Application Lock — Secure the app with Touch ID or Face ID.\n\nToo many people believe you simply can't expect privacy on the Internet. We're\nfighting to change that, and have made it our mission to set a new standard of\ntrust online. Install DuckDuckGo and take back your privacy!\n\nAntifeatures:\n* NonFreeNet - Uses DuckDuckGo as the exclusive search engine, for which the\nsource code is not available.",
+   "category": "Utilities",
+   "license": "Apache-2.0",
+   "page": "https://f-droid.org/packages/com.duckduckgo.mobile.android/",
+   "icon": {
+    "url": "https://f-droid.org/repo/com.duckduckgo.mobile.android/en-US/icon_QyKhnj_C0Pek3xtJAfPFTvywRXDutsVh7r-9t-doP9E=.png",
+    "sha256": "4322a19e3fc2d0f7a4df1b4901f3c54efcb04570eeb6c561eebfbdb7e7683fd1",
+    "size": 24676
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/com.duckduckgo.mobile.android/en-US/featureGraphic_rLd92WYqD5IC_j9DVegAmm5eryYlj3gXXK5E5e0K1YE=.png",
+    "sha256": "acb77dd9662a0f9202fe3f4355e8009a6e5eaf26258f78175cae44e5ed0ad581",
+    "size": 23600
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/com.duckduckgo.mobile.android/en-US/phoneScreenshots/1-Main.jpg",
+     "sha256": "416b23ade01220573f6528f369ca493b13df25f3f34c4c7b0a06631fbeff1238",
+     "size": 122656
+    },
+    {
+     "url": "https://f-droid.org/repo/com.duckduckgo.mobile.android/en-US/phoneScreenshots/2-Search.jpg",
+     "sha256": "17acc52aea5bc32ceb390e57eb7c01bdb282e06fff8aee3ed9dbab08a6959420",
+     "size": 186888
+    },
+    {
+     "url": "https://f-droid.org/repo/com.duckduckgo.mobile.android/en-US/phoneScreenshots/3-Website.jpg",
+     "sha256": "38ecff25ef2fc143bfa35a740c7456b0bf3379633a9d5a464600fdf677beecbc",
+     "size": 179572
+    },
+    {
+     "url": "https://f-droid.org/repo/com.duckduckgo.mobile.android/en-US/phoneScreenshots/4-Email.jpg",
+     "sha256": "5c24f60c26b1459f8072d43b7b76a2e0b4239f8c00b9669824279449d5eae7aa",
+     "size": 162643
+    },
+    {
+     "url": "https://f-droid.org/repo/com.duckduckgo.mobile.android/en-US/phoneScreenshots/5-ATP.jpg",
+     "sha256": "1158ae85a9fda7eef5e7459acbcb043134152f05803e682785ee307f9cbc4512",
+     "size": 149766
+    },
+    {
+     "url": "https://f-droid.org/repo/com.duckduckgo.mobile.android/en-US/phoneScreenshots/6-Smarter.jpg",
+     "sha256": "f0fd48508ff71d06a6bb1b831c9dd74834d4131a388dec70545e22c7fe7ab878",
+     "size": 129914
+    }
+   ],
+   "news": "What's new in this release?\nBug fixes and other improvements.\n\nHave feedback?\nYou can always reach us at https://duckduckgo.com/feedback.",
+   "version": "5.307.0",
+   "code": 53070000,
+   "signers": [
+    "f0707d021c0bf3e6f8dcc11ba3f5700425d597dca301a31e210556934ebb1b0a"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.duckduckgo.mobile.android_53070000.apk",
+    "sha256": "b3260a33fd075fa14b3249703bfb0355f1e26bacac139c918fe9dd73a3f1b00f",
+    "size": 115845476
+   }
+  },
+  {
+   "package": "com.beemdevelopment.aegis",
+   "name": "Aegis Authenticator",
+   "by": "Beem Development",
+   "summary": "Free, secure and open source 2FA app to manage tokens for your online services",
+   "about": "Aegis Authenticator is a free, secure and open source app to manage your 2-step verification tokens for your online services.\n\nCompatibility\nAegis supports the HOTP and TOTP algorithms. These two algorithms are industry-standard and widely supported, making Aegis compatible with thousands of services. Any web service that supports Google Authenticator will also work with Aegis Authenticator.\n\nEncryption and biometric unlock\nAll of your one-time passwords are stored in a vault. If you choose to set a password (highly recommended), the vault will be encrypted using strong cryptography. If someone with malicious intent gets a hold of the vault file, it’s impossible for them to retrieve the contents without knowing the password. Entering your password each time you need access to a one-time password can be cumbersome. Fortunately, you can also enable biometric unlock if your device has a biometrics sensor (i.e. fingerprint or face unlock).\n\nOrganization\nOver time, you'll likely accumulate tens of entries in your vault. Aegis Authenticator has lots of organization options to make finding the one you need at a particular moment easier. Set a custom icon for an entry to make it easier to find. Search by account name or service name. Have a lot of one-time passwords? Add them to custom groups for easier access. Personal, Work and Social can each get their own group.\n\nBackups\nTo make sure you will never lose access to your online accounts, Aegis Authenticator can create automatic backups of the vault to a location of your choosing. If your cloud provider supports the Storage Access Framework of Android (like Nextcloud does), it can even create automatic backups to the cloud. Creating manual exports of the vault is also supported.\n\nMaking the switch\nTo make the switch easier, Aegis Authenticator can import the entries of lots of other authenticators, including: 2FAS Authenticator, Authenticator Plus, Authy, andOTP, FreeOTP, FreeOTP+, Google Authenticator, Microsoft Authenticator, Steam, TOTP Authenticator and WinAuth (root access is required for the apps that don't have an option to export).\n\nFeature overview\n\n• Free and open source\n• Secure\n• Encrypted, can be unlocked with a password or biometrics\n• Screen capture prevention\n• Tap to reveal\n\n• Compatible with Google Authenticator\n• Supports industry standard algorithms: HOTP and TOTP\n• Lots of ways to add new entries\n• Scan a QR code or an image of one\n• Enter details manually\n• Import from other popular authenticator apps\n\n• Organization\n• Alphabetic/custom sorting\n• Custom or automatically generated icons\n• Group entries together\n• Advanced entry editing\n• Search by name/issuer\n\n• Material design with multiple themes: Light, Dark, AMOLED\n• Export (plaintext or encrypted)\n• Automatic backups of the vault to a location of your choosing\n\nOpen source and license\nAegis Authenticator is open source (licensed under GPL v3) and the source code can be found here: http://github.com/beemdevelopment/Aegis",
+   "category": "Utilities",
+   "license": "GPL-3.0-only",
+   "page": "https://f-droid.org/packages/com.beemdevelopment.aegis/",
+   "icon": {
+    "url": "https://f-droid.org/repo/com.beemdevelopment.aegis/en-US/icon_C951ZFTL5UuK5VK6KaIOnVy5NNb0Wqe8asl4v1fSXLI=.png",
+    "sha256": "0bde756454cbe54b8ae552ba29a20e9d5cb934d6f45aa7bc6ac978bf57d25cb2",
+    "size": 30009
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/com.beemdevelopment.aegis/en-US/phoneScreenshots/screenshot1.png",
+     "sha256": "8994e480974cbc1f8c35fdee4c308f23f56e2a6a262785b1120eb021111c41a6",
+     "size": 559846
+    },
+    {
+     "url": "https://f-droid.org/repo/com.beemdevelopment.aegis/en-US/phoneScreenshots/screenshot2.png",
+     "sha256": "17a4649bec94da1b5ebe20bb8e251ae046c0302e20aca5e4c635dafed093d15a",
+     "size": 522303
+    },
+    {
+     "url": "https://f-droid.org/repo/com.beemdevelopment.aegis/en-US/phoneScreenshots/screenshot3.png",
+     "sha256": "aed0716ca2b411ace6d459b76b868a293e96ca580f54370694068aa16c9cff3f",
+     "size": 700649
+    },
+    {
+     "url": "https://f-droid.org/repo/com.beemdevelopment.aegis/en-US/phoneScreenshots/screenshot4.png",
+     "sha256": "1c55138f3ec470092b54f3d388252ee9908e61ffe037cdce5cd1c6e28a489e7e",
+     "size": 945634
+    },
+    {
+     "url": "https://f-droid.org/repo/com.beemdevelopment.aegis/en-US/phoneScreenshots/screenshot5.png",
+     "sha256": "d5aa595d025ec8a31715060f13e65e31adbc7371f159fce54d870519a3da7fc0",
+     "size": 431638
+    },
+    {
+     "url": "https://f-droid.org/repo/com.beemdevelopment.aegis/en-US/phoneScreenshots/screenshot6.png",
+     "sha256": "2679a40719a568decdc3aac49528afb066ff9e4ef0c92626c16ec37012d3fa2e",
+     "size": 702844
+    }
+   ],
+   "version": "3.4.3",
+   "code": 82,
+   "signers": [
+    "09cfde62e2a81c8050d3be4c20e3f8d8ddd01531be1b47cb3b0eec213f641f89"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.beemdevelopment.aegis_82.apk",
+    "sha256": "0eecec45de0da3ff1358004b51e2960d9178551643a6ed44f6496ea9ec999c19",
+    "size": 6869856
+   }
+  },
+  {
+   "package": "com.kunzisoft.keepass.libre",
+   "name": "KeePassDX",
+   "by": "Kunzisoft",
+   "summary": "Manage Passkey / Password in a local and open-source vault",
+   "about": "KeePassDX is an open source passkey, password safe and manager allows editing encrypted data in a single file in the open KeePass format and fill in the forms in a secure way, requires no Internet connection and integrates Android design standards. The app is open source, with no advertising.\n\nFeatures\n\n- Passkeys for authentication and local storage of private keys.\n- Biometric recognition for fast unlocking (fingerprint / face unlock / …).\n- One-time password management (HOTP / TOTP) for two-factor authentication (2FA).\n- Autofill for easy form filling with passwords.\n- Magikeyboard to efficiently fill in any field.\n- Create encrypted database files.\n- Organisation of credentials by entry and in group trees.\n- Allows opening and copying URI / URL fields quickly.\n- Dynamic templates for each type of entry.\n- History of each entry.\n- Precise management of settings.\n- Material design with themes.\n- Support for .kdb and .kdbx files (version 1 to 4) with AES - Twofish - ChaCha20 - Argon2 algorithm.\n- Compatible with the majority of alternative programs (KeePass, KeePassXC, KeeWeb, …).\n- Code written in native languages (Kotlin / Java / JNI / C).\n\nYou can donate or buy the pro version for better service and a quick development of features you want: https://play.google.com/store/apps/details?id=com.kunzisoft.keepass.pro\n\nThe project is constantly evolving. Do not hesitate to check the development status of the next updates: https://github.com/Kunzisoft/KeePassDX/projects\n\nSend issues to: https://github.com/Kunzisoft/KeePassDX/issues",
+   "category": "Utilities",
+   "license": "GPL-3.0-or-later",
+   "page": "https://f-droid.org/packages/com.kunzisoft.keepass.libre/",
+   "icon": {
+    "url": "https://f-droid.org/repo/com.kunzisoft.keepass.libre/en-US/icon_eLwXEQD9l2URrUS3t8esDXnsKGBaH02E-ddEYhV_i7Q=.png",
+    "sha256": "78bc171100fd976511ad44b7b7c7ac0d79ec28605a1f4d84f9d74462157f8bb4",
+    "size": 21357
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/com.kunzisoft.keepass.libre/en-US/featureGraphic_Y0A0_lY859oYfsE2FvzL33HhhzBlxR2sZNXVo1gpnZ4=.png",
+    "sha256": "634034fe563ce7da187ec13616fccbdf71e1873065c51dac64d5d5a358299d9e",
+    "size": 75267
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/com.kunzisoft.keepass.libre/en-US/phoneScreenshots/screen1.png",
+     "sha256": "4bf78c89e135f3e7c0d6c9e281f3ce7315f4a66ed3a7d492d91f0e9701105541",
+     "size": 155669
+    },
+    {
+     "url": "https://f-droid.org/repo/com.kunzisoft.keepass.libre/en-US/phoneScreenshots/screen2.png",
+     "sha256": "76f04e57f451f4c14dc41567b87f782d67702f62933e9f67c8c277bcedead187",
+     "size": 176206
+    },
+    {
+     "url": "https://f-droid.org/repo/com.kunzisoft.keepass.libre/en-US/phoneScreenshots/screen3.png",
+     "sha256": "4a75a131026d266717569866e46a2e5460859a332459bb493a12757e27053d1c",
+     "size": 137805
+    },
+    {
+     "url": "https://f-droid.org/repo/com.kunzisoft.keepass.libre/en-US/phoneScreenshots/screen4.png",
+     "sha256": "fdf0b9fce26c8be4088d3e56824904476596cc01b4c6c202f45491c9b706de68",
+     "size": 234770
+    },
+    {
+     "url": "https://f-droid.org/repo/com.kunzisoft.keepass.libre/en-US/phoneScreenshots/screen5.png",
+     "sha256": "13d3e251124c974509ea389bf266ddb86bac80d31cfd1147bbed2c3c6695870e",
+     "size": 170390
+    },
+    {
+     "url": "https://f-droid.org/repo/com.kunzisoft.keepass.libre/en-US/phoneScreenshots/screen6.png",
+     "sha256": "49824ebbb8539215caaf69a17dfaf61d15219bce1536e284181a315f9e3d817d",
+     "size": 164366
+    }
+   ],
+   "news": "* Fix lock button in notification #2853\n * Fix unwanted lock after reload or merge #2852",
+   "version": "4.6.2",
+   "code": 46200,
+   "signers": [
+    "c810aab7efa4d5ad3fc2941fdf5f99b88a3b73f86219715627edb4dabac541a4"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.kunzisoft.keepass.libre_46200.apk",
+    "sha256": "4bbb43babb953f27b1f06bb9da2d70efc0449c41fb3ba0b9be87d8151a3f55fb",
+    "size": 16349242
+   }
+  },
+  {
+   "package": "org.fossify.filemanager",
+   "name": "Fossify File Manager",
+   "by": "Fossify",
+   "summary": "Handy, lightweight, open-source file explorer with essential features.",
+   "about": "Tired of file managers that slow you down and invade your privacy? Unlock a lightning-fast, secure, and completely customizable experience with Fossify File Manager. ⚡\n\n🚀 DOMINATE YOUR DIGITAL WORLD WITH BLAZING-FAST NAVIGATION:\n • Swiftly manage your files with easy compression and transfer capabilities, keeping your digital life organized.\n • Quickly access your most-used folders with customizable home folder and favorite shortcuts.\n • Find what you need in seconds with intuitive navigation, search, and sorting options.\n\n🔐 FORTIFY YOUR DATA WITH UNPARALLELED PRIVACY AND SECURITY:\n • Secure sensitive files with password, pattern, or fingerprint locks for hidden items or the entire app.\n • No internet access required – your files stay private and secure on your device.\n\n💾 MASTER YOUR STORAGE LIKE A PRO:\n • Clear space with easy file and folder compression to maximize your device's potential.\n • Identify and clean up space-hogging files with the built-in storage analysis tool.\n • Seamlessly navigate root files, SD cards, and USB devices for total organization.\n\n📁 OPTIMIZE YOUR WORKFLOW WITH HANDY TOOLS:\n • Create desktop shortcuts for instant access to your most-used files and folders.\n • Edit, print, or read documents easily with the light file editor, enhanced by zoom gestures.\n\n🌈 MAKE IT YOUR OWN WITH ENDLESS CUSTOMIZATION:\n • Enjoy an ad-free, open-source experience that puts you in control, not corporate giants.\n • Personalize colors, themes, and icons to reflect your unique style and preferences.\n\nDitch the bloated, privacy-invading file managers and experience true freedom with Fossify File Manager. Download now and take back control of your digital life!\n\nExplore more apps by Fossify: https://www.fossify.org\nSource Code: https://www.github.com/FossifyOrg\nJoin the community on Reddit: https://www.reddit.com/r/Fossify\nConnect on Telegram: https://t.me/Fossify",
+   "category": "Utilities",
+   "license": "GPL-3.0-only",
+   "page": "https://f-droid.org/packages/org.fossify.filemanager/",
+   "icon": {
+    "url": "https://f-droid.org/repo/org.fossify.filemanager/en-US/icon_IjcgJgPCk3zYIJ99OnzDV7ERXk0Ghdq5aBNEeeZwrEU=.png",
+    "sha256": "2237202603c2937cd8209f7d3a7cc357b1115e4d0685dab968134479e670ac45",
+    "size": 8471
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/org.fossify.filemanager/en-US/featureGraphic_q3zxmQEDrm2Hbf8LMrgaUx6tjonabqZULOAJeKXAECs=.png",
+    "sha256": "ab7cf1990103ae6d876dff0b32b81a531ead8e89da6ea6542ce00978a5c0102b",
+    "size": 322303
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/org.fossify.filemanager/en-US/phoneScreenshots/1_en-US.png",
+     "sha256": "58b06035450eb45c718af3d4a867a7c68b49e97cfd411b1b39a0267f11697411",
+     "size": 538700
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.filemanager/en-US/phoneScreenshots/2_en-US.png",
+     "sha256": "3286576c7ced2a8086f5d3c7d5e21fb85d9f39c8be62c02aec478b93096beaa3",
+     "size": 544687
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.filemanager/en-US/phoneScreenshots/3_en-US.png",
+     "sha256": "1e2de74e619994b241e38b0bc6b399a5fe6d6635763896406233608947e6260c",
+     "size": 503537
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.filemanager/en-US/phoneScreenshots/4_en-US.png",
+     "sha256": "5e5802c2949dd4d99647037bba93b54e2e96396fb29307fd01470db94f78723a",
+     "size": 495156
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.filemanager/en-US/phoneScreenshots/5_en-US.png",
+     "sha256": "2f3965ebd9e4f6d0904416e543e58591ae52c47cc392bf87106f3f419721a36c",
+     "size": 416572
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.filemanager/en-US/phoneScreenshots/6_en-US.png",
+     "sha256": "3c15a4e4e5df7a4fdeca46de091bd310f08fa78d4f08a879fb8c4ef8a6d85d0b",
+     "size": 486508
+    }
+   ],
+   "news": "Changed:\n\n• Updated translations",
+   "version": "1.6.5",
+   "code": 17,
+   "signers": [
+    "affdb124d3f4720c2f98dbca9eacba0514fba4306e20a2786c861c3c0d6ff292"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.fossify.filemanager_17.apk",
+    "sha256": "ba653eade09420992b7d0168febf2bf2b7c0b5392c0c1199a5c2a752d20dc9f4",
+    "size": 10033818
+   }
+  },
+  {
+   "package": "org.fossify.clock",
+   "name": "Fossify Clock",
+   "by": "Fossify",
+   "summary": "Handy, lightweight, open-source clock app with essential features.",
+   "about": "Introducing Fossify Clock – the ultimate timekeeping companion designed to enhance your daily routines and promote better sleep habits. With a multitude of functions tailored to your needs, Fossify Clock seamlessly integrates into your life, offering unparalleled convenience and versatility.\n\n⌚ MULTIFUNCTIONAL TIMEKEEPING:\nExperience the power of versatile time management with Fossify Clock. From serving as a clock widget to functioning as an alarm clock and stopwatch, this app is your go-to tool for regulating your daily activities and improving your overall lifestyle.\n\n⏰ FEATURE-RICH ALARM:\nWake up refreshed with Fossify Clock's comprehensive alarm features. Set multiple alarms with options like day selection, vibration toggle, custom labels and ringtone customization. Enjoy gradual volume increase and a customizable snooze button for a pleasant waking experience. With a user-friendly interface, setting up alarms has never been easier.\n\n⏱️ CONVENIENT STOPWATCH:\nTrack your activities with precision using Fossify Clock's stopwatch function. Measure longer periods or individual laps effortlessly. You can also sort your laps in ascending or descending order.\n\n⏳ PRECISE TIMER FUNCTIONALITY:\nStay on top of your tasks with Fossify Clock's versatile timer feature. Customize ringtone preferences, toggle vibrations, and pause countdowns to suit your needs. Whether you're timing cooking intervals, managing study sessions, or ensuring timely breaks, Fossify Clock has you covered with precision and ease.\n\n🌈 CLOCK WIDGET WITH CUSTOMIZABLE FEATURES:\nTransform your home screen with Fossify Clock's customizable clock widget. Adjust text color, background color, and transparency. Choose between analog or digital clock to suit your style and easily access essential time information at a glance.\n\n🎨 CUSTOMIZABLE INTERFACE AND THEMES:\nEnjoy a personalized experience with Fossify Clock's material design and dark theme options. Tailor the app to your preferences with customizable colors and themes, enhancing usability and reducing eye strain, especially in low-light environments.\n\n🔒 PRIVACY-FIRST APPROACH:\nRest assured knowing your privacy is protected with Fossify Clock's offline operation. Experience maximum privacy, security, and stability without sacrificing functionality or convenience.\n\n🌐 AD-FREE & OPEN-SOURCE:\nSay goodbye to intrusive ads and unnecessary permissions. Fossify Clock is ad-free, fully open-source, and grants you complete control over your timekeeping experience.\n\nUpgrade your time management skills, optimize your routines, and prioritize better sleep with Fossify Clock. Download now and take control of your time like never before.\n\nExplore more Fossify apps: https://www.fossify.org\nOpen-Source Code: https://www.github.com/FossifyOrg\nJoin the community on Reddit: https://www.reddit.com/r/Fossify\nConnect on Telegram: https://t.me/Fossify",
+   "category": "Utilities",
+   "license": "GPL-3.0-only",
+   "page": "https://f-droid.org/packages/org.fossify.clock/",
+   "icon": {
+    "url": "https://f-droid.org/repo/org.fossify.clock/en-US/icon_I2dYnnRKTH1elfKmd3Ukz-xmCT0kbq2RCMU-ttaQvrg=.png",
+    "sha256": "2367589e744a4c7d5e95f2a6777524cfec66093d246ead9108c53eb6d690beb8",
+    "size": 22847
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/org.fossify.clock/en-US/featureGraphic_okkJRNHDo4X6c5jx_rINXk-QD_BjheMNllljhQaT6UU=.png",
+    "sha256": "a2490944d1c3a385fa7398f1feb20d5e4f900ff06385e30d965963850693e945",
+    "size": 300046
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/org.fossify.clock/en-US/phoneScreenshots/1_en-US.png",
+     "sha256": "35b99567c512ca2f123d7db9bfdb09d89dadf3079eef40a1fd3881ce5e39bc0a",
+     "size": 147164
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.clock/en-US/phoneScreenshots/2_en-US.png",
+     "sha256": "d97d6d9d557bb9c1813b644f1102e2328c914b111fa8385baf74146adb04c373",
+     "size": 142787
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.clock/en-US/phoneScreenshots/3_en-US.png",
+     "sha256": "c9606aba90f2a245f7cc62891ecd5c788dd2f9f1510b7fbe26791d59d580b3d2",
+     "size": 133565
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.clock/en-US/phoneScreenshots/4_en-US.png",
+     "sha256": "054f339733db0154d79fff2301fe02e1c1bd06b94b82304696be4b4be6e0bc3f",
+     "size": 105081
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.clock/en-US/phoneScreenshots/5_en-US.png",
+     "sha256": "4f5842f86c5b76d053c0efdf8829d7737a8796e870af1e3b7a98f3458bc229e0",
+     "size": 138663
+    },
+    {
+     "url": "https://f-droid.org/repo/org.fossify.clock/en-US/phoneScreenshots/6_en-US.png",
+     "sha256": "1470ff58a731c7f77970eab151e95d436690fc5b8cf91c07cfe488ec41c6475c",
+     "size": 66103
+    }
+   ],
+   "news": "Added:\n\n• Added support for custom fonts\n\nChanged:\n\n• Updated translations\n\nFixed:\n\n• Fixed overlap/truncation in stopwatch lap times",
+   "version": "1.6.0",
+   "code": 10,
+   "signers": [
+    "affdb124d3f4720c2f98dbca9eacba0514fba4306e20a2786c861c3c0d6ff292"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.fossify.clock_10.apk",
+    "sha256": "43cf9f0ec45f1f1ff2df47286622e5b8f3acedaeb07b7f7641b5243dbedca079",
+    "size": 9110265
+   }
+  },
+  {
+   "package": "com.bnyro.clock",
+   "name": "Clock You",
+   "by": "You Apps",
+   "summary": "Privacy focused clock app build with MD3",
+   "about": "Clock You is a clock and alarm app built with Material Design 3 (You).\n\nIt supports all the common features such as creating, modifying and scheduling alarms as well as having an inbuilt timer, stopwatch and world clock.\n\nClock You shines when it comes to widgets, it includes multiple modern, material you themed clock widgets.\n\nIt doesn't have any dependencies apart from the Android base and Material design libraries, therefore the app is very lightweight.",
+   "category": "Utilities",
+   "license": "GPL-3.0-only",
+   "page": "https://f-droid.org/packages/com.bnyro.clock/",
+   "icon": {
+    "url": "https://f-droid.org/repo/com.bnyro.clock/en-US/icon_6PxGKZDqfhBe7uuX9dlmizPE7bZVwScK9-Jr5Bdv-mM=.png",
+    "sha256": "e8fc462990ea7e105eeeeb97f5d9668b33c4edb655c1270af7e26be4176ffa63",
+    "size": 35940
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/com.bnyro.clock/en-US/phoneScreenshots/1-clock.png",
+     "sha256": "d80e3a66d6f899476f9307d920158c8cccd1de0106cf10c727b43eef0d675abb",
+     "size": 75972
+    },
+    {
+     "url": "https://f-droid.org/repo/com.bnyro.clock/en-US/phoneScreenshots/2-alarms.png",
+     "sha256": "4f9166fce794f7ad81df1c336a46f5eead2976aa6f8f2a7ed10c4e9c1efb7b0d",
+     "size": 64656
+    },
+    {
+     "url": "https://f-droid.org/repo/com.bnyro.clock/en-US/phoneScreenshots/3-timer.png",
+     "sha256": "27b0284af55b39471ec4f11a9b8bfd5ecd2ea4b5617730a8179d927a76ebecc1",
+     "size": 49844
+    },
+    {
+     "url": "https://f-droid.org/repo/com.bnyro.clock/en-US/phoneScreenshots/4-stopwatch.png",
+     "sha256": "27aaaff1c7e370f0876549d220ad87a075682eea47222e9716c2d7ffb020f0b5",
+     "size": 71173
+    },
+    {
+     "url": "https://f-droid.org/repo/com.bnyro.clock/en-US/phoneScreenshots/5-settings.png",
+     "sha256": "761365a8c07c4a717de100137a85847f6d142a1849f2b85b7ce5664391d55fcb",
+     "size": 87264
+    }
+   ],
+   "version": "13.0",
+   "code": 26,
+   "signers": [
+    "b3bc73b117df5dfe38130c6c2b946852ae7088557fe8e433f0d9983a6b55cc95"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.bnyro.clock_26.apk",
+    "sha256": "0f07bfefd186c33ee21cd0f43ae3fe4f3a57b643083979d68146be261a4adc23",
+    "size": 4345315
+   }
+  },
+  {
+   "package": "com.darkempire78.opencalculator",
+   "name": "OpenCalc",
+   "by": "Darkempire78",
+   "summary": "Simple and beautiful calculator for Android",
+   "about": "A simple and beautiful calculator for Android\n\n📖 Features\n\t* Lightweight (APK ~2MB)\n\t* No unnecessary permissions\n\t* Dark, Light, Amoled and Material You theme\n\t* Scientific mode\n\t* History\n\t* Portrait and landscape orientation\n\t* Quick Settings Tile\n\t* More...",
+   "category": "Utilities",
+   "license": "GPL-3.0-only",
+   "page": "https://f-droid.org/packages/com.darkempire78.opencalculator/",
+   "icon": {
+    "url": "https://f-droid.org/repo/com.darkempire78.opencalculator/en-US/icon_dbIkMwJcZPVKJE9anaEnXM4UfhracHYNVoP3aqMP54Q=.png",
+    "sha256": "75b22433025c64f54a244f5a9da1275cce147e1ada70760d5683f76aa30fe784",
+    "size": 11694
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/com.darkempire78.opencalculator/en-US/phoneScreenshots/1.png",
+     "sha256": "0e3705b106e647ab7a435f12920b0b66af8b444d0abf2708c42cefaffb4e52ba",
+     "size": 136495
+    },
+    {
+     "url": "https://f-droid.org/repo/com.darkempire78.opencalculator/en-US/phoneScreenshots/2.png",
+     "sha256": "11f4bf0192f7c23699caf0f3dfc1959edfe9dae89297c399b7ecf567aad3b68e",
+     "size": 42559
+    },
+    {
+     "url": "https://f-droid.org/repo/com.darkempire78.opencalculator/en-US/phoneScreenshots/3.png",
+     "sha256": "5c40536dc2a43aecfcf0749e22f5b0717c472736f9534e666ce7f422065a621c",
+     "size": 124810
+    },
+    {
+     "url": "https://f-droid.org/repo/com.darkempire78.opencalculator/en-US/phoneScreenshots/4.png",
+     "sha256": "13deab617a27f74ebf61ae474860c7a52c5f2dd347e9a915ded08b19e8721ce2",
+     "size": 142321
+    },
+    {
+     "url": "https://f-droid.org/repo/com.darkempire78.opencalculator/en-US/phoneScreenshots/5.png",
+     "sha256": "c1bab6c95c5072a67d19e14a35faa5d5c3ece056323cf030ac5a874b7f725287",
+     "size": 61681
+    },
+    {
+     "url": "https://f-droid.org/repo/com.darkempire78.opencalculator/en-US/phoneScreenshots/6.png",
+     "sha256": "289e544e9065a85d6f5dcd1711f5cc69a84845c24cee3c5f4c79713992bd496c",
+     "size": 78202
+    }
+   ],
+   "version": "3.2.0",
+   "code": 53,
+   "signers": [
+    "8c665588447d26aeb150e7f3fdc8417c0f44bfe30bc165dafd4c6176055dc54d"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.darkempire78.opencalculator_53.apk",
+    "sha256": "2642613868a8a80f0ce963a4863bc153e7281b97b3bbdf36ca92a99dded7134a",
+    "size": 2359134
+   }
+  },
+  {
+   "package": "org.solovyev.android.calculator",
+   "name": "Calculator++",
+   "by": "Sergey Solovyev",
+   "summary": "Scientific calculator with sleek interface and powerful capabilities",
+   "about": "Are you looking for an efficient and easy-to-use calculator?\nDo you want to solve both simple and complex problems?\nTry Calculator++, a multipurpose calculator app with slick and intuitive user interface!\n\n★ Save your time!\n* Access additional features from the main screen of the app using gestures. For example, to use «%» slide button «/» up\n* You don't need to press «=» anymore - result is calculated automatically\n* Copy/paste with a single button press\n* App supports both portrait and landscape screen orientations\n\n★ Personalize!\n* C++ has two layouts: standard and engineer. Choose one which suits you best either from the initial wizard or from the application settings\n* Set theme you like\n* Add home screen widget\n\n★ Do calculations without switching between the apps!\nCalculator++ can work in a separate window floating over other applications on your phone\n\n★ Calculate percentages, square roots, powers, trigonometric functions!\nCalculator has a big variety of built-in functions and supports adding new user-defined functions\n\n★ Plot 2D and 3D graphs!\nSeveral functions can be plotted simultaneously\n\n★ Use powerful mathematical capabilities of the app:\n* Do calculations with variables and constants\n* Use built-in functions or add your own\n* Integrate and differentiate\n* Do calculations with fractions and simplify expressions\n* Do calculations with complex numbers",
+   "category": "Utilities",
+   "license": "Apache-2.0",
+   "page": "https://f-droid.org/packages/org.solovyev.android.calculator/",
+   "version": "2.3.3",
+   "code": 161,
+   "signers": [
+    "62a8a14041ea1c7a7760617c3782ade651ddf4414f63e8fd4bd278df0e6ba210"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/org.solovyev.android.calculator_161.apk",
+    "sha256": "b11ac882806116f6c0628fab67bf5e47af162dde293e825b5fd0e307d281fc00",
+    "size": 3938473
+   }
+  },
+  {
+   "package": "net.youapps.calcyou",
+   "name": "CalcYou",
+   "by": "You Apps",
+   "summary": "Privacy Focused Calculator app built with MD3",
+   "about": "CalcYou is a privacy focused calculator app that is not just a calculator.\n\nSolve everyday problems with the intuitive basic calculator, or delve into advanced functions with the powerful scientific calculator.\n\nFeeling lost in a sea of units? CalcYou's versatile unit converter can convert lengths, weights, volumes, and more.\n\nNeed to express complex equations? Access a vast library of symbols, including Greek letters, arrows, superscript, and subscript, all with a few taps.\n\nYou want to quickly draw a mathematical function to understand its shape? No worries, CalcYou can plot it for you.",
+   "category": "Utilities",
+   "license": "GPL-3.0-only",
+   "page": "https://f-droid.org/packages/net.youapps.calcyou/",
+   "icon": {
+    "url": "https://f-droid.org/repo/net.youapps.calcyou/en-US/icon_rrBjgVm4tlar3kzxxN5WCHQykPUsTtmbYBf4SqEM0VM=.png",
+    "sha256": "aeb0638159b8b656abde4cf1c4de5608743290f52c4ed99b6017f84aa10cd153",
+    "size": 24637
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/net.youapps.calcyou/en-US/phoneScreenshots/1.png",
+     "sha256": "433f459cfb23e67225a029585faafe4cc1c00caffdd2b30740473784d18e719a",
+     "size": 105021
+    },
+    {
+     "url": "https://f-droid.org/repo/net.youapps.calcyou/en-US/phoneScreenshots/2.png",
+     "sha256": "7557acf09f295ab45f71ff8d00317822895db95ab155343e3fcad3b1f57e8c87",
+     "size": 79694
+    },
+    {
+     "url": "https://f-droid.org/repo/net.youapps.calcyou/en-US/phoneScreenshots/3.png",
+     "sha256": "054f651ab101e50900c5d82c08728c895641e926929fe62b867c6d2ac9b4a531",
+     "size": 103490
+    },
+    {
+     "url": "https://f-droid.org/repo/net.youapps.calcyou/en-US/phoneScreenshots/4.png",
+     "sha256": "5872c3caff34c5a16d9461d1051467e16fda11ec72544a67d4c37c60bfe77e96",
+     "size": 116755
+    },
+    {
+     "url": "https://f-droid.org/repo/net.youapps.calcyou/en-US/phoneScreenshots/5.png",
+     "sha256": "b08ab54b682e53869b214ce1e133262f5b997c31b861005effe7eafdbdb262bf",
+     "size": 117187
+    }
+   ],
+   "version": "5.3",
+   "code": 11,
+   "signers": [
+    "b3bc73b117df5dfe38130c6c2b946852ae7088557fe8e433f0d9983a6b55cc95"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/net.youapps.calcyou_11.apk",
+    "sha256": "ca9e0a308c01d71af65380dbb18a7a760e86a5cb07f559c4326c541be5cf4af6",
+    "size": 2327276
+   }
+  },
+  {
+   "package": "com.sadellie.unitto",
+   "name": "Unitto",
+   "by": "Sad Ellie",
+   "summary": "Calculate and convert anything",
+   "about": "Calculator, converter and more.\n\nLook for Calculator on your home screen after installing the app.\n\nCalculator\n• Home screen widget\n• Copy, paste, save and share expression results\n• Trigonometric functions\n• Fractional output\n• Optional Indian numbering system\n\nUnit converter\n• 601 units\n• Currency converter (uses internet)\n• Home screen widget\n• Favorite units\n• Organize unit groups\n• Smart search algorithm\n\nDate calculator\n• Add and subtract dates\n• Calculate difference\n• Create events in calendar\n\nTime converter\n• Add to favorites\n• Add labels to time zones\n\nBody mass index\n• Get instant and accurate results\n\nPermissions and Data? Visit: https://github.com/sadellie/unitto/security/\nTry web: https://sadellie.github.com/unitto/app",
+   "category": "Utilities",
+   "license": "GPL-3.0-only",
+   "page": "https://f-droid.org/packages/com.sadellie.unitto/",
+   "icon": {
+    "url": "https://f-droid.org/repo/com.sadellie.unitto/en-US/icon_WLNMzzRfYIAWGdkvW6CYs79VKZ4YJggg6a2V0aCV27I=.png",
+    "sha256": "58b34ccf345f60801619d92f5ba098b3bf55299e18260820e9ad95d1a095dbb2",
+    "size": 11201
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/com.sadellie.unitto/en-US/featureGraphic_CsAUjgGxjr_AncQzd54-NDtTuEnhxA3dJ9o8LZXViic=.png",
+    "sha256": "0ac0148e01b18ebfc09dc433779e3e343b53b849e1c40ddd27da3c2d95d58a27",
+    "size": 96585
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/com.sadellie.unitto/en-US/phoneScreenshots/phone1.png",
+     "sha256": "379aa9f68f557b7d76415a1e38c95dbea2a928d08ffdccc4a845c9923a296e92",
+     "size": 161053
+    },
+    {
+     "url": "https://f-droid.org/repo/com.sadellie.unitto/en-US/phoneScreenshots/phone2.png",
+     "sha256": "532bfda066689169381844083218ec1ccde42d87e8c60501e236a6e51cef87b6",
+     "size": 151240
+    },
+    {
+     "url": "https://f-droid.org/repo/com.sadellie.unitto/en-US/phoneScreenshots/phone3.png",
+     "sha256": "fcfc2e4126aaa347aa9a64522bd9796bad9b4a8f19c0cb108d1fba3a802bda3b",
+     "size": 137195
+    },
+    {
+     "url": "https://f-droid.org/repo/com.sadellie.unitto/en-US/phoneScreenshots/phone4.png",
+     "sha256": "bde19f7fb6c3dcf33fe246bb11813c0b36b26027aa0c175b25ffc9173f02b866",
+     "size": 130065
+    },
+    {
+     "url": "https://f-droid.org/repo/com.sadellie.unitto/en-US/phoneScreenshots/phone5.png",
+     "sha256": "5d631e1f314775e44157a5ba5734aa7a67a45def474387592f374c736d857bc0",
+     "size": 208777
+    }
+   ],
+   "version": "Titanium yellow",
+   "code": 76,
+   "signers": [
+    "3750d8f767c4deb8ce109444c673919cc0d28ba1069c9742d1d95f2a2119bf19"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.sadellie.unitto_76.apk",
+    "sha256": "84867d992141704758dd24f6a89e1b9642aa4655c82ada5613ed562426fa936c",
+    "size": 5381355
+   }
+  },
+  {
+   "package": "com.ferrarid.converterpro",
+   "name": "Converter NOW",
+   "by": "Damiano Ferrari",
+   "summary": "A simple, immediate and fast unit converter!",
+   "about": "Converter NOW is an effective unit and currencies converter\n✔️ Simplify the tedious conversion process between units of measurement in a few clicks.\n🚀 It is fast and immediate: just start typing and immediately you have the real-time conversion  with all the other units of measurement.\n🖌️ It is customizable: the units can be reorganized according to your priorities and your use.\n🔢 It integrates a calculator that let you do the calculations in every page.\n💰 Currency exchange rates updated daily\n🎨 Dynamic theming based on your device settings\n⚫⚪ Choose your favorite theme: dark and white theme\n📱🖥️ Multiplatform: available for Android, Web, Linux and Windows\n💯 It is free, no ads, no data collection, no permissions (just Internet to update currency conversions) and first of all it is open source!\n\nConverter NOW can convert 200+ units of measurement and 30+ currencies 🎉🎉\n\nHere are some of the physical quantity that Converter NOW is able to convert:\n-Currencies: Dollars, Euro, Pound, Rupee, Yen, etc\n-Length: meters, inches, miles, yards, light years, etc.\n-Area: square meters, hectares, acres, etc.\n-Volume: cubic meters, liters, gallons, pints, spoons, etc.\n-Time: seconds, hours, days, years, weeks, millennia, etc.\n-Temperature: Centigrade, Fahrenheit, Kelvin\n-Speed: meters per second, kilometers per hour, knots, etc.\n-Mass: grams, pounds, tons, atomic mass units, etc.\n-Force: Newton, dyne, pound-force, poundal, etc\n-Pressure: pascal, bar, atmosphere, psi, etc.\n-Energy: Joule, calories, kilowatt hours, etc.\n-Power: Watt, kilowatt, horsepower, etc.\n-Density:: grams per cubic meter, etc.\n-Fuel consumption: Miles per Gallon, Kilometers per liter, etc.\n-Numeral systems: decimal, binary, hexadecimal etc.\n-Torque: Newton meter, pound-force foot, poundal meter, etc.\n-Digital data: Nibble, bit, byte, kibibit, kibibyte, etc.\n-Shoes size: UK, India, Europe, USA, Japan, etc.\n-Angles: degree, radians, minutes, etc.\n-SI prefix: kilo, mega, giga, tera, milli, micro, nano, etc.",
+   "category": "Utilities",
+   "license": "GPL-3.0-only",
+   "page": "https://f-droid.org/packages/com.ferrarid.converterpro/",
+   "icon": {
+    "url": "https://f-droid.org/repo/com.ferrarid.converterpro/en-US/icon_uEY19YPU2bitb3rf66SjA7qD7wzw_gsvgZZtW15O1Lg=.png",
+    "sha256": "b84635f583d4d9b8ad6f7adfeba4a303ba83ef0cf0fe0b2f81966d5b5e4ed4b8",
+    "size": 5450
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/com.ferrarid.converterpro/en-US/featureGraphic_MzmwClqKMHgBf1U7anY4RAkOqK5LOUDxl69UJZVzW1s=.png",
+    "sha256": "3339b00a5a8a3078017f553b6a763844090ea8ae4b3940f197af542595735b5b",
+    "size": 57567
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/com.ferrarid.converterpro/en-US/phoneScreenshots/1.jpeg",
+     "sha256": "b42146426ff511348c15a8ed125bc557f78639a77e38e98af5f40cfe13adacad",
+     "size": 97808
+    },
+    {
+     "url": "https://f-droid.org/repo/com.ferrarid.converterpro/en-US/phoneScreenshots/1.jpg",
+     "sha256": "6a07c0951de2fcd7d54ab8a055a17a8feb4a143e4c0a2f5f7ef721440382a2b5",
+     "size": 83075
+    },
+    {
+     "url": "https://f-droid.org/repo/com.ferrarid.converterpro/en-US/phoneScreenshots/1.png",
+     "sha256": "23df87c0e0978a996cd136d45546ea9e62747b1386a41f22ad292d3097bc61d5",
+     "size": 132074
+    },
+    {
+     "url": "https://f-droid.org/repo/com.ferrarid.converterpro/en-US/phoneScreenshots/2.jpeg",
+     "sha256": "e7b07b6a1d46b02d87a3abed904598bbf8db29ed2565ef4fc866585a38e3c9c2",
+     "size": 87762
+    },
+    {
+     "url": "https://f-droid.org/repo/com.ferrarid.converterpro/en-US/phoneScreenshots/2.jpg",
+     "sha256": "354331f9da37caaad15c938f95648a45d3ef634c04690d81f041b172e7461f0c",
+     "size": 79424
+    },
+    {
+     "url": "https://f-droid.org/repo/com.ferrarid.converterpro/en-US/phoneScreenshots/2.png",
+     "sha256": "20c59f8f1469fe32fd150d6dc367ad96d7aca643e4862daba0d69ed829045ea4",
+     "size": 125416
+    }
+   ],
+   "news": "📱 Reorder properties from the drawer and hide/reorder units from the page\n🔢 Thousands separator option, and decimal separator based on the language\n🔄 You can now force the currency update and see any download errors\n🌍 Azerbaijani translation added. Thanks to @jamalkamaladdin\n🐞 Bug fixes and general improvements! We worked hard to offer you an ever-better experience\n\nDo you like Converter NOW? Leave a review and let us know what you think! ✔️",
+   "version": "4.7.0",
+   "code": 56,
+   "signers": [
+    "a89d743a067745830d8fbec0b949021b5e5fcc0a6bead32ca7a30e0fb62be9ec"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.ferrarid.converterpro_56.apk",
+    "sha256": "db227b14a962a662d6463da1b2a5ed429142e6e493d7ca63a864b2770327fd56",
+    "size": 60188542
+   }
+  },
+  {
+   "package": "com.physphil.android.unitconverterultimate",
+   "name": "Unit Converter Ultimate",
+   "summary": "Convert between units with ease",
+   "about": "A simple and easy-to-use unit converter to handle any conversion you'll ever\nneed.\n\nThe beautiful Material Design user interface allows for quick and easy\nconversions from a number in one unit to another. The goal is to keep it simple\n- you won't be overwhelmed with an excess of options and settings, allowing you\nto perform your desired conversion as quickly as possible. Perfect for work,\nschool or in the kitchen.\n\nAnti-Features: NonFreeNet - it connects to the internet for currency conversion",
+   "category": "Utilities",
+   "license": "Apache-2.0",
+   "page": "https://f-droid.org/packages/com.physphil.android.unitconverterultimate/",
+   "version": "5.7.3",
+   "code": 50703,
+   "signers": [
+    "1132634b4871563bdc9f5e70c0ccee018f03998d3eac925f14028d3a67fe9c0f"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/com.physphil.android.unitconverterultimate_50703.apk",
+    "sha256": "2569924fcb71d96699f48cbc06620bb5708b88b36624df72c4badb7a2c6ebbcb",
+    "size": 3466886
+   }
+  },
+  {
+   "package": "de.salomax.currencies",
+   "name": "Currencies",
+   "by": "Maximilian Salomon",
+   "summary": "An exchange rates currency converter for Android",
+   "about": "Currencies is a simple and straightforward currency converter.It is not intended to be used for realtime financial business, rather to be a handy companion e.g. on vacations.\n\n- The app supports all relevant currencies. You can choose between several official exchange rate providers:\n   - frankfurter.app with over 30 currencies, provided by the European Central Bank\n   - OpenExchangerates contains over 160 currencies, with hourly updates\n   - InforEuro provides the European Commission’s official monthly accounting rates for the euro and over 150 corresponding conversion rates\n   - Bank of Canada provides about 23 currency rates of the Canadian Central Bank\n   - The Norwegian Central Bank \"Norges Bank\" lists some 40 exchange rates\n   - The Russian Central Bank \"Bank Rossii\" gives probably the most reliable data of exchange rates to Russian Ruble. Some 44 exchange rates are listed\n- The UI is simple and pure Material 3 Design.\n- Exchange rate history: Check out the chart for the past year, to see how the currencies have developed.\n- Historical rates: You can use rates from prior dates.\n- A major feature is the included calculator. Useful e.g. if you want to split up a restaurant bill.\n- Fee calculator: optionally add a customizable foreign exchange fee to all calculations.\n- Currencies is written for Android in Kotlin, targeting Android 13 and supporting light and dark themes.\n- The app is ad-free and doesn't spy on the user.",
+   "category": "Utilities",
+   "license": "GPL-3.0-or-later",
+   "page": "https://f-droid.org/packages/de.salomax.currencies/",
+   "icon": {
+    "url": "https://f-droid.org/repo/de.salomax.currencies/en-US/icon_Jf1fgXgA5uWjQHnzZFuTq6c2nfXOJtgPKbrV8ewNbk8=.png",
+    "sha256": "25fd5f817800e6e5a34079f3645b93aba7369df5ce26d80f29bad5f1ec0d6e4f",
+    "size": 3282
+   },
+   "banner": {
+    "url": "https://f-droid.org/repo/de.salomax.currencies/en-US/featureGraphic_S-_7DMKp7nOP-I6pN3e8w9oth_YrO6F-0veH67wx95M=.png",
+    "sha256": "4beffb0cc2a9ee738ff88ea93777bcc3da2d87f62b3ba17ed2f787ebbc31f793",
+    "size": 33434
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/de.salomax.currencies/en-US/phoneScreenshots/screen01.png",
+     "sha256": "2320c7157e87025323935f468d4d2d766d3fdad3789e977d6066d01a9e3b22a4",
+     "size": 65916
+    },
+    {
+     "url": "https://f-droid.org/repo/de.salomax.currencies/en-US/phoneScreenshots/screen02.png",
+     "sha256": "2d32340472b0214ef6d165a6acf96b9cba09eb87302318e65e788a2138a2010d",
+     "size": 98924
+    },
+    {
+     "url": "https://f-droid.org/repo/de.salomax.currencies/en-US/phoneScreenshots/screen02_alt.png",
+     "sha256": "5e7e05e143c619b8853caeb13bbaf6916f0458fa25e14247fba2a08dec9b21b8",
+     "size": 86084
+    },
+    {
+     "url": "https://f-droid.org/repo/de.salomax.currencies/en-US/phoneScreenshots/screen03.png",
+     "sha256": "775de909528e81bd0671c40d24324fd7cf9b1b6b430b0df04fd0ba59d4040c0a",
+     "size": 98894
+    }
+   ],
+   "news": "- The main display now shows the current conversion rate in the bottom right corner.\n- Fix an issue where currency symbols were wrong, when using data from Norges Bank.\n- New supported language: Danish 🇩🇰\n- Various improved translations. Thanks to all volunteers!\n- Various little improvements to keep the app reliable.",
+   "version": "1.23.0",
+   "code": 12300,
+   "signers": [
+    "daca7a1e076403b2f0a5fefed01e329aa86ec7c25c6cbde578595f6f2c5ad57b"
+   ],
+   "tested": "2026-12-26",
+   "apk": {
+    "url": "https://f-droid.org/repo/de.salomax.currencies_12300.apk",
+    "sha256": "6269fac8d01c85aaa3c99ce6467f908e817e3e209eb3dfe274dd305328b6f1c5",
+    "size": 4107033
+   }
+  },
+  {
+   "package": "com.termux",
+   "name": "Termux",
+   "by": "Tarek Sander",
+   "summary": "Terminal emulator with packages",
+   "about": "Termux combines powerful terminal emulation with an extensive Linux package\ncollection.\n\n* Enjoy the bash and zsh shells.\n* Edit files with nano and vim.\n* Access servers over ssh.\n* Compile code with gcc and clang.\n* Use the python console as a pocket calculator.\n* Check out projects with git and subversion.\n* Run text-based games with frotz.\n\nAt first start a small base system is downloaded - desired packages can then be\ninstalled using the apt package manager known from the Debian and Ubuntu Linux\ndistributions. Access the built-in help by long-pressing anywhere on the\nterminal and selecting the Help menu option to learn more.\n\nRead help online: https://wiki.termux.com/\n\nReddit Community: https://termux.com/community",
+   "category": "Utilities",
+   "license": "GPL-3.0-only",
+   "page": "https://f-droid.org/packages/com.termux/",
+   "icon": {
+    "url": "https://f-droid.org/repo/com.termux/en-US/icon_7jMZ7XD80oeucmGEaTwktIRZexLtGWvJfKdVD6Wu2SI=.png",
+    "sha256": "ee3319ed70fcd287ae726184693c24b484597b12ed196bc97ca7550fa5aed922",
+    "size": 2856
+   },
+   "screenshots": [
+    {
+     "url": "https://f-droid.org/repo/com.termux/en-US/phoneScreenshots/1.jpg",
+     "sha256": "fba1ead9b3058831a9c0c0a1b3e4fb876c483b18c3a048acad9ba6a018823e76",
+     "size": 148392
+    },
+    {
+     "url": "https://f-droid.org/repo/com.termux/en-US/phoneScreenshots/2.jpg",
+     "sha256": "826f563b888c30b986c20d5f2e8b3b40807c3a5798e7b5492472eeec15fff27a",
+     "size": 126007
+    },
+    {
+     "url": "https://f-droid.org/repo/com.termux/en-US/phoneScreenshots/3.jpg",
+     "sha256": "6a9e162c5e5dfcac86b0724ab63bf620c040768a91b1869c82d0a888d0fea969",
+     "size": 107498
+    },
+    {
+     "url": "https://f-droid.org/repo/com.termux/en-US/phoneScreenshots/4.jpg",
+     "sha256": "7ea6e9b79f0a9dd220c1419121600b80bd0a75d8b90cdf71191a070272174024",
+     "size": 163741
+    }
+   ],
+   "status": "soon"
   }
  ]
 }

@@ -56,6 +56,8 @@ pub const NAME_LEN: usize = 16;
 const LPM_KEY_SIZE_MAX: u32 = 4 + 256;
 /// `KMALLOC_MAX_SIZE`'s bound on a value, as Linux checks it.
 const VALUE_SIZE_MAX: u32 = 1 << 20;
+/// Maximum total bytes preallocated for an array BPF map.
+const ARRAY_SIZE_MAX: u64 = 64 << 20;
 /// `PAGE_SIZE`: a ring buffer's size is a power of two pages.
 const PAGE_SIZE: u32 = 4096;
 /// `ENOTSUPP`: the kernel's own code for a map that has no such
@@ -205,8 +207,14 @@ impl Map {
             ARRAY | PERCPU_ARRAY => {
                 let stride = call_value_size(&spec, cpus);
                 let size = u64::from(stride) * u64::from(spec.max_entries);
+                if size > ARRAY_SIZE_MAX {
+                    return Err(Errno::ENOMEM);
+                }
                 let size = usize::try_from(size).map_err(|_| Errno::ENOMEM)?;
-                Store::Array(vec![0; size])
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(size).map_err(|_| Errno::ENOMEM)?;
+                bytes.resize(size, 0);
+                Store::Array(bytes)
             }
             RINGBUF => Store::Ring,
             _ => Store::Keyed {
@@ -752,5 +760,31 @@ mod tests {
         assert_ne!(again.id(), m.id());
         assert_eq!(Object::Map(m).path(), b"anon_inode:bpf-map");
         assert_eq!(Object::Program(p).path(), b"anon_inode:bpf-prog");
+    }
+
+    #[test]
+    fn oversized_array_maps_return_enomem() {
+        let max_at_limit = u32::try_from(ARRAY_SIZE_MAX / u64::from(VALUE_SIZE_MAX)).unwrap();
+        assert!(Map::new(spec(map_type::ARRAY, 4, VALUE_SIZE_MAX, max_at_limit), 1).is_ok());
+        assert_eq!(
+            Map::new(
+                spec(map_type::ARRAY, 4, VALUE_SIZE_MAX, max_at_limit + 1),
+                1
+            )
+            .unwrap_err(),
+            Errno::ENOMEM
+        );
+        assert_eq!(
+            Map::new(spec(map_type::ARRAY, 4, VALUE_SIZE_MAX, u32::MAX), 1).unwrap_err(),
+            Errno::ENOMEM
+        );
+        assert_eq!(
+            Map::new(
+                spec(map_type::PERCPU_ARRAY, 4, VALUE_SIZE_MAX, max_at_limit),
+                2
+            )
+            .unwrap_err(),
+            Errno::ENOMEM
+        );
     }
 }

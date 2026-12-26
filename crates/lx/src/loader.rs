@@ -304,7 +304,9 @@ fn interpreter_bias(mm: &AddressSpace, elf: &Elf) -> Result<u64, LoadError> {
     let start = mm
         .find_free(highest - lowest, align)
         .ok_or(LoadError::Layout("no room for the interpreter"))?;
-    Ok(start - lowest)
+    start
+        .checked_sub(lowest)
+        .ok_or(LoadError::Layout("interpreter cannot be placed"))
 }
 
 /// Loads `exec` into `mm`, which must be empty apart from reserved regions.
@@ -730,6 +732,22 @@ mod tests {
         assert_eq!(
             interpreter_error(&mut |_: &str| Ok(nested.clone())),
             LoadError::Layout("it names an interpreter itself")
+        );
+        let high_vaddr = 0x1_0000_0000_0000;
+        let unplaceable = build(
+            3,
+            high_vaddr,
+            &[Segment {
+                kind: PT_LOAD,
+                flags: PF_R | PF_X,
+                vaddr: high_vaddr,
+                data: &[0; 16],
+                memsz: 16,
+            }],
+        );
+        assert_eq!(
+            interpreter_error(&mut |_: &str| Ok(unplaceable.clone())),
+            LoadError::Layout("interpreter cannot be placed")
         );
         let err = load(&mut space(), &exec(&program, &[]), &mut no_interpreter).unwrap_err();
         assert_eq!(

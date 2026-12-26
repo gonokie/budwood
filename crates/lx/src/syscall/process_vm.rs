@@ -8,7 +8,7 @@ use super::{SysError, SyscallResult};
 use crate::creds::{Credentials, cap};
 use crate::errno::Errno;
 use crate::kernel::Kernel;
-use crate::layout::{PAGE_SIZE, align_down, to_usize};
+use crate::layout::{PAGE_SIZE, to_usize};
 use crate::mm::AddressSpace;
 use crate::process::Process;
 use crate::vendor::{Later, Rest};
@@ -48,7 +48,7 @@ impl Part<'_> {
                     let Some(at) = at.checked_add(done as u64) else {
                         break;
                     };
-                    let left_in_page = to_usize(align_down(at, PAGE_SIZE) + PAGE_SIZE - at);
+                    let left_in_page = to_usize(PAGE_SIZE - (at & (PAGE_SIZE - 1)));
                     let end = data.len().min(done + left_in_page);
                     if mm.write_user(at, &data[done..end]).is_err() {
                         break;
@@ -322,6 +322,11 @@ mod tests {
         assert_eq!(readv(whole, (0x10, 8)), failed(Errno::EFAULT));
         assert_eq!(readv(whole, (u64::MAX - 3, 8)), failed(Errno::EFAULT));
         assert_eq!(readv((0x10, 8), (there, 8)), failed(Errno::EFAULT));
+        assert_eq!(readv((u64::MAX - 3, 8), (there, 8)), failed(Errno::EFAULT));
+        assert_eq!(
+            readv((u64::MAX - PAGE_SIZE + 1, 8), (there, 8)),
+            failed(Errno::EFAULT)
+        );
         // Where it is written counts as much.
         let own_last = at + SCRATCH - PAGE_SIZE - 5;
         let long = (own_last, 2 * PAGE_SIZE);

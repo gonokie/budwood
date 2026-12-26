@@ -832,14 +832,7 @@ impl Process {
             return Err(Errno::EPERM.into());
         }
         let (ids, who) = (self.root().ids(), self.credentials());
-        // As `fs.protected_hardlinks` has it: one's own files, and those one
-        // may read and write.
-        if !access::belongs_to(ids, &old.host, who.uid.fs)
-            && !who.capable(cap::FOWNER)
-            && access::check_open(ids, who, &old.host, OpenFlags(OpenFlags::RDWR)).is_err()
-        {
-            return Err(Errno::EPERM.into());
-        }
+        access::check_link(ids, who, &old.host)?;
         self.kernel().cgroups().check_names_change(&new.host)?;
         access::check_create(ids, who, &new.host)?;
         std::fs::hard_link(&old.host, &new.host).map_err(|e| Errno::from_io(&e))?;

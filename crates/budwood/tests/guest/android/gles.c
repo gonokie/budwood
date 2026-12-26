@@ -5,7 +5,8 @@
 // EGL is, then clears a window's buffers to colours and reads them back:
 // through OpenGL ES, and then in the graphics buffer itself, as the CPU finds
 // it. Then draws a texture with shaders, and a picture that is in a graphics
-// buffer; and draws in that. Exits with the number of the first check that
+// buffer; and draws in that. OpenGL ES has to be of the version Android tells
+// apps, and of no later one. Exits with the number of the first check that
 // fails, or 0.
 
 typedef void *Display;
@@ -77,6 +78,8 @@ int AHardwareBuffer_unlock(void *, int *);
 
 // The rest of bionic's that this uses.
 int puts(const char *);
+int atoi(const char *);
+int __system_property_get(const char *, char *);
 int printf(const char *, ...);
 void exit(int) __attribute__((noreturn));
 void __libc_init(void *, void (*)(void), int (*)(int, char **, char **), const void *);
@@ -221,6 +224,13 @@ static int picture(Display display) {
     return 0;
 }
 
+// Whether there are contexts of version 3.`minor`.
+static int offers(Display display, void *config, int minor) {
+    const int version[] = {0x3098, 3, 0x30fb, minor, 0x3038};
+    void *context = eglCreateContext(display, config, 0, version);
+    return context && eglDestroyContext(display, context);
+}
+
 static int draw(Display display) {
     void *reader = 0, *window = 0, *image = 0, *buffer = 0, *config = 0;
     // RGBA_8888; read by the CPU, and drawn in and read by the GPU.
@@ -231,6 +241,11 @@ static int draw(Display display) {
                           8,      0x3033, 4,      0x3040, 4,      0x3038};
     int found = 0;
     CHECK(12, eglChooseConfig(display, wanted, &config, 1, &found) && found);
+    char told[92];
+    CHECK(40, __system_property_get("ro.opengles.version", told) > 0);
+    CHECK(41, atoi(told) >> 16 == 3);
+    CHECK(42, offers(display, config, atoi(told) & 0xffff));
+    CHECK(43, !offers(display, config, (atoi(told) & 0xffff) + 1));
     const int version[] = {0x3098, 2, 0x3038};
     void *context = eglCreateContext(display, config, 0, version);
     CHECK(13, context);

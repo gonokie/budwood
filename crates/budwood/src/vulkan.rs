@@ -26,10 +26,12 @@ use crate::elf::{Library, SEGMENT, Symbol, Target, asm};
 /// What the library's name has after `vulkan.`.
 const SUFFIX: &str = "budwood";
 
-/// What has Android use the driver, and ANGLE's OpenGL ES on it.
+/// What has Android use the driver, and ANGLE's OpenGL ES on it, and tell
+/// apps the version of that: 3.1, in two halves of 16 bits.
 pub const PROPERTIES: &[(&str, &str)] = &[
     ("persist.graphics.egl", "angle"),
     ("ro.hardware.vulkan", SUFFIX),
+    ("ro.opengles.version", "196609"),
 ];
 
 /// Where the loader finds it.

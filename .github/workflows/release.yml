@@ -1,11 +1,11 @@
-# Publishes a release when a version tag (v0.1.0, v0.2.0-alpha.1, ...) is
+# Drafts a release when a version tag (v0.1.0, v0.2.0-alpha.1, ...) is
 # pushed: checks the tag against the crate version, tests, builds budwood for
 # Apple silicon, signs it ad hoc with the hypervisor entitlement, and
 # attaches it with its SHA-256 and a build provenance attestation. The notes
-# are the tag's section of CHANGELOG.md. Every release, alpha ones included,
-# is published as the latest: GitHub never makes a pre-release the latest
-# release, the one the repository page shows, and the version itself says
-# it is alpha.
+# are the tag's section of CHANGELOG.md. Whoever publishes the draft first
+# adds the budwood app, which is not built here, and publishes it as the
+# latest, alpha or not: GitHub never makes a pre-release the latest release,
+# the one the repository page shows, and the version itself says it is alpha.
 name: Release
 
 on:
@@ -77,11 +77,11 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*.tar.gz
-      - name: Publish
+      - name: Draft
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          gh release create "$TAG" --verify-tag --title "budwood $VERSION" --latest \
+          gh release create "$TAG" --verify-tag --title "budwood $VERSION" --draft \
             --notes-file notes.md dist/*.tar.gz dist/*.sha256

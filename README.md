@@ -24,7 +24,7 @@ calls itself, in Rust, on macOS.
 
 <img src="docs/demo/app.webp" width="820" alt="A tour of the budwood app: the store's front page, the page of an app, the apps on this Mac, and the permissions of Calendar being switched on one by one">
 
-<sub>The budwood app, which is [in development](#two-ways-to-use-it). A script goes through its pages.</sub>
+<sub>The [budwood app](#two-ways-to-use-it). A script goes through its pages.</sub>
 
 </div>
 
@@ -44,7 +44,7 @@ calls itself, in Rust, on macOS.
 </div>
 
 > [!NOTE]
-> budwood is **alpha**: for trying out and contributing, not yet for everyday use.
+> budwood is **alpha**: for developers and testers, not yet for everyday use.
 
 **Not yet:** Google Play services, a microphone, a camera and Wi-Fi. Most
 third-party apps are untested. [The full list](docs/status.md).
@@ -55,7 +55,7 @@ third-party apps are untested. [The full list](docs/status.md).
 |---|---|---|
 | **For** | Using Android apps on a Mac | Developers, and anyone who likes a terminal |
 | **What it does** | Sets Android up, installs apps that were tested with budwood, and has a switch for each thing an app may do | Runs Android, single apps, and Linux programs |
-| **Status** | In development, not released yet | [Released](https://github.com/gonokie/budwood/releases), as an alpha |
+| **Status** | [Released](https://github.com/gonokie/budwood/releases), as an alpha | [Released](https://github.com/gonokie/budwood/releases), as an alpha |
 | **Source** | Not open source | This repository, Apache-2.0 |
 
 The app is built on the engine in this repository, which other programs can use
@@ -63,21 +63,30 @@ too.
 
 ## Get started
 
-Run a Linux program, or one of Android's, from the terminal with the latest
-release:
+**The app:** download `budwood-VERSION.zip` from the
+[latest release](https://github.com/gonokie/budwood/releases/latest), unpack it,
+and open budwood. It sets Android up with you. It needs a Mac with Apple silicon
+and macOS 15 or newer, and was tested on macOS 27 so far.
+
+**The command:** set Android up, and open an app in a window. Leave out
+`--accept-terms` if you do not accept Google's terms:
 
 ```sh
-brew install gonokie/tap/budwood
-budwood ./hello
-```
-
-Android in windows is newer than that release. Build budwood from `main`, which
-then sets Android up by itself: [Run Android](docs/android.md) has the commands.
-An Android app then opens in a window with
-
-```sh
+brew install gonokie/tap/budwood molten-vk
+budwood --prepare ~/android-root --accept-terms
 budwood --root ~/android-root --app com.android.settings
 ```
+
+[Run Android](docs/android.md) has more. It also runs Linux programs:
+`budwood ./hello`.
+
+> [!IMPORTANT]
+> Android comes from Google, not from budwood. budwood downloads Google's emulator
+> image to your Mac, and only once you accept
+> [Google's terms](https://developer.android.com/studio/terms). They say that it is
+> for developing Android apps, and limit copying and changing it. Decide whether
+> your use fits: you accept them with Google, and are responsible for keeping to
+> them.
 
 > [!WARNING]
 > budwood is [not a sandbox](SECURITY.md). Programs act with your Mac user's
@@ -107,4 +116,6 @@ rootstock. Here Android is the budwood, and macOS the rootstock.
 
 ## License
 
-[Apache-2.0](LICENSE)
+[Apache-2.0](LICENSE), for what is in this repository.
+
+Android is a trademark of Google LLC. budwood is not made or endorsed by Google.

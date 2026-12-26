@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "budwood"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "hvf",
  "libc",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "coordinator-cost"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "libc",
  "vm-memory",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "hvf"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "libc",
 ]
@@ -35,14 +35,14 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "lx"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "vm-memory"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "hvf",
  "libc",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "vulkan"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "libc",
 ]

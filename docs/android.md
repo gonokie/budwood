@@ -8,23 +8,24 @@
 
 ## Build an Android root
 
-budwood runs Android's own binaries straight from a system image. With a budwood
-built from `main`, as the release is older
-([what a build needs](development.md)), build an Android root: Android 16's
+budwood runs Android's own binaries straight from a system image. With budwood
+[installed](install.md), build an Android root: Android 16's
 files, unpacked the way a device presents them, with the setup init does at boot
 (which runs under budwood). budwood downloads Google's arm64 emulator image (811
 MB, checked against its SHA-256) and unpacks it to about 1.4 GB. It needs 5 GB
 free meanwhile. A download that breaks off is gone on with the next time.
 
-The image comes under
-[Google's terms](https://developer.android.com/studio/terms). Read them, and
-leave out `--accept-terms` if you do not accept them:
+Android comes from Google, not from budwood. budwood downloads Google's emulator
+image to your Mac, and only once you accept
+[Google's terms](https://developer.android.com/studio/terms). They say that it is
+for developing Android apps, and limit copying and changing it. Decide whether
+your use fits: you accept them with Google, and are responsible for keeping to
+them.
+
+Leave out `--accept-terms` if you do not accept them:
 
 ```sh
-git clone https://github.com/gonokie/budwood && cd budwood
-cargo build --release -p budwood
-codesign --force --sign - --entitlements entitlements.plist target/release/budwood
-target/release/budwood --prepare ~/android-root --accept-terms
+budwood --prepare ~/android-root --accept-terms
 ```
 
 ## Open one app
@@ -34,7 +35,7 @@ which draws on the Mac's GPU:
 
 ```sh
 brew install molten-vk
-target/release/budwood --root ~/android-root --app com.android.settings
+budwood --root ~/android-root --app com.android.settings
 ```
 
 `com.android.settings` is the app's package. Its window waits while Android
@@ -79,7 +80,7 @@ versions may not be able to share one Android.
 This shows all of Android, from its launcher on:
 
 ```sh
-target/release/budwood --root ~/android-root --window
+budwood --root ~/android-root --window
 ```
 
 <img src="demo/android.webp" width="270" alt="Android 16 in a macOS window: the app drawer, Settings, this repository's page and Wikipedia in a browser, and the clock">

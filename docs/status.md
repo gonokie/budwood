@@ -22,7 +22,7 @@ budwood is **alpha**: for developers and testers, not yet for everyday app use. 
   native program's;
 - APKs: Android's own installer installs them, and its own permissions hold: an
   app asks before it may read contacts, say. 58 open-source apps were tested,
-  games among them: the [list](../catalog/catalog.json) has each with its version;
+  games among them: [the list](apps.md) has each with its version;
 - AArch64 Linux programs, static or position-independent;
 - Android's own binaries, unmodified, through Android's dynamic linker
   (`linker64`): `toybox`, `getprop`, and `/system/bin/sh` running scripts and

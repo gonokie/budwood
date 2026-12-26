@@ -540,6 +540,10 @@ then beta.
 
 ### Changed
 
+- Games start faster, and pause less when they draw something for the first
+  time: shaders are compiled as Metal 3.0 where that will do, which takes a
+  third of the time that Metal 4.0 does
+  ([#479](https://github.com/gonokie/budwood/issues/479)).
 - An app's window takes the shape the app wants: one made for a wide screen
   opens wide, without bars. Each opens again with the size and place it had
   ([#454](https://github.com/gonokie/budwood/issues/454)).

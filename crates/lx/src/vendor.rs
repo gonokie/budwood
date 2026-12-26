@@ -34,6 +34,10 @@ pub trait VendorProcess: Send + fmt::Debug {
     /// Does the call numbered [`FIRST`]` + number`, and gives what it
     /// returns.
     fn call(&mut self, caller: Caller<'_>, number: u32, args: [u64; 6]) -> Answer;
+
+    /// Finishes a call whose [`Later::finishes`], and gives what it returns.
+    /// `value` is what [`Later::run`] gave.
+    fn finish(&mut self, caller: Caller<'_>, value: u64) -> u64;
 }
 
 /// What a call gives.
@@ -51,6 +55,12 @@ pub trait Later: Send + Sync + fmt::Debug {
     /// Waits, and gives what the call returns.
     fn run(&self) -> u64;
 
+    /// Whether [`VendorProcess::finish`] is to finish the call after, with
+    /// what this gives.
+    fn finishes(&self) -> bool {
+        false
+    }
+
     /// The process whose threads, which may be running, are to leave the
     /// program for a moment after: to look at their memory anew, as it was
     /// written, or to stop.
@@ -67,6 +77,13 @@ impl Rest {
     /// Waits, and gives what the call returns.
     pub fn run(&self) -> u64 {
         self.0.run()
+    }
+
+    /// Whether [`Process::finish_vendor_call`] is to finish the call after.
+    ///
+    /// [`Process::finish_vendor_call`]: crate::process::Process::finish_vendor_call
+    pub fn finishes(&self) -> bool {
+        self.0.finishes()
     }
 
     /// The process whose threads are to leave the program for a moment after.
@@ -161,6 +178,9 @@ mod tests {
     impl VendorProcess for Counted {
         fn call(&mut self, caller: Caller<'_>, number: u32, args: [u64; 6]) -> Answer {
             self.calls += 1;
+            if number == 2 {
+                return Answer::Later(Arc::new(Finished));
+            }
             if number == 1 {
                 return Answer::Later(Arc::new(Doubles(args[5])));
             }
@@ -169,6 +189,12 @@ mod tests {
                 .write_user(args[0], &number.to_le_bytes())
                 .unwrap();
             Answer::Now(100 * self.calls + args[5])
+        }
+
+        fn finish(&mut self, caller: Caller<'_>, value: u64) -> u64 {
+            let mut at = [0; 8];
+            caller.mm.read_user(value, &mut at).unwrap();
+            u64::from_le_bytes(at) + self.calls
         }
     }
 
@@ -180,6 +206,22 @@ mod tests {
             2 * self.0
         }
     }
+
+    /// Finished with what is at the start of the program's memory.
+    #[derive(Debug)]
+    struct Finished;
+
+    impl Later for Finished {
+        fn run(&self) -> u64 {
+            START.load(Ordering::Relaxed)
+        }
+
+        fn finishes(&self) -> bool {
+            true
+        }
+    }
+
+    static START: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     impl Drop for Counted {
         fn drop(&mut self) {
@@ -221,6 +263,16 @@ mod tests {
         let (one, other) = (later(), later());
         assert!(one == one.clone() && one != other);
         assert_eq!((one.run(), one.disturbs()), (14, None));
+        assert!(!one.finishes());
+        // And the end of some is the vendor's again: its fourth call.
+        START.store(scratch, Ordering::Relaxed);
+        child.mm.write_user(scratch, &50u64.to_le_bytes()).unwrap();
+        let Ok(SyscallResult::Wait(rest)) = child.syscall(first + 2, args) else {
+            panic!("it finishes later");
+        };
+        assert!(rest.finishes());
+        let value = rest.run();
+        assert_eq!(child.finish_vendor_call(value), 54);
         drop(child);
         assert_eq!(vendor.gone.load(Ordering::Relaxed), 1);
     }

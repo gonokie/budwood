@@ -165,6 +165,27 @@ struct Result_ {
     wrote: Option<(usize, bool)>,
 }
 
+/// What a call has left to do once the host has done it.
+#[derive(Debug, Default)]
+pub(crate) struct Copies {
+    blocks: Vec<Block>,
+    results: Vec<Result_>,
+    /// As [`Call::passed`].
+    pub passed: Vec<(Object, u64)>,
+}
+
+impl Copies {
+    /// The handles the host wrote, outside structures.
+    pub(crate) fn written(&self) -> Vec<u64> {
+        let handles = |result: &&Result_| matches!(result.to, To::Handles(..));
+        let handles = self.results.iter().filter(handles).flat_map(|result| {
+            let block = &self.blocks[result.block];
+            (0..result.count).map(|i| block.number(8 * i, true))
+        });
+        handles.filter(|&handle| handle != 0).collect()
+    }
+}
+
 /// A call's copies.
 pub struct Call<'a> {
     memory: &'a mut dyn Memory,
@@ -227,6 +248,29 @@ impl<'a> Call<'a> {
             unused: None,
             passed: Vec::new(),
             made: Vec::new(),
+        }
+    }
+
+    /// Goes on with a call that [`Call::leave`] left.
+    pub(crate) fn again(
+        memory: &'a mut dyn Memory,
+        handles: &'a mut dyn Handles,
+        copies: Copies,
+    ) -> Self {
+        Self {
+            blocks: copies.blocks,
+            results: copies.results,
+            passed: copies.passed,
+            ..Self::new(memory, handles)
+        }
+    }
+
+    /// Leaves the call, for another thread to have the host do it.
+    pub(crate) fn leave(self) -> Copies {
+        Copies {
+            blocks: self.blocks,
+            results: self.results,
+            passed: self.passed,
         }
     }
 

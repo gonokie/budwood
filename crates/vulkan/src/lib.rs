@@ -10,6 +10,7 @@
 //! Nothing a program passes is trusted: handles are looked up, never
 //! followed, and what is copied is bounded.
 
+pub mod build;
 pub mod driver;
 pub mod host;
 pub mod marshal;

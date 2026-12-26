@@ -1918,15 +1918,22 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             result = Ok(SyscallResult::Return(value));
         }
         if let Ok(SyscallResult::Wait(rest)) = result {
-            let Some((relocked, value)) = self.unlocked(process, || {
+            let (shared, finishes) = (self.shared, rest.finishes());
+            // It goes before the process is locked again: a thread that has
+            // it locked may wait for that.
+            let Some((relocked, value)) = self.unlocked(process, move || {
                 let value = rest.run();
-                let renewed = rest.disturbs().map(|pid| self.shared.renew_memory(pid));
+                let renewed = rest.disturbs().map(|pid| shared.renew_memory(pid));
                 renewed.transpose().map(|_| value)
             }) else {
                 return Ok(Next::Leave);
             };
             process = relocked;
-            result = Ok(SyscallResult::Return(value?));
+            let mut value = value?;
+            if finishes {
+                value = process.finish_vendor_call(value);
+            }
+            result = Ok(SyscallResult::Return(value));
         }
         if let Ok(SyscallResult::Block(block)) = result {
             self.unmark_running();

@@ -1145,7 +1145,7 @@ impl UnixSocket {
             (ready, state.peer.clone())
         };
         let writable = match peer {
-            Some(Peer::Socket(peer)) => peer.has_room_for(self),
+            Some(Peer::Socket(peer)) => peer.has_room_for(self, 1),
             _ => true,
         };
         if writable {
@@ -1154,11 +1154,11 @@ impl UnixSocket {
         ready
     }
 
-    /// Whether a message from `sender` would fit in the queue now, or for
-    /// a listener, another connection.
-    fn has_room_for(&self, sender: &Self) -> bool {
+    /// Whether a message of `needed` bytes from `sender` would fit in the
+    /// queue now, or for a listener, another connection.
+    fn has_room_for(&self, sender: &Self, needed: usize) -> bool {
         let state = self.lock();
-        if state.closed {
+        if state.closed || state.shut_read {
             return true; // Sending reports the error at once.
         }
         if let Some(listen) = &state.listen {
@@ -1169,7 +1169,10 @@ impl UnixSocket {
         {
             return false;
         }
-        state.inbox_bytes < state.receive_buffer
+        if self.kind == SocketType::Stream {
+            return state.inbox_bytes < state.receive_buffer;
+        }
+        state.inbox.is_empty() || state.inbox_bytes.saturating_add(needed) <= state.receive_buffer
     }
 
     /// Wakes `waiter` when any of `wanted` may have happened, at once if
@@ -1177,13 +1180,24 @@ impl UnixSocket {
     /// in another process may have changed the socket in between,
     /// notifying no one.
     pub fn wait(&self, waiter: &Arc<Waiter>, wanted: u32) {
+        self.wait_with_room(waiter, wanted, 1);
+    }
+
+    /// Like [`UnixSocket::wait`] for `events::OUT`, checking for at least
+    /// `needed` bytes of room in a peer's receive buffer so blocking datagram
+    /// or seqpacket sends stay parked until their message fits.
+    pub fn wait_for_write(&self, waiter: &Arc<Waiter>, needed: usize) {
+        self.wait_with_room(waiter, events::OUT, needed);
+    }
+
+    fn wait_with_room(&self, waiter: &Arc<Waiter>, wanted: u32, needed: usize) {
         let (peer, watched) = self.watch_peer(waiter, wanted);
         // Room to write is looked at for this sender only: `poll` counts a
         // socket with no peer as writable, while a send to another address
         // may still find no room.
         let mut ready = self.poll() & !WRITABLE;
         if let Some(Peer::Socket(peer)) = peer
-            && peer.has_room_for(self)
+            && peer.has_room_for(self, needed)
         {
             ready |= WRITABLE;
         }
@@ -1214,12 +1228,12 @@ impl UnixSocket {
         (peer, watched)
     }
 
-    /// Wakes `waiter` when this socket's queue has room again for
-    /// `sender`, or for a listener, room for another connection; at once
-    /// if it already has.
-    pub fn wait_for_room(&self, waiter: &Arc<Waiter>, sender: &Self) {
+    /// Wakes `waiter` when this socket's queue has room again for `needed`
+    /// bytes from `sender`, or for a listener, room for another connection;
+    /// at once if it already has.
+    pub fn wait_for_room(&self, waiter: &Arc<Waiter>, sender: &Self, needed: usize) {
         self.watch_for_room(waiter);
-        if self.has_room_for(sender) {
+        if self.has_room_for(sender, needed) {
             waiter.wake();
         }
     }
@@ -1911,12 +1925,62 @@ mod tests {
             Err(Errno::EAGAIN)
         );
         let connecting = Arc::new(Waiter::new());
-        listener.wait_for_room(&connecting, &second);
+        listener.wait_for_room(&connecting, &second, 1);
         assert_eq!(connecting.ended(), None, "backlog full");
         let _server = listener.accept().unwrap();
         assert_eq!(connecting.ended(), Some(WaitEnd::Woken));
         let connecting = Arc::new(Waiter::new());
-        listener.wait_for_room(&connecting, &second);
+        listener.wait_for_room(&connecting, &second, 1);
         assert_eq!(connecting.ended(), Some(WaitEnd::Woken), "accepted first");
+    }
+
+    #[test]
+    fn datagram_and_seqpacket_writers_wait_for_their_message_size() {
+        for kind in [SocketType::Datagram, SocketType::SeqPacket] {
+            let (a, b) = UnixSocket::pair(kind, CREDS);
+            b.set_buffer(false, 1);
+            let limit = b.buffers().1;
+            // Empty inbox accepts an oversized message at once.
+            let oversized = Arc::new(Waiter::new());
+            a.wait_for_write(&oversized, limit + 16);
+            assert_eq!(oversized.ended(), Some(WaitEnd::Woken));
+
+            // Queue a small message so remaining room is `limit - 10`.
+            assert_eq!(a.send(&[1; 10], Vec::new(), None), Ok(10));
+            // Exact remaining room wakes immediately.
+            let fits = Arc::new(Waiter::new());
+            a.wait_for_write(&fits, limit - 10);
+            assert_eq!(fits.ended(), Some(WaitEnd::Woken));
+            // One byte more than remaining room stays parked until receiver drains.
+            let too_big = Arc::new(Waiter::new());
+            a.wait_for_write(&too_big, limit - 9);
+            assert_eq!(too_big.ended(), None);
+            assert_eq!(
+                a.send(&vec![2; limit - 9], Vec::new(), None),
+                Err(Errno::EAGAIN)
+            );
+            // Draining wakes the parked sender.
+            assert_eq!(b.recv(10, false).unwrap().data.len(), 10);
+            assert_eq!(too_big.ended(), Some(WaitEnd::Woken));
+
+            // Peer shutdown(SHUT_RD) also wakes a parked sender immediately.
+            assert_eq!(a.send(&[3; 10], Vec::new(), None), Ok(10));
+            b.shutdown(Shutdown::Read);
+            let shut = Arc::new(Waiter::new());
+            a.wait_for_write(&shut, limit - 9);
+            assert_eq!(shut.ended(), Some(WaitEnd::Woken));
+        }
+
+        // Stream sockets take partial writes, so 1 byte of remaining room suffices.
+        let (sa, sb) = UnixSocket::pair(SocketType::Stream, CREDS);
+        sb.set_buffer(false, 1);
+        let limit = sb.buffers().1;
+        assert_eq!(
+            sa.send(&vec![1; limit - 1], Vec::new(), None),
+            Ok(limit - 1)
+        );
+        let partial = Arc::new(Waiter::new());
+        sa.wait_for_write(&partial, 100);
+        assert_eq!(partial.ended(), Some(WaitEnd::Woken));
     }
 }

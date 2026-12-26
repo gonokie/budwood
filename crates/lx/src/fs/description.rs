@@ -530,11 +530,12 @@ impl Description {
     }
 
     /// Like [`Description::wait`] for `events::OUT`, checking for at least
-    /// `needed` bytes of room on a pipe write end so atomic writes do not wake
-    /// early while non-atomic writes wake as soon as any byte fits.
+    /// `needed` bytes of room on a pipe write end or Unix socket peer so
+    /// atomic writes and datagram/seqpacket sends do not wake early.
     pub fn wait_for_write(&self, waiter: &Arc<Waiter>, needed: usize) {
         match self.object_ref() {
             Some(Object::Pipe(end)) => end.wait_for_room(waiter, events::OUT, needed),
+            Some(Object::Socket(socket)) => socket.wait_for_write(waiter, needed),
             _ => self.wait(waiter, events::OUT),
         }
     }

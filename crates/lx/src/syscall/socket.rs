@@ -585,7 +585,7 @@ impl Process {
                     until,
                     0,
                     Errno::EAGAIN,
-                    |waiter| listener.wait_for_room(waiter, &sender),
+                    |waiter| listener.wait_for_room(waiter, &sender, 1),
                     move |p| p.try_connect(file, socket, peer, address, until),
                 ))
             }
@@ -874,6 +874,7 @@ impl Process {
         done: usize,
         until: Option<Instant>,
     ) -> SyscallResult {
+        let needed = send.data[done..].len();
         let target = match &send.to {
             Some(Destination::Peer(Peer::Socket(target))) => Some(Arc::clone(target)),
             _ => None,
@@ -884,9 +885,9 @@ impl Process {
             done,
             Errno::EAGAIN,
             |waiter| {
-                file.wait(waiter, events::OUT);
+                file.wait_for_write(waiter, needed);
                 if let (Some(target), Some(sender)) = (&target, file.as_socket()) {
-                    target.wait_for_room(waiter, sender);
+                    target.wait_for_room(waiter, sender, needed);
                 }
             },
             move |p| p.try_send(send, done, until),
@@ -3080,5 +3081,85 @@ mod tests {
         assert_eq!(u32::from_le_bytes(out_flags) & MSG_CTRUNC, MSG_CTRUNC);
         let probe = socket(&mut p, STREAM);
         assert_eq!(probe, b + 1, "no fd installed when msg_control is NULL");
+    }
+
+    #[test]
+    fn blocking_dgram_send_stays_parked_until_message_fits() {
+        use crate::layout::PAGE_SIZE;
+        let (mut p, scratch) = process();
+        // Connected SOCK_SEQPACKET pair: shrink receive buffer, queue 10 bytes,
+        // then send a message exceeding remaining room.
+        let (a, b) = pair(&mut p, SEQPACKET, scratch);
+        let peer_sock = p
+            .fds
+            .get(usize::try_from(b).unwrap())
+            .unwrap()
+            .as_socket()
+            .unwrap();
+        peer_sock.set_buffer(false, 1);
+        let limit = peer_sock.buffers().1;
+        let big = limit - 9;
+        let big_buf =
+            p.mm.map_anonymous(
+                crate::mm::Placement::Hint(0),
+                (big as u64).next_multiple_of(PAGE_SIZE),
+                crate::vma::Prot::RW,
+                crate::vma::VmaKind::Anonymous,
+            )
+            .unwrap();
+        assert_eq!(send(&mut p, a, scratch, &[1; 10]), ret(10));
+        let Ok(SyscallResult::Block(block)) =
+            p.syscall(nr::SENDTO, [a, big_buf, big as u64, 0, 0, 0])
+        else {
+            panic!("should block");
+        };
+        assert_eq!(block.waiter().ended(), None, "must not busy-spin");
+        assert_eq!(
+            p.syscall(nr::RECVFROM, [b, scratch + 64, 10, 0, 0, 0]),
+            ret(10)
+        );
+        let end = block.waiter().ended().expect("woken after drain");
+        assert_eq!(
+            p.finish_block(&block, end),
+            SyscallResult::Return(big as u64)
+        );
+
+        // Unconnected SOCK_DGRAM sendto to a bound peer also stays parked.
+        let receiver = socket(&mut p, DGRAM);
+        p.fds
+            .get(usize::try_from(receiver).unwrap())
+            .unwrap()
+            .as_socket()
+            .unwrap()
+            .set_buffer(false, 1);
+        let sender = socket(&mut p, DGRAM);
+        let addr_len = sockaddr(&mut p, scratch + 128, b"\0dgram-room");
+        assert_eq!(
+            p.syscall(nr::BIND, [receiver, scratch + 128, addr_len, 0, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            p.syscall(
+                nr::SENDTO,
+                [sender, scratch, 10, 0, scratch + 128, addr_len]
+            ),
+            ret(10)
+        );
+        let Ok(SyscallResult::Block(block)) = p.syscall(
+            nr::SENDTO,
+            [sender, big_buf, big as u64, 0, scratch + 128, addr_len],
+        ) else {
+            panic!("unconnected sendto should block");
+        };
+        assert_eq!(block.waiter().ended(), None, "unconnected must not spin");
+        assert_eq!(
+            p.syscall(nr::RECVFROM, [receiver, scratch + 64, 10, 0, 0, 0]),
+            ret(10)
+        );
+        let end = block.waiter().ended().expect("woken after peer drain");
+        assert_eq!(
+            p.finish_block(&block, end),
+            SyscallResult::Return(big as u64)
+        );
     }
 }

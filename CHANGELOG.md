@@ -619,6 +619,9 @@ then beta.
 
 ### Fixed
 
+- A program's other threads go on while one reads much of a file, so that
+  games hitch less as they load what comes into sight
+  ([#474](https://github.com/gonokie/budwood/issues/474)).
 - A program's other threads go on while one makes a graphics pipeline, so that
   games hitch less when something new appears
   ([#472](https://github.com/gonokie/budwood/issues/472)).

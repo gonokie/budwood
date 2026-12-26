@@ -151,7 +151,7 @@ impl Process {
         buf: u64,
         count: u64,
         offset: u64,
-    ) -> Result<u64, SysError> {
+    ) -> SyscallOutcome {
         let vectors = cap(vec![(buf, count)]);
         let file = self.file(fd)?;
         if let Some(Object::Cgroup(control)) = file.object_ref() {
@@ -161,12 +161,19 @@ impl Process {
             if offset.cast_signed() < 0 {
                 return Err(Errno::EINVAL.into());
             }
-            return Ok(self.read_into(&vectors, |chunk, at| {
-                control.read_at(offset.saturating_add(at), chunk)
-            })?);
+            return Ok(SyscallResult::Return(
+                self.read_into(&vectors, |chunk, at| {
+                    control.read_at(offset.saturating_add(at), chunk)
+                })?,
+            ));
         }
         let file = self.positioned(fd, offset, false)?;
-        Ok(self.read_at(&file, &vectors, offset)?)
+        if let Some(reading) = self.reading(&file, offset, (buf, count)) {
+            return Ok(SyscallResult::Read(reading));
+        }
+        Ok(SyscallResult::Return(
+            self.read_at(&file, &vectors, offset)?,
+        ))
     }
 
     pub(super) fn sys_pwrite64(
@@ -305,7 +312,7 @@ impl Process {
     /// Like Linux, a read fills a buffer up to its first page that cannot
     /// be written, and fails with `EFAULT` only if that is the first byte.
     /// Each read asks for no more than fits, so no input is lost.
-    fn read_into(
+    pub(super) fn read_into(
         &mut self,
         vectors: &[(u64, u64)],
         mut read: impl FnMut(&mut [u8], u64) -> Result<usize, Errno>,

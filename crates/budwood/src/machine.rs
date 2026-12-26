@@ -1213,6 +1213,7 @@ impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
                         | SyscallResult::Signal(_)
                         | SyscallResult::ProcessFile(_)
                         | SyscallResult::Flush(_)
+                        | SyscallResult::Read(_)
                         | SyscallResult::Wait(_),
                     )
                     | Err(_) => {
@@ -1908,6 +1909,14 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             process = relocked;
             result = Ok(SyscallResult::Return(value));
         }
+        if let Ok(SyscallResult::Read(reading)) = result {
+            let Some((relocked, read)) = self.unlocked(process, || reading.run()) else {
+                return Ok(Next::Leave);
+            };
+            process = relocked;
+            let value = process.finish_reading(&reading, read);
+            result = Ok(SyscallResult::Return(value));
+        }
         if let Ok(SyscallResult::Wait(rest)) = result {
             let (shared, finishes) = (self.shared, rest.finishes());
             // It goes before the process is locked again: a thread that has
@@ -1961,7 +1970,10 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             Ok(SyscallResult::Spawn(thread)) => self.spawn(&process, thread)?,
             Ok(SyscallResult::Block(_)) => unreachable!("sleeps are parked above"),
             Ok(
-                SyscallResult::ProcessFile(_) | SyscallResult::Flush(_) | SyscallResult::Wait(_),
+                SyscallResult::ProcessFile(_)
+                | SyscallResult::Flush(_)
+                | SyscallResult::Read(_)
+                | SyscallResult::Wait(_),
             ) => {
                 unreachable!("done above")
             }
@@ -2516,6 +2528,7 @@ fn format_trace(
         Ok(SyscallResult::Block(_)) => "blocked".into(),
         Ok(SyscallResult::ProcessFile(_)) => "asks another process".into(),
         Ok(SyscallResult::Flush(_)) => "flushes".into(),
+        Ok(SyscallResult::Read(_)) => "reads".into(),
         Ok(SyscallResult::Wait(_)) => "waits".into(),
         Ok(SyscallResult::SigReturn) => "registers restored".into(),
         Ok(SyscallResult::Membarrier | SyscallResult::Signal(_)) => "0x0".into(),

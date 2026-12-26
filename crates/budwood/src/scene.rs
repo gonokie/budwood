@@ -7,7 +7,8 @@
 //! (`LayerHierarchy`, `LayerSnapshotBuilder`), and `compose` draws that.
 //!
 //! What it leaves out: shadows, blur and round corners, colour spaces but
-//! sRGB, and displays but the one. A picture that is scaled is sampled at the
+//! sRGB and those of video, whose brightness is taken as it is (one of a high
+//! range looks pale), and displays but the one. A picture that is scaled is sampled at the
 //! nearest pixel.
 
 use std::collections::BTreeMap;
@@ -16,11 +17,13 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use lx::fs::Description;
+use lx::gralloc::Samples;
 use lx::shared::HostMapping;
 
 use crate::displays::FIRST_STACK;
 use crate::priority;
 use crate::turn::Turn;
+use crate::video::{BLOCK, Colors};
 use crate::windows::{Site, WindowInfo};
 
 /// `layer_state_t`'s changes to a layer's place, as bits of `what`.
@@ -37,6 +40,7 @@ mod change {
     pub(super) const COLOR: i64 = 0x1_0000;
     pub(super) const BUFFER_TRANSFORM: i64 = 0x4_0000;
     pub(super) const CROP: i64 = 0x10_0000;
+    pub(super) const DATASPACE: i64 = 0x80_0000;
     pub(super) const DESTINATION_FRAME: i64 = 0x1_0000_0000;
     pub(super) const TRUSTED_OVERLAY: i64 = 0x4000_0000_0000;
 }
@@ -386,9 +390,19 @@ pub(crate) struct Picture {
     stride: usize,
     /// Whether its fourth channel is its alpha.
     alpha: bool,
-    /// Whether its pixels are of 16 bits, `RGB_565`.
-    is_small: bool,
+    layout: Layout,
     pixels: HostMapping,
+}
+
+/// How a picture's pixels lie in memory.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Layout {
+    /// 8 bits a channel, red first.
+    Wide,
+    /// Of 16 bits, `RGB_565`.
+    Small,
+    /// As a video decoder gives them: how bright, how blue and how red.
+    Video([Samples; 3]),
 }
 
 /// The `RGBX_8888` pixel of the colour of `pixel`, which is `RGB_565`. The
@@ -405,33 +419,101 @@ impl Picture {
     /// buffer and it has a format that can be shown.
     pub(crate) fn of(file: &Description) -> Option<Self> {
         let (buffer, pixels) = lx::syscall::gralloc::pixels(file)?;
-        let (alpha, is_small) = match buffer.descriptor.format {
-            RGBA_8888 => (true, false),
-            RGBX_8888 => (false, false),
-            RGB_565 => (false, true),
-            _ => return None,
+        let layout = match buffer.descriptor.format {
+            RGBA_8888 | RGBX_8888 => Layout::Wide,
+            RGB_565 => Layout::Small,
+            _ => Layout::Video(buffer.video()?),
         };
         let side = |n: i32| usize::try_from(n).ok();
         let picture = Self {
             width: side(buffer.descriptor.width)?,
             height: side(buffer.descriptor.height)?,
             stride: usize::try_from(buffer.stride()).ok()?,
-            alpha,
-            is_small,
+            alpha: buffer.descriptor.format == RGBA_8888,
+            layout,
             pixels,
         };
         // Every row is in the mapping: `row` relies on it.
-        let each = if is_small { 2 } else { 4 };
         let size = picture.stride.checked_mul(picture.height)?;
-        let size = size.checked_mul(each)?;
+        let size = match layout {
+            Layout::Wide => size.checked_mul(4)?,
+            Layout::Small => size.checked_mul(2)?,
+            Layout::Video(parts) => {
+                let mut end = 0;
+                for (part, of) in parts.iter().zip([1, 2, 2]) {
+                    let (width, height) = (picture.width.div_ceil(of), picture.height.div_ceil(of));
+                    let last = part.stride.checked_mul(height - 1)?;
+                    let last = last.checked_add(part.step.checked_mul(width - 1)?)?;
+                    end = end.max(last.checked_add(part.offset)?.checked_add(1)?);
+                }
+                end
+            }
+        };
         (picture.width <= picture.stride && size <= picture.pixels.len()).then_some(picture)
     }
 
-    /// Reads row `y` into `row`, from its pixel `x` on. A program that draws
-    /// meanwhile, which none should, may tear it.
-    fn row(&self, x: usize, y: usize, row: &mut [u32]) {
+    /// Reads as many of `part`, one of a video's, as `into` has room for: in
+    /// its row `y`, from its `x` on.
+    fn samples(&self, part: Samples, x: usize, y: usize, into: &mut [u8]) {
+        let Some(last) = into.len().checked_sub(1) else {
+            return;
+        };
+        let from = part.offset + y * part.stride + x * part.step;
+        let size = last * part.step + 1;
+        assert!(from + size <= self.pixels.len());
+        let mut bytes = [0; 4 * BLOCK];
+        let bytes = &mut bytes[..size];
+        let base: NonNull<u8> = self.pixels.base().cast();
+        // SAFETY: it is in the mapping, as checked above.
+        let from = unsafe { base.add(from) };
+        // SAFETY: as above, `bytes` is memory of the host's alone, and has
+        // room for `size`.
+        unsafe { from.copy_to_nonoverlapping(NonNull::from(&mut *bytes).cast(), size) };
+        if part.step == 1 {
+            into.copy_from_slice(bytes);
+            return;
+        }
+        for (to, byte) in into.iter_mut().zip(bytes.iter().step_by(part.step)) {
+            *to = *byte;
+        }
+    }
+
+    /// Reads row `y` of a video's picture into `row`, from its pixel `x` on.
+    fn video_row(
+        &self,
+        parts: [Samples; 3],
+        colors: Colors,
+        (x, y): (usize, usize),
+        row: &mut [u32],
+    ) {
+        let end = x + row.len();
+        // From an even pixel, where a pair starts.
+        let mut at = x - x % 2;
+        let mut row = row;
+        while !row.is_empty() {
+            let count = BLOCK.min(end - at);
+            let (mut bright, mut blue, mut red) = ([0; BLOCK], [0; BLOCK / 2], [0; BLOCK / 2]);
+            let pairs = count.div_ceil(2);
+            self.samples(parts[0], at, y, &mut bright[..count]);
+            self.samples(parts[1], at / 2, y / 2, &mut blue[..pairs]);
+            self.samples(parts[2], at / 2, y / 2, &mut red[..pairs]);
+            let pixels = &colors.pixels(&bright, &blue, &red)[x.saturating_sub(at)..count];
+            let (to, rest) = row.split_at_mut(pixels.len());
+            to.copy_from_slice(pixels);
+            row = rest;
+            at += count;
+        }
+    }
+
+    /// Reads row `y` into `row`, from its pixel `x` on: in `colors`, if it is a
+    /// video's. A program that draws meanwhile, which none should, may tear it.
+    fn row(&self, x: usize, y: usize, colors: Colors, row: &mut [u32]) {
         assert!(y < self.height && x <= self.width && row.len() <= self.width - x);
-        if self.is_small {
+        if let Layout::Video(parts) = self.layout {
+            self.video_row(parts, colors, (x, y), row);
+            return;
+        }
+        if self.layout == Layout::Small {
             let base: NonNull<u16> = self.pixels.base().cast();
             // SAFETY: the row is in the mapping, as `of` checked, and that is
             // aligned to a page.
@@ -457,11 +539,11 @@ impl Picture {
 
 impl Picture {
     /// The pixel at `x`, `y`: for those that are not wanted by the row.
-    fn pixel(&self, x: usize, y: usize) -> u32 {
+    fn pixel(&self, x: usize, y: usize, colors: Colors) -> u32 {
         assert!(y < self.height && x < self.width);
-        if self.is_small {
+        if self.layout != Layout::Wide {
             let mut one = [0];
-            self.row(x, y, &mut one);
+            self.row(x, y, colors, &mut one);
             return one[0];
         }
         let base: NonNull<u32> = self.pixels.base().cast();
@@ -492,6 +574,8 @@ pub(crate) struct Place {
     /// Red, green, blue and alpha. A layer with red below 0 has no colour.
     pub(crate) color: [f32; 4],
     pub(crate) transform: i32,
+    /// The `Dataspace` of its buffer: what its colours are.
+    pub(crate) dataspace: i32,
     pub(crate) buffer_crop: Rect,
     pub(crate) frame: Rect,
     /// Whether it may be over what is touched: as its parent (0), not (1), or
@@ -517,6 +601,7 @@ impl Default for Place {
             parent: None,
             color: [-1.0, -1.0, -1.0, 1.0],
             transform: 0,
+            dataspace: 0,
             buffer_crop: Rect::default(),
             frame: Rect::default(),
             trusted: 0,
@@ -587,6 +672,8 @@ enum Paint {
         showing: u64,
         map: Map,
         alpha: bool,
+        /// What its colours are, if it is a video's.
+        colors: Colors,
     },
 }
 
@@ -697,6 +784,9 @@ impl Scene {
         }
         if has(change::BUFFER_TRANSFORM) {
             place.transform = new.transform;
+        }
+        if has(change::DATASPACE) {
+            place.dataspace = new.dataspace;
         }
         if has(change::CROP) {
             place.crop = new.crop;
@@ -1059,6 +1149,7 @@ impl Flat<'_> {
                 showing: layer.showings,
                 map: pixels(picture, place.transform, place.buffer_crop)?,
                 alpha: picture.alpha && place.flags & OPAQUE == 0,
+                colors: Colors::of(place.dataspace),
             },
             None if place.color[..3].iter().all(|&c| c >= 0.0) => {
                 let [r, g, b, _] = place.color.map(channel);
@@ -1232,7 +1323,7 @@ impl Item {
             let b = self.bounds;
             straight || x >= b.left && x < b.right && y >= b.top && y < b.bottom
         };
-        let (picture, map, alpha) = match &self.paint {
+        let (picture, map, alpha, colors) = match &self.paint {
             Paint::Color(color) if straight => {
                 for under in &mut row[across] {
                     *under = over(*color, self.alpha, *under);
@@ -1252,21 +1343,22 @@ impl Item {
                 picture,
                 map,
                 alpha,
+                colors,
                 ..
-            } => (picture, map.after(self.map), *alpha),
+            } => (picture, map.after(self.map), *alpha, *colors),
         };
         let opaque = if alpha { 0 } else { 255 << 24 };
         // Most are shown as large as they are: no pixel has to be looked for.
         if straight && let Some((x, y)) = map.start(&across, y, picture) {
             let row = &mut row[across];
             if !alpha && self.alpha == 255 {
-                picture.row(x, y, row);
+                picture.row(x, y, colors, row);
                 row.iter_mut().for_each(|pixel| *pixel |= opaque);
                 return;
             }
             read.0 = None;
             read.1.resize(row.len(), 0);
-            picture.row(x, y, &mut read.1);
+            picture.row(x, y, colors, &mut read.1);
             for (under, color) in row.iter_mut().zip(&read.1) {
                 *under = over(color | opaque, self.alpha, *under);
             }
@@ -1287,12 +1379,12 @@ impl Item {
             let color = if map.c == 0.0 {
                 if read.0 != Some(py) {
                     read.1.resize(picture.width, 0);
-                    picture.row(0, py, &mut read.1);
+                    picture.row(0, py, colors, &mut read.1);
                     read.0 = Some(py);
                 }
                 read.1[px]
             } else {
-                picture.pixel(px, py)
+                picture.pixel(px, py, colors)
             } | opaque;
             row[x] = if color >> 24 == 255 && self.alpha == 255 {
                 color
@@ -1325,10 +1417,91 @@ mod tests {
         // Two pixels are in each word.
         let picture = Picture::of(&file(2, 1, RGB_565, &[0x07e0_f800])).unwrap();
         let mut row = [0; 2];
-        picture.row(0, 0, &mut row);
+        picture.row(0, 0, Colors::of(0), &mut row);
         assert_eq!(row, [0xff00_00ff, 0xff00_ff00]);
-        assert_eq!(picture.pixel(1, 0), 0xff00_ff00);
+        assert_eq!(picture.pixel(1, 0, Colors::of(0)), 0xff00_ff00);
         assert!(!picture.alpha);
+    }
+
+    /// A video's picture of `width` by `height`, in which each pixel's
+    /// brightness is told by `bright`, and each pair's colours by `color`.
+    fn video(
+        (width, height): (usize, usize),
+        format: i32,
+        bright: impl Fn(usize, usize) -> u8,
+        color: impl Fn(usize, usize) -> [u8; 2],
+    ) -> Picture {
+        let description = file(width, height, format, &[]);
+        let picture = Picture::of(&description).unwrap();
+        let Layout::Video([y_part, blue, red]) = picture.layout else {
+            panic!("{:?}", picture.layout);
+        };
+        let write = |part: Samples, x: usize, y: usize, byte: u8| {
+            let at = part.offset + y * part.stride + x * part.step;
+            let at = lx::gralloc::HEADER_SIZE + at as u64;
+            assert_eq!(description.host().unwrap().pwrite(&[byte], at), Ok(1));
+        };
+        for (x, y) in (0..height).flat_map(|y| (0..width).map(move |x| (x, y))) {
+            write(y_part, x, y, bright(x, y));
+            let [b, r] = color(x / 2, y / 2);
+            write(blue, x / 2, y / 2, b);
+            write(red, x / 2, y / 2, r);
+        }
+        picture
+    }
+
+    #[test]
+    fn a_videos_picture_has_its_colours_wherever_it_is_read() {
+        // Wider than a block, and of odd sides.
+        let (width, height) = (151, 5);
+        let bright = |x: usize, y: usize| u8::try_from((x * 7 + y * 31) % 256).unwrap();
+        let color = |x: usize, y: usize| {
+            [x * 11 + y * 3, 255 - x * 5 % 256 + y].map(|c| u8::try_from(c % 256).unwrap())
+        };
+        let colors = Colors::of(2 << 16);
+        let wanted = |x: usize, y: usize| {
+            let [blue, red] = color(x / 2, y / 2);
+            colors.pixels(&[bright(x, y); 64], &[blue; 32], &[red; 32])[0]
+        };
+        // NV12, NV21, YV12 and P010.
+        for format in [0x23, 0x11, 0x3231_5659, 0x36] {
+            let picture = video((width, height), format, bright, color);
+            assert!(!picture.alpha);
+            for y in 0..height {
+                for (from, to) in [(0, width), (1, width), (3, 4), (63, 131), (64, 128), (9, 9)] {
+                    let mut row = vec![0; to - from];
+                    picture.row(from, y, colors, &mut row);
+                    let all: Vec<u32> = (from..to).map(|x| wanted(x, y)).collect();
+                    assert_eq!(row, all, "{format:x} {y} {from}..{to}");
+                }
+                assert_eq!(picture.pixel(150, y, colors), wanted(150, y));
+            }
+        }
+    }
+
+    #[test]
+    fn a_layer_shows_a_video_in_the_colours_it_says() {
+        let mut scene = scene();
+        picture(&mut scene, 2, (2, 2), &[0; 4]);
+        // Red, in the standard of high definition.
+        let red = video((2, 2), 0x23, |_, _| 63, |_, _| [102, 240]);
+        scene.show(2, Some(Arc::new(red)));
+        let say = |scene: &mut Scene, what, dataspace| {
+            let place = Place {
+                dataspace,
+                ..Place::default()
+            };
+            set(scene, 2, what, place);
+            draw(scene, 2, 2)[0]
+        };
+        let high = say(&mut scene, change::DATASPACE, 1 << 16);
+        assert_eq!(
+            high,
+            Colors::of(0).pixels(&[63; 64], &[102; 32], &[240; 32])[0]
+        );
+        // Not said, it stays.
+        assert_eq!(say(&mut scene, change::ALPHA, 2 << 16), high);
+        assert_ne!(say(&mut scene, change::DATASPACE, 2 << 16), high);
     }
 
     /// A graphics buffer's file, with `pixels` in it.

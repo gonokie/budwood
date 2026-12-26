@@ -808,7 +808,7 @@ fn opengl_es_draws_on_the_macs_gpu() {
 }
 
 #[test]
-fn sounds_are_decoded() {
+fn sounds_and_videos_are_decoded() {
     let Some(root) = android_root() else { return };
     let dir = root.join("data/local/tmp/budwood-tests");
     std::fs::create_dir_all(&dir).expect("create the test directory in the root");
@@ -821,16 +821,30 @@ fn sounds_are_decoded() {
     let _held = ZYGOTE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Zygote's socket has the media services start.
-    let r = android_with(
-        &root,
-        &["--socket", "zygote"],
-        environment(&root),
-        "/data/local/tmp/budwood-tests/decode",
-        &["/product/media/audio/ui/KeypressStandard.ogg"],
-    )
-    .success();
-    assert_eq!(r.stdout, "audio/vorbis\na sound\n", "{}", r.stderr);
+    let video = include_bytes!("guest/android/red.mp4");
+    std::fs::write(dir.join("red.mp4"), video).expect("put the video in the root");
+    for (file, wanted) in [
+        (
+            "/product/media/audio/ui/KeypressStandard.ogg",
+            "audio/vorbis\na sound\n",
+        ),
+        // Red, but for what the encoder lost of it.
+        (
+            "/data/local/tmp/budwood-tests/red.mp4",
+            "video/avc\n62 102 239\n",
+        ),
+    ] {
+        // Zygote's socket has the media services start.
+        let r = android_with(
+            &root,
+            &["--socket", "zygote"],
+            environment(&root),
+            "/data/local/tmp/budwood-tests/decode",
+            &[file],
+        )
+        .success();
+        assert_eq!(r.stdout, wanted, "{}", r.stderr);
+    }
 }
 
 #[test]

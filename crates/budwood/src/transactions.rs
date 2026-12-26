@@ -323,7 +323,8 @@ impl Reading<'_> {
         let window = self.window()?;
         self.skip_sized()?;
         place.transform = self.i32()?;
-        self.skip(8)?;
+        self.skip(4)?;
+        place.dataspace = self.i32()?;
         self.skip_sized()?;
         self.skip_sized()?;
         self.skip(4)?;
@@ -1442,8 +1443,8 @@ mod tests {
                 // A window.
                 self.window();
                 // Regions and HDR metadata.
-                self.i32(4).words(1).i32(place.transform).words(2);
-                self.i32(8).words(2);
+                self.i32(4).words(1).i32(place.transform).words(1);
+                self.i32(place.dataspace).i32(8).words(2);
                 self.i32(4).words(1).words(1);
                 // A sideband stream: a file, and two words.
                 self.i32(1).i32(1).i32(2).file(file).words(2);
@@ -1451,8 +1452,8 @@ mod tests {
                 // Metadata: one entry, of 5 bytes.
                 self.i32(1).i32(1).i32(9).i32(5).words(2);
             } else {
-                self.i32(0).i32(4).words(1).i32(place.transform).words(2);
-                self.i32(4).words(1);
+                self.i32(0).i32(4).words(1).i32(place.transform).words(1);
+                self.i32(place.dataspace).i32(4).words(1);
                 self.i32(4).words(1).words(1).i32(0).words(19);
                 self.i32(1).i32(0);
             }
@@ -1627,6 +1628,7 @@ mod tests {
                             parent: Some(6),
                             color: [0.1, 0.2, 0.3, 0.4],
                             transform: 7,
+                            dataspace: 0x1082_0000,
                             buffer_crop: Rect::new(5.0, 6.0, 7.0, 8.0),
                             frame: Rect::new(9.0, 10.0, 11.0, 12.0),
                             trusted: 2,

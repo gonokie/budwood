@@ -269,7 +269,42 @@ struct Placed {
     height: u64,
 }
 
+/// Where one part of each pixel's colour lies in a buffer, in bytes: the first
+/// of it, and how far it is to the next row and to the next in the row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Samples {
+    /// From the first pixel of the buffer.
+    pub offset: usize,
+    /// To the next row.
+    pub stride: usize,
+    /// To the next in the row.
+    pub step: usize,
+}
+
 impl Buffer {
+    /// Where a video's picture has how bright each pixel is, and how blue and
+    /// how red each two by two are: the upper 8 bits of each. None for a
+    /// buffer of another format.
+    pub fn video(&self) -> Option<[Samples; 3]> {
+        let planes = self.planes();
+        let find = |kind| {
+            planes.iter().find_map(|placed| {
+                let mut components = placed.plane.components.iter();
+                let &(_, first, bits) = components.find(|component| component.0 == kind)?;
+                Some(Samples {
+                    offset: usize::try_from(placed.offset).ok()? + (first + bits - 8) as usize / 8,
+                    stride: usize::try_from(placed.stride).ok()?,
+                    step: placed.plane.increment as usize / 8,
+                })
+            })
+        };
+        Some([
+            find(component::Y)?,
+            find(component::CB)?,
+            find(component::CR)?,
+        ])
+    }
+
     /// Buffer number `id`, as `descriptor` asks for it, if there can be one.
     pub fn new(id: u64, descriptor: Descriptor) -> Result<Self, Refusal> {
         let d = &descriptor;
@@ -629,6 +664,36 @@ mod tests {
             [(0, 128, 11), (y, 64, 6), (y + 64 * 6, 64, 6)]
         );
         assert_eq!(buffer(YV12, 101, 11).planes()[1].width, 51);
+    }
+
+    #[test]
+    fn a_videos_parts_are_where_its_format_has_them() {
+        let video = |format| {
+            let asked = descriptor(format, 100, 5);
+            let samples = Buffer::new(1, asked).unwrap().video()?;
+            Some(samples.map(|s| (s.offset, s.stride, s.step)))
+        };
+        // Rows of 128 pixels: five of them, and three of each two by two.
+        for (format, parts) in [
+            (
+                format::YCBCR_420_888,
+                [(0, 128, 1), (640, 128, 2), (641, 128, 2)],
+            ),
+            (
+                format::YCRCB_420_SP,
+                [(0, 128, 1), (641, 128, 2), (640, 128, 2)],
+            ),
+            (format::YV12, [(0, 128, 1), (832, 64, 1), (640, 64, 1)]),
+            (
+                format::YCBCR_P010,
+                [(1, 256, 2), (1281, 256, 4), (1283, 256, 4)],
+            ),
+        ] {
+            assert_eq!(video(format), Some(parts), "{format:x}");
+        }
+        for format in [format::RGBA_8888, format::RGB_565, format::R_8] {
+            assert_eq!(video(format), None, "{format:x}");
+        }
     }
 
     #[test]

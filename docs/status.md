@@ -49,8 +49,10 @@ Google's image once you accept its terms.
 - **Google Play services**, which the image does not have, so apps that need
   them do not work ([#340](https://github.com/gonokie/budwood/issues/340)).
 - **A microphone.** Apps play sound through the Mac, but cannot listen.
-- **Android's own sound and video decoders.** The browser brings its own;
-  apps that ask Android to decode find none.
+- **Video that an app draws itself.** What Android decodes is seen when it has
+  a place of its own on the screen, as in most players; in an app that draws it
+  with the GPU, as Firefox does, it is black
+  ([#514](https://github.com/gonokie/budwood/issues/514)).
 - **A camera and Wi-Fi.** Apps find a wired network rather than Wi-Fi
   ([#285](https://github.com/gonokie/budwood/issues/285)).
 - **Most third-party apps and games** are untested. Expect many to stop at

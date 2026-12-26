@@ -45,6 +45,7 @@ pub mod table;
 mod task;
 mod thread;
 mod time;
+mod timers;
 mod trace;
 mod userfaultfd;
 mod vfork;
@@ -354,6 +355,11 @@ impl Process {
             nr::GETRLIMIT => self.sys_prlimit64(0, a0, 0, a1),
             nr::SETRLIMIT => self.sys_prlimit64(0, a0, a1, 0),
             nr::SETITIMER => self.sys_setitimer(a0, a1, a2),
+            nr::TIMER_CREATE => self.sys_timer_create(a0, a1, a2),
+            nr::TIMER_SETTIME => self.sys_timer_settime(a0, a1, a2, a3),
+            nr::TIMER_GETTIME => self.sys_timer_gettime(a0, a1),
+            nr::TIMER_GETOVERRUN => self.sys_timer_getoverrun(a0),
+            nr::TIMER_DELETE => self.sys_timer_delete(a0),
             nr::GETITIMER => self.sys_getitimer(a0, a1),
             nr::GETTIMEOFDAY => self.sys_gettimeofday(a0, a1),
             nr::PIDFD_OPEN => self.sys_pidfd_open(a0, a1),

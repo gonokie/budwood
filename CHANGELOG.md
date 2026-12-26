@@ -10,6 +10,9 @@ then beta.
 
 ### Added
 
+- Programs can make timers that send a signal, to the process or to one thread,
+  with `timer_create`. Games made with GZDoom use one to pace their pictures
+  ([#21](https://github.com/gonokie/budwood/issues/21)).
 - Web pages that an app in a window of its own opens are shown in the Mac's
   browser, and the app stays where it is. Pages to sign in at stay in Android,
   as they lead back to the app. The window has a Back button while those, or

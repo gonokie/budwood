@@ -12,9 +12,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::signal::{SIGSET_SIZE, Target, UNBLOCKABLE};
+use super::signal::{Origin, SIGSET_SIZE, SignalOutcome, Target, UNBLOCKABLE};
 use super::thread::Block;
 use super::{SysError, SyscallResult};
+use crate::alarm::Event;
 use crate::errno::Errno;
 use crate::process::{Process, Tid};
 use crate::seccomp::{self, Call};
@@ -24,6 +25,8 @@ use crate::wait::{WaitEnd, Waiter};
 
 /// `si_code` for `kill`.
 pub(super) const SI_USER: i32 = 0;
+/// `si_code` for timers that the process made.
+pub(super) const SI_TIMER: i32 = -2;
 /// `si_code` for `tkill` and `tgkill`.
 pub(super) const SI_TKILL: i32 = -6;
 
@@ -76,6 +79,26 @@ impl SigInfo {
         bytes[24..28].copy_from_slice(&call.number.to_le_bytes());
         bytes[28..32].copy_from_slice(&seccomp::ARCH.to_le_bytes());
         Self(bytes)
+    }
+
+    /// What timer `id` records that the process made to send `event`, and
+    /// which went off `overrun` times besides.
+    pub(super) fn timer(id: i32, event: &Event, overrun: i32) -> Self {
+        let mut bytes = [0u8; SIGINFO_SIZE];
+        bytes[..4].copy_from_slice(&i32::from(event.signal.number()).to_le_bytes());
+        bytes[8..12].copy_from_slice(&SI_TIMER.to_le_bytes());
+        bytes[16..20].copy_from_slice(&id.to_le_bytes());
+        bytes[20..24].copy_from_slice(&overrun.to_le_bytes());
+        let value = event.value.unwrap_or(u64::from(id.cast_unsigned()));
+        bytes[24..32].copy_from_slice(&value.to_le_bytes());
+        Self(bytes)
+    }
+
+    /// The timer it comes from, if that is one the process made, and how
+    /// often that went off besides.
+    fn of_timer(&self) -> Option<(i32, i32)> {
+        let word = |at: usize| i32::from_le_bytes(self.0[at..at + 4].try_into().expect("4 bytes"));
+        (self.code() == SI_TIMER).then(|| (word(16), word(20)))
     }
 
     /// What `SIGCHLD` and `waitid` record for an exited child.
@@ -138,6 +161,21 @@ impl Pending {
         let lowest = u8::try_from(wanted.trailing_zeros() + 1).expect("at most 64");
         let index = self.0.iter().position(|info| info.signo() == lowest)?;
         Some(self.0.remove(index))
+    }
+
+    /// Counts in the signal of timer `id` that waits, if one does, that the
+    /// timer went off `times` more. Returns whether one waits.
+    fn overrun(&mut self, id: i32, times: i32) -> bool {
+        for info in &mut self.0 {
+            if let Some((of, overrun)) = info.of_timer()
+                && of == id
+            {
+                let overrun = overrun.saturating_add(times);
+                info.0[20..24].copy_from_slice(&overrun.to_le_bytes());
+                return true;
+            }
+        }
+        false
     }
 
     /// Discards every queued signal whose bit is set in `set`.
@@ -209,11 +247,39 @@ impl Process {
     /// Takes the lowest pending signal in `set` for the current thread: its
     /// own first, then the process's.
     pub(super) fn take_pending(&mut self, set: u64) -> Option<SigInfo> {
-        self.thread_mut()
-            .signals
-            .pending
-            .take(set)
-            .or_else(|| self.signals.pending.take(set))
+        let own = self.thread_mut().signals.pending.take(set);
+        let taken = own.or_else(|| self.signals.pending.take(set))?;
+        if let Some((id, overrun)) = taken.of_timer() {
+            let timer = (self.ids().pid, id);
+            self.kernel().alarms().taken(timer, overrun);
+        }
+        Some(taken)
+    }
+
+    /// Delivers `info` of the process's timer `id` to `thread`, or to the
+    /// process. As on Linux, a timer has at most one signal waiting, which
+    /// counts how often it went off meanwhile.
+    pub(super) fn receive_timer(
+        &mut self,
+        id: i32,
+        thread: Option<Tid>,
+        info: SigInfo,
+    ) -> SignalOutcome {
+        let times = info
+            .of_timer()
+            .map_or(1, |(_, more)| more.saturating_add(1));
+        if self.signals.pending.overrun(id, times)
+            || (self.threads_mut()).any(|t| t.signals.pending.overrun(id, times))
+        {
+            return SignalOutcome::Delivered;
+        }
+        let target = match thread {
+            // Its thread ended.
+            Some(tid) if !self.has_thread(tid) => return SignalOutcome::Delivered,
+            Some(tid) => Target::Thread(tid),
+            None => Target::Process,
+        };
+        self.deliver_to_target(target, info, Origin::Outside)
     }
 
     /// Discards pending signals in `set` from the process queue and every

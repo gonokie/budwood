@@ -385,6 +385,12 @@ fn timers_send_signals_to_busy_and_sleeping_programs() {
 }
 
 #[test]
+fn programs_make_timers_of_their_own() {
+    let r = run(&[], &guest("peers", Link::Static), &["own-timers"]).success();
+    assert_eq!(r.stdout, "timed\n");
+}
+
+#[test]
 fn a_pidfd_tells_of_the_end_of_its_process() {
     let r = run(&[], &guest("peers", Link::Static), &["pidfd"]).success();
     assert_eq!(r.stdout, "watched\n");

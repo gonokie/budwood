@@ -332,7 +332,7 @@ impl AddressSpace {
     }
 
     /// The value for `TTBR0_EL1`: the 16-bit ASID in bits \[63:48\] and the
-    /// level-0 page table's guest physical address in bits \[47:0\].
+    /// root page table's guest physical address in bits \[47:0\].
     pub fn translation_table_base(&self) -> u64 {
         let root = self.tables.root();
         debug_assert_eq!(root >> 48, 0, "table root must fit in 48 bits");
@@ -2545,17 +2545,17 @@ mod tests {
         let addr = anon(&mut mm, Placement::Fixed(0x1000_0000), 2);
         mm.write_user(addr, b"one").unwrap();
         mm.write_user(addr + PAGE_SIZE, b"two").unwrap();
-        // Use up every frame, then free exactly three.
+        // Use up every frame, then free exactly two.
         let filler = anon(&mut mm, Placement::Fixed(0x2000_0000), 64);
         let mut pages = 0;
         while mm.write_user(filler + pages * PAGE_SIZE, &[1]).is_ok() {
             pages += 1;
         }
-        mm.unmap(filler, 3 * PAGE_SIZE).unwrap();
-        // The target straddles a 512 GiB boundary: its first page needs
-        // three new tables (taking the free frames) and its second three
-        // more, so the move fails after moving one page.
-        let far = 0x80_0000_0000 * 3 - PAGE_SIZE;
+        mm.unmap(filler, 2 * PAGE_SIZE).unwrap();
+        // The target straddles a 1 GiB (L1) boundary: its first page needs
+        // two new tables (taking the free frames) and its second two more,
+        // so the move fails after moving one page.
+        let far = (1 << 30) * 3 - PAGE_SIZE;
         assert_eq!(
             mm.remap(addr, 2 * PAGE_SIZE, 2 * PAGE_SIZE, Remap::Fixed(far), false),
             Err(Errno::ENOMEM)
@@ -2993,35 +2993,35 @@ mod tests {
     }
 
     /// Work on a huge, mostly untouched range costs what is mapped in it,
-    /// not its size: per page, each call here would visit 2^28 pages.
+    /// not its size: per page, each call here would visit 2^25 pages.
     #[test]
     fn sparse_ranges_cost_what_they_hold() {
-        const TIB: u64 = 1 << 40;
+        const BIG: u64 = 128 << 30;
         let mut mm = space();
         let at = mm
-            .map_anonymous(Placement::Hint(0), TIB, Prot::RW, VmaKind::Anonymous)
+            .map_anonymous(Placement::Hint(0), BIG, Prot::RW, VmaKind::Anonymous)
             .unwrap();
-        let touched = [at + 5 * PAGE_SIZE, at + TIB / 2, at + TIB - PAGE_SIZE];
+        let touched = [at + 5 * PAGE_SIZE, at + BIG / 2, at + BIG - PAGE_SIZE];
         for (&page, i) in touched.iter().zip(0u8..) {
             mm.write_user(page, &[i + 1]).unwrap();
         }
-        mm.protect(at, TIB, Prot::R).unwrap();
+        mm.protect(at, BIG, Prot::R).unwrap();
         assert_eq!(read_byte(&mut mm, touched[1]), 2);
         assert_eq!(
             mm.tables.translate(&mm.ram, touched[2]).unwrap().perm,
             page_perm(Prot::R)
         );
-        mm.protect(at, TIB, Prot::RW).unwrap();
+        mm.protect(at, BIG, Prot::RW).unwrap();
 
-        let moved = mm.remap(at, TIB, TIB, Remap::MayMove, true).unwrap();
+        let moved = mm.remap(at, BIG, BIG, Remap::MayMove, true).unwrap();
         for (&page, i) in touched.iter().zip(0u8..) {
             assert_eq!(read_byte(&mut mm, moved + (page - at)), i + 1);
         }
         let frames = mm.ram.allocated_frames();
-        mm.discard(moved, TIB).unwrap();
+        mm.discard(moved, BIG).unwrap();
         assert!(flushed(&mut mm));
         assert_eq!(mm.ram.allocated_frames(), frames - 3, "the three pages");
-        assert_eq!(read_byte(&mut mm, moved + TIB / 2), 0);
+        assert_eq!(read_byte(&mut mm, moved + BIG / 2), 0);
     }
 
     /// A move that runs out of frames for page tables partway puts back the
@@ -3052,7 +3052,7 @@ mod tests {
             for frame in taken.drain(..free) {
                 mm.ram.free_frame(frame);
             }
-            let target = Remap::Fixed(0x80_0000_0000);
+            let target = Remap::Fixed(0x60_0000_0000);
             match mm.remap(old, 2 * TABLE, 2 * TABLE, target, false) {
                 Ok(new) => {
                     for (&page, i) in pages.iter().zip(0u8..) {
@@ -3066,7 +3066,7 @@ mod tests {
                         assert!(at.is_some(), "{free} free: page {i} is back");
                         assert_eq!(read_byte(&mut mm, page), i + 7);
                     }
-                    let moved = mm.tables.next_present(&mm.ram, 0x80_0000_0000, u64::MAX);
+                    let moved = mm.tables.next_present(&mm.ram, 0x60_0000_0000, u64::MAX);
                     rolled_back += usize::from(moved.is_none());
                 }
             }
@@ -3781,7 +3781,7 @@ mod tests {
             for slot in 0..3u64 {
                 let at = parent
                     .map_anonymous(
-                        Placement::Fixed(0x10_0000_0000 + slot * 0x40_0000_0000),
+                        Placement::Fixed(0x10_0000_0000 + slot * 0x10_0000_0000),
                         PAGE_SIZE,
                         Prot::RW,
                         VmaKind::Anonymous,
@@ -3793,7 +3793,7 @@ mod tests {
             let _ = flushed(&mut parent);
             let free = 64 - ram.allocated_frames();
             // Room for the child's root and some of its tables, not all.
-            let hog: Vec<u64> = (0..free - 5).map(|_| ram.alloc_frame().unwrap()).collect();
+            let hog: Vec<u64> = (0..free - 4).map(|_| ram.alloc_frame().unwrap()).collect();
             let before = ram.allocated_frames();
             assert_eq!(parent.fork().err(), Some(OutOfMemory));
             assert_eq!(ram.allocated_frames(), before, "the child gave all back");

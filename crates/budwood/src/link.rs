@@ -12,7 +12,7 @@ use std::sync::mpsc::{Sender, channel};
 use crate::port::Right;
 
 /// Changes when the messages do: apps made by another budwood may differ.
-pub(crate) const PROTOCOL: u32 = 5;
+pub(crate) const PROTOCOL: u32 = 6;
 /// The longest message.
 const LONGEST: usize = 1 << 16;
 
@@ -187,6 +187,8 @@ messages! {
     17 Permit(asked: u32, package: String, names: Vec<String>, gives: bool);
     /// Whether the display turns as the app wants it.
     18 Turns(does: bool);
+    /// Asks for an app to be removed, with its data.
+    19 Remove(asked: u32, package: String);
 
     // Android's.
 
@@ -220,6 +222,8 @@ messages! {
     31 Permitted(asked: u32, why: Option<String>);
     /// Whether something covers the app's first activity.
     32 Covered(is: bool);
+    /// The answer to `Remove`: why it was not, if it was not.
+    33 Removed(asked: u32, why: Option<String>);
 }
 
 /// What is to be written.

@@ -59,6 +59,17 @@ impl Desk {
         far::far().install(apks, on_install);
     }
 
+    /// Has Android remove the app `package`, with its data, unless it came with
+    /// Android. Only once this has joined.
+    pub fn remove(&self, package: &str, on_done: OnDone) {
+        far::far().remove(package.to_owned(), on_done);
+    }
+
+    /// Takes away the Mac app that [`Desk::open`] made for `package`, if it did.
+    pub fn forget(&self, package: &str) -> Result<(), String> {
+        bundle::remove(&self.setup.root, package)
+    }
+
     /// Asks what the app `package` asks to be let do. Android gives it the rest
     /// by itself. Only once this has joined.
     pub fn permissions(&self, package: &str, on_permissions: OnPermissions) {

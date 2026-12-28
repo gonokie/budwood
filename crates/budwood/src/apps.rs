@@ -430,6 +430,10 @@ pub trait Manage: std::fmt::Debug + Send + Sync {
     /// `on_install` why not if that does not work.
     fn install(&self, apks: Vec<String>, on_install: OnInstall);
 
+    /// Removes the app `package`, with its data, if it did not come with
+    /// Android.
+    fn remove(&self, package: String, on_done: OnDone);
+
     /// Asks what the app `package` asks to be let do.
     fn permissions(&self, package: String, on_permissions: OnPermissions);
 
@@ -561,6 +565,14 @@ impl Manage for Apps {
                 || Err("Android has ended".into()),
                 |composer| installs::install(composer, &apks),
             ));
+        });
+    }
+
+    fn remove(&self, package: String, on_done: OnDone) {
+        let composer = self.composer.upgrade();
+        std::thread::spawn(move || {
+            let composer = composer.ok_or_else(|| "Android has ended".to_owned());
+            on_done(composer.and_then(|composer| installs::remove(composer, &package)));
         });
     }
 

@@ -11,6 +11,8 @@ change behaviour. Releases are alpha (`-alpha.N`) for now.
 
 - Builds of apps that are only for tests are installed, which Android Studio
   makes, and `budwood::desk::identifier` says which Mac app an app has.
+- `budwood::desk::Desk::remove` removes an app with its data, but none that came
+  with Android, and `Desk::forget` the Mac app that was made for it.
 
 ### Changed
 

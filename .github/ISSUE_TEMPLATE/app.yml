@@ -22,6 +22,6 @@ body:
     id: version
     attributes:
       label: Versions
-      placeholder: budwood 0.1.0-alpha.3, macOS 27.0, Apple M2, 16 GB
+      placeholder: budwood 0.1.0-beta.1, macOS 27.0, Apple M2, 16 GB
     validations:
       required: true

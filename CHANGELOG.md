@@ -3,9 +3,36 @@
 Notable changes to budwood. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/); before 1.0, any minor version may
-change behaviour. Releases are alpha (`-alpha.N`) for now.
+change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ## [Unreleased]
+
+## [0.1.0-beta.1] - 2026-12-29
+
+The first beta: programs have as much address space as on a phone, which some
+games count on. It also has all of 0.1.0-alpha.3, which was tagged but never
+published. Quit the Android apps that are open before you update: those of
+another budwood cannot join this one.
+
+### Added
+
+- Programs can list the network's interfaces with `SIOCGIFCONF`, read
+  `/proc/version` and `/proc/stat` (whose times are all 0), and turn huge pages
+  off with `prctl`.
+
+### Changed
+
+- Programs have 39-bit addresses, as on Android phones with 4 KiB pages, not
+  48-bit ones. A program can use 512 GiB of addresses, and page tables have
+  three levels instead of four.
+
+### Fixed
+
+- Native code that takes addresses of more than 39 bits for wrong ones no
+  longer fails for that: an Unreal Engine game crashed so in its matches.
+- A call on a file descriptor that is no socket says that first, before it looks
+  at the flags, and `madvise` refuses to merge equal pages, as Android's kernel
+  does.
 
 ## [0.1.0-alpha.3] - 2026-12-28
 
@@ -897,7 +924,8 @@ yet.
 - A program with more than 64 threads stops
   ([#37](https://github.com/gonokie/budwood/issues/37)).
 
-[Unreleased]: https://github.com/gonokie/budwood/compare/v0.1.0-alpha.3...HEAD
+[Unreleased]: https://github.com/gonokie/budwood/compare/v0.1.0-beta.1...HEAD
+[0.1.0-beta.1]: https://github.com/gonokie/budwood/compare/v0.1.0-alpha.3...v0.1.0-beta.1
 [0.1.0-alpha.3]: https://github.com/gonokie/budwood/compare/v0.1.0-alpha.2...v0.1.0-alpha.3
 [0.1.0-alpha.2]: https://github.com/gonokie/budwood/compare/v0.1.0-alpha.1...v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/gonokie/budwood/releases/tag/v0.1.0-alpha.1

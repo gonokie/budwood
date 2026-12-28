@@ -200,6 +200,33 @@ fn remove_old(directory: &Path, name: &str, package: &str) {
     }
 }
 
+/// Takes away the Mac app that was made here of `package`, an app of the Android
+/// under `root`, if there is one.
+pub(crate) fn remove(root: &Path, package: &str) -> Result<(), String> {
+    remove_from(&applications()?, root, package)
+}
+
+fn remove_from(directory: &Path, root: &Path, package: &str) -> Result<(), String> {
+    let failed = |path: &Path, e| format!("cannot remove {}: {e}", path.display());
+    let files = fs::read_dir(directory).map_err(|e| failed(directory, e))?;
+    // Whatever it is called: the app may have had another name then.
+    for path in files.flatten().map(|file| file.path()) {
+        let is_app = path.extension().is_some_and(|kind| kind == "app") && !path.is_symlink();
+        if is_app && is_of(&path, package) && runs(&path, root) {
+            fs::remove_dir_all(&path).map_err(|e| failed(&path, e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the app at `path`, which was made here, is of the Android under
+/// `root`.
+fn runs(path: &Path, root: &Path) -> bool {
+    let arguments = split(&fs::read(path.join(ARGUMENTS)).unwrap_or_default());
+    let mut pairs = arguments.windows(2);
+    pairs.any(|pair| pair[0] == "--root" && Path::new(&pair[1]) == root)
+}
+
 /// What tells the budwood at `program` from others. The one in an app is as
 /// the one that made it, though it was signed again.
 fn maker(program: &Path) -> Vec<u8> {
@@ -465,6 +492,14 @@ mod tests {
             ..Setup::default()
         };
         assert_eq!((has(&moved).as_ref(), mark.exists()), (Ok(&made), false));
+        // Only that app goes, and only with its own Android.
+        let left = || fs::read_dir(&directory).unwrap().count();
+        let before = left();
+        let remove = |root: &str, package| remove_from(&directory, Path::new(root), package);
+        assert_eq!((remove("/root", "a.b_c"), left()), (Ok(()), before));
+        assert_eq!((remove("/other", "a.b"), left()), (Ok(()), before));
+        assert_eq!((remove("/other", "a.b_c"), left()), (Ok(()), before - 1));
+        assert!(!made.exists());
         fs::remove_dir_all(&directory).unwrap();
     }
 }

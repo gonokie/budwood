@@ -497,6 +497,13 @@ impl Client {
                 };
                 apps.permissions(package, Box::new(on_permissions));
             }
+            Message::Remove { asked, package } => {
+                let on_done = move |done: Result<(), String>| {
+                    let why = done.err();
+                    link.say(Message::Removed { asked, why });
+                };
+                apps.remove(package, Box::new(on_done));
+            }
             Message::Permit {
                 asked,
                 package,
@@ -661,6 +668,10 @@ mod tests {
         fn permit(&self, package: String, names: Vec<String>, gives: bool, on_done: OnDone) {
             self.note(format!("permit {package} {names:?} {gives}"));
             on_done(Ok(()));
+        }
+
+        fn remove(&self, package: String, on_done: OnDone) {
+            on_done(Err(package));
         }
 
         fn install(&self, apks: Vec<String>, on_install: OnInstall) {
@@ -873,6 +884,12 @@ mod tests {
         };
         assert_eq!(heard.next(), Some(done));
         assert_eq!(*lock(&noted), [r#"permit a.b ["CAMERA"] false"#]);
+        link.say(Message::Remove {
+            asked: 4,
+            package: package(),
+        });
+        let why = Some(package());
+        assert_eq!(heard.next(), Some(Message::Removed { asked: 4, why }));
     }
 
     #[test]

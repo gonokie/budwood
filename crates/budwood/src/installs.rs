@@ -150,6 +150,26 @@ pub(crate) fn install(composer: Arc<Composer>, paths: &[String]) -> Result<(), S
     done
 }
 
+/// Has Android remove the app `package`, with its data, and waits for that. Why
+/// it did not, otherwise.
+pub(crate) fn remove(composer: Arc<Composer>, package: &str) -> Result<(), String> {
+    let packages = Packages(composer);
+    // Of one that came with Android, only its newer version would go.
+    let others = packages.say(&["list", "packages", "-3"], NOTHING.as_ref())?;
+    if !has(&others, package) {
+        return Err("it came with Android, or is not there".into());
+    }
+    packages
+        .run(&["uninstall", package], NOTHING.as_ref())
+        .map(drop)
+}
+
+/// Whether `package` is in `list`, which has a line for each.
+fn has(list: &str, package: &str) -> bool {
+    let named = |line: &str| line.trim().strip_prefix("package:") == Some(package);
+    list.lines().any(named)
+}
+
 /// The number in `Success: created install session [1]`.
 fn session(made: &str) -> Option<&str> {
     let (_, number) = made.split_once('[')?;
@@ -190,6 +210,15 @@ mod tests {
         assert_eq!(r.string(), Some(Some("a".to_owned())));
         assert_eq!(r.string(), Some(Some("b".to_owned())));
         assert_eq!(SHELL_COMMAND, 0x5f43_4d44);
+    }
+
+    #[test]
+    fn an_app_is_found_by_its_whole_name() {
+        let list = "package:a.bc\npackage:a.b.c\n";
+        assert!(has(list, "a.b.c"));
+        for other in ["a.b", "b.c", "", "package:a.bc"] {
+            assert!(!has(list, other), "{other}");
+        }
     }
 
     #[test]

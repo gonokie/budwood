@@ -55,6 +55,7 @@ enum Waits {
     Installed(OnInstall),
     May(OnPermissions),
     Permitted(OnDone),
+    Removed(OnDone),
 }
 
 impl std::fmt::Debug for Waits {
@@ -66,6 +67,7 @@ impl std::fmt::Debug for Waits {
             Self::Installed(_) => "Installed",
             Self::May(_) => "May",
             Self::Permitted(_) => "Permitted",
+            Self::Removed(_) => "Removed",
         })
     }
 }
@@ -163,6 +165,13 @@ impl Manage for Arc<Far> {
         self.ask(Waits::Installed(on_install), |asked| Message::Install {
             asked,
             apks,
+        });
+    }
+
+    fn remove(&self, package: String, on_done: OnDone) {
+        self.ask(Waits::Removed(on_done), |asked| Message::Remove {
+            asked,
+            package,
         });
     }
 
@@ -343,6 +352,11 @@ impl Shows {
             }
             Message::Permitted { asked, why } => {
                 if let Some(Waits::Permitted(on_done)) = far.answered(asked) {
+                    on_done(why.map_or(Ok(()), Err));
+                }
+            }
+            Message::Removed { asked, why } => {
+                if let Some(Waits::Removed(on_done)) = far.answered(asked) {
                     on_done(why.map_or(Ok(()), Err));
                 }
             }

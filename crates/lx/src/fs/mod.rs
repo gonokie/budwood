@@ -52,7 +52,10 @@ pub(crate) use pidfd::Ending;
 pub(crate) use pipe::{CAPACITY as PIPE_CAPACITY, MAX_CAPACITY as MAX_PIPE_CAPACITY};
 pub(crate) use pipe::{Fifo, Opening};
 pub use pipe::{PIPE_BUF, PipeEnd, pipe};
-pub use route_socket::{AF_NETLINK, IFREQ, RouteSocket, ask_interface, asks_of_interface};
+pub use route_socket::{
+    AF_NETLINK, IFREQ, RouteSocket, SIOCGIFCONF, ask_interface, asks_of_interface,
+    interface_addresses,
+};
 pub use socket::{
     AF_UNIX, Address, Answers, DatagramService, Lookup, Name, Namespace, Peer, Received,
     SCM_MAX_FD, Shutdown, SocketType, StreamConnection, StreamService, Ucred, UnixSocket,

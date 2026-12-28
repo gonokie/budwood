@@ -20,6 +20,8 @@ const PR_GET_SECCOMP: u64 = 21;
 const PR_SET_SECCOMP: u64 = 22;
 const PR_SET_NO_NEW_PRIVS: u64 = 38;
 const PR_GET_NO_NEW_PRIVS: u64 = 39;
+const PR_SET_THP_DISABLE: u64 = 41;
+const PR_GET_THP_DISABLE: u64 = 42;
 const PR_SET_TAGGED_ADDR_CTRL: u64 = 55;
 const PR_GET_TAGGED_ADDR_CTRL: u64 = 56;
 /// `PR_SET_VMA` ("SVMA"), for naming anonymous mappings.
@@ -147,6 +149,19 @@ impl Process {
                     return Err(Errno::EINVAL.into());
                 }
                 Ok(u64::from(self.thread().no_new_privs))
+            }
+            PR_SET_THP_DISABLE => {
+                if [arg3, arg4, arg5] != [0; 3] {
+                    return Err(Errno::EINVAL.into());
+                }
+                self.thp_disable = arg2 != 0;
+                Ok(0)
+            }
+            PR_GET_THP_DISABLE => {
+                if [arg2, arg3, arg4, arg5] != [0; 4] {
+                    return Err(Errno::EINVAL.into());
+                }
+                Ok(u64::from(self.thp_disable))
             }
             PR_SET_VMA if arg2 == PR_SET_VMA_ANON_NAME => self.set_vma_name(arg3, arg4, arg5),
             // Other PR_SET_VMA attributes do not exist. For the tagged
@@ -602,6 +617,37 @@ mod tests {
         assert_eq!(
             p.syscall(nr::PRCTL, [PR_SET_PTRACER, u64::MAX, 0, 0, 0, 0]),
             err(Errno::EINVAL)
+        );
+        assert_eq!(
+            p.syscall(nr::PRCTL, [PR_GET_THP_DISABLE, 0, 0, 0, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            p.syscall(nr::PRCTL, [PR_SET_THP_DISABLE, 1, 0, 0, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            p.syscall(nr::PRCTL, [PR_GET_THP_DISABLE, 0, 0, 0, 0, 0]),
+            ret(1)
+        );
+        for bad in [
+            [PR_SET_THP_DISABLE, 0, 1, 0, 0, 0],
+            [PR_SET_THP_DISABLE, 0, 0, 1, 0, 0],
+            [PR_SET_THP_DISABLE, 0, 0, 0, 1, 0],
+            [PR_GET_THP_DISABLE, 1, 0, 0, 0, 0],
+            [PR_GET_THP_DISABLE, 0, 1, 0, 0, 0],
+            [PR_GET_THP_DISABLE, 0, 0, 1, 0, 0],
+            [PR_GET_THP_DISABLE, 0, 0, 0, 1, 0],
+        ] {
+            assert_eq!(p.syscall(nr::PRCTL, bad), err(Errno::EINVAL), "{bad:?}");
+        }
+        assert_eq!(
+            p.syscall(nr::PRCTL, [PR_SET_THP_DISABLE, 0, 0, 0, 0, 0]),
+            ret(0)
+        );
+        assert_eq!(
+            p.syscall(nr::PRCTL, [PR_GET_THP_DISABLE, 0, 0, 0, 0, 0]),
+            ret(0)
         );
         assert_eq!(
             p.syscall(nr::PRCTL, [1, 0, 0, 0, 0, 0]),

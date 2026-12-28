@@ -57,6 +57,8 @@ pub const IFREQ: usize = 40;
 const IFNAMSIZ: usize = 16;
 /// What an `ioctl` on any socket asks of an interface.
 const SIOCGIFNAME: u64 = 0x8910;
+/// Lists IPv4 interfaces (`SIOCGIFCONF`).
+pub const SIOCGIFCONF: u64 = 0x8912;
 const SIOCGIFFLAGS: u64 = 0x8913;
 const SIOCGIFADDR: u64 = 0x8915;
 const SIOCGIFBRDADDR: u64 = 0x8919;
@@ -210,6 +212,20 @@ pub fn ask_interface(request: u64, ifreq: &mut [u8; IFREQ]) -> Result<(), Errno>
     };
     value[..answer.len()].copy_from_slice(&answer);
     Ok(())
+}
+
+/// Every IPv4 interface entry as a `struct ifreq` for `SIOCGIFCONF`.
+pub fn interface_addresses() -> Vec<[u8; IFREQ]> {
+    INTERFACES
+        .iter()
+        .map(|interface| {
+            let mut ifreq = [0u8; IFREQ];
+            let name = c_string(interface.name);
+            ifreq[..name.len()].copy_from_slice(&name);
+            ask_interface(SIOCGIFADDR, &mut ifreq).expect("known interface");
+            ifreq
+        })
+        .collect()
 }
 
 /// The bits of an IPv4 address after its network's prefix.
@@ -774,6 +790,18 @@ mod tests {
         assert_eq!(ask(SIOCGIWNAME, "wlan0", 0), Err(Errno::ENODEV));
         // `SIOCSIFFLAGS` and `FIONREAD`.
         assert!(!asks_of_interface(0x8914) && !asks_of_interface(0x541b));
+        let listed = interface_addresses();
+        assert_eq!(listed.len(), 2);
+        assert!(listed[0].starts_with(b"lo\0"));
+        assert_eq!(
+            &listed[0][IFNAMSIZ..IFNAMSIZ + 8],
+            value(SIOCGIFADDR, "lo").as_slice()
+        );
+        assert!(listed[1].starts_with(b"eth0\0"));
+        assert_eq!(
+            &listed[1][IFNAMSIZ..IFNAMSIZ + 8],
+            value(SIOCGIFADDR, "eth0").as_slice()
+        );
     }
 
     #[test]

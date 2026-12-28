@@ -714,6 +714,18 @@ impl Process {
         Ok(0)
     }
 
+    /// Validates `fd` as a socket before checking send `flags`, matching Linux's
+    /// `sockfd_lookup_light` ordering.
+    fn send_socket(&self, fd: u64, flags: u64) -> Result<(Arc<Description>, u32), SysError> {
+        Ok((self.socket_file(fd)?, send_flags(flags)?))
+    }
+
+    /// Validates `fd` as a socket before checking receive `flags`, matching
+    /// Linux's `sockfd_lookup_light` ordering.
+    fn recv_socket(&self, fd: u64, flags: u64) -> Result<(Arc<Description>, u32), SysError> {
+        Ok((self.socket_file(fd)?, recv_flags(flags)?))
+    }
+
     /// `sendto(fd, buf, len, flags, addr, addrlen)`.
     pub(super) fn sys_sendto(
         &mut self,
@@ -724,8 +736,7 @@ impl Process {
         addr: u64,
         addrlen: u64,
     ) -> Result<SyscallResult, SysError> {
-        let flags = send_flags(flags)?;
-        let file = self.socket_file(fd)?;
+        let (file, flags) = self.send_socket(fd, flags)?;
         let to = self.read_destination(&file, addr, addrlen & 0xffff_ffff)?;
         let data = self.gather(&[(buf, len.min(super::io::MAX_RW_COUNT))])?;
         self.start_send(file, data, Vec::new(), to, flags)
@@ -738,8 +749,7 @@ impl Process {
         msg: u64,
         flags: u64,
     ) -> Result<SyscallResult, SysError> {
-        let flags = send_flags(flags)?;
-        let file = self.socket_file(fd)?;
+        let (file, flags) = self.send_socket(fd, flags)?;
         let header = self.read_msghdr(msg)?;
         let to = self.read_destination(&file, header.name, header.namelen)?;
         let vectors = self.read_iovecs(header.iov, header.iovlen)?;
@@ -947,8 +957,7 @@ impl Process {
         addr: u64,
         addrlen: u64,
     ) -> Result<SyscallResult, SysError> {
-        let flags = recv_flags(flags)?;
-        let file = self.socket_file(fd)?;
+        let (file, flags) = self.recv_socket(fd, flags)?;
         let out = if addr == 0 {
             Out::Data
         } else {
@@ -964,8 +973,7 @@ impl Process {
         msg: u64,
         flags: u64,
     ) -> Result<SyscallResult, SysError> {
-        let flags = recv_flags(flags)?;
-        let file = self.socket_file(fd)?;
+        let (file, flags) = self.recv_socket(fd, flags)?;
         let header = self.read_msghdr(msg)?;
         let vectors = self.read_iovecs(header.iov, header.iovlen)?;
         let out = Out::Msg {
@@ -3160,6 +3168,34 @@ mod tests {
         assert_eq!(
             p.finish_block(&block, end),
             SyscallResult::Return(big as u64)
+        );
+    }
+
+    #[test]
+    fn send_and_recv_check_fd_before_flags() {
+        let (mut p, scratch) = process();
+        let bad_fd = (-460i64).cast_unsigned();
+        let bad_flags = 0xffff_ff00u64;
+        assert_eq!(
+            p.syscall(nr::SENDTO, [bad_fd, scratch, 4, bad_flags, 0, 0]),
+            err(Errno::EBADF)
+        );
+        assert_eq!(
+            p.syscall(nr::SENDMSG, [bad_fd, scratch, bad_flags, 0, 0, 0]),
+            err(Errno::EBADF)
+        );
+        assert_eq!(
+            p.syscall(nr::RECVFROM, [bad_fd, scratch, 4, bad_flags, 0, 0]),
+            err(Errno::EBADF)
+        );
+        assert_eq!(
+            p.syscall(nr::RECVMSG, [bad_fd, scratch, bad_flags, 0, 0, 0]),
+            err(Errno::EBADF)
+        );
+        // Non-socket fd (stdout = 1) returns ENOTSOCK before checking flags.
+        assert_eq!(
+            p.syscall(nr::SENDTO, [1, scratch, 4, bad_flags, 0, 0]),
+            err(Errno::ENOTSOCK)
         );
     }
 }

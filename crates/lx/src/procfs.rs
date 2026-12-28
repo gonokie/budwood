@@ -614,6 +614,21 @@ impl Process {
         }
         match path {
             b"/proc/cpuinfo" => Some(cpuinfo(self.hwcap()).into_bytes()),
+            b"/proc/version" => {
+                let release = String::from_utf8_lossy(crate::syscall::KERNEL_RELEASE);
+                Some(format!("Linux version {release} (budwood) #1 SMP\n").into_bytes())
+            }
+            b"/proc/stat" => {
+                let mut text = String::from("cpu  0 0 0 0 0 0 0 0 0 0\n");
+                for cpu in 0..cpu_count() {
+                    text.push_str(&format!("cpu{cpu} 0 0 0 0 0 0 0 0 0 0\n"));
+                }
+                text.push_str(
+                    "intr 0\nctxt 0\nbtime 0\nprocesses 1\nprocs_running 1\n\
+                     procs_blocked 0\nsoftirq 0 0 0 0 0 0 0 0 0 0 0\n",
+                );
+                Some(text.into_bytes())
+            }
             b"/proc/mounts" => Some(self.root().list_mounts()),
             b"/proc/config.gz" => Some(crate::kconfig::config_gz()),
             // One line for each controller.
@@ -955,6 +970,13 @@ mod tests {
             .unwrap();
         assert_eq!(cpus, format!("0-{}\n", cpu_count() - 1).into_bytes());
         assert_eq!(p.generated_file(b"/proc/self/environ"), None);
+        let version = String::from_utf8(p.generated_file(b"/proc/version").unwrap()).unwrap();
+        assert!(version.starts_with("Linux version "));
+        assert!(version.ends_with('\n'));
+        let stat = String::from_utf8(p.generated_file(b"/proc/stat").unwrap()).unwrap();
+        assert!(stat.starts_with("cpu  0 "));
+        assert!(stat.contains("cpu0 0 "));
+        assert!(stat.contains("procs_running 1\n"));
 
         // Bionic finds the main thread's stack from field 28, scanning from
         // the last ')' as it does.

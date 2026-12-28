@@ -56,12 +56,23 @@ See [How it compares](docs/comparison.md) for trade-offs, and
 > [!NOTE]
 > budwood is **alpha**: built for developers and testers, not yet for everyday use.
 
+- **3D mobile games run**, including **PUBG Mobile** (Unreal Engine 4 running
+  live multiplayer matches natively over Vulkan -> MoltenVK -> Metal in a macOS
+  window).
 - **58 open-source apps tested so far**, including **VLC**, **Organic Maps**,
   **SuperTuxKart**, **Mindustry**, **Shattered Pixel Dungeon**, **OpenTTD**,
   **Luanti**, **Freedoom**, **KOReader**, and **AntennaPod**. See the
   [full tested apps list](docs/apps.md).
 - **Not yet supported:** Google Play services, microphone, camera, and Wi-Fi.
   Most other apps are untested. See [what works and what does not](docs/status.md).
+
+<div align="center">
+
+<img src="docs/demo/pubg.webp" width="860" alt="Screen recording of PUBG Mobile running live Battle Royale gameplay in a native macOS window via budwood on Apple silicon, aiming down sights and moving out of a building across an open 3D landscape">
+
+<sub>PUBG Mobile running live 3D Battle Royale gameplay in a native macOS window on Apple silicon (Vulkan via MoltenVK on Metal, no guest kernel).</sub>
+
+</div>
 
 ## Get started
 

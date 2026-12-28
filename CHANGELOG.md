@@ -21,6 +21,8 @@ change behaviour. Releases are alpha (`-alpha.N`) for now.
 
 ### Fixed
 
+- budwood no longer freezes if macOS says of one of the apps' windows that
+  another Mac app is used now.
 - An app can open one page in the Mac's browser for each press of a finger, a
   key or a button, and none within a second of another. It could open as many as
   it liked for ten seconds after any app was touched.

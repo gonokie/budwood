@@ -1043,6 +1043,12 @@ const FLAG_KEYS: [(u16, u64); 7] = [
     (61, 1 << 19),
 ];
 
+/// Whether `event` is that another Mac app is used now.
+fn is_deactivated(event: Id) -> bool {
+    // Only these events have a subtype, and AppKit throws for others.
+    send!(event, c"type"; u64) == event::APP_KIT && send!(event, c"subtype"; i16) == DEACTIVATED
+}
+
 /// Tells `inputs` of `event`, if it happened to `face`. Whether AppKit is not to
 /// have it too.
 fn hear(face: Face, event: Id, inputs: &dyn Input, gestures: &mut Gestures) -> bool {
@@ -1100,7 +1106,7 @@ fn hear(face: Face, event: Id, inputs: &dyn Input, gestures: &mut Gestures) -> b
             gesture(face, event, inputs, gestures);
             false
         }
-        event::APP_KIT if send!(event, c"subtype"; i16) == DEACTIVATED => {
+        _ if is_deactivated(event) => {
             gestures.end(now());
             inputs.release();
             app::release();

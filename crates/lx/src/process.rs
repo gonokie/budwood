@@ -186,6 +186,8 @@ pub struct Process {
     vendor: Option<Box<dyn VendorProcess>>,
     /// `membarrier(2)` commands registered for this process.
     pub(crate) membarrier_registered: u64,
+    /// `PR_SET_THP_DISABLE` state (`MMF_DISABLE_THP`), inherited across fork/exec.
+    pub(crate) thp_disable: bool,
     /// Where the initial stack pointer was: `startstack` in
     /// `/proc/self/stat`.
     start_stack: u64,
@@ -270,6 +272,7 @@ impl Process {
             limits: Limits::default(),
             vendor: None,
             membarrier_registered: 0,
+            thp_disable: false,
             start_stack: 0,
             exe: Vec::new(),
             args: (0, 0),
@@ -784,6 +787,7 @@ impl Process {
             limits: self.limits.clone(),
             vendor: None,
             membarrier_registered: self.membarrier_registered,
+            thp_disable: self.thp_disable,
             start_stack: self.start_stack,
             exe: self.exe.clone(),
             args: self.args,

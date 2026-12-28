@@ -1452,6 +1452,26 @@ impl Process {
                 Err(Errno::EOPNOTSUPP.into())
             }
             FIONREAD => self.bytes_to_read(&file, arg),
+            crate::fs::SIOCGIFCONF if file.is_socket() && self.kernel().network().is_some() => {
+                // `struct ifconf` on AArch64: `i32 ifc_len`, 4-byte pad, `u64 ifc_buf`.
+                let mut ifconf = [0u8; 16];
+                self.mm.read_user(arg, &mut ifconf)?;
+                let len = i32::from_le_bytes(ifconf[..4].try_into().expect("4 bytes"));
+                let buf = u64::from_le_bytes(ifconf[8..16].try_into().expect("8 bytes"));
+                let entries = crate::fs::interface_addresses();
+                let written = if buf == 0 {
+                    entries.len() * crate::fs::IFREQ
+                } else {
+                    let room = usize::try_from(len).map_err(|_| Errno::EINVAL)?;
+                    let count = (room / crate::fs::IFREQ).min(entries.len());
+                    let out = entries[..count].concat();
+                    self.mm.write_user(buf, &out)?;
+                    out.len()
+                };
+                let written = i32::try_from(written).unwrap_or(i32::MAX);
+                self.mm.write_user(arg, &written.to_le_bytes())?;
+                Ok(0)
+            }
             _ if crate::fs::asks_of_interface(request)
                 && file.is_socket()
                 && self.kernel().network().is_some() =>
@@ -3382,5 +3402,73 @@ mod tests {
             .write_user(g.scratch + PATH_MAX as u64, &[0])
             .unwrap();
         assert_eq!(g.p.read_path(g.scratch), Err(Errno::ENAMETOOLONG));
+    }
+
+    #[test]
+    fn ioctl_siocgifconf_lists_ipv4_interfaces() {
+        let mut g = Guest::new();
+        let fd = match g.call(nr::SOCKET, [1, 1, 0, 0, 0, 0]) {
+            Ok(SyscallResult::Return(fd)) => fd,
+            other => panic!("socket failed: {other:?}"),
+        };
+        let ifconf = g.scratch;
+        let buf = g.scratch + 64;
+
+        // Without a network configured, SIOCGIFCONF is unsupported.
+        assert_eq!(
+            g.call(nr::IOCTL, [fd, crate::fs::SIOCGIFCONF, ifconf, 0, 0, 0]),
+            Err(SyscallError::Unsupported("ioctl request 0x8912".into()))
+        );
+
+        g.p.kernel().set_network(crate::network::Network::default());
+
+        // Non-socket fd does not take SIOCGIFCONF.
+        assert_eq!(
+            g.call(nr::IOCTL, [1, crate::fs::SIOCGIFCONF, ifconf, 0, 0, 0]),
+            Err(SyscallError::Unsupported("ioctl request 0x8912".into()))
+        );
+
+        // Null buffer queries required byte length.
+        let mut req = [0u8; 16];
+        g.p.mm.write_user(ifconf, &req).unwrap();
+        assert_eq!(
+            g.call(nr::IOCTL, [fd, crate::fs::SIOCGIFCONF, ifconf, 0, 0, 0]),
+            ret(0)
+        );
+        g.p.mm.read_user(ifconf, &mut req).unwrap();
+        let ifreq = i32::try_from(crate::fs::IFREQ).unwrap();
+        let total = i32::from_le_bytes(req[..4].try_into().unwrap());
+        assert_eq!(total, 2 * ifreq);
+
+        // Negative length with non-null buffer returns EINVAL.
+        req[..4].copy_from_slice(&(-1i32).to_le_bytes());
+        req[8..16].copy_from_slice(&buf.to_le_bytes());
+        g.p.mm.write_user(ifconf, &req).unwrap();
+        assert_eq!(
+            g.call(nr::IOCTL, [fd, crate::fs::SIOCGIFCONF, ifconf, 0, 0, 0]),
+            err(Errno::EINVAL)
+        );
+
+        // Room for only one entry truncates cleanly to one IFREQ.
+        req[..4].copy_from_slice(&(ifreq + 8).to_le_bytes());
+        g.p.mm.write_user(ifconf, &req).unwrap();
+        assert_eq!(
+            g.call(nr::IOCTL, [fd, crate::fs::SIOCGIFCONF, ifconf, 0, 0, 0]),
+            ret(0)
+        );
+        g.p.mm.read_user(ifconf, &mut req).unwrap();
+        assert_eq!(i32::from_le_bytes(req[..4].try_into().unwrap()), ifreq);
+
+        // Full buffer returns both lo and eth0.
+        req[..4].copy_from_slice(&total.to_le_bytes());
+        g.p.mm.write_user(ifconf, &req).unwrap();
+        assert_eq!(
+            g.call(nr::IOCTL, [fd, crate::fs::SIOCGIFCONF, ifconf, 0, 0, 0]),
+            ret(0)
+        );
+        let mut out = vec![0u8; 2 * crate::fs::IFREQ];
+        g.p.mm.read_user(buf, &mut out).unwrap();
+        assert!(out[..crate::fs::IFREQ].starts_with(b"lo\0"));
+        assert!(out[crate::fs::IFREQ..].starts_with(b"eth0\0"));
     }
 }

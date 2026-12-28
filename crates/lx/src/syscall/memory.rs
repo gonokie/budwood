@@ -196,11 +196,15 @@ impl Process {
             MADV_DONTNEED | MADV_DONTNEED_LOCKED => self.mm.discard(addr, len)?,
             MADV_FREE => self.mm.discard_anonymous(addr, len)?,
             MADV_REMOVE => self.mm.remove(addr, len)?,
+            // Android GKI kernels are built without CONFIG_KSM, so Linux
+            // validates the range and returns EINVAL.
+            MADV_MERGEABLE | MADV_UNMERGEABLE => {
+                self.mm.advice_range(addr, len)?;
+                return Err(Errno::EINVAL.into());
+            }
             // Pass the rest of Linux's on as missing rather than silently
             // ignore them.
-            MADV_MERGEABLE
-            | MADV_UNMERGEABLE
-            | MADV_POPULATE_READ
+            MADV_POPULATE_READ
             | MADV_POPULATE_WRITE
             | MADV_COLLAPSE
             | MADV_HWPOISON..=MADV_GUARD_REMOVE => {
@@ -354,11 +358,11 @@ mod tests {
         let (mut p, _) = process();
         let addr = mapped(p.syscall(nr::MMAP, [0, PAGE_SIZE, RW, ANON_PRIVATE, u64::MAX, 0]));
         let mut madvise = |advice| p.syscall(nr::MADVISE, [addr, PAGE_SIZE, advice, 0, 0, 0]);
-        for advice in [5, 7, 26, 99, 104, u64::from(u32::MAX)] {
+        for advice in [5, 7, 12, 13, 26, 99, 104, u64::from(u32::MAX)] {
             assert_eq!(madvise(advice), err(Errno::EINVAL), "{advice}");
         }
         // What Linux has and lx lacks is reported as missing.
-        for advice in [12, 13, 22, 23, 25, 100, 101, 102, 103] {
+        for advice in [22, 23, 25, 100, 101, 102, 103] {
             assert_eq!(
                 madvise(advice),
                 Err(SyscallError::Unsupported(format!(
@@ -522,7 +526,15 @@ mod tests {
         );
         assert_eq!(
             p.syscall(nr::MADVISE, [addr, PAGE_SIZE, 12, 0, 0, 0]),
-            Err(SyscallError::Unsupported("madvise advice 12".into()))
+            err(Errno::EINVAL)
+        );
+        assert_eq!(
+            p.syscall(nr::MADVISE, [addr, 2 * PAGE_SIZE, 12, 0, 0, 0]),
+            err(Errno::ENOMEM)
+        );
+        assert_eq!(
+            p.syscall(nr::MADVISE, [addr, PAGE_SIZE, 22, 0, 0, 0]),
+            Err(SyscallError::Unsupported("madvise advice 22".into()))
         );
         for (advice, dont_copy, wipe) in [
             (MADV_DONTFORK, true, false),

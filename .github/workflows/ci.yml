@@ -9,7 +9,8 @@
 # (`BUDWOOD_ANDROID_ROOT`) for the Android tests. A pull request from a fork
 # runs it on a hosted runner instead, which skips the VM tests: a
 # self-hosted runner runs whatever code it is given, and the Mac is not a
-# place for outside code.
+# place for outside code. There is one such Mac, so `Test` keeps what it built
+# there, and does not run for a change of documents alone.
 name: CI
 
 on:
@@ -73,8 +74,38 @@ jobs:
           path: lcov.info
           if-no-files-found: ignore
 
+  documents:
+    name: Whether only documents changed
+    runs-on: ubuntu-latest
+    outputs:
+      only: ${{ steps.changed.outputs.only }}
+    steps:
+      - id: changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          AFTER: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          # Both names of a file that was renamed. GitHub gives 300 files at
+          # most, and nothing for a run that no change began.
+          only=false
+          if gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$AFTER" \
+            --jq '.files[] | .filename, (.previous_filename // empty)' >changed; then
+            cat changed
+            documents='\.md$|^docs/.*\.webp$|^\.github/ISSUE_TEMPLATE/'
+            if [ -s changed ] && [ "$(wc -l <changed)" -lt 300 ] &&
+              ! grep -qvE "$documents" changed; then
+              only=true
+            fi
+          fi
+          echo "only=$only" | tee -a "$GITHUB_OUTPUT"
+
   test:
     name: Test
+    needs: documents
+    # Also if that is not known: a required check that is skipped counts as
+    # passed.
+    if: ${{ !cancelled() && needs.documents.outputs.only != 'true' }}
     runs-on: >-
       ${{ github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name != github.repository
@@ -94,7 +125,19 @@ jobs:
           msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
           rustup toolchain install "$msrv" --profile minimal
           echo "MSRV=$msrv" >>"$GITHUB_ENV"
+      - name: Keep what is built on this Mac
+        if: runner.environment == 'self-hosted'
+        # Beside the checkout, which is cleaned each time. Old parts are never
+        # deleted, so all of it is once it is large.
+        run: |
+          built=$RUNNER_WORKSPACE/built
+          mkdir -p "$built"
+          if [ "$(du -sm "$built" | cut -f1)" -gt 10000 ]; then
+            rm -rf "$built"
+          fi
+          echo "CARGO_TARGET_DIR=$built" >>"$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
       - name: Clippy (workspace)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Documentation (workspace)

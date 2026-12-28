@@ -7,6 +7,11 @@ change behaviour. Releases are alpha (`-alpha.N`) for now.
 
 ## [Unreleased]
 
+### Fixed
+
+- An app's window that opens just as another one closes no longer stays empty
+  at times: Android could be told that the new window's display had gone.
+
 ## [0.1.0-alpha.2] - 2026-12-26
 
 Android apps run, each in a macOS window of its own, with graphics on the Mac's

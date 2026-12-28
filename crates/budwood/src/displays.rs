@@ -72,6 +72,10 @@ pub struct Displays {
     /// The first one's token.
     first: Arc<dyn HostService>,
     others: Mutex<Vec<Arc<Other>>>,
+    /// Held from a change until those who watch were told of it. Another could
+    /// be told of first otherwise, and an ID that is free again may be taken:
+    /// Android would think that the new display went.
+    changes: Mutex<()>,
     /// Those to tell when one comes, goes or changes.
     watchers: Mutex<Vec<Weak<Connection>>>,
 }
@@ -86,6 +90,7 @@ impl Default for Displays {
         Self {
             first: Arc::new(Token),
             others: Mutex::default(),
+            changes: Mutex::default(),
             watchers: Mutex::default(),
         }
     }
@@ -148,6 +153,7 @@ impl Displays {
         screen: Arc<dyn Screen>,
         task: Option<i32>,
     ) -> i64 {
+        let _in_order = lock(&self.changes);
         let id = {
             let mut others = lock(&self.others);
             let is_free = |id: &i64| others.iter().all(|other| other.id != *id);
@@ -169,12 +175,14 @@ impl Displays {
 
     /// Takes away the display with `id`. Android moves what is on it.
     pub fn remove(&self, id: i64) {
+        let _in_order = lock(&self.changes);
         lock(&self.others).retain(|other| other.id != id);
         self.tell(id, false);
     }
 
     /// Makes the display with `id` be `width` by `height` pixels.
     pub fn resize(&self, id: i64, (width, height): (i32, i32)) {
+        let _in_order = lock(&self.changes);
         let Named::Other(other) = self.with_id(id) else {
             return;
         };
@@ -325,6 +333,36 @@ mod tests {
         assert_eq!(told(), [(id, true), (id, true)]);
         displays.resize(9, (1, 1));
         assert_eq!(told(), [], "there is none");
+    }
+
+    #[test]
+    fn android_is_told_of_changes_in_their_order() {
+        let displays = Displays::default();
+        let (_connection, told) = watch(&displays);
+        let mut there = std::collections::HashSet::new();
+        for _ in 0..200 {
+            std::thread::scope(|scope| {
+                for size in 1..=4 {
+                    let displays = &displays;
+                    scope.spawn(move || {
+                        let id = displays.add(HEADLESS, Arc::new(Nothing));
+                        displays.resize(id, (size, size));
+                        displays.remove(id);
+                    });
+                }
+            });
+            // One that stays has an ID that others had.
+            let stays = displays.add(HEADLESS, Arc::new(Nothing));
+            for (id, on) in told() {
+                if on {
+                    there.insert(id);
+                } else {
+                    assert!(there.remove(&id), "{id} went twice");
+                }
+            }
+            assert_eq!(there.iter().collect::<Vec<_>>(), [&stays]);
+            displays.remove(stays);
+        }
     }
 
     #[test]

@@ -7,6 +7,12 @@ change behaviour. Releases are alpha (`-alpha.N`) for now.
 
 ## [Unreleased]
 
+## [0.1.0-alpha.3] - 2026-12-28
+
+Windows that stay open and are drawn in busy moments, and what the budwood app
+needs to install new builds of an app and to remove apps. Quit the Android apps
+that are open before you update: those of another budwood cannot join this one.
+
 ### Added
 
 - Builds of apps that are only for tests are installed, which Android Studio
@@ -891,6 +897,7 @@ yet.
 - A program with more than 64 threads stops
   ([#37](https://github.com/gonokie/budwood/issues/37)).
 
-[Unreleased]: https://github.com/gonokie/budwood/compare/v0.1.0-alpha.2...HEAD
+[Unreleased]: https://github.com/gonokie/budwood/compare/v0.1.0-alpha.3...HEAD
+[0.1.0-alpha.3]: https://github.com/gonokie/budwood/compare/v0.1.0-alpha.2...v0.1.0-alpha.3
 [0.1.0-alpha.2]: https://github.com/gonokie/budwood/compare/v0.1.0-alpha.1...v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/gonokie/budwood/releases/tag/v0.1.0-alpha.1

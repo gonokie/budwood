@@ -7,6 +7,12 @@ change behaviour. Releases are alpha (`-alpha.N`) for now.
 
 ## [Unreleased]
 
+### Fixed
+
+- A layer that asks for a part beside its picture shows nothing, not a mirrored
+  piece of it, and who no longer wants to know where the windows are is told no
+  more, and let go of.
+
 ## [0.1.0-alpha.2] - 2026-12-26
 
 Android apps run, each in a macOS window of its own, with graphics on the Mac's

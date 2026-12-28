@@ -16,6 +16,13 @@ unsafe extern "C" {
     fn bootstrap_check_in(bootstrap: Port, name: *const c_char, port: *mut Port) -> Status;
     fn bootstrap_look_up(bootstrap: Port, name: *const c_char, port: *mut Port) -> Status;
     fn mach_port_deallocate(task: Port, port: Port) -> Status;
+    fn mach_port_set_attributes(
+        task: Port,
+        port: Port,
+        flavor: i32,
+        info: *const u32,
+        count: u32,
+    ) -> Status;
     fn mach_port_mod_refs(task: Port, port: Port, right: u32, by: i32) -> Status;
     fn mach_msg(
         message: *mut u32,
@@ -31,6 +38,13 @@ unsafe extern "C" {
 
 /// `MACH_PORT_RIGHT_RECEIVE`.
 const RECEIVES: u32 = 1;
+/// `MACH_PORT_LIMITS_INFO`, which is one word: how many messages may wait at a
+/// port.
+const LIMITS: i32 = 1;
+/// How many pictures may: those of a window that is given one size after
+/// another, for an app that is busy. macOS has it be 5, fewer than one display
+/// may have, and who sends more waits.
+const WAITING: u32 = 64;
 /// `MACH_SEND_MSG`, `MACH_RCV_MSG`, and `MACH_SEND_TIMEOUT` and
 /// `MACH_RCV_TIMEOUT`.
 const SEND: i32 = 1;
@@ -135,7 +149,13 @@ impl Named {
         let bootstrap = unsafe { bootstrap_port };
         // SAFETY: a C string, and a place for a port.
         let status = unsafe { bootstrap_check_in(bootstrap, name.as_ptr(), &raw mut port) };
-        (status == 0).then_some(Self(port))
+        let named = (status == 0).then_some(Self(port))?;
+        let limit = WAITING;
+        // It does with fewer, if it has to.
+        // SAFETY: this process's own task, a right that this has, and as many
+        // words as are said.
+        unsafe { mach_port_set_attributes(mach_task_self_, port, LIMITS, &raw const limit, 1) };
+        Some(named)
     }
 
     /// The next right sent to it, waiting a while for one.
@@ -193,6 +213,16 @@ mod tests {
         assert!(Right::named(&first).expect("a right").send(right));
         // The same process has the same name for it.
         assert_eq!(port.receive().expect("sent").port(), sent);
+        // As many as may wait do, and nobody waits to send them.
+        let to = Right::named(&first).expect("a right");
+        let start = std::time::Instant::now();
+        for _ in 0..WAITING {
+            assert!(to.send(Right::named(&second).expect("a right to it")));
+        }
+        assert!(start.elapsed().as_secs() < 5, "none waited");
+        for _ in 0..WAITING {
+            assert_eq!(port.receive().expect("sent").port(), sent);
+        }
         drop(port);
         assert!(Right::named(&first).is_none(), "it is gone");
     }

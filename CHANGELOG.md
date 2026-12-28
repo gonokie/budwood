@@ -7,6 +7,13 @@ change behaviour. Releases are alpha (`-alpha.N`) for now.
 
 ## [Unreleased]
 
+### Fixed
+
+- An app's window no longer closes if the app is too busy to take new pictures
+  for a few seconds while it is given other sizes, and a picture that could not
+  be sent to it is shown with the next one. A new picture also costs a little
+  less.
+
 ## [0.1.0-alpha.2] - 2026-12-26
 
 Android apps run, each in a macOS window of its own, with graphics on the Mac's

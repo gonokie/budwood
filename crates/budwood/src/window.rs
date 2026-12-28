@@ -327,6 +327,8 @@ struct Frames {
     last: Frame,
     /// Whether another process shows them.
     lends: bool,
+    /// Whether that did not get the last one.
+    missed: bool,
 }
 
 impl Frames {
@@ -338,13 +340,30 @@ impl Frames {
         }
     }
 
-    /// Lends the picture at `i`: its number, and what gives the other process
-    /// its memory.
-    fn lend(&mut self, i: usize) -> (u32, Option<Right>) {
-        let buffer = &mut self.buffers[i];
-        let (number, away) = buffer.lent.as_mut().expect("one to lend");
+    /// Lends the picture at `i`, and gives its number.
+    fn lend(&mut self, i: usize) -> u32 {
+        let (number, away) = self.buffers[i].lent.as_mut().expect("one to lend");
         *away = true;
-        (*number, buffer.surface.right())
+        *number
+    }
+
+    /// What gives the other process the memory of the picture at `i`. If there
+    /// is none it is not lent, and the next frame is to be shown even if it
+    /// looks the same.
+    fn right(&mut self, i: usize) -> Option<Right> {
+        let right = self.buffers[i].surface.right();
+        if right.is_none() {
+            self.not_lent(i);
+        }
+        right
+    }
+
+    /// The other process did not get the picture at `i`.
+    fn not_lent(&mut self, i: usize) {
+        if let Some((_, away)) = &mut self.buffers[i].lent {
+            *away = false;
+        }
+        self.missed = true;
     }
 
     fn has(&self, number: u32) -> bool {
@@ -389,7 +408,7 @@ impl Frames {
             *self = Self::new(size, self.lends)?;
         }
         let changes = frame.changes(&self.last, size);
-        if changes.is_empty() && !anyway {
+        if changes.is_empty() && !anyway && !self.missed {
             return None;
         }
         for buffer in &mut self.buffers {
@@ -413,6 +432,7 @@ impl Frames {
             return None;
         }
         buffer.stale = Rows::none(size.1);
+        self.missed = false;
         self.next = (i + 1) % self.buffers.len();
         Some(i)
     }
@@ -1350,7 +1370,7 @@ mod tests {
         let size = (4, 2);
         let lend = |frames: &mut Frames, size| {
             let i = frames.draw(Frame::default(), size, true).unwrap();
-            frames.lend(i).0
+            frames.lend(i)
         };
         let all: Vec<u32> = (0..MOST_FRAMES).map(|_| lend(&mut frames, size)).collect();
         let unlike: std::collections::BTreeSet<_> = all.iter().collect();
@@ -1362,6 +1382,17 @@ mod tests {
         assert!(all.contains(&lend(&mut frames, size)));
         let other = lend(&mut frames, (2, 2));
         assert!(frames.has(other) && !all.iter().any(|&old| frames.has(old)));
+        // One that did not get there may be drawn in, and what it shows is
+        // shown the next time, once.
+        let draw = |frames: &mut Frames| frames.draw(Frame::default(), (2, 2), false);
+        assert_eq!(draw(&mut frames), None, "as it was");
+        let i = frames.draw(Frame::default(), (2, 2), true).unwrap();
+        frames.lend(i);
+        assert!(frames.buffers[i].is_in_use());
+        frames.not_lent(i);
+        assert!(!frames.buffers[i].is_in_use());
+        assert!(draw(&mut frames).is_some());
+        assert_eq!(draw(&mut frames), None);
     }
 
     #[test]

@@ -138,13 +138,15 @@ impl Objects {
     /// Forgets `guest`, and all that went with it; those that more is kept
     /// of here are added to `gone`.
     fn forget(&mut self, guest: u64, gone: &mut Vec<u64>) {
-        if let Some(owned) = self.owned.remove(&guest) {
-            if let Some(others) = self.children.get_mut(&owned.parent) {
-                others.remove(&guest);
-            }
-            if has_memory(owned.object) || owned.object == Object::DescriptorUpdateTemplate {
-                gone.push(guest);
-            }
+        // Such as 0, which a program may destroy too: instances go with that.
+        let Some(owned) = self.owned.remove(&guest) else {
+            return;
+        };
+        if let Some(others) = self.children.get_mut(&owned.parent) {
+            others.remove(&guest);
+        }
+        if has_memory(owned.object) || owned.object == Object::DescriptorUpdateTemplate {
+            gone.push(guest);
         }
         self.empty(guest, gone);
     }
@@ -406,7 +408,7 @@ impl Driver {
                 return self.release(memory, function, &given);
             }
             // Nothing may go while a thread waits for it.
-            "vkDestroyDevice" | "vkDestroyInstance" => self.end_waits(),
+            "vkDestroyDevice" | "vkDestroyInstance" if given[0] != 0 => self.end_waits(),
             _ => {}
         }
         let entry = self.entry(index)?;
@@ -1693,6 +1695,24 @@ mod tests {
         drop(build);
         assert_eq!(p.driver.finish(&mut p.memory, number), 0);
         assert_ne!(p.long(to), 7);
+    }
+
+    #[test]
+    fn destroying_nothing_destroys_nothing() {
+        let mut p = Program::new();
+        let device = p.device();
+        for (name, given) in [
+            ("vkDestroyShaderModule", &[device, 0, 0][..]),
+            ("vkFreeMemory", &[device, 0, 0]),
+            ("vkDestroyDevice", &[0, 0]),
+            ("vkDestroyInstance", &[0, 0]),
+        ] {
+            p.call(name, given);
+            assert!(
+                p.driver.objects.host(Object::Device, device).is_some(),
+                "{name}"
+            );
+        }
     }
 
     #[test]

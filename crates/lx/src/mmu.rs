@@ -1,5 +1,5 @@
-//! Stage-1 translation tables: 4 KiB granule, 48-bit virtual addresses, four
-//! levels.
+//! Stage-1 translation tables: 4 KiB granule, 39-bit virtual addresses, three
+//! levels (levels 1, 2, and 3).
 //!
 //! The tables live in guest RAM, where the vCPU's table walker reads them,
 //! and they are the only record of what is mapped. Lookups walk the same
@@ -13,6 +13,8 @@ use crate::arch::sysreg::MAIR_NORMAL_INDEX;
 use crate::layout::{PAGE_SIZE, USER_VA_END, align_down, to_usize};
 use crate::mem::{GuestRam, OutOfMemory};
 
+/// First translation level for a 39-bit VA with 4 KiB pages (`T0SZ = 25`).
+const ROOT_LEVEL: u32 = 1;
 const ENTRIES_PER_TABLE: u64 = 512;
 /// The memory one leaf table maps.
 const LEAF_TABLE_SPAN: u64 = ENTRIES_PER_TABLE * PAGE_SIZE;
@@ -154,7 +156,7 @@ impl From<OutOfMemory> for MapError {
     }
 }
 
-/// A set of translation tables, identified by its level-0 table.
+/// A set of translation tables, identified by its level-1 root table.
 #[derive(Debug)]
 pub struct PageTables {
     root: u64,
@@ -172,14 +174,14 @@ fn check_va(va: u64) {
 }
 
 impl PageTables {
-    /// Allocates an empty level-0 table.
+    /// Allocates an empty level-1 root table.
     pub fn new(ram: &GuestRam) -> Result<Self, OutOfMemory> {
         Ok(Self {
             root: ram.alloc_frame()?,
         })
     }
 
-    /// Guest physical address of the level-0 table, the value for `TTBR0_EL1`.
+    /// Guest physical address of the level-1 root table, the value for `TTBR0_EL1`.
     pub fn root(&self) -> u64 {
         self.root
     }
@@ -193,7 +195,7 @@ impl PageTables {
         create: bool,
     ) -> Result<Option<u64>, OutOfMemory> {
         let mut table = self.root;
-        for level in 0..3 {
+        for level in ROOT_LEVEL..3 {
             let entry = table + index(va, level) * 8;
             let desc = ram.read_u64(entry);
             table = if desc & DESC_VALID != 0 {
@@ -212,7 +214,7 @@ impl PageTables {
     /// Read-only variant of [`Self::leaf_entry`].
     fn find_leaf_entry(&self, ram: &GuestRam, va: u64) -> Option<u64> {
         let mut table = self.root;
-        for level in 0..3 {
+        for level in ROOT_LEVEL..3 {
             let desc = ram.read_u64(table + index(va, level) * 8);
             if desc & DESC_VALID == 0 {
                 return None;
@@ -227,7 +229,7 @@ impl PageTables {
     /// # Panics
     ///
     /// Panics if `va` or `ipa` is not page aligned or `va` is outside the
-    /// 48-bit space.
+    /// 39-bit space.
     pub fn map(
         &mut self,
         ram: &GuestRam,
@@ -365,7 +367,7 @@ impl PageTables {
         let mut va = start;
         'search: while va < end.min(USER_VA_END) {
             let mut table = self.root;
-            for level in 0..3 {
+            for level in ROOT_LEVEL..3 {
                 let desc = ram.read_u64(table + index(va, level) * 8);
                 if desc & DESC_VALID == 0 {
                     // Nothing under this entry: on to the next one.
@@ -405,7 +407,7 @@ impl PageTables {
             }
             ram.free_frame(table);
         }
-        walk(ram, self.root, 0, &mut page);
+        walk(ram, self.root, ROOT_LEVEL, &mut page);
         // No RAM is at 0, so any later walk panics.
         self.root = 0;
     }
@@ -515,13 +517,14 @@ mod tests {
     fn copy_to_stops_when_out_of_memory() {
         let ram = GuestRam::new(RAM_BASE, 8 * PAGE_SIZE).unwrap();
         let mut parent = PageTables::new(&ram).unwrap();
-        // Three tables and a frame for each page: the child's first page
-        // needs three tables, and one is left.
+        // Parent root + L2 + L3 + data frame (4), child root (1), two spares
+        // (2): one frame remains, while the child's first page needs two tables.
         parent
             .map(&ram, 0x1000, ram.alloc_frame().unwrap(), RW)
             .unwrap();
         let mut child = PageTables::new(&ram).unwrap();
-        let _spare = ram.alloc_frame().unwrap();
+        let _spare1 = ram.alloc_frame().unwrap();
+        let _spare2 = ram.alloc_frame().unwrap();
         let copied = parent.copy_to(&mut child, &ram, 0, 0x2000, |_, page| Copied {
             here: page.perm,
             child: page.perm,
@@ -647,13 +650,13 @@ mod tests {
         let before = ram.allocated_frames();
         let frame = ram.alloc_frame().unwrap();
         pt.map(&ram, 0x4000_0000, frame, RW).unwrap();
-        // Levels 1, 2 and 3 were created, plus the data frame.
-        assert_eq!(ram.allocated_frames(), before + 4);
+        // Levels 2 and 3 were created, plus the data frame.
+        assert_eq!(ram.allocated_frames(), before + 3);
         let frame2 = ram.alloc_frame().unwrap();
         pt.map(&ram, 0x4000_1000, frame2, RW).unwrap();
         assert_eq!(
             ram.allocated_frames(),
-            before + 5,
+            before + 4,
             "same level-3 table reused"
         );
     }
@@ -747,7 +750,8 @@ mod tests {
         let ram = GuestRam::new(RAM_BASE, 4 * PAGE_SIZE).unwrap();
         let mut pt = PageTables::new(&ram).unwrap();
         let frame = ram.alloc_frame().unwrap();
-        // Two frames remain, but a fresh region needs three tables.
+        let _spare = ram.alloc_frame().unwrap();
+        // One frame remains, but a fresh region needs two tables (L2 and L3).
         assert_eq!(
             pt.map(&ram, 0x4000_0000, frame, RW),
             Err(MapError::OutOfMemory)

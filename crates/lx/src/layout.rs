@@ -3,8 +3,9 @@
 /// Guest page size. Linux programs, including Android before 15, assume 4 KiB.
 pub const PAGE_SIZE: u64 = 4096;
 
-/// User virtual addresses are 48 bits wide, as on Linux/arm64.
-pub const USER_VA_END: u64 = 1 << 48;
+/// User virtual addresses are 39 bits wide (512 GiB), matching Linux/arm64's
+/// `CONFIG_ARM64_VA_BITS=39` used by 4 KiB Android GKI kernels.
+pub const USER_VA_END: u64 = 1 << 39;
 
 /// Lowest address a program may map (Linux's default `vm.mmap_min_addr`).
 pub const MMAP_MIN_ADDR: u64 = 0x1_0000;
@@ -21,8 +22,8 @@ pub const STACK_SIZE: u64 = 8 << 20;
 pub const MMAP_TOP: u64 = STACK_TOP - (256 << 20);
 
 /// Load address for position-independent executables, as Linux/arm64's
-/// `ELF_ET_DYN_BASE` (two thirds of the address space), 64 KiB aligned.
-pub const ET_DYN_BASE: u64 = 0xaaaa_aaaa_0000;
+/// `ELF_ET_DYN_BASE` (two thirds of the 39-bit address space), 64 KiB aligned.
+pub const ET_DYN_BASE: u64 = 0x55_5555_0000;
 
 /// Guest physical address of guest RAM.
 pub const RAM_IPA_BASE: u64 = 0x1_0000_0000;

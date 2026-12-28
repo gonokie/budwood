@@ -170,7 +170,7 @@ pub fn build(top: u64, contents: &StackContents<'_>) -> Result<InitialStack, Sta
 mod tests {
     use super::*;
 
-    const TOP: u64 = 0x1_0000_0000_0000;
+    const TOP: u64 = crate::layout::STACK_TOP;
 
     /// Reads the stack back the way a C runtime's `_start` would.
     struct Parsed {

@@ -239,14 +239,13 @@ pub(crate) const HVC_0: u32 = 0xd400_0002;
 pub(crate) const BOOT_IPA: u64 = 0x1000_0000;
 /// The size of the boot memory, a few host pages.
 pub(crate) const BOOT_SIZE: usize = 0x1_0000;
-const L0_OFFSET: usize = 0x8000;
-const L1_OFFSET: usize = 0x9000;
+const L1_OFFSET: usize = 0x8000;
 /// The guest physical addresses the stage-1 tables map: the first 64 GiB,
 /// which a 36-bit IPA space holds.
 const MAPPED_GIB: usize = 64;
 
-/// `TTBR0_EL1`: the level-0 table.
-pub(crate) const TTBR0: u64 = BOOT_IPA + L0_OFFSET as u64;
+/// `TTBR0_EL1`: the level-1 root table (39-bit VA with 4 KiB pages).
+pub(crate) const TTBR0: u64 = BOOT_IPA + L1_OFFSET as u64;
 
 /// A level-1 block descriptor mapping `gib` GiB of guest physical memory
 /// at the same virtual address: Normal write-back memory (`MAIR_EL1` index
@@ -262,12 +261,9 @@ pub(crate) const fn block(gib: u64) -> u64 {
 /// The boot memory's contents: the guest code, and an identity map of the
 /// first 64 GiB in 1 GiB blocks.
 pub(crate) fn boot_image() -> Vec<u8> {
-    const TABLE: u64 = 0b11;
     let mut image = vec![0; BOOT_SIZE];
     let code = code();
     image[..code.len()].copy_from_slice(code);
-    let l1 = BOOT_IPA + L1_OFFSET as u64;
-    image[L0_OFFSET..L0_OFFSET + 8].copy_from_slice(&(l1 | TABLE).to_le_bytes());
     for gib in 0..MAPPED_GIB {
         let at = L1_OFFSET + gib * 8;
         image[at..at + 8].copy_from_slice(&block(gib as u64).to_le_bytes());
@@ -286,7 +282,7 @@ mod tests {
     #[test]
     fn the_code_and_its_entries() {
         let code = code();
-        assert!(code.len() < L0_OFFSET, "the code overlaps the tables");
+        assert!(code.len() < L1_OFFSET, "the code overlaps the tables");
         assert_eq!(code.len() % 4, 0);
         let offsets: Vec<u64> = Entry::ALL.iter().map(|e| e.offset()).collect();
         assert!(
@@ -318,8 +314,6 @@ mod tests {
     fn the_page_tables() {
         let image = boot_image();
         assert_eq!(&image[..code().len()], code());
-        assert_eq!(word(&image, L0_OFFSET), 0x1000_9003);
-        assert_eq!(word(&image, L0_OFFSET + 8), 0, "one level-0 entry");
         assert_eq!(word(&image, L1_OFFSET), 0x705);
         assert_eq!(word(&image, L1_OFFSET + 8), 0x4000_0705);
         assert_eq!(word(&image, L1_OFFSET + 63 * 8), 63 << 30 | 0x705);

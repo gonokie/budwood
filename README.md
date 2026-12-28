@@ -11,68 +11,67 @@
 [![Release](https://img.shields.io/github/v/release/gonokie/budwood?include_prereleases&sort=semver)](https://github.com/gonokie/budwood/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-[Run Android](docs/android.md) · [What works](docs/status.md) · [Tested apps](docs/apps.md) · [How it works](docs/how-it-works.md) · [Roadmap](docs/roadmap.md) · [Contribute](CONTRIBUTING.md)
+[Get started](#get-started) · [How it compares](#how-it-compares) · [Tested apps](docs/apps.md) · [What works](docs/status.md) · [How it works](docs/how-it-works.md) · [Roadmap](docs/roadmap.md)
 
 </div>
 
-budwood runs Android apps on Apple silicon Macs, each in a window of its own,
-with its own icon in the Dock. There is no virtual phone to boot: the apps run in
-a small virtual machine with no kernel inside, and budwood answers their system
-calls itself, in Rust, on macOS.
+**budwood** runs unmodified AArch64 Android 16 apps and Linux programs on Apple
+silicon Macs, each in a window of its own with its own icon in the Dock. There
+is no guest kernel and no virtual phone to boot: guest processes run inside a
+`Hypervisor.framework` VM while budwood implements Linux system calls, Binder,
+compositing, audio, and Vulkan-on-Metal in Rust on macOS.
 
 <div align="center">
 
-<img src="docs/demo/app.webp" width="820" alt="A tour of the budwood app: the store's front page, the page of an app, the apps on this Mac, and the permissions of Calendar being switched on one by one">
+<img src="docs/demo/windows.webp" width="860" alt="Screen recording of three Android 16 apps running simultaneously in macOS windows via budwood: Settings scrolling and opening Notifications, Shattered Pixel Dungeon running live dungeon gameplay on Metal, and Clock ticking a stopwatch with laps">
 
-<sub>The [budwood app](#two-ways-to-use-it). A script goes through its pages.</sub>
+<sub>Three Android 16 apps running side by side in one shared budwood VM on Apple silicon: Settings, Shattered Pixel Dungeon (Vulkan/OpenGL ES on Metal), and Clock.</sub>
 
 </div>
+
+## Highlights
 
 | | |
 |---|---|
-| 🪟 **Apps in windows of their own**<br>Each a phone, upright or on its side as the app wants, in three sizes | 🚀 **Android apps as Mac apps**<br>Opened from Finder, Spotlight or the Dock, and sharing one Android |
-| 🎨 **The Mac's GPU**<br>Android draws through Vulkan on Metal, at 60 frames a second | 🔊 **Sound**<br>What apps play comes out of the Mac |
-| 🖱️ **Mouse and keyboard**<br>The mouse is a finger, two scroll on the trackpad, and Escape is Back | 🌐 **Internet**<br>The Mac's own network, with Android's permissions enforced |
-| 📱 **Or the whole phone**<br>Android 16's launcher, Settings, a browser and more, from Google's own image | 🐧 **Linux programs**<br>Processes, threads, signals and job control, starting in milliseconds |
+| 🪟 **Apps in native Mac windows**<br>Each app runs in its own portrait or landscape window, launches from Finder, Spotlight, or the Dock, and shares one hidden Android instance | ⚡ **No guest kernel, ~6 ms cold start**<br>Creating the VM, loading a static Linux binary, and running it to exit takes ~6 ms on an M3 Max (~0.82 µs syscall round trip) |
+| 🎨 **GPU acceleration via Metal**<br>Android draws through Vulkan (and OpenGL ES on top of it) via MoltenVK directly to Metal at 60 fps, with zero-copy `IOSurface` sharing | 💾 **Ordinary macOS process**<br>One host process per session, memory proportional to guest processes, and a host directory (`--root`) with no disk image to manage |
+| 🔊 **Sound, input, and network**<br>CoreAudio output, mouse and trackpad scrolling, keyboard (`Esc` is Back), and macOS networking with Android permissions enforced | 🐧 **Full Android 16 or Linux binaries**<br>Runs unmodified Android 16 (Zygote, `system_server`, ART) from Google's image, or standalone AArch64 Linux programs |
 
-<div align="center">
+## How it compares
 
-<img src="docs/demo/windows.webp" width="820" alt="Three Android apps on a Mac, each in a window that looks like a phone: Settings, a calculator on its side, and Clock">
+| | Runs on | Guest kernel | Runs | Startup & footprint |
+|---|---|---|---|---|
+| **budwood** | macOS (Apple silicon) | **None** (Rust host syscall ABI) | Android 16 apps & AArch64 Linux binaries | ~6 ms static binary startup; host directory, no disk image |
+| [Android Emulator](https://developer.android.com/studio/run/emulator) | macOS, Linux, Windows | Android Linux kernel (QEMU) | Whole Android virtual device | Full kernel boot & virtual disk image |
+| [Waydroid](https://waydro.id) | Linux | Host Linux kernel + Binder | Whole Android system in container | Requires Linux host kernel |
+| [UTM](https://mac.getutm.app) / [Lima](https://lima-vm.io) / [OrbStack](https://orbstack.dev) | macOS | Guest Linux kernel in VM | Linux distributions | Full Linux VM boot |
+| [gVisor](https://gvisor.dev) | Linux | None (Go Sentry in userspace) | Sandboxed Linux containers | Linux only |
 
-<sub>Settings, a calculator and Clock, each in a window of its own. The windows were put side by side for the picture.</sub>
+See [How it compares](docs/comparison.md) for trade-offs, and
+[How it works](docs/how-it-works.md) for architecture diagrams and
+`cargo bench -p budwood` measurements.
 
-</div>
+## Tested apps and status
 
 > [!NOTE]
-> budwood is **alpha**: for developers and testers, not yet for everyday use.
+> budwood is **alpha**: built for developers and testers, not yet for everyday use.
 
-**Tested apps:** 58 so far, all open source, from VLC and Organic Maps to
-SuperTuxKart and Mindustry. [The list](docs/apps.md).
-
-**Not yet:** Google Play services, a microphone, a camera and Wi-Fi. Most
-other apps are untested. [The full list](docs/status.md).
-
-## Two ways to use it
-
-| | budwood, the app | `budwood`, the command |
-|---|---|---|
-| **For** | Using Android apps on a Mac | Developers, and anyone who likes a terminal |
-| **What it does** | Sets Android up, installs apps that were tested with budwood, and has a switch for each thing an app may do | Runs Android, single apps, and Linux programs |
-| **Status** | [Released](https://github.com/gonokie/budwood/releases), as an alpha | [Released](https://github.com/gonokie/budwood/releases), as an alpha |
-| **Source** | Not open source | This repository, Apache-2.0 |
-
-The app is built on the engine in this repository, which other programs can use
-too.
+- **58 open-source apps tested so far**, including **VLC**, **Organic Maps**,
+  **SuperTuxKart**, **Mindustry**, **Shattered Pixel Dungeon**, **OpenTTD**,
+  **Luanti**, **Freedoom**, **KOReader**, and **AntennaPod**. See the
+  [full tested apps list](docs/apps.md).
+- **Not yet supported:** Google Play services, microphone, camera, and Wi-Fi.
+  Most other apps are untested. See [what works and what does not](docs/status.md).
 
 ## Get started
 
-**The app:** download `budwood-VERSION.zip` from the
-[latest release](https://github.com/gonokie/budwood/releases/latest), unpack it,
-and open budwood. It sets Android up with you. It needs a Mac with Apple silicon
-and macOS 15 or newer, and was tested on macOS 27 so far.
+Requires a Mac with **Apple silicon** and **macOS 15 or newer**.
 
-**The command:** set Android up, and open an app in a window. Leave out
-`--accept-terms` if you do not accept Google's terms:
+### Open-source CLI (Apache-2.0)
+
+Install `budwood` and `molten-vk` with Homebrew, prepare Google's Android 16
+image, and open an app in its own window (leave out `--accept-terms` if you do
+not accept Google's terms):
 
 ```sh
 brew install gonokie/tap/budwood molten-vk
@@ -80,37 +79,54 @@ budwood --prepare ~/android-root --accept-terms
 budwood --root ~/android-root --app com.android.settings
 ```
 
-[Run Android](docs/android.md) has more. It also runs Linux programs:
-`budwood ./hello`.
+You can also install any APK, turn an Android app into a clickable `.app`
+bundle for Spotlight and the Dock, boot the full phone launcher, or run
+standalone AArch64 Linux binaries (`budwood ./hello`). See
+[Run Android](docs/android.md) and [Install](docs/install.md) for details.
+
+### Optional Mac launcher app
+
+The engine and CLI in this repository are open source under Apache-2.0. If you
+prefer a guided desktop UI that sets up Android, browses tested apps, and
+manages per-app permissions, download `budwood-VERSION.zip` from the
+[latest release](https://github.com/gonokie/budwood/releases/latest) (the GUI
+app wrapper is closed source and built on top of this open-source engine).
+
+<div align="center">
+
+<img src="docs/demo/app.webp" width="760" alt="A tour of the budwood Mac app: the store front page, an app page, installed apps on this Mac, and toggling Calendar permissions">
+
+<sub>Optional budwood Mac app, built on the open-source engine in this repository.</sub>
+
+</div>
 
 > [!IMPORTANT]
-> Android comes from Google, not from budwood. budwood downloads Google's emulator
-> image to your Mac, and only once you accept
-> [Google's terms](https://developer.android.com/studio/terms). They say that it is
-> for developing Android apps, and limit copying and changing it. Decide whether
-> your use fits: you accept them with Google, and are responsible for keeping to
-> them.
+> Android comes from Google, not from budwood. budwood downloads Google's
+> emulator image to your Mac only after you accept
+> [Google's terms](https://developer.android.com/studio/terms), which specify
+> development use and restrict redistribution. You accept those terms directly
+> with Google and are responsible for complying with them.
 
 > [!WARNING]
-> budwood is [not a sandbox](SECURITY.md). Programs act with your Mac user's
-> permissions, so do not run an APK you do not trust.
+> budwood is [not a sandbox](SECURITY.md). Guest programs act with your macOS
+> user's permissions, so only run APKs and binaries you trust.
 
 ## Documentation
 
 | Page | What is in it |
 |---|---|
 | [Install](docs/install.md) | Homebrew, signed binaries, and how to verify them |
-| [Run Android](docs/android.md) | Set it up, open apps in windows, and make Mac apps of them |
-| [What works](docs/status.md) | And what does not yet |
-| [Tested apps](docs/apps.md) | Each with the version that was tried |
-| [How it works](docs/how-it-works.md) | The design, the crates, and what a system call costs |
-| [How it compares](docs/comparison.md) | To the Android Emulator, Waydroid, gVisor and others |
-| [Roadmap](docs/roadmap.md) | Milestones, done and next |
-| [Development](docs/development.md) | Building and testing |
-| [Design records](docs/design) | [Processes](docs/design/0001-multiple-processes.md), [graphics](docs/design/0002-vulkan.md) and [networking](docs/design/0003-networking.md) |
+| [Run Android](docs/android.md) | Set up Android, open apps in windows, and make Mac `.app` bundles |
+| [What works](docs/status.md) | Supported features and current limitations |
+| [Tested apps](docs/apps.md) | All 58 tested apps with versions |
+| [How it works](docs/how-it-works.md) | Architecture diagrams, crate layout, and measured syscall costs |
+| [How it compares](docs/comparison.md) | Detailed comparison with Android Emulator, Waydroid, UTM, Lima, and gVisor |
+| [Roadmap](docs/roadmap.md) | Milestones, completed and next |
+| [Development](docs/development.md) | Building, testing, and mutation testing |
+| [Design records](docs/design) | [Processes](docs/design/0001-multiple-processes.md), [graphics](docs/design/0002-vulkan.md), and [networking](docs/design/0003-networking.md) |
 
-[CONTRIBUTING.md](CONTRIBUTING.md) says how to propose a change, and
-[CHANGELOG.md](CHANGELOG.md) what has changed. By taking part you agree to the
+See [CONTRIBUTING.md](CONTRIBUTING.md) to propose a change and
+[CHANGELOG.md](CHANGELOG.md) for release notes. By taking part you agree to the
 [code of conduct](CODE_OF_CONDUCT.md).
 
 ## The name
@@ -120,6 +136,6 @@ rootstock. Here Android is the budwood, and macOS the rootstock.
 
 ## License
 
-[Apache-2.0](LICENSE), for what is in this repository.
+[Apache-2.0](LICENSE), for everything in this repository.
 
 Android is a trademark of Google LLC. budwood is not made or endorsed by Google.

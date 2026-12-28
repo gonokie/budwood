@@ -7,6 +7,16 @@ change behaviour. Releases are alpha (`-alpha.N`) for now.
 
 ## [Unreleased]
 
+### Added
+
+- Builds of apps that are only for tests are installed, which Android Studio
+  makes, and `budwood::desk::identifier` says which Mac app an app has.
+
+### Changed
+
+- An app that is installed already with another key is refused with that reason,
+  not as one "from someone else".
+
 ### Fixed
 
 - An app's window no longer closes if the app is too busy to take new pictures

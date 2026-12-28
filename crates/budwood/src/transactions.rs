@@ -668,6 +668,7 @@ impl State {
             let panel = (size.0 as f32, size.1 as f32);
             windows.extend(self.scene.windows(stack, panel, turn, &self.windows));
         }
+        news.done.extend(layers.take_gone());
         let (listeners, count) = layers.listeners();
         if (&windows, count, &displays) != (&self.told.0, self.told.1, &self.told.2) {
             for listener in listeners {
@@ -2177,6 +2178,11 @@ mod tests {
         last.reported = vec![60];
         let told = refresh(&mut state, last);
         assert_eq!(told, (vec![(50, 1), (51, 1), (60, 1)], vec![41, 60]));
+        // One who goes is told no more, and let go of.
+        layers.listen_no_more(50);
+        assert_eq!(refresh(&mut state, none()), (vec![], vec![50]));
+        let told = refresh(&mut state, changes(1, Some(window(43))));
+        assert_eq!(told, (vec![(51, 1)], vec![]));
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //!
 //! Some pages stay in Android ([`stays`]): those to sign in at lead back to
 //! the app, with a link that only Android knows. So does what no one asked
-//! for: apps may open pages only just after they were touched ([`touched`]).
+//! for: apps may open pages only just after something was pressed ([`pressed`]).
 //!
 //! The calls and their layouts are Android 16's.
 
@@ -31,28 +31,58 @@ const SYSTEM_NOT_RESPONDING: u32 = 6;
 const BROWSER: &str = "org.chromium.webview_shell";
 const VIEW: &str = "android.intent.action.VIEW";
 
-/// How long after a touch an app may open a page on the Mac: some ask their
+/// How long after a press an app may open a page on the Mac: some ask their
 /// server first which it is.
 const LATELY: Duration = Duration::from_secs(10);
 
-/// When an app's window was last touched, or typed in.
-static TOUCHED: Mutex<Option<Instant>> = Mutex::new(None);
+/// How long after a page the next may open.
+const APART: Duration = Duration::from_secs(1);
 
-/// An app's window is touched, or typed in.
-pub(crate) fn touched() {
-    *TOUCHED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+/// What lets apps open pages: each press lets them open one. Android does not
+/// say which app asks, so it is not known whether that is the one pressed.
+#[derive(Debug, Default)]
+struct Presses {
+    /// The last, unless a page was opened for it.
+    pressed: Option<Instant>,
+    opened: Option<Instant>,
 }
 
-fn is_touched() -> bool {
-    let touched = *TOUCHED.lock().unwrap_or_else(PoisonError::into_inner);
-    touched.is_some_and(|at| at.elapsed() < LATELY)
+impl Presses {
+    /// Whether a page may open at `now`, which uses the press up.
+    fn take(&mut self, now: Instant) -> bool {
+        let is_within = |at: Option<Instant>, time| {
+            at.is_some_and(|at| now.saturating_duration_since(at) < time)
+        };
+        let may = is_within(self.pressed, LATELY) && !is_within(self.opened, APART);
+        if may {
+            self.pressed = None;
+            self.opened = Some(now);
+        }
+        may
+    }
+}
+
+static PRESSES: Mutex<Presses> = Mutex::new(Presses {
+    pressed: None,
+    opened: None,
+});
+
+/// A finger, a key or a button goes down in an app's window.
+pub(crate) fn pressed() {
+    let mut presses = PRESSES.lock().unwrap_or_else(PoisonError::into_inner);
+    presses.pressed = Some(Instant::now());
+}
+
+fn take_press() -> bool {
+    let mut presses = PRESSES.lock().unwrap_or_else(PoisonError::into_inner);
+    presses.take(Instant::now())
 }
 
 /// What has the call that makes this the controller, but for the interface's
 /// token.
 pub(crate) fn control(call: &mut Parcel) {
     let controller = Controller {
-        may: is_touched,
+        may: take_press,
         open,
     };
     // It is not a monkey: apps can ask, and some behave otherwise then.
@@ -139,7 +169,8 @@ fn page(r: &mut Reader<'_>) -> Option<String> {
 /// What Android asks before it starts an activity.
 #[derive(Debug)]
 struct Controller {
-    /// Whether apps may open pages on the Mac now.
+    /// Whether an app may open a page on the Mac now, which is asked once for
+    /// each.
     may: fn() -> bool,
     open: fn(&str),
 }
@@ -157,7 +188,7 @@ impl HostService for Controller {
         };
         match code {
             ACTIVITY_STARTING => {
-                let link = starts().filter(|link| (self.may)() && !stays(link));
+                let link = starts().filter(|link| !stays(link) && (self.may)());
                 if let Some(link) = &link {
                     (self.open)(link);
                 }
@@ -290,9 +321,26 @@ mod tests {
     }
 
     #[test]
-    fn a_touch_lets_pages_open() {
-        touched();
-        assert!(is_touched());
+    fn a_press_lets_one_page_open() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut presses = Presses::default();
+        assert!(!presses.take(at(0)), "nobody pressed");
+        presses.pressed = Some(at(0));
+        assert!(presses.take(at(9_999)));
+        assert!(!presses.take(at(9_999)), "it was used");
+        // As many presses as there may be, as of a key that is held.
+        presses.pressed = Some(at(10_500));
+        assert!(!presses.take(at(10_500)), "so soon after the other");
+        assert!(presses.take(at(10_999)));
+        presses.pressed = Some(at(20_000));
+        assert!(!presses.take(at(30_000)), "too late");
+    }
+
+    #[test]
+    fn a_page_that_stays_in_android_uses_no_press() {
+        let data = starting(VIEW, Some("https://example.com/login"), BROWSER);
+        assert_eq!(asked(|| panic!("asked"), &data), (true, vec![]));
     }
 
     #[test]

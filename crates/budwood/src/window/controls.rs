@@ -423,6 +423,9 @@ fn add_buttons(window: Id, all: &[(Command, &CStr, &CStr)]) -> Vec<Id> {
     send!(bar, c"setView:", row => Id; ());
     send!(bar, c"setLayoutAttribute:", RIGHT => i64; ());
     send!(window, c"addTitlebarAccessoryViewController:", bar => Id; ());
+    // The window has the one now, which has the other.
+    send!(row, c"release"; ());
+    send!(bar, c"release"; ());
     buttons
 }
 

@@ -7,6 +7,12 @@ change behaviour. Releases are alpha (`-alpha.N`) for now.
 
 ## [Unreleased]
 
+### Fixed
+
+- The phone no longer stays turned at times when its display is turned again and
+  again, and app windows that were closed no longer leave their buttons in
+  memory.
+
 ## [0.1.0-alpha.2] - 2026-12-26
 
 Android apps run, each in a macOS window of its own, with graphics on the Mac's

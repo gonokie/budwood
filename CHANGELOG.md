@@ -9,6 +9,9 @@ change behaviour. Releases are alpha (`-alpha.N`) for now.
 
 ### Fixed
 
+- The phone no longer stays turned at times when its display is turned again and
+  again, and app windows that were closed no longer leave their buttons in
+  memory.
 - A layer that asks for a part beside its picture shows nothing, not a mirrored
   piece of it, and who no longer wants to know where the windows are is told no
   more, and let go of.

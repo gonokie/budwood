@@ -52,6 +52,9 @@ struct Spin {
 
 /// The turn that goes on, if one does. Whoever has it waits for nothing.
 static SPIN: Mutex<Option<Spin>> = Mutex::new(None);
+/// Held while the thread that shows frames turns the phone a step. A turn ends
+/// before a step or after it: the phone would stay turned otherwise.
+static STEP: Mutex<()> = Mutex::new(());
 /// The number of the last one, by which what was to be done after an older
 /// one is known.
 static LAST: AtomicUsize = AtomicUsize::new(0);
@@ -60,6 +63,12 @@ static STAGE: OnceLock<Stage> = OnceLock::new();
 
 fn spin<T>(with: impl FnOnce(&mut Option<Spin>) -> T) -> T {
     with(&mut SPIN.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// As [`spin`], once no step is being made.
+fn between_steps<T>(with: impl FnOnce(&mut Option<Spin>) -> T) -> T {
+    let _step = STEP.lock().unwrap_or_else(PoisonError::into_inner);
+    spin(with)
 }
 
 /// Whether the phone turns now.
@@ -240,6 +249,7 @@ impl Stage {
     /// its picture is turned by `angle` still, or no longer. On the thread
     /// that shows frames, in a transaction.
     pub(super) fn follow(&self, angle: Option<f64>) {
+        let _step = STEP.lock().unwrap_or_else(PoisonError::into_inner);
         let next = |spin: &mut Option<Spin>| {
             let spin = spin.as_mut().filter(|spin| spin.follows)?;
             let before = *spin;
@@ -291,7 +301,7 @@ impl Stage {
     /// and brings back the title bar, and then the phone.
     fn end(&self, number: usize) {
         let ends = |spin: &mut Option<Spin>| spin.take_if(|spin| spin.number == number);
-        let Some(now) = spin(ends) else {
+        let Some(now) = between_steps(ends) else {
             return;
         };
         at_once(|| {
@@ -308,7 +318,7 @@ impl Stage {
     /// Ends whatever turn goes on at once, with the phone back in its window.
     pub(super) fn stop(&self) {
         let number = LAST.fetch_add(1, Ordering::Relaxed) + 1;
-        spin(|spin| *spin = None);
+        between_steps(|spin| *spin = None);
         send!(self.window, c"setAlphaValue:", 1.0 => f64; ());
         self.home();
         later(FADE, put_away, number);

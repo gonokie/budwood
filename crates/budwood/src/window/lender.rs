@@ -67,11 +67,11 @@ impl Screen for Lender {
         }
         let mut number = None;
         if let Some(i) = frames.draw(frame, turn.size(size), false) {
-            let (picture, surface) = frames.lend(i);
+            let picture = frames.lend(i);
             // Those of another size are gone.
             has.retain(|&number| frames.has(number));
             if !has.contains(&picture) {
-                let Some(right) = surface else {
+                let Some(right) = frames.right(i) else {
                     return;
                 };
                 let lent = Message::Lent {

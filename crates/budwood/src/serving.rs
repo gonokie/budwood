@@ -136,6 +136,8 @@ struct Client {
     shown: OnceLock<(i64, Arc<Lender>)>,
     /// Whether it knows that something covers its app.
     covered: AtomicBool,
+    /// Whether a finger is on its window.
+    touched: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -417,6 +419,7 @@ impl Serving {
             link: link.clone(),
             shown: OnceLock::new(),
             covered: AtomicBool::new(false),
+            touched: AtomicBool::new(false),
         });
         {
             let mut state = lock(&self.state);
@@ -449,6 +452,23 @@ impl Serving {
         let mut state = lock(&self.state);
         state.clients.retain(|other| !Arc::ptr_eq(other, &client));
         self.changed.notify_all();
+    }
+}
+
+/// Whether `message` is of a finger, a key or a button that goes down, of a
+/// window that a finger was on if it is `touched`.
+fn is_press(message: &Message, touched: &AtomicBool) -> bool {
+    match *message {
+        Message::Fingers { first, second } => {
+            let is_touched = first.or(second).is_some();
+            !touched.swap(is_touched, Ordering::Relaxed) && is_touched
+        }
+        Message::TakeBack {} | Message::Release {} => {
+            touched.store(false, Ordering::Relaxed);
+            false
+        }
+        Message::Key { down, .. } | Message::Button { down, .. } => down,
+        _ => false,
     }
 }
 
@@ -550,8 +570,8 @@ impl Client {
             return;
         };
         let link = self.link.clone();
-        if let Message::Fingers { .. } | Message::Key { .. } | Message::Button { .. } = message {
-            web::touched();
+        if is_press(&message, &self.touched) {
+            web::pressed();
         }
         match message {
             Message::Start {
@@ -724,6 +744,58 @@ mod tests {
             port,
         });
         (link, heard, named)
+    }
+
+    #[test]
+    fn a_press_is_what_goes_down() {
+        let touched = AtomicBool::new(false);
+        let fingers = |first| Message::Fingers {
+            first,
+            second: None,
+        };
+        let at = Some((1, 1));
+        for (message, is) in [
+            (fingers(at), true),
+            // It moves, and lifts.
+            (fingers(Some((2, 2))), false),
+            (fingers(None), false),
+            (fingers(at), true),
+            (Message::TakeBack {}, false),
+            (fingers(at), true),
+            (Message::Release {}, false),
+            (fingers(at), true),
+            (
+                Message::Key {
+                    code: 1,
+                    down: true,
+                },
+                true,
+            ),
+            (
+                Message::Key {
+                    code: 1,
+                    down: false,
+                },
+                false,
+            ),
+            (
+                Message::Button {
+                    which: 0,
+                    down: true,
+                },
+                true,
+            ),
+            (
+                Message::Button {
+                    which: 0,
+                    down: false,
+                },
+                false,
+            ),
+            (Message::Focus { here: true }, false),
+        ] {
+            assert_eq!(is_press(&message, &touched), is, "{message:?}");
+        }
     }
 
     #[test]

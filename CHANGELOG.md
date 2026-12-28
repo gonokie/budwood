@@ -23,6 +23,11 @@ change behaviour. Releases are alpha (`-alpha.N`) for now.
 
 - budwood no longer freezes if macOS says of one of the apps' windows that
   another Mac app is used now.
+- An app can open one page in the Mac's browser for each press of a finger, a
+  key or a button, and none within a second of another. It could open as many as
+  it liked for ten seconds after any app was touched.
+- An app that destroys no object, by a null handle as Vulkan allows, no longer
+  loses its whole graphics device.
 - An app's window no longer closes if the app is too busy to take new pictures
   for a few seconds while it is given other sizes, and a picture that could not
   be sent to it is shown with the next one. A new picture also costs a little

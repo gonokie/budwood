@@ -102,7 +102,7 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn identifier(package: &str) -> String {
+pub(crate) fn identifier(package: &str) -> String {
     // One has no underscores.
     format!("{IDENTIFIER}{}", package.replace('_', "-"))
 }

@@ -103,6 +103,12 @@ impl Desk {
     }
 }
 
+/// The bundle identifier of the Mac app that [`Desk::open`] makes for `package`.
+#[must_use]
+pub fn identifier(package: &str) -> String {
+    bundle::identifier(package)
+}
+
 /// Whether there is an Android under `root`.
 #[must_use]
 pub fn is_android(root: &Path) -> bool {

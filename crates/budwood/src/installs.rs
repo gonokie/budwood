@@ -30,7 +30,7 @@ const REASONS: [(&str, &str); 7] = [
     ),
     (
         "UPDATE_INCOMPATIBLE",
-        "it is installed already, from someone else",
+        "it is installed already, signed with another key",
     ),
     ("VERSION_DOWNGRADE", "a newer version of it is installed"),
     ("OLDER_SDK", "it needs a newer Android"),
@@ -41,6 +41,10 @@ const REASONS: [(&str, &str); 7] = [
     ("PARSE_FAILED", "it is damaged, or no app at all"),
     ("INSUFFICIENT_STORAGE", "there is not enough space"),
 ];
+
+/// What starts it: an app that is there is replaced, and keeps its data, and one
+/// that is only for tests is taken too, as Android Studio makes them.
+const CREATE: [&str; 3] = ["install-create", "-r", "-t"];
 
 /// Android's package service, as its command has it.
 pub(crate) struct Packages(pub(crate) Arc<Composer>);
@@ -128,7 +132,7 @@ pub(crate) const NOTHING: &str = "/dev/null";
 /// it did not, otherwise.
 pub(crate) fn install(composer: Arc<Composer>, paths: &[String]) -> Result<(), String> {
     let packages = Packages(composer);
-    let made = packages.run(&["install-create", "-r"], NOTHING.as_ref())?;
+    let made = packages.run(&CREATE, NOTHING.as_ref())?;
     let session = session(&made).ok_or("Android does not say how")?;
     let written = paths
         .iter()
@@ -196,6 +200,11 @@ mod tests {
         assert_eq!(session("[-1 --x]"), None);
         let old = "Failure [INSTALL_FAILED_VERSION_DOWNGRADE: Downgrade detected]";
         assert_eq!(explain(old), "a newer version of it is installed");
+        let other = "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match]";
+        assert_eq!(
+            explain(other),
+            "it is installed already, signed with another key"
+        );
         assert_eq!(
             explain("\nFailure [NEW]\nat x"),
             "Android says: Failure [NEW]"

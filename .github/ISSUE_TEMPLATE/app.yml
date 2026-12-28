@@ -1,0 +1,27 @@
+name: Problem with the app
+description: Android is not set up, or an app does not open, crashes, or does not work.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Issues are public. Please leave out names, addresses, passwords and what else others should not see.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what you saw instead. Which Android app was it, and where is it from?
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Report
+      description: Paste it here if you come from "Report a Problem" in budwood, which has copied it.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Versions
+      placeholder: budwood 0.1.0-alpha.2, macOS 27.0, Apple M2, 16 GB
+    validations:
+      required: true

@@ -1,4 +1,4 @@
-name: Bug
+name: Bug in the engine
 description: budwood does something Linux or Android would not.
 labels: [bug]
 body:

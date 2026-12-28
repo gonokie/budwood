@@ -21,6 +21,8 @@ change behaviour. Releases are alpha (`-alpha.N`) for now.
 
 ### Fixed
 
+- budwood no longer freezes if macOS says of one of the apps' windows that
+  another Mac app is used now.
 - An app's window no longer closes if the app is too busy to take new pictures
   for a few seconds while it is given other sizes, and a picture that could not
   be sent to it is shown with the next one. A new picture also costs a little

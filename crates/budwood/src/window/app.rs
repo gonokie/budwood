@@ -19,8 +19,8 @@ use super::controls::beep;
 use super::frame;
 use super::{
     Ask, FULL_SIZE, Face, Frames, Id, Pixels, Rect, STYLE, Surface, after, blink, class, copy,
-    event, hear, image, kCAGravityResizeAspect, listener, new_window, now, objc_msgSend, observe,
-    pooled, rate, sel_registerName, soon, string,
+    event, hear, image, is_deactivated, kCAGravityResizeAspect, listener, new_window, now,
+    objc_msgSend, observe, pooled, rate, sel_registerName, soon, string,
 };
 use crate::apps::{Launcher, Manage, Task};
 use crate::bundle::{self, Setup};
@@ -581,6 +581,10 @@ pub(super) fn scale(size: Size) {
 /// Tells the app whose window `event` is in of it. Whether it is in any, and
 /// if so whether AppKit is not to have it too.
 pub(super) fn heard(event: Id) -> Option<bool> {
+    if is_deactivated(event) {
+        // That is of all windows, wherever AppKit says it is.
+        return None;
+    }
     let app = of(send!(event, c"window"; Id))?;
     if send!(event, c"type"; u64) == event::MOUSE_DOWN {
         frame::carry(app.window, app.view, 0.0, event);

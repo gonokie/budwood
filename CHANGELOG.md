@@ -9,6 +9,8 @@ change behaviour. Releases are alpha (`-alpha.N`) for now.
 
 ### Fixed
 
+- An app's window that opens just as another one closes no longer stays empty
+  at times: Android could be told that the new window's display had gone.
 - The phone no longer stays turned at times when its display is turned again and
   again, and app windows that were closed no longer leave their buttons in
   memory.

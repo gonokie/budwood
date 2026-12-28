@@ -1,6 +1,6 @@
 # What works
 
-budwood is **alpha**: for developers and testers, not yet for everyday app use. It grows one milestone and system call at a time, and today runs:
+budwood is in **beta**: for developers and testers, not yet for everyday app use. It grows one milestone and system call at a time, and today runs:
 
 - **Android apps in macOS windows of their own**, from Google's Android 16 image
   or installed from an APK. Up to eight share one Android, which is not seen.

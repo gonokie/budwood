@@ -4,8 +4,8 @@
 # attaches it with its SHA-256 and a build provenance attestation. The notes
 # are the tag's section of CHANGELOG.md. Whoever publishes the draft first
 # adds the budwood app, which is not built here, and publishes it as the
-# latest, alpha or not: GitHub never makes a pre-release the latest release,
-# the one the repository page shows, and the version itself says it is alpha.
+# latest, beta or not: GitHub never makes a pre-release the latest release,
+# the one the repository page shows, and the version itself says it is a beta.
 name: Release
 
 on:

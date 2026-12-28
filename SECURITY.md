@@ -15,7 +15,7 @@ not to be.
 
 ## Supported versions
 
-budwood is alpha: only the latest `main` is supported, and not older releases.
+budwood is in beta: only the latest `main` is supported, and not older releases.
 
 ## The isolation model
 

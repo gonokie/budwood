@@ -54,7 +54,7 @@ See [How it compares](docs/comparison.md) for trade-offs, and
 ## Tested apps and status
 
 > [!NOTE]
-> budwood is **alpha**: built for developers and testers, not yet for everyday use.
+> budwood is in **beta**: built for developers and testers, not yet for everyday use.
 
 - **3D mobile games run**, including **PUBG Mobile** (Unreal Engine 4 running
   live multiplayer matches natively over Vulkan -> MoltenVK -> Metal in a macOS

@@ -13,7 +13,7 @@ around in a native process:
 | `svc #0` with Linux numbers | Traps into XNU |
 
 Inside a VM, the program runs at EL0 with its own stage-1 page tables, so it
-owns the whole 48-bit address space and every register.
+owns the whole 39-bit address space, as large as on a phone, and every register.
 
 ```mermaid
 flowchart TB

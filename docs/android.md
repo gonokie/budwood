@@ -54,9 +54,9 @@ starts, which is not seen itself. Closing the window quits the app.
   it. **Escape** is Back. So is a button in the title bar, which is there while a
   page or another screen covers the app's first. Many apps quit if they are told
   to go back from that.
-- **Links** to web pages open in the Mac's browser, one for each click or
-  key in an app, within ten seconds of it. Others open in Android's, over the app, and so
-  do pages that look like ones to sign in at, which have to lead back to it.
+- **Links** to web pages open in the Mac's browser, one for each click or key in
+  an app, within ten seconds of it. Others open in Android's, over the app, and
+  so do pages that look like ones to sign in at, which have to lead back to it.
 - **The network** is the Mac's. `--no-network` keeps Android offline.
 
 Apps opened so share one Android for each root. The first starts it, unseen, and

@@ -7,7 +7,7 @@
 //!
 //! Some pages stay in Android ([`stays`]): those to sign in at lead back to
 //! the app, with a link that only Android knows. So does what no one asked
-//! for: apps may open pages only just after they were touched ([`touched`]).
+//! for: apps may open pages only just after something was pressed ([`pressed`]).
 //!
 //! The calls and their layouts are Android 16's.
 

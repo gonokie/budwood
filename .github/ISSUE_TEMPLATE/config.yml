@@ -1,4 +1,4 @@
-# Issues use the bug and limitation forms. Vulnerabilities go to private
+# Issues use the forms here. Vulnerabilities go to private
 # reporting instead, as SECURITY.md asks.
 blank_issues_enabled: false
 contact_links:

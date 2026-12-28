@@ -13,6 +13,14 @@ change behaviour. Releases are alpha (`-alpha.N`) for now.
   for a few seconds while it is given other sizes, and a picture that could not
   be sent to it is shown with the next one. A new picture also costs a little
   less.
+- An app's window that opens just as another one closes no longer stays empty
+  at times: Android could be told that the new window's display had gone.
+- The phone no longer stays turned at times when its display is turned again and
+  again, and app windows that were closed no longer leave their buttons in
+  memory.
+- A layer that asks for a part beside its picture shows nothing, not a mirrored
+  piece of it, and who no longer wants to know where the windows are is told no
+  more, and let go of.
 
 ## [0.1.0-alpha.2] - 2026-12-26
 

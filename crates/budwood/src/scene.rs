@@ -1212,6 +1212,10 @@ fn pixels(picture: &Picture, transform: i32, crop: Rect) -> Option<Map> {
     } else {
         crop.intersect(whole)
     };
+    // Nothing of the picture is asked for.
+    if crop.is_empty() {
+        return None;
+    }
     let part = Map {
         a: crop.width() / w,
         d: crop.height() / h,
@@ -2156,6 +2160,9 @@ mod tests {
         assert_eq!(crop(1.0, 3.0), [GREEN, GREEN, BLUE, BLUE]);
         assert_eq!(crop(0.0, 9.0), [RED, GREEN, BLUE, WHITE]);
         assert_eq!(crop(0.0, 0.0), [RED, GREEN, BLUE, WHITE]);
+        // One beside it has nothing, mirrored or not.
+        assert_eq!(crop(5.0, 9.0), [BLACK; 4]);
+        assert_eq!(crop(-3.0, -1.0), [BLACK; 4]);
     }
 
     #[test]

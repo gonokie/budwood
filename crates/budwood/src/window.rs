@@ -878,6 +878,7 @@ pub fn alert(why: &str) {
             let alert = send!(class(c"NSAlert"), c"new"; Id);
             send!(alert, c"setMessageText:", string(why) => Id; ());
             send!(alert, c"runModal"; i64);
+            send!(alert, c"release"; ());
         });
     }
     let mut start = why.chars();

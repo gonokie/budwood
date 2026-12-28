@@ -447,7 +447,10 @@ impl HostService for Compositor {
                 reply.keep(listener);
                 Ok(reply)
             }
-            (REMOVE_WINDOW_INFOS_LISTENER, _) => Parcel::ok(|_| {}),
+            (REMOVE_WINDOW_INFOS_LISTENER, &[listener]) => {
+                self.layers.listen_no_more(listener);
+                Parcel::ok(|_| {})
+            }
             _ => self.call(code, data, sender),
         }
     }
@@ -522,6 +525,8 @@ struct Made {
     /// Those who are told of windows, and how many there ever were.
     listeners: Vec<(u32, i64)>,
     listened: i64,
+    /// Those who no longer are, for each time they were ([`Layers::take_gone`]).
+    gone: Vec<u32>,
     handles: Vec<Arc<dyn HostService>>,
     /// Those nobody asked about yet ([`Layers::take_new`]).
     new: Vec<NewLayer>,
@@ -584,6 +589,22 @@ impl Layers {
         let number = made.listened;
         made.listeners.push((listener, number));
         number
+    }
+
+    /// Takes `listener` from those who are told of windows.
+    pub(crate) fn listen_no_more(&self, listener: u32) {
+        let mut made = self.lock();
+        let Made {
+            listeners, gone, ..
+        } = &mut *made;
+        let went = listeners.extract_if(.., |&mut (handle, _)| handle == listener);
+        gone.extend(went.map(|(handle, _)| handle));
+    }
+
+    /// The handles of those who went since this was last asked, to be let go
+    /// of. Not as they go: a refresh may be about to tell them still.
+    pub(crate) fn take_gone(&self) -> Vec<u32> {
+        std::mem::take(&mut self.lock().gone)
     }
 
     /// Those who are told of windows, and how many there ever were.
@@ -1076,6 +1097,11 @@ mod tests {
         assert_eq!(compositor.layers.listeners(), (vec![9, 8], 2));
         let gone = compositor.call_with_binders(67, &[], &[9], SENDER);
         assert_eq!(gone.map(Parcel::into_data), Ok(words(&[0])));
+        assert_eq!(compositor.layers.listeners(), (vec![8], 2));
+        assert_eq!(compositor.layers.take_gone(), [9]);
+        // One who never came does not go.
+        compositor.layers.listen_no_more(7);
+        assert_eq!(compositor.layers.take_gone(), []);
         // Without a listener there is nobody to tell.
         let none = compositor.call_with_binders(66, &[], &[], SENDER).unwrap();
         assert_ne!(none.data()[..4], [0; 4]);

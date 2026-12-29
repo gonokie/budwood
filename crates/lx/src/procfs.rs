@@ -50,7 +50,7 @@ fn cpuinfo(cpu: Cpu) -> String {
 fn maps_line(vma: &Vma) -> Option<String> {
     let (offset, name): (u64, Option<String>) = match (&vma.kind, &vma.backing) {
         (VmaKind::Reserved, _) => return None,
-        (_, Backing::File { file, offset }) => (
+        (_, Backing::File { file, offset, .. }) => (
             *offset,
             Some(String::from_utf8_lossy(file.name()).into_owned()),
         ),
@@ -871,6 +871,7 @@ mod tests {
             Backing::File {
                 file: Arc::new(Named),
                 offset: 0x3000,
+                window: None,
             },
         );
         let line = maps_line(&file).unwrap();

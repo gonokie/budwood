@@ -1353,6 +1353,10 @@ impl SharedFile for OpenFile {
         self.memfd.is_some() || self.path == SHARED_ANONYMOUS
     }
 
+    fn is_stored(&self) -> bool {
+        self.object.is_none() && !self.is_memory() && self.is_regular()
+    }
+
     fn map_host(&self, offset: u64, len: u64, writable: bool) -> Result<HostMapping, Errno> {
         let prot = if writable {
             libc::PROT_READ | libc::PROT_WRITE
@@ -1385,7 +1389,12 @@ impl SharedFile for OpenFile {
         }
         let base = NonNull::new(base.cast()).expect("mmap never returns null here");
         // SAFETY: the mapping was just made, and is handed over whole.
-        Ok(unsafe { HostMapping::from_raw(base, len) })
+        let mapping = unsafe { HostMapping::from_raw(base, len) };
+        Ok(if flags == libc::MAP_PRIVATE {
+            mapping.as_snapshot()
+        } else {
+            mapping
+        })
     }
 
     fn size(&self) -> Result<u64, Errno> {

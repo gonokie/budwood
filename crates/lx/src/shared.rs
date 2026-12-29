@@ -13,16 +13,23 @@
 //! address space uses it: as long as a VMA does, and then until the guest
 //! has flushed the translations to it, like a freed frame. A forked child
 //! shares its parent's windows.
+//!
+//! Private mappings of a file read its pages through a window too, one for
+//! all programs, and have a copy of those they write
+//! ([`WindowSpace::of_file`]). So programs that use the same library have it
+//! in memory once, in the Mac's cache of files, which gives up what it can
+//! read again when the Mac needs memory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::errno::Errno;
 use crate::layout::{
-    HOST_PAGE_SIZE, KERNEL_BASE, RAM_IPA_BASE, WINDOW_IPA_BASE, WINDOW_IPA_END, align_up,
+    HOST_PAGE_SIZE, KERNEL_BASE, RAM_IPA_BASE, WINDOW_IPA_BASE, WINDOW_IPA_END, align_down,
+    align_up,
 };
 
 /// Tracks a live writable shared VMA backed by a file (such as a memfd),
@@ -75,6 +82,12 @@ pub trait SharedFile: fmt::Debug + Send + Sync {
     /// Whether it is memory with no file of its own, as a memfd is.
     fn is_memory(&self) -> bool;
 
+    /// Whether it is a file of a file system, which may be mapped for reading
+    /// by any who have it open.
+    fn is_stored(&self) -> bool {
+        false
+    }
+
     /// Records a live writable shared VMA on this file, if the file tracks
     /// them across processes (as a memfd does for `F_SEAL_WRITE`).
     fn track_writable_map(&self) -> Option<WriteMapGuard> {
@@ -87,6 +100,9 @@ pub trait SharedFile: fmt::Debug + Send + Sync {
 pub struct HostMapping {
     base: NonNull<u8>,
     len: usize,
+    /// Whether it shows what the file held when it was made, not what it
+    /// does now.
+    snapshot: bool,
 }
 
 // SAFETY: the mapping is plain memory, owned by this value alone; what is
@@ -103,7 +119,17 @@ impl HostMapping {
     /// `base..base + len` must be a mapping made by `mmap` that nothing else
     /// unmaps.
     pub unsafe fn from_raw(base: NonNull<u8>, len: usize) -> Self {
-        Self { base, len }
+        Self {
+            base,
+            len,
+            snapshot: false,
+        }
+    }
+
+    /// The same, of what the file held when it was made.
+    pub fn as_snapshot(mut self) -> Self {
+        self.snapshot = true;
+        self
     }
 
     /// Its first byte.
@@ -192,10 +218,7 @@ impl Window {
 
     /// The guest physical address of the byte at `offset` in the file.
     pub fn ipa_of(&self, offset: u64) -> u64 {
-        assert!(
-            (self.offset..self.offset + self.len()).contains(&offset),
-            "offset {offset:#x} outside the window"
-        );
+        assert!(self.covers(offset), "offset {offset:#x} outside the window");
         self.ipa + (offset - self.offset)
     }
 
@@ -235,6 +258,11 @@ impl Window {
     fn len(&self) -> u64 {
         self.mapping.len() as u64
     }
+
+    /// Whether it has the page at `offset` in the file.
+    pub fn covers(&self, offset: u64) -> bool {
+        (self.offset..self.offset + self.len()).contains(&offset)
+    }
 }
 
 /// The guest physical range windows go in, shared by every address space of
@@ -242,7 +270,15 @@ impl Window {
 #[derive(Debug)]
 pub struct WindowSpace {
     state: Mutex<SpaceState>,
+    /// The windows on whole files that private mappings read, by the
+    /// file's [identity](SharedFile::identity). An open one keeps its file,
+    /// so no other file gets that.
+    files: Mutex<HashMap<(u64, u64), Weak<Window>>>,
 }
+
+/// The largest file to have a window on all of it: of a larger one, each
+/// mapping has a window on its part, to not run out of addresses.
+const MAX_WHOLE: u64 = 512 << 20;
 
 #[derive(Debug)]
 struct SpaceState {
@@ -263,7 +299,49 @@ impl WindowSpace {
                 free: BTreeMap::from([(WINDOW_IPA_BASE, WINDOW_IPA_END)]),
                 open: BTreeMap::new(),
             }),
+            files: Mutex::default(),
         })
+    }
+
+    /// A read-only window on `file` for a private mapping of `len` bytes from
+    /// `offset`: that of the last who asked, if it has as much of the file.
+    /// `None` if the file cannot be read so, when the pages must be copied.
+    pub fn of_file(
+        self: &Arc<Self>,
+        file: &Arc<impl SharedFile + 'static>,
+        offset: u64,
+        len: u64,
+    ) -> Option<Arc<Window>> {
+        if !file.is_stored() {
+            return None;
+        }
+        let size = file.size().ok()?;
+        let end = align_up(size.min(offset.checked_add(len)?), HOST_PAGE_SIZE)?;
+        let first = align_down(offset, HOST_PAGE_SIZE);
+        if first >= end {
+            return None;
+        }
+        let open = |first, end| {
+            let mapping = file.map_host(first, end - first, false).ok()?;
+            if mapping.snapshot {
+                return None;
+            }
+            let file: Arc<dyn SharedFile> = file.clone();
+            self.place(mapping, file, first, false).ok()
+        };
+        if size > MAX_WHOLE {
+            return open(first, end);
+        }
+        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        let identity = file.identity();
+        let known = files.get(&identity).and_then(Weak::upgrade);
+        if let Some(window) = known.filter(|window| window.len() >= end) {
+            return Some(window);
+        }
+        let window = open(0, align_up(size, HOST_PAGE_SIZE)?)?;
+        files.retain(|_, window| window.strong_count() > 0);
+        files.insert(identity, Arc::downgrade(&window));
+        Some(window)
     }
 
     /// Has windows go above guest RAM of `ram_size` bytes too, up to the
@@ -291,6 +369,18 @@ impl WindowSpace {
         writable: bool,
     ) -> Result<Arc<Window>, Errno> {
         let mapping = file.map_host(offset, len, writable)?;
+        self.place(mapping, file, offset, writable)
+    }
+
+    /// Makes `mapping`, of `file` from `offset`, a window.
+    fn place(
+        self: &Arc<Self>,
+        mapping: HostMapping,
+        file: Arc<dyn SharedFile>,
+        offset: u64,
+        writable: bool,
+    ) -> Result<Arc<Window>, Errno> {
+        let len = mapping.len() as u64;
         let mut state = self.state();
         if state.mapper.is_none() {
             return Err(Errno::ENODEV);
@@ -476,6 +566,81 @@ mod tests {
         drop(other);
         assert!(recorder.0.lock().unwrap().is_empty());
         assert_eq!(space.state().free, whole());
+    }
+
+    #[test]
+    fn who_maps_the_same_file_has_the_same_window() {
+        use crate::fs::OpenFile;
+        const KIB: u64 = 1024;
+        let dir = crate::fs::testing::TempDir::new();
+        let open = |name: &str, len: u64| {
+            let path = dir.path().join(name);
+            let options = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path);
+            options.unwrap().set_len(len).unwrap();
+            Arc::new(OpenFile::from_host_path(name.as_bytes(), &path).unwrap())
+        };
+        let recorder = Recorder::default();
+        let space = WindowSpace::new(Box::new(recorder.clone()));
+        let of = |file: &Arc<OpenFile>, offset, len| space.of_file(file, offset, len);
+
+        let window = of(&open("a", 40 * KIB), 0, 4 * KIB).unwrap();
+        assert!(!window.writable());
+        assert_eq!(
+            *recorder.0.lock().unwrap(),
+            [(WINDOW_IPA_BASE, 48 * KIB, false)],
+            "all of it"
+        );
+        assert!(window.covers(0) && window.covers(48 * KIB - 1) && !window.covers(48 * KIB));
+        let again = of(&open("a", 40 * KIB), 36 * KIB, 64 * KIB);
+        assert_eq!(again.as_ref(), Some(&window));
+        assert_ne!(of(&open("b", 40 * KIB), 0, 4 * KIB).unwrap(), window);
+        // It has to have what is asked for of a file that grew.
+        let grown = open("a", 60 * KIB);
+        assert_eq!(of(&grown, 0, 48 * KIB).as_ref(), Some(&window));
+        let larger = of(&grown, 0, 49 * KIB).unwrap();
+        assert_ne!(larger, window);
+        assert_eq!(of(&grown, 0, KIB), Some(larger));
+        // Nothing is kept for a file that none has mapped.
+        drop((window, again));
+        assert_eq!(*recorder.0.lock().unwrap(), []);
+        for name in ["c", "d", "e"] {
+            of(&open(name, KIB), 0, KIB).unwrap();
+        }
+        assert_eq!(space.files.lock().unwrap().len(), 1, "the last");
+
+        // Past its end, there is nothing.
+        assert_eq!(of(&grown, 64 * KIB, 4 * KIB), None);
+        assert_eq!(of(&open("empty", 0), 0, 4 * KIB), None);
+        assert_eq!(of(&grown, 4 * KIB, u64::MAX), None);
+        // A large one is mapped in parts.
+        let large = open("large", MAX_WHOLE + 1);
+        let part = of(&large, 20 * KIB, 20 * KIB).unwrap();
+        assert_eq!(part.offset, 16 * KIB);
+        assert_eq!(part.len(), 32 * KIB);
+        let most = of(&open("most", MAX_WHOLE), 0, 1).unwrap();
+        assert_eq!(most.len(), MAX_WHOLE);
+        // One that is only memory is not a file.
+        let memory = Arc::new(OpenFile::memfd(b"m", 0o600, 0).unwrap());
+        memory.truncate(4 * KIB).unwrap();
+        assert_eq!(of(&memory, 0, 4 * KIB), None);
+    }
+
+    #[test]
+    fn a_file_that_only_a_snapshot_shows_gets_no_window() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::fs::testing::TempDir::new();
+        let path = dir.path().join("f");
+        std::fs::write(&path, [1; 100]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let file = Arc::new(crate::fs::OpenFile::from_host_path(b"/f", &path).unwrap());
+        let space = WindowSpace::new(Box::new(Recorder::default()));
+        // Root may write it anyway.
+        let writable = std::fs::OpenOptions::new().write(true).open(&path).is_ok();
+        assert_eq!(space.of_file(&file, 0, 100).is_some(), writable);
     }
 
     #[test]

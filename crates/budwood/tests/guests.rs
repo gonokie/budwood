@@ -1007,8 +1007,12 @@ fn a_futex_in_a_shared_mapping_wakes_across_processes() {
 
 #[test]
 fn a_file_cut_short_ends_only_who_reads_past_its_end() {
-    let r = run(&[], &guest("processes", Link::Static), &["cut-short"]).success();
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("cut-short-{}", std::process::id()));
+    let args = ["cut-short", path.to_str().expect("a UTF-8 path")];
+    let r = run(&[], &guest("processes", Link::Static), &args).success();
     assert_eq!(r.stdout, "cut-short ok\n");
+    std::fs::remove_file(&path).unwrap();
 }
 
 #[test]

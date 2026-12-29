@@ -122,7 +122,8 @@ pub enum VmaKind {
 }
 
 /// The contents of a mapped file, as the address space needs them: pages
-/// are copied in when first touched.
+/// are copied in when first touched, unless there is a window to read them
+/// through.
 pub trait FileContents: fmt::Debug + Send + Sync {
     /// Reads into `buf` from `offset`, returning the number of bytes read (0
     /// at or past the end of the file).
@@ -145,6 +146,9 @@ pub enum Backing {
         file: Arc<dyn FileContents>,
         /// The file offset of the VMA's first page.
         offset: u64,
+        /// The window that pages not written yet are read through, if there
+        /// is one. It may have less of the file than the VMA.
+        window: Option<Arc<Window>>,
     },
     /// A file's own pages, through a window (`MAP_SHARED`). Pages wholly
     /// past the end of the file raise `SIGBUS`.
@@ -177,9 +181,14 @@ impl Backing {
     pub fn advanced(&self, bytes: u64) -> Self {
         match self {
             Self::Anonymous => Self::Anonymous,
-            Self::File { file, offset } => Self::File {
+            Self::File {
+                file,
+                offset,
+                window,
+            } => Self::File {
                 file: Arc::clone(file),
                 offset: offset + bytes,
+                window: window.clone(),
             },
             Self::Shared {
                 window,
@@ -198,9 +207,14 @@ impl PartialEq for Backing {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Anonymous, Self::Anonymous) => true,
-            (Self::File { file: a, offset: x }, Self::File { file: b, offset: y }) => {
-                Arc::ptr_eq(a, b) && x == y
-            }
+            (
+                Self::File {
+                    file: a, offset: x, ..
+                },
+                Self::File {
+                    file: b, offset: y, ..
+                },
+            ) => Arc::ptr_eq(a, b) && x == y,
             (
                 Self::Shared {
                     window: a,
@@ -351,9 +365,18 @@ impl VmaSet {
         debug_assert_eq!(lower.end, upper.start);
         let continuous = match (&lower.backing, &upper.backing) {
             (Backing::Anonymous, Backing::Anonymous) => true,
-            (Backing::File { file: a, offset: x }, Backing::File { file: b, offset: y }) => {
-                Arc::ptr_eq(a, b) && x + (lower.end - lower.start) == *y
-            }
+            (
+                Backing::File {
+                    file: a,
+                    offset: x,
+                    window: v,
+                },
+                Backing::File {
+                    file: b,
+                    offset: y,
+                    window: w,
+                },
+            ) => Arc::ptr_eq(a, b) && v == w && x + (lower.end - lower.start) == *y,
             (
                 Backing::Shared {
                     window: a,
@@ -679,6 +702,7 @@ mod tests {
             backing: Backing::File {
                 file: Arc::clone(&file),
                 offset,
+                window: None,
             },
             ..vma(start, end, Prot::R)
         };
@@ -691,6 +715,7 @@ mod tests {
             backing: Backing::File {
                 file: other,
                 offset: 0x6000,
+                window: None,
             },
             ..mapping(0x4000, 0x5000, 0)
         })
@@ -740,6 +765,7 @@ mod tests {
             backing: Backing::File {
                 file: Arc::new(Empty),
                 offset: 0,
+                window: None,
             },
             ..vma(0x4000, 0x5000, Prot::R)
         })

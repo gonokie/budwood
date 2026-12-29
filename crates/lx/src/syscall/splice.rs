@@ -63,7 +63,9 @@ impl Process {
                 }
             },
             (Some(source), None) => {
-                let mut data = vec![0; len.min(source.available())];
+                // Room for a byte at least: some may come before the read, and
+                // nothing read would be the pipe's end.
+                let mut data = vec![0; len.min(source.available().max(1))];
                 match source.read(&mut data) {
                     Ok(0) => return Ok(SyscallResult::Return(0)),
                     Err(errno) => (Err(errno), &from, events::IN),

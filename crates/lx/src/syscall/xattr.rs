@@ -28,7 +28,7 @@ impl Target {
         match self {
             Self::Path(path) => call(XattrTarget::Path(path)),
             Self::Fd(file) => {
-                let host = file.host().expect("a host file");
+                let host = file.file().expect("a host file");
                 call(XattrTarget::Fd(host.host_fd()))
             }
         }
@@ -52,7 +52,7 @@ impl Process {
     /// The file open at `fd`.
     fn xattr_fd(&self, fd: u64) -> Result<Target, Errno> {
         let file = self.fds.get(fd_arg(fd)?)?;
-        let host = file.host().ok_or(Errno::EOPNOTSUPP)?;
+        let host = file.file().ok_or(Errno::EOPNOTSUPP)?;
         if OpenFlags(host.status_flags()).has(OpenFlags::PATH) {
             return Err(Errno::EBADF);
         }
@@ -423,6 +423,14 @@ mod tests {
             g.p.syscall(nr::FGETXATTR, [99, name, out, 256, 0, 0]),
             err(Errno::EBADF)
         );
+        // A named pipe has them too.
+        let host = g._dir.path().join("fifo");
+        let host = std::ffi::CString::new(host.to_str().unwrap()).unwrap();
+        // SAFETY: the path is NUL-terminated.
+        assert_eq!(unsafe { libc::mkfifo(host.as_ptr(), 0o600) }, 0);
+        let fifo = g.open("/fifo", 2);
+        let absent = g.p.syscall(nr::FGETXATTR, [fifo, name, out, 256, 0, 0]);
+        assert_eq!(absent, err(Errno::ENODATA));
     }
 
     #[test]

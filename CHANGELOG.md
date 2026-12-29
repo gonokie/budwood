@@ -13,6 +13,10 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
   ([#553](https://github.com/gonokie/budwood/issues/553)).
 - Saving the screen of an app no longer reads a picture that may be gone
   ([#552](https://github.com/gonokie/budwood/issues/552)).
+- Named pipes open for exactly those their mode lets read or write them
+  ([#550](https://github.com/gonokie/budwood/issues/550)), are found through
+  `/proc/self/fd`, and `splice` no longer takes one that is empty for one that
+  has ended ([#559](https://github.com/gonokie/budwood/issues/559)).
 
 ## [0.1.0-beta.2] - 2026-12-29
 

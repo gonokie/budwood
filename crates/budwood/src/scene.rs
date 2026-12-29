@@ -816,6 +816,19 @@ impl Scene {
         }
     }
 
+    /// Whether layer `id` is in no other, or is none.
+    pub(crate) fn is_alone(&self, id: i32) -> bool {
+        (self.layers.get(&id)).is_none_or(|layer| layer.place.parent.is_none())
+    }
+
+    /// Takes layer `id` away. Those in it are in none then, and not shown.
+    pub(crate) fn remove(&mut self, id: i32) {
+        self.layers.remove(&id);
+        for layer in self.layers.values_mut() {
+            layer.place.parent = layer.place.parent.filter(|&parent| parent != id);
+        }
+    }
+
     /// Has layer `id` show `picture`, or none.
     pub(crate) fn show(&mut self, id: i32, picture: Option<Arc<Picture>>) {
         if let Some(layer) = self.layers.get_mut(&id) {

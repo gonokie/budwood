@@ -135,6 +135,14 @@ impl Callbacks {
         }
     }
 
+    /// Whether process `pid` has the device open. As for [`Callbacks::send`], a
+    /// service must not use it while it answers.
+    pub fn is_there(&self, pid: u32) -> bool {
+        let is_its = |proc: &super::Proc| proc.pid == Some(pid);
+        let context = self.0.upgrade();
+        context.is_some_and(|context| context.lock().procs.values().any(is_its))
+    }
+
     /// Makes call `code`, with `parcel`, to `handle`, and gives the reply to
     /// `on_reply` once it comes. It does not wait for that. As for
     /// [`Callbacks::send`], a service must not use it while it answers.
@@ -233,7 +241,7 @@ pub trait HostService: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Clone)]
 pub(super) struct Hosted {
     name: Option<String>,
-    service: Arc<dyn HostService>,
+    pub(super) service: Arc<dyn HostService>,
 }
 
 /// Whether `a` and `b` are the same service.
@@ -290,19 +298,24 @@ impl State {
     }
 
     /// A new node of the runtime's own process for `service`, which it
-    /// holds as long as it lives.
+    /// holds as long as it lives if it has a `name`, by which any program may
+    /// ask for it, and else as long as one refers to it.
     fn host_node(&mut self, name: Option<String>, service: Arc<dyn HostService>) -> u64 {
         let host = self.host_proc();
         // Any address its other nodes do not have: IDs only grow.
         let ptr = self.last_id;
         let node = self.new_node(host, ptr, 0, 0);
-        self.hold_forever(node);
+        if name.is_some() {
+            self.hold_forever(node);
+        } else {
+            self.lend(node);
+        }
         self.hosted.insert(node, Hosted { name, service });
         node
     }
 
-    /// The address of `service`'s node, new if a reply carries it for the
-    /// first time.
+    /// The address of `service`'s node, new if a reply carries it and no
+    /// program has it.
     fn host_ptr(&mut self, service: Arc<dyn HostService>) -> u64 {
         let found = self.hosted.iter().find(|(_, h)| same(&h.service, &service));
         let node = match found {
@@ -623,6 +636,7 @@ impl State {
     /// What the runtime sends of `parcel`: its data, with the nodes of the
     /// services in it filled in, its objects' offsets, and its files.
     fn host_parts(&mut self, mut parcel: Parcel) -> (Vec<u8>, Vec<u64>, Vec<Arc<Description>>) {
+        self.take_back();
         let files = parcel.take_files();
         let services = parcel.take_services();
         let (mut data, offsets) = parcel.into_parts();

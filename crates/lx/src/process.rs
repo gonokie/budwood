@@ -869,6 +869,7 @@ impl Process {
         self.borrower = None;
         self.signals.reset_for_exec();
         self.kernel.alarms().delete_all(self.ids.pid);
+        self.forget_timers(None);
         self.apply_exec_metadata(named, loaded, resolved_guest);
         self.kernel.mark_exec(self.ids.pid);
         Ok(loaded)

@@ -117,7 +117,9 @@ impl Process {
 
     /// `timer_delete(timerid)`.
     pub(super) fn sys_timer_delete(&mut self, id: u64) -> SysResult {
-        if self.kernel().alarms().delete(self.made(id)) {
+        let timer = self.made(id);
+        if self.kernel().alarms().delete(timer) {
+            self.forget_timers(Some(timer.1));
             Ok(0)
         } else {
             Err(Errno::EINVAL.into())
@@ -264,6 +266,48 @@ mod tests {
     }
 
     #[test]
+    fn nothing_comes_of_a_timer_that_was_deleted() {
+        let (mut p, at) = process();
+        let (new, mask) = (at + 128, at + 512);
+        block(&mut p, mask, 14);
+        spec(&mut p, new, Duration::ZERO, Duration::from_nanos(1));
+        let start = |p: &mut Process, timer| {
+            assert_eq!(p.syscall(nr::TIMER_CREATE, [0, 0, at, 0, 0, 0]), ret(0));
+            assert_eq!(words(p, at)[0], timer);
+            let set = [u64::try_from(timer).unwrap(), 0, new, 0, 0, 0];
+            assert_eq!(p.syscall(nr::TIMER_SETTIME, set), ret(0));
+        };
+        // Each has its signal, though they are of a kind.
+        for timer in 0..3 {
+            start(&mut p, timer);
+            assert_eq!(go_off(&mut p), SignalOutcome::Delivered);
+        }
+        let waiting = |p: &Process| {
+            let of_timers = p.signals.pending.0.iter().filter_map(SigInfo::of_timer);
+            of_timers.map(|(id, _)| id).collect::<Vec<_>>()
+        };
+        assert_eq!(waiting(&p), [0, 1, 2]);
+        let delete = [1, 0, 0, 0, 0, 0];
+        assert_eq!(p.syscall(nr::TIMER_DELETE, delete), ret(0));
+        assert_eq!(waiting(&p), [0, 2]);
+        // On its way when its timer goes.
+        start(&mut p, 3);
+        let due = p.kernel().alarms().next_due().unwrap();
+        let delete = [3, 0, 0, 0, 0, 0];
+        assert_eq!(p.syscall(nr::TIMER_DELETE, delete), ret(0));
+        let late = ExternalSignal::alarm(&due).deliver(&mut p);
+        assert_eq!(late, SignalOutcome::Delivered);
+        assert_eq!(waiting(&p), [0, 2]);
+        // One that was sent stays when all of the timers' go.
+        let kill = [IDS.pid.into(), SIGUSR1, 0, 0, 0, 0];
+        block(&mut p, mask, SIGUSR1);
+        assert_eq!(p.syscall(nr::KILL, kill), ret(0));
+        p.forget_timers(None);
+        assert_eq!(waiting(&p), [0; 0]);
+        assert_eq!(p.signals.pending.0.len(), 1);
+    }
+
+    #[test]
     fn what_a_timer_is_made_with_is_checked() {
         let (mut p, at) = process();
         let id = at + 64;
@@ -282,7 +326,9 @@ mod tests {
         assert_eq!(make(1, 8, id), err(Errno::EFAULT));
         assert_eq!(make(1, 0, 8), err(Errno::EFAULT));
         assert_eq!(make(7, 0, id), ret(0));
-        assert_eq!(words(&mut p, id)[0], 0, "the failed one is gone");
+        assert_eq!(words(&mut p, id)[0], 1, "after the failed one");
+        let gone = p.syscall(nr::TIMER_DELETE, [0, 0, 0, 0, 0, 0]);
+        assert_eq!(gone, err(Errno::EINVAL));
         for (signal, notify, tid, expected) in [
             (SIGUSR1, SIGEV_SIGNAL, 0, ret(0)),
             (SIGUSR1, SIGEV_THREAD, 0, ret(0)),

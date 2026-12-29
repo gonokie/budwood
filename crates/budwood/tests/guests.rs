@@ -765,6 +765,19 @@ fn many_processes_have_memory_of_their_own() {
     assert_eq!(r.stdout, "many processes ok\n");
 }
 
+/// A thread's `execve` while others fork, which flushes the memory that it
+/// replaces.
+#[test]
+fn an_exec_waits_for_the_flushes_of_forks() {
+    let r = run(
+        &[],
+        &guest("processes", Link::Static),
+        &["exec-during-forks"],
+    )
+    .success();
+    assert_eq!(r.stdout, "exec during forks ok\n");
+}
+
 #[test]
 fn vfork_waits_for_the_childs_program_or_end() {
     let r = run(&[], &guest("processes", Link::Static), &["vfork"]).success();

@@ -71,4 +71,12 @@ impl Deadline {
             Self::At { clock, time } => time.saturating_sub(now(clock)),
         }
     }
+
+    /// How long ago the deadline was, if it is past.
+    pub(crate) fn past(self) -> Duration {
+        match self {
+            Self::After(_) => Duration::ZERO,
+            Self::At { clock, time } => now(clock).saturating_sub(time),
+        }
+    }
 }

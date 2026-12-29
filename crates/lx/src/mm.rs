@@ -3352,6 +3352,16 @@ mod tests {
         }
 
         #[test]
+        fn a_page_that_starts_where_the_file_ends_is_not_mapped() {
+            let (mut mm, _, file, _dir) = setup(3 * PAGE_SIZE);
+            // The window has it, as it is of whole host pages.
+            let at = map(&mut mm, &file, 4 * PAGE_SIZE, 0);
+            fault(&mut mm, at, Access::Read);
+            assert_eq!(translation(&mm, at + 3 * PAGE_SIZE), None);
+            assert_eq!(mm.resident_bytes(), 3 * PAGE_SIZE);
+        }
+
+        #[test]
         fn protection_changes_keep_the_file_from_writes() {
             let (mut mm, _, file, _dir) = setup(PAGE_SIZE);
             let at = map(&mut mm, &file, PAGE_SIZE, 0);

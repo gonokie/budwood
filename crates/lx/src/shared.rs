@@ -339,9 +339,7 @@ impl WindowSpace {
             return Some(window);
         }
         let window = open(0, align_up(size, HOST_PAGE_SIZE)?)?;
-        if files.len() == files.capacity() {
-            files.retain(|_, window| window.strong_count() > 0);
-        }
+        files.retain(|_, window| window.strong_count() > 0);
         files.insert(identity, Arc::downgrade(&window));
         Some(window)
     }
@@ -609,10 +607,10 @@ mod tests {
         // Nothing is kept for a file that none has mapped.
         drop((window, again));
         assert_eq!(*recorder.0.lock().unwrap(), []);
-        for n in 0..100 {
-            of(&open(&n.to_string(), KIB), 0, KIB).unwrap();
+        for name in ["c", "d", "e"] {
+            of(&open(name, KIB), 0, KIB).unwrap();
         }
-        assert!(space.files.lock().unwrap().len() < 50);
+        assert_eq!(space.files.lock().unwrap().len(), 1, "the last");
 
         // Past its end, there is nothing.
         assert_eq!(of(&grown, 64 * KIB, 4 * KIB), None);

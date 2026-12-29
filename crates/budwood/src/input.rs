@@ -232,7 +232,7 @@ pub trait Input: std::fmt::Debug + Send + Sync {
 
     /// The Mac's key `code` is pressed (`down`) or let go. A key it has no
     /// Linux key for does nothing, nor one that already is as it says. Caps
-    /// Lock ([`CAPS_LOCK`]) is `down` for as long as it is on, not as it is
+    /// Lock is `down` for as long as it is on, not as it is
     /// pressed.
     fn key(&self, code: u16, down: bool);
 

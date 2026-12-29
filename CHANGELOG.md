@@ -17,6 +17,10 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
   ([#553](https://github.com/gonokie/budwood/issues/553)).
 - Saving the screen of an app no longer reads a picture that may be gone
   ([#552](https://github.com/gonokie/budwood/issues/552)).
+- Folders that may not be written to can be exchanged on macOS 15, and moved to
+  another folder by Android's root, and no other file gets their mode if it
+  takes their place meanwhile
+  ([#555](https://github.com/gonokie/budwood/issues/555)).
 - A signal of a timer that a program made is no longer lost because another of
   its kind waits, nor comes after the timer was deleted, and timers count how
   often they went off as Linux does

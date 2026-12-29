@@ -144,12 +144,14 @@ fn bind_host_socket(path: &Path) -> Result<(), Errno> {
 /// Renames `from` to `to` unless `to` exists.
 fn rename_excl(from: &Path, to: &Path) -> Result<(), Errno> {
     let (from, to) = (c_path(from)?, c_path(to)?);
-    crate::platform::rename_with_flags(&from, &to, true, false).map_err(|errno| match errno {
-        Errno::EEXIST => Errno::EADDRINUSE,
-        // Another volume: no short path there to make it at.
-        Errno::EXDEV => Errno::ENAMETOOLONG,
-        other => other,
-    })
+    crate::platform::rename_with_flags(&from, &to, true, false, false).map_err(
+        |errno| match errno {
+            Errno::EEXIST => Errno::EADDRINUSE,
+            // Another volume: no short path there to make it at.
+            Errno::EXDEV => Errno::ENAMETOOLONG,
+            other => other,
+        },
+    )
 }
 
 /// A fresh path in `dir`.

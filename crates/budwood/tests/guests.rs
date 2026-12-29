@@ -7,7 +7,7 @@ use std::os::unix::process::CommandExt as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use support::{Link, guest, run, run_with};
+use support::{Link, budwood, guest, run, run_with};
 
 /// Exit status for runtime failures.
 const RUNTIME_ERROR: i32 = 125;
@@ -603,7 +603,7 @@ fn runtime_errors_use_status_125() {
     );
 
     // A host (Mach-O) binary is not a Linux program.
-    let r = run(&[], std::path::Path::new(support::budwood()), &[]);
+    let r = run(&[], std::path::Path::new(budwood()), &[]);
     assert_eq!(r.code, RUNTIME_ERROR);
     assert!(r.stderr.contains("not an ELF file"), "{}", r.stderr);
 
@@ -719,6 +719,23 @@ fn sockets_are_made_as_androids_init_makes_them() {
     assert_eq!(r.code, 125);
     assert!(r.stderr.contains("--socket needs --root"), "{}", r.stderr);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn an_app_needs_a_root_with_android() {
+    let root = std::env::temp_dir().join(format!("budwood-app-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let output = std::process::Command::new(budwood())
+        .arg("--root")
+        .arg(&root)
+        .args(["--app", "a.b"])
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    let why = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(125), "{why}");
+    let expected = "--app needs --root with an Android system";
+    assert!(why.contains(expected), "{why}");
 }
 
 #[test]

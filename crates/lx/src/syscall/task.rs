@@ -417,13 +417,13 @@ impl Process {
 
     /// The threads `which` and `who` name, as `getpriority` and
     /// `setpriority` take them, but for `PRIO_PROCESS`, which names one: 0
-    /// for `who` is the caller's own. The process is taken to be its own
-    /// group and its user's only process, so both name every thread.
+    /// for `who` is the caller's own. The process is taken to be the
+    /// only one of its group and its user, so both name every thread.
     fn priority_targets(&self, which: u64, who: u64) -> Result<Vec<Tid>, Errno> {
         let ids = self.ids();
         let who = (who & 0xffff_ffff) as u32;
         let own = match which {
-            PRIO_PGRP => ids.pid,
+            PRIO_PGRP => self.pgid(),
             PRIO_USER => ids.uid,
             _ => return Err(Errno::EINVAL),
         };
@@ -696,6 +696,16 @@ mod tests {
             "unmapped"
         );
         assert_eq!(set(&mut p, page, 4096, 0x10), err(Errno::EFAULT));
+    }
+
+    #[test]
+    fn a_group_is_named_by_its_own_id() {
+        let (mut p, _) = process();
+        p.set_session(77, 77);
+        let ask = |p: &mut Process, who| p.syscall(nr::GETPRIORITY, [PRIO_PGRP, who, 0, 0, 0, 0]);
+        assert_eq!(ask(&mut p, 77), ret(20));
+        assert_eq!(ask(&mut p, 0), ret(20));
+        assert_eq!(ask(&mut p, 4242), err(Errno::ESRCH));
     }
 
     #[test]

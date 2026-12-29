@@ -9,6 +9,10 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Fixed
 
+- `/proc` says who traces a thread, which group and session a process is in, and
+  what the kernel can do as it is now; any thread of a process names it to
+  `process_vm_readv` and `process_vm_writev`
+  ([#589](https://github.com/gonokie/budwood/issues/589)).
 - Android tells budwood of a change to its tasks once, not once for every app
   opened so far ([#558](https://github.com/gonokie/budwood/issues/558)).
 - Pictures whose format an app leaves to Android are shown

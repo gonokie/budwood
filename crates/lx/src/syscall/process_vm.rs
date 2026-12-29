@@ -188,6 +188,7 @@ impl Process {
             let count = copy(from, to, |part| part.run(&mut self.mm))?;
             return Ok(SyscallResult::Return(count));
         }
+        let pid = self.kernel().process_of_thread(pid).unwrap_or(pid);
         // The other's lock is not to be waited for with this one's held.
         let caller = self.credentials().clone();
         let kernel = Arc::clone(self.kernel());
@@ -261,9 +262,10 @@ mod tests {
         match p.syscall(number, args)? {
             SyscallResult::Wait(rest) => {
                 drop(p);
+                let of = lock(&pair.own).kernel().process_of_thread(pid);
                 assert_eq!(
                     rest.disturbs(),
-                    (number == nr::PROCESS_VM_WRITEV).then_some(pid)
+                    (number == nr::PROCESS_VM_WRITEV).then_some(of.unwrap_or(pid))
                 );
                 Ok(SyscallResult::Return(rest.run()))
             }
@@ -307,6 +309,27 @@ mod tests {
         assert_eq!(result, ret(6));
         assert_eq!(read(&pair.other, there, 4), b"acro");
         assert_eq!(read(&pair.other, there + 10, 4), b"ss\0\0");
+    }
+
+    #[test]
+    fn any_thread_names_its_process() {
+        let pair = pair();
+        let (at, there) = (pair.at, pair.there);
+        let worker = lock(&pair.other).add_thread(0);
+        assert_ne!(worker, OTHER);
+        write(&pair.other, there, b"theirs");
+        let (local, remote) = ([(at, 6)], [(there, 6)]);
+        assert_eq!(
+            call(&pair, nr::PROCESS_VM_READV, worker, &local, &remote),
+            ret(6)
+        );
+        assert_eq!(read(&pair.own, at, 6), b"theirs");
+        write(&pair.own, at, b"for it");
+        assert_eq!(
+            call(&pair, nr::PROCESS_VM_WRITEV, worker, &local, &remote),
+            ret(6)
+        );
+        assert_eq!(read(&pair.other, there, 6), b"for it");
     }
 
     #[test]

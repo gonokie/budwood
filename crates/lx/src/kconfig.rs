@@ -8,11 +8,12 @@
 use crate::syscall::KERNEL_RELEASE;
 
 /// What lx does.
-const SET: [&str; 26] = [
+const SET: [&str; 30] = [
     "64BIT",
     "ANDROID_BINDER_IPC",
     "ARM64",
     "ARM64_4K_PAGES",
+    "ARM64_VA_BITS_39",
     "BPF",
     "BPF_SYSCALL",
     "CGROUPS",
@@ -23,6 +24,7 @@ const SET: [&str; 26] = [
     // This file.
     "IKCONFIG",
     "IKCONFIG_PROC",
+    "INET",
     "INOTIFY_USER",
     "MEMBARRIER",
     "MEMFD_CREATE",
@@ -30,6 +32,8 @@ const SET: [&str; 26] = [
     "NET",
     "NET_KEY",
     "PROC_FS",
+    "SECCOMP",
+    "SECCOMP_FILTER",
     "SHMEM",
     "SMP",
     "TIMERFD",
@@ -39,11 +43,9 @@ const SET: [&str; 26] = [
 ];
 
 /// What it does not.
-const NOT_SET: [&str; 5] = [
+const NOT_SET: [&str; 4] = [
     // It runs no 32-bit programs.
     "COMPAT",
-    // Nor reaches the Mac's network yet.
-    "INET",
     "MODULES",
     "SWAP",
     // It has no kernel stacks, in vmalloc or out: `/proc/meminfo` counts 0

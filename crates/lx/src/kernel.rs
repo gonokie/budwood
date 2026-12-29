@@ -540,6 +540,12 @@ impl Kernel {
         own.map(|(&tid, _)| tid).collect()
     }
 
+    /// The process that traces thread `tid`, or 0.
+    pub(crate) fn tracer_of(&self, tid: Tid) -> u32 {
+        let tree = lock(&self.tree);
+        tree.traced.get(&tid).map_or(0, |traced| traced.tracer)
+    }
+
     /// Overrides the next ID to try, for unit tests of wrap-around and
     /// collision skipping.
     #[cfg(test)]

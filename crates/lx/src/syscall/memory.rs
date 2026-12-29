@@ -10,7 +10,7 @@ use crate::fs::{Object, OpenFile, fd_arg};
 use crate::layout::{PAGE_SIZE, align_down, align_up};
 use crate::mm::{Placement, Remap};
 use crate::process::Process;
-use crate::vma::{Backing, ForkChange, Prot, VmaKind};
+use crate::vma::{ForkChange, Prot, VmaKind};
 
 const MREMAP_MAYMOVE: u64 = 1;
 const MREMAP_FIXED: u64 = 2;
@@ -170,8 +170,7 @@ impl Process {
                 .mm
                 .map_shared(placement, len, prot, file, offset, writable)?);
         }
-        let backing = Backing::File { file, offset };
-        Ok(self.mm.map(placement, len, prot, VmaKind::File, backing)?)
+        Ok(self.mm.map_file(placement, len, prot, file, offset)?)
     }
 
     pub(super) fn sys_madvise(&mut self, addr: u64, len: u64, advice: u64) -> SysResult {

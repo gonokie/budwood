@@ -33,7 +33,9 @@ use crate::mem::{GuestRam, OutOfMemory};
 use crate::mmu::{Copied, MapError, PagePerm, PageTables};
 use crate::shared::{SharedFile, Window, WindowSpace};
 use crate::userfaultfd::{Registration, Userfaultfd};
-use crate::vma::{Access, Backing, ForkAdvice, ForkChange, NameError, Prot, Vma, VmaKind, VmaSet};
+use crate::vma::{
+    Access, Backing, FileContents, ForkAdvice, ForkChange, NameError, Prot, Vma, VmaKind, VmaSet,
+};
 
 /// Where to place a new mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +93,16 @@ enum PopulateError {
     Bus,
 }
 
+impl PopulateError {
+    /// What a system call that needs the page returns.
+    fn errno(self) -> Errno {
+        match self {
+            Self::OutOfMemory => Errno::ENOMEM,
+            Self::Bus => Errno::EFAULT,
+        }
+    }
+}
+
 impl From<OutOfMemory> for PopulateError {
     fn from(_: OutOfMemory) -> Self {
         Self::OutOfMemory
@@ -146,13 +158,21 @@ fn can_userfault(vma: &Vma) -> bool {
         )
 }
 
+/// How many bytes around a page of a file read for the first time are mapped
+/// with it, if the file is read through a window: what Linux does, as what is
+/// next to it is likely to be read too.
+const FAULT_AROUND: u64 = 16 * PAGE_SIZE;
+
 /// The memory behind a page, for a copy.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Memory {
     /// A frame of guest RAM.
     Frame(u64),
     /// A page of a shared file, in host memory.
     Host(NonNull<u8>),
+    /// The page of a file at this offset, mapped private and not written. It
+    /// is read from the file, as another program may cut that short.
+    File(Arc<dyn FileContents>, u64),
 }
 
 /// How a user copy treats the VMA's protection.
@@ -464,6 +484,25 @@ impl AddressSpace {
         }
     }
 
+    /// Maps `len` bytes of `file` from `offset`, private, and returns the
+    /// address, as `mmap(2)` with `MAP_PRIVATE` does.
+    pub fn map_file<F: FileContents + SharedFile + 'static>(
+        &mut self,
+        placement: Placement,
+        len: u64,
+        prot: Prot,
+        file: Arc<F>,
+        offset: u64,
+    ) -> Result<u64, Errno> {
+        let windows = self.windows.as_ref();
+        let backing = Backing::File {
+            window: windows.and_then(|w| w.of_file(&file, offset, len)),
+            file,
+            offset,
+        };
+        self.map(placement, len, prot, VmaKind::File, backing)
+    }
+
     /// Opens a window on `offset..offset + len` of `file`, rounded out to
     /// host pages.
     fn open_window(
@@ -508,16 +547,21 @@ impl AddressSpace {
         self.windows.as_ref().is_some_and(|w| w.has_open(ipa))
     }
 
-    /// Takes away the pages of shared mappings of the file `identity` that
-    /// lie wholly past `size`, as truncating a file does: touching them
-    /// again raises `SIGBUS`.
+    /// Takes away the pages of mappings of the file `identity` that lie
+    /// wholly past `size`, as truncating a file does: touching them again
+    /// raises `SIGBUS`. Private mappings lose those they wrote too.
     pub fn truncate_shared(&mut self, identity: (u64, u64), size: u64) {
         let kept = align_up(size, PAGE_SIZE).unwrap_or(u64::MAX);
         let doomed: Vec<(u64, u64)> = self
             .vmas
             .iter()
             .filter_map(|vma| match &vma.backing {
-                Backing::Shared { window, offset, .. } if window.file().identity() == identity => {
+                Backing::Shared { window, offset, .. }
+                | Backing::File {
+                    window: Some(window),
+                    offset,
+                    ..
+                } if window.file().identity() == identity => {
                     let start = vma.start.saturating_add(kept.saturating_sub(*offset));
                     (start < vma.end).then_some((start, vma.end))
                 }
@@ -685,6 +729,19 @@ impl AddressSpace {
     /// Unmaps every page in `start..end` and drops the VMAs.
     fn release(&mut self, start: u64, end: u64) {
         let (windows, _) = self.windows_in(start, end);
+        // The guest may hold translations to these until it flushes.
+        for vma in self.vmas.overlapping(start, end) {
+            if let Backing::File {
+                window: Some(window),
+                ..
+            } = &vma.backing
+            {
+                self.retired_windows.push(Arc::clone(window));
+            }
+        }
+        if !self.retired_windows.is_empty() {
+            self.request_tlb_flush();
+        }
         let pieces: Vec<(u64, u64)> = self
             .vmas
             .overlapping(start, end)
@@ -1292,7 +1349,7 @@ impl AddressSpace {
             let mut cursor = vma.start;
             while let Some(page) = self.tables.next_present(&self.ram, cursor, vma.end) {
                 let ipa = self.tables.translate(&self.ram, page).expect("present").ipa;
-                let new = self.perm_for(ipa, prot);
+                let new = self.perm_for(ipa, &vma, prot);
                 let old = self.tables.protect(&self.ram, page, new).expect("present");
                 if prot.exec && !vma.prot.exec {
                     self.request_icache_flush();
@@ -1491,10 +1548,14 @@ impl AddressSpace {
         }
         let page = align_down(addr, PAGE_SIZE);
         if let Some(present) = self.tables.translate(&self.ram, page) {
-            if access == Access::Write && self.ram.contains(present.ipa) {
+            if access == Access::Write && !matches!(vma.backing, Backing::Shared { .. }) {
                 // The entry may withhold a write the VMA allows because fork
-                // shared the frame.
-                self.write_private(page, &vma, present.ipa)?;
+                // shared the frame, or the page is still the file's.
+                match self.write_private(page, &vma, present.ipa) {
+                    Ok(_) => {}
+                    Err(PopulateError::OutOfMemory) => return Err(OutOfMemory),
+                    Err(PopulateError::Bus) => return Ok(FaultOutcome::Bus),
+                }
             }
             // Otherwise the page tables already allow the access, so a stale
             // TLB entry from before a permission upgrade caused the fault.
@@ -1506,7 +1567,7 @@ impl AddressSpace {
                 FaultOutcome::Userfault(uffd)
             });
         } else {
-            match self.populate(page, &vma) {
+            match self.populate(page, &vma, access == Access::Write) {
                 Ok(_) => {}
                 Err(PopulateError::OutOfMemory) => return Err(OutOfMemory),
                 Err(PopulateError::Bus) => return Ok(FaultOutcome::Bus),
@@ -1515,39 +1576,56 @@ impl AddressSpace {
         Ok(FaultOutcome::Resolved)
     }
 
-    /// The rights for a page of a private mapping with protection `prot`
-    /// at the frame at `ipa`: never writable while the frame has other
-    /// owners, so that the first write copies it. Every entry for a page
-    /// already present takes its rights from here.
-    fn perm_for(&self, ipa: u64, prot: Prot) -> PagePerm {
+    /// The rights for the page of `vma` at `ipa`, of protection `prot`: never writable while a
+    /// private page has other owners, so that the first write copies it.
+    /// Every entry for a page already present takes its rights from here.
+    fn perm_for(&self, ipa: u64, vma: &Vma, prot: Prot) -> PagePerm {
         match page_perm(prot) {
-            PagePerm::User { write: true, exec } if self.is_shared_frame(ipa) => {
+            PagePerm::User { write: true, exec } if self.is_anothers(ipa, vma) => {
                 PagePerm::User { write: false, exec }
             }
             perm => perm,
         }
     }
 
-    /// Whether `ipa` is a frame of guest RAM some other address space owns
-    /// too. A page of a shared mapping is never one: it is the file's.
-    fn is_shared_frame(&self, ipa: u64) -> bool {
-        self.ram.contains(ipa) && self.ram.frame_refs(ipa) > 1
+    /// Whether the page of `vma` at `ipa` must be copied before a write: a
+    /// frame of guest RAM some other address space owns too, or a page of
+    /// a file mapped private.
+    fn is_anothers(&self, ipa: u64, vma: &Vma) -> bool {
+        if self.ram.contains(ipa) {
+            self.ram.frame_refs(ipa) > 1
+        } else {
+            !matches!(vma.backing, Backing::Shared { .. })
+        }
     }
 
-    /// Makes present `page` of private `vma`, at the frame at `ipa`, this
-    /// address space's alone, for a write: a copy of the frame if others own
-    /// it too, or else the frame itself, made writable if `vma` allows. Returns
-    /// the frame now mapped. The guest must flush before it runs on.
-    fn write_private(&mut self, page: u64, vma: &Vma, ipa: u64) -> Result<u64, OutOfMemory> {
-        debug_assert!(self.ram.contains(ipa), "a page of a shared mapping");
+    /// Makes present `page` of private `vma`, at `ipa`, this address space's
+    /// alone, for a write: a copy if it is another's too, or else the frame
+    /// itself, made writable if `vma` allows. Returns the frame now mapped.
+    /// The guest must flush before it runs on.
+    fn write_private(&mut self, page: u64, vma: &Vma, ipa: u64) -> Result<u64, PopulateError> {
+        debug_assert!(!matches!(vma.backing, Backing::Shared { .. }));
         let perm = page_perm(vma.prot);
         // Either way, TLBs may hold the read-only entry, which faults again.
         self.request_tlb_flush();
-        if self.ram.frame_refs(ipa) == 1 {
+        if !self.is_anothers(ipa, vma) {
             self.tables.protect(&self.ram, page, perm).expect("present");
             return Ok(ipa);
         }
-        let copy = self.ram.duplicate_frame(ipa)?;
+        let is_frame = self.ram.contains(ipa);
+        let copy = match &vma.backing {
+            Backing::File { file, offset, .. } if !is_frame => {
+                let mut contents = [0u8; to_usize(PAGE_SIZE)];
+                match file.read_at(offset + (page - vma.start), &mut contents) {
+                    Ok(0) | Err(_) => return Err(PopulateError::Bus),
+                    Ok(_) => {}
+                }
+                let copy = self.ram.alloc_frame()?;
+                self.ram.write(copy, &contents);
+                copy
+            }
+            _ => self.ram.duplicate_frame(ipa)?,
+        };
         self.tables
             .replace(&self.ram, page, copy, perm)
             .expect("present");
@@ -1556,20 +1634,31 @@ impl AddressSpace {
             self.request_icache_flush();
         }
         // Other threads may read the old frame through their TLBs until the
-        // flush, so this address space lets go of it only then.
-        self.retired.push(ipa);
+        // flush, so this address space lets go of it only then. A window
+        // stays as long as `vma` does.
+        if is_frame {
+            self.retired.push(ipa);
+        }
         Ok(copy)
     }
 
-    /// Gives `page` of `vma` a frame holding its initial contents.
-    fn populate(&mut self, page: u64, vma: &Vma) -> Result<u64, PopulateError> {
+    /// Gives `page` of `vma` a frame holding its initial contents, or the page
+    /// of its file, unless a private mapping `writes` it.
+    fn populate(&mut self, page: u64, vma: &Vma, writes: bool) -> Result<u64, PopulateError> {
         let mut contents = [0u8; to_usize(PAGE_SIZE)];
         let filled = match &vma.backing {
             Backing::Shared { window, offset, .. } => {
                 return self.map_shared_page(page, vma, window, offset + (page - vma.start));
             }
             Backing::Anonymous => 0,
-            Backing::File { file, offset } => {
+            Backing::File {
+                window: Some(window),
+                offset,
+                ..
+            } if !writes && window.covers(offset + (page - vma.start)) => {
+                return self.map_file_pages(page, vma, window, *offset);
+            }
+            Backing::File { file, offset, .. } => {
                 let at = offset + (page - vma.start);
                 match file.read_at(at, &mut contents) {
                     Ok(0) | Err(_) => return Err(PopulateError::Bus),
@@ -1578,6 +1667,46 @@ impl AddressSpace {
             }
         };
         Ok(self.install(page, vma, &contents[..filled])?)
+    }
+
+    /// Points `page` of private `vma`, which starts at `offset` in the file
+    /// behind `window`, at the file's page, and those around it that are not
+    /// there yet at theirs.
+    fn map_file_pages(
+        &mut self,
+        page: u64,
+        vma: &Vma,
+        window: &Window,
+        offset: u64,
+    ) -> Result<u64, PopulateError> {
+        let size = window.file().size().map_err(|_| PopulateError::Bus)?;
+        let at = |page| offset + (page - vma.start);
+        if at(page) >= size {
+            return Err(PopulateError::Bus);
+        }
+        let ipa = window.ipa_of(at(page));
+        let perm = self.perm_for(ipa, vma, vma.prot);
+        match self.tables.map(&self.ram, page, ipa, perm) {
+            Ok(()) => {}
+            Err(MapError::OutOfMemory) => return Err(PopulateError::OutOfMemory),
+            Err(MapError::AlreadyMapped) => unreachable!("populating a mapped page"),
+        }
+        let first = align_down(page, FAULT_AROUND);
+        let around = first.max(vma.start)..(first + FAULT_AROUND).min(vma.end);
+        let mut mapped = 1;
+        for page in around.step_by(to_usize(PAGE_SIZE)) {
+            if at(page) < size && window.covers(at(page)) {
+                let ipa = window.ipa_of(at(page));
+                // One that is there stays, and any may be left out.
+                mapped += u64::from(self.tables.map(&self.ram, page, ipa, perm).is_ok());
+            }
+        }
+        self.count_resident(mapped);
+        // The Mac may have read the file to where other code was.
+        if vma.prot.exec {
+            self.request_icache_flush();
+        }
+        Ok(ipa)
     }
 
     /// Points `page` of `vma` at the byte at `offset` in the file behind
@@ -1651,21 +1780,17 @@ impl AddressSpace {
             }
         };
         let ipa = match self.tables.translate(&self.ram, page) {
-            Some(t) if writes && self.is_shared_frame(t.ipa) => {
+            Some(t) if writes && self.is_anothers(t.ipa, &vma) => {
                 // As a write by the guest would, the runtime's copies it.
                 self.write_private(page, &vma, t.ipa)
-                    .map_err(|OutOfMemory| Errno::ENOMEM)?
+                    .map_err(PopulateError::errno)?
             }
             Some(t) => t.ipa,
             // A system call cannot wait for the page, nor take the signal.
             None if vma.uffd.context().is_some() => return Err(Errno::EFAULT),
-            None if writes || !matches!(vma.backing, Backing::Anonymous) => {
-                match self.populate(page, &vma) {
-                    Ok(ipa) => ipa,
-                    Err(PopulateError::OutOfMemory) => return Err(Errno::ENOMEM),
-                    Err(PopulateError::Bus) => return Err(Errno::EFAULT),
-                }
-            }
+            None if writes || !matches!(vma.backing, Backing::Anonymous) => self
+                .populate(page, &vma, writes)
+                .map_err(PopulateError::errno)?,
             None => return Ok(None),
         };
         Ok(Some(match &vma.backing {
@@ -1676,6 +1801,9 @@ impl AddressSpace {
                     return Err(Errno::EFAULT);
                 }
                 Memory::Host(window.host_at(ipa))
+            }
+            Backing::File { file, offset, .. } if !self.ram.contains(ipa) => {
+                Memory::File(Arc::clone(file), offset + (page - vma.start))
             }
             _ => Memory::Frame(ipa),
         }))
@@ -1758,6 +1886,11 @@ impl AddressSpace {
                         );
                     }
                 }
+                Some(Memory::File(file, at)) => match file.read_at(at + offset, out) {
+                    // The rest of the file's last page.
+                    Ok(n) if n > 0 || offset > 0 => out[n..].fill(0),
+                    _ => return (done, Some(Errno::EFAULT)),
+                },
                 None => out.fill(0),
             }
             done += step;
@@ -1766,18 +1899,16 @@ impl AddressSpace {
     }
 
     /// The private memory from `addr` on, up to `len` bytes: less if a page
-    /// has not been written, or is shared.
+    /// has not been written, or is a file's.
     pub(crate) fn peek(&self, addr: u64, len: u64) -> Vec<u8> {
         let end = addr.saturating_add(len);
         let mut bytes = Vec::new();
         let mut cursor = addr;
         while cursor < end {
             let page = align_down(cursor, PAGE_SIZE);
-            let private = self
-                .vmas
-                .find(cursor)
-                .is_some_and(|vma| !matches!(vma.backing, Backing::Shared { .. }));
-            let Some(frame) = self.tables.translate(&self.ram, page).filter(|_| private) else {
+            let page_there = self.tables.translate(&self.ram, page);
+            // Those of files are elsewhere.
+            let Some(frame) = page_there.filter(|page| self.ram.contains(page.ipa)) else {
                 break;
             };
             let next = (page + PAGE_SIZE).min(end);
@@ -1819,6 +1950,7 @@ impl AddressSpace {
                 let word = match memory.expect("writes populate pages") {
                     Memory::Frame(ipa) => ram.host_word(ipa + offset),
                     Memory::Host(page) => page.as_ptr().wrapping_add(to_usize(offset)).cast(),
+                    Memory::File(..) => unreachable!("writes copy pages"),
                 };
                 // SAFETY: the word is in a page that is mapped until this
                 // returns, is aligned as its address is, and programs share it
@@ -1842,6 +1974,7 @@ impl AddressSpace {
         self.for_each_page(addr, data.len(), mode, |ram, memory, offset, range| {
             match memory.expect("writes populate pages") {
                 Memory::Frame(ipa) => ram.write(ipa + offset, &data[range]),
+                Memory::File(..) => unreachable!("writes copy pages"),
                 Memory::Host(page) => {
                     let data = &data[range];
                     // SAFETY: the page is a live shared mapping, and the
@@ -1899,7 +2032,7 @@ mod tests {
     #[derive(Debug)]
     struct Pattern(u64);
 
-    impl crate::vma::FileContents for Pattern {
+    impl FileContents for Pattern {
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
             let available = self.0.saturating_sub(offset);
             let n = buf.len().min(to_usize(available));
@@ -1926,7 +2059,11 @@ mod tests {
             pages * PAGE_SIZE,
             prot,
             VmaKind::File,
-            Backing::File { file, offset },
+            Backing::File {
+                file,
+                offset,
+                window: None,
+            },
         )
         .unwrap()
     }
@@ -3080,6 +3217,225 @@ mod tests {
             }
         }
         assert!(rolled_back > 0, "some move failed partway");
+    }
+
+    /// Files mapped private.
+    mod private {
+        use super::*;
+        use crate::fs::OpenFile;
+        use crate::fs::testing::TempDir;
+        use crate::layout::WINDOW_IPA_BASE;
+        use crate::shared::testing::{Recorder, Refuser};
+
+        /// An address space with windows, the record of what they map, and
+        /// a file of `len` bytes, those of page `n` being `n + 1`.
+        fn setup(len: u64) -> (AddressSpace, Recorder, Arc<OpenFile>, TempDir) {
+            let mut mm = space();
+            let recorder = Recorder::default();
+            mm.set_window_space(WindowSpace::new(Box::new(recorder.clone())));
+            let dir = TempDir::new();
+            let byte = |at| u8::try_from(at / PAGE_SIZE + 1).unwrap();
+            let contents: Vec<u8> = (0..len).map(byte).collect();
+            std::fs::write(dir.path().join("f"), contents).unwrap();
+            let file = Arc::new(OpenFile::from_host_path(b"/f", &dir.path().join("f")).unwrap());
+            (mm, recorder, file, dir)
+        }
+
+        fn map(mm: &mut AddressSpace, file: &Arc<OpenFile>, len: u64, offset: u64) -> u64 {
+            let file = Arc::clone(file);
+            mm.map_file(Placement::Hint(0), len, Prot::RW, file, offset)
+                .unwrap()
+        }
+
+        fn mapped(recorder: &Recorder) -> Vec<(u64, u64, bool)> {
+            recorder.0.lock().unwrap().clone()
+        }
+
+        fn fault(mm: &mut AddressSpace, addr: u64, access: Access) {
+            assert_eq!(mm.handle_fault(addr, access), Ok(FaultOutcome::Resolved));
+        }
+
+        fn byte(mm: &mut AddressSpace, addr: u64) -> Result<u8, Errno> {
+            let mut byte = [0u8];
+            mm.read_user(addr, &mut byte).map(|()| byte[0])
+        }
+
+        const READ_ONLY: PagePerm = PagePerm::User {
+            write: false,
+            exec: false,
+        };
+
+        #[test]
+        fn pages_are_the_files_until_written() {
+            let (mut mm, recorder, file, _dir) = setup(3 * PAGE_SIZE);
+            // The page tables for the range are there after the first.
+            let at = map(&mut mm, &file, 3 * PAGE_SIZE, 0);
+            assert_eq!(
+                mapped(&recorder),
+                [(WINDOW_IPA_BASE, HOST_PAGE_SIZE, false)]
+            );
+            fault(&mut mm, at + PAGE_SIZE, Access::Read);
+            for page in 0..3 {
+                let page = page * PAGE_SIZE;
+                let there = translation(&mm, at + page).expect("mapped with the one read");
+                assert_eq!((there.ipa, there.perm), (WINDOW_IPA_BASE + page, READ_ONLY));
+            }
+            assert_eq!(mm.resident_bytes(), 3 * PAGE_SIZE);
+            assert_eq!(mm.resident_set().file, 3 * PAGE_SIZE);
+            assert!(!flushed(&mut mm));
+
+            let frames = mm.ram.allocated_frames();
+            fault(&mut mm, at + PAGE_SIZE, Access::Write);
+            assert!(flushed(&mut mm), "the old page may be in a TLB");
+            assert_eq!(mm.ram.allocated_frames(), frames + 1);
+            let copy = translation(&mm, at + PAGE_SIZE).unwrap();
+            assert!(mm.ram.contains(copy.ipa));
+            assert_eq!(copy.perm, page_perm(Prot::RW));
+            assert_eq!(byte(&mut mm, at + PAGE_SIZE + 9), Ok(2));
+            // The runtime's writes copy too, and none is in the file.
+            mm.write_user(at + 2 * PAGE_SIZE + 1, &[9]).unwrap();
+            mm.write_user(at + PAGE_SIZE, &[8]).unwrap();
+            assert_eq!(byte(&mut mm, at + 2 * PAGE_SIZE), Ok(3));
+            assert_eq!(byte(&mut mm, at + 2 * PAGE_SIZE + 1), Ok(9));
+            assert_eq!(mm.ram.allocated_frames(), frames + 2);
+            let mut back = [0u8; 2];
+            file.pread(&mut back, 2 * PAGE_SIZE).unwrap();
+            assert_eq!(back, [3, 3]);
+            assert_eq!(mm.resident_bytes(), 3 * PAGE_SIZE);
+            // Dropped, they are the file's again.
+            mm.discard(at, 3 * PAGE_SIZE).unwrap();
+            assert!(flushed(&mut mm));
+            assert_eq!(mm.ram.allocated_frames(), frames);
+            assert_eq!(byte(&mut mm, at + 2 * PAGE_SIZE + 1), Ok(3));
+        }
+
+        #[test]
+        fn a_page_first_written_is_only_copied() {
+            let (mut mm, _, file, _dir) = setup(2 * PAGE_SIZE);
+            let at = map(&mut mm, &file, 2 * PAGE_SIZE, 0);
+            fault(&mut mm, at, Access::Write);
+            assert!(mm.ram.contains(translation(&mm, at).unwrap().ipa));
+            assert_eq!(translation(&mm, at + PAGE_SIZE), None);
+            assert!(!flushed(&mut mm));
+            // One read next to it leaves it.
+            fault(&mut mm, at + PAGE_SIZE, Access::Read);
+            assert!(mm.ram.contains(translation(&mm, at).unwrap().ipa));
+            assert_eq!(mm.resident_bytes(), 2 * PAGE_SIZE);
+        }
+
+        #[test]
+        fn only_what_is_near_is_mapped_with_a_page() {
+            let (mut mm, _, file, _dir) = setup(64 * PAGE_SIZE + 1);
+            let near = FAULT_AROUND / PAGE_SIZE;
+            let at = map(&mut mm, &file, 70 * PAGE_SIZE, 0);
+            let there = |mm: &AddressSpace| -> Vec<u64> {
+                let pages = 0..70;
+                pages
+                    .filter(|page| translation(mm, at + page * PAGE_SIZE).is_some())
+                    .collect()
+            };
+            // Of the aligned part of memory it is in.
+            let into = near - (at / PAGE_SIZE) % near;
+            fault(&mut mm, at + into * PAGE_SIZE, Access::Read);
+            assert_eq!(there(&mm), (into..into + near).collect::<Vec<_>>());
+            fault(&mut mm, at, Access::Read);
+            assert_eq!(there(&mm), (0..into + near).collect::<Vec<_>>());
+            // And only what the file has.
+            fault(&mut mm, at + 64 * PAGE_SIZE, Access::Read);
+            assert_eq!(there(&mm).last(), Some(&64));
+            assert_eq!(byte(&mut mm, at + 64 * PAGE_SIZE), Ok(65));
+            assert_eq!(byte(&mut mm, at + 64 * PAGE_SIZE + 1), Ok(0));
+            let past = at + 65 * PAGE_SIZE;
+            assert_eq!(mm.handle_fault(past, Access::Read), Ok(FaultOutcome::Bus));
+            assert_eq!(mm.handle_fault(past, Access::Write), Ok(FaultOutcome::Bus));
+            assert_eq!(byte(&mut mm, past), Err(Errno::EFAULT));
+        }
+
+        #[test]
+        fn protection_changes_keep_the_file_from_writes() {
+            let (mut mm, _, file, _dir) = setup(PAGE_SIZE);
+            let at = map(&mut mm, &file, PAGE_SIZE, 0);
+            fault(&mut mm, at, Access::Read);
+            for prot in [Prot::RX, Prot::RW] {
+                mm.protect(at, PAGE_SIZE, prot).unwrap();
+                let there = translation(&mm, at).unwrap();
+                assert_eq!(there.ipa, WINDOW_IPA_BASE);
+                let exec = prot.exec;
+                assert_eq!(there.perm, PagePerm::User { write: false, exec });
+            }
+            mm.protect(at, PAGE_SIZE, Prot::RX).unwrap();
+            // As a debugger does.
+            mm.write_loader(at, &[5]).unwrap();
+            assert_eq!(byte(&mut mm, at), Ok(5));
+            let there = translation(&mm, at).unwrap();
+            assert!(mm.ram.contains(there.ipa));
+            assert_eq!(there.perm, page_perm(Prot::RX));
+        }
+
+        #[test]
+        fn a_child_has_the_files_pages_and_copies_its_own() {
+            let (mut mm, recorder, file, _dir) = setup(2 * PAGE_SIZE);
+            let at = map(&mut mm, &file, 2 * PAGE_SIZE, 0);
+            fault(&mut mm, at, Access::Read);
+            mm.write_user(at + PAGE_SIZE, &[7]).unwrap();
+            flushed(&mut mm);
+            let mut child = mm.fork().unwrap();
+            drop(file);
+            drop(mm);
+            assert_eq!(mapped(&recorder).len(), 1, "the child reads through it");
+            assert_eq!(byte(&mut child, at), Ok(1));
+            assert_eq!(byte(&mut child, at + PAGE_SIZE), Ok(7));
+            child.write_user(at, &[6]).unwrap();
+            assert_eq!(byte(&mut child, at), Ok(6));
+            assert_eq!(child.resident_bytes(), 2 * PAGE_SIZE);
+            drop(child);
+            assert_eq!(mapped(&recorder), []);
+        }
+
+        #[test]
+        fn a_window_stays_until_the_flush() {
+            let (mut mm, recorder, file, _dir) = setup(4 * PAGE_SIZE);
+            let at = map(&mut mm, &file, 4 * PAGE_SIZE, 0);
+            fault(&mut mm, at, Access::Read);
+            mm.unmap(at, 2 * PAGE_SIZE).unwrap();
+            assert!(flushed(&mut mm));
+            assert_eq!(mapped(&recorder).len(), 1, "the rest is still mapped");
+            mm.unmap(at + 2 * PAGE_SIZE, 2 * PAGE_SIZE).unwrap();
+            let flush = mm.take_flush_request(0).expect("a flush");
+            assert_eq!(mapped(&recorder).len(), 1);
+            mm.finish_flush(flush);
+            assert_eq!(mapped(&recorder), []);
+        }
+
+        #[test]
+        fn a_file_cut_short_takes_its_pages_away() {
+            let (mut mm, _, file, dir) = setup(3 * PAGE_SIZE);
+            let at = map(&mut mm, &file, 2 * PAGE_SIZE, PAGE_SIZE);
+            mm.write_user(at + PAGE_SIZE, &[7]).unwrap();
+            assert_eq!(byte(&mut mm, at), Ok(2));
+            let cut = std::fs::OpenOptions::new()
+                .write(true)
+                .open(dir.path().join("f"));
+            cut.unwrap().set_len(PAGE_SIZE).unwrap();
+            // Another program did: what this one wrote is still its own.
+            assert_eq!(byte(&mut mm, at), Err(Errno::EFAULT));
+            assert_eq!(byte(&mut mm, at + PAGE_SIZE), Ok(7));
+            assert_eq!(mm.write_user(at, &[4]), Err(Errno::EFAULT));
+            assert_eq!(mm.handle_fault(at, Access::Write), Ok(FaultOutcome::Bus));
+            mm.truncate_shared(SharedFile::identity(&*file), PAGE_SIZE);
+            assert_eq!(translation(&mm, at), None);
+            assert_eq!(mm.handle_fault(at, Access::Read), Ok(FaultOutcome::Bus));
+        }
+
+        #[test]
+        fn a_file_without_a_window_is_copied() {
+            let (mut mm, _, file, _dir) = setup(PAGE_SIZE);
+            mm.set_window_space(WindowSpace::new(Box::new(Refuser)));
+            let at = map(&mut mm, &file, PAGE_SIZE, 0);
+            fault(&mut mm, at, Access::Read);
+            assert!(mm.ram.contains(translation(&mm, at).unwrap().ipa));
+            assert_eq!(byte(&mut mm, at), Ok(1));
+        }
     }
 
     mod shared {

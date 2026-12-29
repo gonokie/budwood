@@ -9,6 +9,10 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Changed
 
+- Programs that map the same file, such as a library, have it in memory once,
+  in the Mac's own cache, and a copy only of the pages they write. Android with
+  an app open takes some 40% less memory
+  ([#591](https://github.com/gonokie/budwood/issues/591)).
 - Programs are told all that the Mac's CPU can do that they can use, in
   `AT_HWCAP`, `AT_HWCAP2` and `/proc/cpuinfo`, and use their faster code for
   encryption, checksums, atomics and pictures

@@ -41,6 +41,7 @@
 #define NR_socketpair 199
 #define NR_sendmsg 211
 #define NR_recvmsg 212
+#define NR_pwrite64 68
 #define NR_sched_yield 124
 #define NR_clone 220
 #define NR_execve 221
@@ -1502,16 +1503,16 @@ static int test_many_processes(void) {
 
 #define CUT_SIZE (16 * PAGE)
 
-static int read_what_was_cut(int how) {
-    i64 fd = syscall2(NR_memfd_create, (i64)"cut", 0);
+static int read_what_was_cut(int how, i64 fd, int kind) {
     CHECK(fd >= 0);
     CHECK(syscall2(NR_ftruncate, fd, CUT_SIZE) == 0);
     i64 flag = sys_mmap(0, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS);
-    i64 file = syscall6(NR_mmap, 0, CUT_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    i64 file = syscall6(NR_mmap, 0, CUT_SIZE, PROT_READ | PROT_WRITE, kind, fd, 0);
     CHECK(flag > 0 && file > 0);
     volatile u32 *cut = (volatile u32 *)flag;
     volatile char *page = (volatile char *)file + 10 * PAGE;
-    page[0] = 1;
+    char one = 1;
+    CHECK(syscall4(NR_pwrite64, fd, (i64)&one, 1, 10 * PAGE) == 1);
     i64 pid = do_fork();
     CHECK(pid >= 0);
     if (pid == 0) {
@@ -1519,7 +1520,7 @@ static int read_what_was_cut(int how) {
         __atomic_store_n(cut, 1, __ATOMIC_RELEASE);
         while (__atomic_load_n(cut, __ATOMIC_ACQUIRE) != 2) syscall0(NR_sched_yield);
         if (how == 0) CHECK(page[0] == 0); /* not reached */
-        if (how == 1) page[0] = 1;
+        if (how == 1) page[PAGE] = 1;
         if (how == 2) {
             CHECK(syscall3(NR_write, 1, (i64)page, 1) == -EFAULT);
             CHECK(syscall2(NR_ftruncate, fd, CUT_SIZE) == 0);
@@ -1535,10 +1536,15 @@ static int read_what_was_cut(int how) {
     return status;
 }
 
-static int test_cut_short(void) {
-    CHECK(read_what_was_cut(0) == 7 /* SIGBUS */);
-    CHECK(read_what_was_cut(1) == 7);
-    CHECK(read_what_was_cut(2) == 0);
+static int test_cut_short(const char *path) {
+    i64 memory = syscall2(NR_memfd_create, (i64)"cut", 0);
+    i64 file = syscall4(NR_openat, -100, (i64)path, 0102 /* O_RDWR | O_CREAT */, 0600);
+    for (int how = 0; how < 3; how++) {
+        int status = how == 2 ? 0 : 7 /* SIGBUS */;
+        CHECK(read_what_was_cut(how, memory, MAP_SHARED) == status);
+        CHECK(read_what_was_cut(how, file, MAP_SHARED) == status);
+        CHECK(read_what_was_cut(how, file, MAP_PRIVATE) == status);
+    }
     put("cut-short ok\n");
     return 0;
 }
@@ -1566,7 +1572,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(argv[1], "signal-sleeper")) return test_signal_sleeper();
     if (str_eq(argv[1], "socket-ipc")) return test_socket_ipc();
     if (str_eq(argv[1], "memfd-seals")) return test_memfd_seals();
-    if (str_eq(argv[1], "cut-short")) return test_cut_short();
+    if (str_eq(argv[1], "cut-short")) return test_cut_short(argv[2]);
     if (str_eq(argv[1], "job-control")) return test_job_control();
     if (str_eq(argv[1], "session")) return test_session();
     if (str_eq(argv[1], "shared-futex")) return test_shared_futex();

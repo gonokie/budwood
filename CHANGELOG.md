@@ -9,6 +9,10 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Fixed
 
+- A Mac app can be made of an Android app again when the Vulkan library is one
+  that may not be written to, as Homebrew's is, and it opens and is removed
+  however the Android's folder was named
+  ([#581](https://github.com/gonokie/budwood/issues/581)).
 - What an app showed is let go of once the app has closed it, so memory no longer
   grows with every app opened. A window's update that has to wait no longer
   holds up those of other apps, and each display tells its own refresh times

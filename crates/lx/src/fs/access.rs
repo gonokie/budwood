@@ -1086,10 +1086,16 @@ mod tests {
         assert_eq!(g.rename("/own/in/open", "/own/fixed", EXCHANGE), EACCES);
         assert_eq!(g.rename("/own/fixed", "/own/still", 0), OK);
         assert_eq!(g.rename("/own/in/open", "/own/open", 0), OK);
+        // But for one that may do anything.
+        g.become_user(0);
+        assert_eq!(g.rename("/own/still", "/own/in/still", 0), OK);
+        assert_eq!(g.owned("own/in/still").2, 0o555);
+        assert_eq!(g.rename("/own/open", "/own/in/still", EXCHANGE), OK);
+        assert_eq!(g.owned("own/open").2, 0o555);
         // The guest's rule, though the host has it too.
         let own = g.dir.path().join("own");
         let app = user(APP, APP, &[]);
-        let (still, moved) = (own.join("still"), own.join("in/still"));
+        let (still, moved) = (own.join("open"), own.join("in/open"));
         let kept = check_rename(g.ids, &app, &still, &moved, false);
         assert_eq!(kept, Err(Errno::EACCES));
         let same = check_rename(

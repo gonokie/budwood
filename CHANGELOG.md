@@ -9,6 +9,10 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Fixed
 
+- An app that asks Vulkan for an image of a format that Apple's GPUs lack is
+  told so, which used to end all of Android, and apps can have images of
+  hardware buffers by their external formats, as those of video players do
+  ([#586](https://github.com/gonokie/budwood/issues/586)).
 - `--app` with a root that has no Android says so at once, and of two apps that
   start Android at the same time, the second no longer empties the log of the
   first ([#584](https://github.com/gonokie/budwood/issues/584)).

@@ -312,6 +312,9 @@ pub(super) struct Node {
     pending_weak: bool,
     /// Whether its process has a `Work::Node` to read for it.
     queued: bool,
+    /// Whether it is one of the runtime's that is there only while programs
+    /// refer to it.
+    is_lent: bool,
 }
 
 impl Node {
@@ -391,6 +394,19 @@ impl State {
         node.local_strong += 1;
         node.has_strong = true;
         node.has_weak = true;
+    }
+
+    /// Has `node`, one of the runtime's own, go once no program refers to it.
+    pub(super) fn lend(&mut self, node: u64) {
+        self.nodes.get_mut(&node).expect("a new node").is_lent = true;
+        self.lent.push(node);
+    }
+
+    /// Lets go of those lent nodes that reached nobody.
+    pub(super) fn take_back(&mut self) {
+        for node in std::mem::take(&mut self.lent) {
+            self.node_changed(node, None);
+        }
     }
 
     /// Gives process `proc` a reference to `node`, strong if `strong`: its
@@ -546,6 +562,15 @@ impl State {
             return;
         };
         let (strong, weak) = node.wanted();
+        if node.is_lent {
+            // The runtime is told nothing.
+            if !weak {
+                self.forget_node(id);
+                let gone = self.hosted.remove(&id);
+                self.retired.extend(gone.map(|hosted| hosted.service));
+            }
+            return;
+        }
         let Some(owner) = node.owner else {
             if node.refs == 0 {
                 self.nodes.remove(&id);

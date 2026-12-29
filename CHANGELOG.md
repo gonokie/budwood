@@ -13,6 +13,14 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
   window is in the Dock no longer reach the app, and closing a window no longer
   lets go of the keys that are held in another
   ([#583](https://github.com/gonokie/budwood/issues/583)).
+- A Mac app can be made of an Android app again when the Vulkan library is one
+  that may not be written to, as Homebrew's is, and it opens and is removed
+  however the Android's folder was named
+  ([#581](https://github.com/gonokie/budwood/issues/581)).
+- What an app showed is let go of once the app has closed it, so memory no longer
+  grows with every app opened. A window's update that has to wait no longer
+  holds up those of other apps, and each display tells its own refresh times
+  ([#585](https://github.com/gonokie/budwood/issues/585)).
 - Android tells budwood of a change to its tasks once, not once for every app
   opened so far ([#558](https://github.com/gonokie/budwood/issues/558)).
 - Pictures whose format an app leaves to Android are shown
@@ -21,6 +29,14 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
   ([#553](https://github.com/gonokie/budwood/issues/553)).
 - Saving the screen of an app no longer reads a picture that may be gone
   ([#552](https://github.com/gonokie/budwood/issues/552)).
+- Folders that may not be written to can be exchanged on macOS 15, and moved to
+  another folder by Android's root, and no other file gets their mode if it
+  takes their place meanwhile
+  ([#555](https://github.com/gonokie/budwood/issues/555)).
+- A signal of a timer that a program made is no longer lost because another of
+  its kind waits, nor comes after the timer was deleted, and timers count how
+  often they went off as Linux does
+  ([#549](https://github.com/gonokie/budwood/issues/549)).
 - Named pipes open for exactly those their mode lets read or write them
   ([#550](https://github.com/gonokie/budwood/issues/550)), are found through
   `/proc/self/fd`, and `splice` no longer takes one that is empty for one that
@@ -29,6 +45,9 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
   to another Mac app, a phone that is turned again while it turns ends upright,
   and a Mac app made before its icon or the Vulkan library was there gets them
   ([#560](https://github.com/gonokie/budwood/issues/560)).
+- budwood no longer stops with an internal error now and then when one thread of
+  a program forks while another runs a new program
+  ([#589](https://github.com/gonokie/budwood/issues/589)).
 
 ## [0.1.0-beta.2] - 2026-12-29
 

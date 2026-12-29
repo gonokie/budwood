@@ -284,12 +284,18 @@ struct State {
     /// Files no transaction will deliver, dropped once the lock is
     /// released.
     graveyard: Vec<Arc<Description>>,
+    /// The runtime's services that no program refers to any more, let go of
+    /// then too.
+    retired: Vec<Arc<dyn host::HostService>>,
     /// Death notifications, by ID.
     deaths: BTreeMap<u64, death::Death>,
     /// The runtime's own Binder process, once it serves something.
     host: Option<u64>,
     /// The services it answers, by node.
     hosted: BTreeMap<u64, host::Hosted>,
+    /// The nodes of those that a parcel carried for the first time, which may
+    /// have reached nobody.
+    lent: Vec<u64>,
     /// Its calls that wait for a reply.
     asked: host::Asked,
 }
@@ -1163,10 +1169,12 @@ impl DerefMut for Locked<'_> {
 
 impl Drop for Locked<'_> {
     fn drop(&mut self) {
-        let dead = self
-            .0
-            .as_mut()
-            .map(|state| std::mem::take(&mut state.graveyard));
+        let dead = self.0.as_mut().map(|state| {
+            (
+                std::mem::take(&mut state.graveyard),
+                std::mem::take(&mut state.retired),
+            )
+        });
         self.0 = None;
         drop(dead);
     }
@@ -3998,6 +4006,78 @@ mod tests {
             host.threads.values().all(|t| t.todo.is_empty()),
             "nothing left for no one"
         );
+    }
+
+    #[test]
+    fn a_service_no_program_refers_to_is_let_go() {
+        #[derive(Debug, Default)]
+        struct Makes(Mutex<Vec<std::sync::Weak<Echo>>>);
+        impl host::HostService for Makes {
+            fn descriptor(&self) -> &str {
+                "test.IMakes"
+            }
+            fn call(&self, _: u32, _: &[u8], _: Sender) -> Result<parcel::Parcel, i32> {
+                let made = Arc::new(Echo);
+                self.0.lock().unwrap().push(Arc::downgrade(&made));
+                let mut reply = parcel::Parcel::new();
+                reply.service(made);
+                Ok(reply)
+            }
+        }
+        let (context, manager, _) = manager_with_echo(true);
+        let makes = Arc::new(Makes::default());
+        context.serve("makes", Arc::clone(&makes) as _);
+        let tr = received(manager.read(10), &[]);
+        let [_, target, _] = manager.object(&tr, 0);
+        let desc = u32::try_from(target).unwrap();
+        manager.binder.update_ref(desc, RefChange::IncStrong);
+        manager.binder.free_buffer(10, tr.buffer);
+        let is_there = |n: usize| makes.0.lock().unwrap()[n].strong_count() > 0;
+        let nodes = || {
+            let state = context.lock();
+            assert!(state.retired.is_empty());
+            (state.nodes.len(), state.hosted.len())
+        };
+        let before = nodes();
+        for (n, change) in [RefChange::IncStrong, RefChange::IncWeak]
+            .into_iter()
+            .enumerate()
+        {
+            let to = TransactionData {
+                target,
+                ..call(1, 0)
+            };
+            manager.send(10, &to, false, &[]);
+            let tr = received(manager.read(10), &[BR_TRANSACTION_COMPLETE]);
+            let [_, made, _] = manager.object(&tr, 0);
+            let made = u32::try_from(made).unwrap();
+            manager.binder.update_ref(made, change);
+            manager.binder.free_buffer(10, tr.buffer);
+            assert!(is_there(n), "the program has it");
+            assert_eq!(nodes(), (before.0 + 1, before.1 + 1));
+            let drops = match change {
+                RefChange::IncStrong => RefChange::DecStrong,
+                _ => RefChange::DecWeak,
+            };
+            manager.binder.update_ref(made, drops);
+            assert!(!is_there(n), "nobody has it");
+            assert_eq!(nodes(), before);
+        }
+        // One that reaches nobody goes when the next is sent.
+        let callbacks = host::Callbacks::new(&context);
+        for _ in 0..2 {
+            let made = Arc::new(Echo);
+            makes.0.lock().unwrap().push(Arc::downgrade(&made));
+            let mut parcel = parcel::Parcel::new();
+            parcel.service(made);
+            callbacks.send(vec![(99, 1, parcel)], &[]);
+        }
+        assert_eq!((is_there(2), is_there(3)), (false, true));
+        // The named ones stay.
+        assert_eq!(context.served(), ["echo", "makes"]);
+        assert!(callbacks.is_there(10));
+        assert!(!callbacks.is_there(999));
+        assert!(!host::Callbacks::default().is_there(999));
     }
 
     #[test]

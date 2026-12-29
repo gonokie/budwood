@@ -9,6 +9,10 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Fixed
 
+- Caps Lock in Android is on when it is on the Mac, keys typed while an app's
+  window is in the Dock no longer reach the app, and closing a window no longer
+  lets go of the keys that are held in another
+  ([#583](https://github.com/gonokie/budwood/issues/583)).
 - A Mac app can be made of an Android app again when the Vulkan library is one
   that may not be written to, as Homebrew's is, and it opens and is removed
   however the Android's folder was named

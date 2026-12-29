@@ -618,6 +618,8 @@ struct State {
     /// there.
     manager: Option<u32>,
     tasks: Option<u32>,
+    /// The one for tasks that tells of changes.
+    heard: Option<u32>,
     /// And that for the apps there are.
     packages: Option<u32>,
     /// Its service for power, until that is told to keep the screen on.
@@ -1020,7 +1022,7 @@ impl Composer {
             if let Some((manager, tasks)) = state.manager.zip(state.tasks) {
                 let ready = others.iter().filter_map(|other| other.take_new());
                 let calls = ready.flat_map(|(stack, task)| {
-                    let listens = apps::listen(tasks).into_iter().flatten();
+                    let listens = apps::listen(tasks, &mut state.heard);
                     apps::settle(manager, tasks, stack, task).chain(listens)
                 });
                 news.calls.extend(calls);

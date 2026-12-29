@@ -7,6 +7,13 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ## [Unreleased]
 
+### Fixed
+
+- Android tells budwood of a change to its tasks once, not once for every app
+  opened so far ([#558](https://github.com/gonokie/budwood/issues/558)).
+- Pictures whose format an app leaves to Android are shown
+  ([#554](https://github.com/gonokie/budwood/issues/554)).
+
 ## [0.1.0-beta.2] - 2026-12-29
 
 Android and its apps no longer crash now and then with damaged memory. Quit the

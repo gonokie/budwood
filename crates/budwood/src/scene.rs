@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use lx::fs::Description;
 use lx::gralloc::Samples;
+use lx::gralloc::format::IMPLEMENTATION_DEFINED;
 use lx::shared::HostMapping;
 
 use crate::displays::FIRST_STACK;
@@ -422,14 +423,19 @@ impl Picture {
         let layout = match buffer.descriptor.format {
             RGBA_8888 | RGBX_8888 => Layout::Wide,
             RGB_565 => Layout::Small,
+            // As gralloc chose: `RGBA_8888` if not as a video's.
+            IMPLEMENTATION_DEFINED => buffer.video().map_or(Layout::Wide, Layout::Video),
             _ => Layout::Video(buffer.video()?),
         };
+        let format = buffer.descriptor.format;
+        let alpha =
+            format == RGBA_8888 || format == IMPLEMENTATION_DEFINED && layout == Layout::Wide;
         let side = |n: i32| usize::try_from(n).ok();
         let picture = Self {
             width: side(buffer.descriptor.width)?,
             height: side(buffer.descriptor.height)?,
             stride: usize::try_from(buffer.stride()).ok()?,
-            alpha: buffer.descriptor.format == RGBA_8888,
+            alpha,
             layout,
             pixels,
         };
@@ -1427,6 +1433,20 @@ mod tests {
         assert!(!picture.alpha);
     }
 
+    #[test]
+    fn a_picture_in_a_format_left_to_gralloc_has_the_one_it_chose() {
+        let picture = Picture::of(&file(2, 1, IMPLEMENTATION_DEFINED, &[0x8000_0080, RED]));
+        let picture = picture.unwrap();
+        assert_eq!((picture.layout, picture.alpha), (Layout::Wide, true));
+        assert_eq!(picture.pixel(0, 0, Colors::of(0)), 0x8000_0080);
+        assert_eq!(picture.pixel(1, 0, Colors::of(0)), RED);
+        // `VIDEO_ENCODER`.
+        let video = file_for(0x33 | 1 << 16, 2, 2, IMPLEMENTATION_DEFINED, &[]);
+        let picture = Picture::of(&video).unwrap();
+        assert!(matches!(picture.layout, Layout::Video(_)));
+        assert!(!picture.alpha);
+    }
+
     /// A video's picture of `width` by `height`, in which each pixel's
     /// brightness is told by `bright`, and each pair's colours by `color`.
     fn video(
@@ -1510,13 +1530,24 @@ mod tests {
 
     /// A graphics buffer's file, with `pixels` in it.
     fn file(width: usize, height: usize, format: i32, pixels: &[u32]) -> Description {
+        file_for(0x33, width, height, format, pixels)
+    }
+
+    /// As [`file`], of a buffer for `usage`.
+    fn file_for(
+        usage: u64,
+        width: usize,
+        height: usize,
+        format: i32,
+        pixels: &[u32],
+    ) -> Description {
         let descriptor = Descriptor {
             name: b"test".to_vec(),
             width: i32::try_from(width).unwrap(),
             height: i32::try_from(height).unwrap(),
             layers: 1,
             format,
-            usage: 0x33,
+            usage,
             reserved: 0,
         };
         let buffer = Buffer::new(1, descriptor).unwrap();

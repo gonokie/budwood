@@ -7,6 +7,11 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ## [Unreleased]
 
+## [0.1.0-beta.2] - 2026-12-29
+
+Android and its apps no longer crash now and then with damaged memory. Quit the
+Android apps that are open before you update.
+
 ### Fixed
 
 - Programs no longer crash now and then because one sees another's memory. That
@@ -931,7 +936,8 @@ yet.
 - A program with more than 64 threads stops
   ([#37](https://github.com/gonokie/budwood/issues/37)).
 
-[Unreleased]: https://github.com/gonokie/budwood/compare/v0.1.0-beta.1...HEAD
+[Unreleased]: https://github.com/gonokie/budwood/compare/v0.1.0-beta.2...HEAD
+[0.1.0-beta.2]: https://github.com/gonokie/budwood/compare/v0.1.0-beta.1...v0.1.0-beta.2
 [0.1.0-beta.1]: https://github.com/gonokie/budwood/compare/v0.1.0-alpha.3...v0.1.0-beta.1
 [0.1.0-alpha.3]: https://github.com/gonokie/budwood/compare/v0.1.0-alpha.2...v0.1.0-alpha.3
 [0.1.0-alpha.2]: https://github.com/gonokie/budwood/compare/v0.1.0-alpha.1...v0.1.0-alpha.2

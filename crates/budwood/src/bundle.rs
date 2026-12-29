@@ -7,6 +7,7 @@
 
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
@@ -208,6 +209,13 @@ pub(crate) fn remove(root: &Path, package: &str) -> Result<(), String> {
     remove_from(&applications()?, root, package)
 }
 
+/// `root` as the apps made here name it: from the top, as macOS opens them
+/// elsewhere, and in one way only.
+fn whole(root: &Path) -> PathBuf {
+    let whole = root.canonicalize().or_else(|_| std::path::absolute(root));
+    whole.unwrap_or_else(|_| root.to_owned())
+}
+
 fn remove_from(directory: &Path, root: &Path, package: &str) -> Result<(), String> {
     let failed = |path: &Path, e| format!("cannot remove {}: {e}", path.display());
     let files = fs::read_dir(directory).map_err(|e| failed(directory, e))?;
@@ -226,7 +234,7 @@ fn remove_from(directory: &Path, root: &Path, package: &str) -> Result<(), Strin
 fn runs(path: &Path, root: &Path) -> bool {
     let arguments = split(&fs::read(path.join(ARGUMENTS)).unwrap_or_default());
     let mut pairs = arguments.windows(2);
-    pairs.any(|pair| pair[0] == "--root" && Path::new(&pair[1]) == root)
+    pairs.any(|pair| pair[0] == "--root" && whole(Path::new(&pair[1])) == whole(root))
 }
 
 /// What tells the budwood at `program` from others. The one in an app is as
@@ -274,6 +282,10 @@ fn made_in(
     package: &str,
     label: &Label,
 ) -> Result<PathBuf, String> {
+    let setup = &Setup {
+        root: whole(&setup.root),
+        ..setup.clone()
+    };
     let has = |path: &Path, file, what: &[u8]| fs::read(path.join(file)).is_ok_and(|is| is == what);
     let lacks = |path: &Path, file, is_known| is_known && !path.join(file).is_file();
     let name = file_name(&label.name, package);
@@ -341,6 +353,11 @@ pub(crate) fn make(
 /// it: it was made here.
 fn copy(file: &Path, new: &Path) -> io::Result<()> {
     fs::copy(file, new)?;
+    // macOS changes no marks of a file that its owner may not write to, as
+    // Homebrew's libraries are.
+    let mut mode = fs::metadata(new)?.permissions();
+    mode.set_mode(mode.mode() | 0o200);
+    fs::set_permissions(new, mode)?;
     let path = CString::new(new.as_os_str().as_bytes())?;
     // SAFETY: both strings end with a NUL.
     if unsafe { libc::removexattr(path.as_ptr(), DOWNLOADED.as_ptr(), 0) } == 0 {
@@ -433,7 +450,10 @@ mod tests {
         fs::create_dir_all(&directory).unwrap();
         let [file, new] = ["file", "new"].map(|name| directory.join(name));
         fs::write(&file, "what it has").unwrap();
+        // One nobody may write to, as Homebrew's are.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
         copy(&file, &new).expect("it needs no mark");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
         let mark = ["-w", "com.apple.quarantine", "0081;0;Safari;"].map(OsStr::new);
         run("/usr/bin/xattr", &[&mark[..], &[file.as_os_str()]].concat()).unwrap();
         let is_marked = |path: &Path| {
@@ -444,6 +464,7 @@ mod tests {
             )
             .is_ok()
         };
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
         copy(&file, &new).unwrap();
         assert_eq!((is_marked(&file), is_marked(&new)), (true, false));
         assert_eq!(fs::read(&new).unwrap(), b"what it has");
@@ -522,6 +543,21 @@ mod tests {
         assert_eq!((remove("/other", "a.b"), left()), (Ok(()), before));
         assert_eq!((remove("/other", "a.b_c"), left()), (Ok(()), before - 1));
         assert!(!made.exists());
+        // The Android may be named in another way.
+        let there = directory.join("root");
+        fs::create_dir(&there).unwrap();
+        let linked = directory.join("linked");
+        std::os::unix::fs::symlink(&there, &linked).unwrap();
+        let named = Setup {
+            root: linked.clone(),
+            ..Setup::default()
+        };
+        assert_eq!(has(&named).as_ref(), Ok(&made));
+        let arguments = split(&fs::read(made.join(ARGUMENTS)).unwrap());
+        assert_eq!(Path::new(&arguments[1]), there.canonicalize().unwrap());
+        assert_eq!(remove_from(&directory, &linked, "a.b_c"), Ok(()));
+        assert!(!made.exists());
+        assert!(whole(Path::new("not/there")).is_absolute());
         fs::remove_dir_all(&directory).unwrap();
     }
 }

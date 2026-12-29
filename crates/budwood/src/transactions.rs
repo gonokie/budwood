@@ -20,7 +20,7 @@
 //! to find the few parts that matter. Its layout is that of the image's
 //! `libgui.so` (`TransactionState` and `layer_state_t`).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -125,6 +125,8 @@ struct Aimed {
 /// A transaction, as far as budwood uses it.
 #[derive(Debug, Default)]
 struct Transaction {
+    /// The process that sent it.
+    pid: u32,
     /// Transactions with the same token are applied in order.
     token: Option<u32>,
     changes: Vec<Change>,
@@ -148,6 +150,8 @@ struct Reading<'a> {
     objects: &'a Objects,
     layers: &'a Layers,
     displays: &'a Displays,
+    /// Whose it is.
+    pid: u32,
 }
 
 impl Reading<'_> {
@@ -462,6 +466,7 @@ impl Reading<'_> {
         self.skip(merged.checked_mul(8)?)?;
         self.skip(4)?;
         Some(Transaction {
+            pid: self.pid,
             token,
             changes,
             turn,
@@ -530,6 +535,8 @@ struct News {
     done: Vec<u32>,
     /// Whom to tell that the windows are as their transaction says.
     reported: Vec<u32>,
+    /// Whether any layer went, as they do when a process ends.
+    let_go: bool,
 }
 
 /// An empty `Fence`, one that is over: its size, no files, and that number
@@ -624,8 +631,12 @@ struct State {
     packages: Option<u32>,
     /// Its service for power, until that is told to keep the screen on.
     power: Option<u32>,
-    /// What is in the buffers sent so far, by their IDs.
-    pictures: HashMap<i64, Arc<Picture>>,
+    /// The layers whose handles no program has any more, but which are in
+    /// others.
+    dead: BTreeSet<i32>,
+    /// What is in the buffers sent so far, by their IDs, and the process that
+    /// sent each and will say when to forget it, if it does not end before.
+    pictures: HashMap<i64, (u32, Arc<Picture>)>,
     /// Whether the next refresh will apply what waits.
     due: bool,
     /// The layers that are windows.
@@ -740,8 +751,9 @@ impl State {
                         .get(&change.layer)
                         .is_some_and(|l| l.backpressure)
             });
-            if early || held.contains(&transaction.token) {
-                held.insert(transaction.token);
+            let in_order = transaction.token.is_some_and(|token| held.contains(&token));
+            if early || in_order {
+                held.extend(transaction.token);
                 self.waiting.push_back(transaction);
                 continue;
             }
@@ -757,7 +769,48 @@ impl State {
         for (listener, stats) in told {
             news.complete(listener, stats, time, period);
         }
+        self.dead.extend(layers.take_dead());
+        self.let_go(&mut news);
         news
+    }
+
+    /// Lets go of the layers that no program can change or show any more: those
+    /// whose handles are gone, and that are in no other.
+    fn let_go(&mut self, news: &mut News) {
+        if self.dead.is_empty() {
+            return;
+        }
+        // Another layer's change that waits may yet put one in it.
+        let changes = self.waiting.iter().flat_map(|waiting| &waiting.changes);
+        let named = |change: &Change| {
+            let place = &change.place;
+            [Some(change.layer), place.parent, place.relative]
+        };
+        let waits: HashSet<i32> = changes.flat_map(named).flatten().collect();
+        // Those in one that goes may be the next.
+        loop {
+            let goes = |id: &i32| !waits.contains(id) && self.scene.is_alone(*id);
+            let gone: Vec<i32> = self.dead.iter().copied().filter(goes).collect();
+            if gone.is_empty() {
+                return;
+            }
+            news.let_go = true;
+            for id in gone {
+                self.dead.remove(&id);
+                self.scene.remove(id);
+                let window = self.windows.remove(&id);
+                news.done
+                    .extend(window.iter().flat_map(WindowInfo::handles));
+                if let Some(mut layer) = self.layers.remove(&id) {
+                    layer.show(None, news);
+                }
+            }
+        }
+    }
+
+    /// Forgets the pictures that the processes `gone` sent.
+    fn forget_pictures(&mut self, gone: &HashSet<u32>) {
+        self.pictures.retain(|_, (pid, _)| !gone.contains(pid));
     }
 
     fn apply(
@@ -808,9 +861,13 @@ impl State {
                     // Sent whole once, and then by its ID.
                     match &buffer.picture {
                         Some(picture) => {
-                            self.pictures.insert(buffer.id, Arc::clone(picture));
+                            let sent = (transaction.pid, Arc::clone(picture));
+                            self.pictures.insert(buffer.id, sent);
                         }
-                        None => buffer.picture = self.pictures.get(&buffer.id).cloned(),
+                        None => {
+                            let known = self.pictures.get(&buffer.id);
+                            buffer.picture = known.map(|(_, picture)| Arc::clone(picture));
+                        }
                     }
                 }
                 layer.show(buffer, news);
@@ -1117,6 +1174,21 @@ impl Composer {
         }
         self.ask_permissions(&callbacks);
         callbacks.send(news.calls, &news.done);
+        if news.let_go {
+            let senders: HashSet<u32> = {
+                let state = lock(&self.state);
+                state.pictures.values().map(|&(pid, _)| pid).collect()
+            };
+            // Asked with the state unlocked, as above. A process sends nothing
+            // after it ended.
+            let gone: HashSet<u32> = senders
+                .into_iter()
+                .filter(|&pid| !callbacks.is_there(pid))
+                .collect();
+            if !gone.is_empty() {
+                lock(&self.state).forget_pictures(&gone);
+            }
+        }
         // Before the next refresh, so before a buffer in it is given back.
         for (screen, (frame, size, turn)) in frames {
             let side = |side: i32| usize::try_from(side).unwrap_or(0);
@@ -1242,7 +1314,7 @@ impl HostService for Transactions {
         code: u32,
         data: &[u8],
         objects: &Objects,
-        _sender: Sender,
+        sender: Sender,
     ) -> Result<Parcel, i32> {
         if code != SET_TRANSACTION_STATE {
             return Err(UNKNOWN_TRANSACTION);
@@ -1252,6 +1324,7 @@ impl HostService for Transactions {
             objects,
             layers: &self.composer.layers,
             displays: &self.composer.displays,
+            pid: sender.pid,
         };
         let Some(transaction) = reading.transaction() else {
             if !self.warned.swap(true, Ordering::Relaxed) {
@@ -1541,6 +1614,7 @@ mod tests {
                 objects: &self.objects,
                 layers: &self.layers,
                 displays: &self.displays,
+                pid: SENDER.pid,
             };
             let read = reading.transaction()?;
             assert_eq!(reading.data.at(), self.p.data().len(), "all of it");
@@ -1599,8 +1673,7 @@ mod tests {
     /// with which code, and the handles let go of.
     fn refresh(state: &mut State, transactions: Vec<Transaction>) -> (Vec<(u32, u32)>, Vec<u32>) {
         let layers = Layers::default();
-        layers.add(None, 0);
-        layers.add(None, 0);
+        let _held = [layers.add(None, 0), layers.add(None, 0)];
         state.waiting.extend(transactions);
         let mut news = state.refresh(TIME, PERIOD, &layers);
         news.done.sort_unstable();
@@ -1706,6 +1779,7 @@ mod tests {
                     objects: &parcel.objects,
                     layers: &parcel.layers,
                     displays: &parcel.displays,
+                    pid: SENDER.pid,
                 };
                 assert!(reading.transaction().is_none(), "{len}");
             }
@@ -1783,8 +1857,7 @@ mod tests {
     #[test]
     fn listeners_are_told_what_was_shown_and_when() {
         let layers = Layers::default();
-        layers.add(None, 0);
-        layers.add(None, 0);
+        let _held = [layers.add(None, 0), layers.add(None, 0)];
         let mut state = State::default();
         let both = |layer| Change {
             layer,
@@ -1902,7 +1975,7 @@ mod tests {
     #[test]
     fn a_call_is_taken_and_applied_at_the_next_refreshes() {
         let layers = Arc::new(Layers::default());
-        layers.add(None, 0);
+        let _held = layers.add(None, 0);
         let screen = Arc::new(Seen::default());
         let service = Transactions::new(
             layers,
@@ -1971,7 +2044,7 @@ mod tests {
     #[test]
     fn a_buffer_is_sent_whole_once_and_then_named() {
         let layers = Layers::default();
-        layers.add(None, 0);
+        let _held = layers.add(None, 0);
         let mut state = State::default();
         let refresh = |state: &mut State, buffer, forgotten| {
             state.waiting.push_back(Transaction {
@@ -1992,6 +2065,94 @@ mod tests {
         // Forgotten, it is still shown, and then no more.
         assert_eq!(refresh(&mut state, buffer(5, 4), vec![5]), 1);
         assert_eq!(refresh(&mut state, buffer(5, 5), Vec::new()), 0);
+    }
+
+    #[test]
+    fn layers_go_once_nothing_can_show_them() {
+        let layers = Layers::default();
+        let (outer, outer_handle) = layers.add(None, 0).unwrap();
+        let (inner, inner_handle) = layers.add(Some(&outer_handle), 0).unwrap();
+        let picture = Some(Arc::new(Picture::test(2, 2, &[u32::MAX; 4])));
+        let mut state = State::default();
+        let shown = Change {
+            layer: inner,
+            window: Some(Some(WindowInfo::with_token(40))),
+            ..shows(Buffer {
+                picture,
+                ..buffer(5, 1)
+            })
+        };
+        let refresh = |state: &mut State, sent: Vec<Transaction>| {
+            state.waiting.extend(sent);
+            let news = state.refresh(TIME, PERIOD, &layers);
+            let calls: Vec<_> = news.calls.iter().map(|&(to, code, _)| (to, code)).collect();
+            let there = [outer, inner].map(|id| state.scene.size_of(id).is_some());
+            (calls, news.done, news.let_go, there)
+        };
+        let nothing = |there| (vec![], vec![], false, there);
+        let told = refresh(&mut state, vec![with(vec![shown])]);
+        assert_eq!(told, (vec![], vec![30], false, [true; 2]));
+        // It is still shown, as it is in one that a program has.
+        drop(inner_handle);
+        assert_eq!(refresh(&mut state, vec![]), nothing([true; 2]));
+        // A change that waits puts another in the first.
+        drop(outer_handle);
+        let shows_twice = || {
+            let pressed = Place {
+                flags: ENABLE_BACKPRESSURE,
+                mask: ENABLE_BACKPRESSURE,
+                ..Place::default()
+            };
+            let named = |frame, parent| {
+                let mut change = shows(buffer(frame, frame));
+                (change.layer, change.what) = (9, FLAGS_CHANGED);
+                change.place = Place { parent, ..pressed };
+                let mut sent = with(vec![change]);
+                sent.token = None;
+                sent
+            };
+            vec![named(1, None), named(2, Some(outer))]
+        };
+        let (_, _, let_go, there) = refresh(&mut state, shows_twice());
+        assert_eq!((let_go, there, state.waiting.len()), (false, [true; 2], 1));
+        // Then both go, with the buffer and the window.
+        let (calls, mut done, let_go, there) = refresh(&mut state, vec![]);
+        done.sort_unstable();
+        assert_eq!(calls, [(20, 2), (20, 2)]);
+        assert_eq!((done, let_go), (vec![20, 20, 40], true));
+        assert_eq!(there, [false; 2]);
+        assert!(state.windows.is_empty() && state.dead.is_empty());
+        assert!(!state.layers.contains_key(&inner));
+        assert_eq!(refresh(&mut state, vec![]), nothing([false; 2]));
+        // What was in it is known until its process ends.
+        state.forget_pictures(&HashSet::from([SENDER.pid]));
+        assert!(state.pictures.contains_key(&5));
+        state.forget_pictures(&HashSet::from([0]));
+        assert!(state.pictures.is_empty());
+    }
+
+    #[test]
+    fn a_transaction_with_no_token_holds_no_other() {
+        let mut state = State::default();
+        let pressed = |frame| Change {
+            what: ALL,
+            place: Place {
+                flags: ENABLE_BACKPRESSURE,
+                mask: ENABLE_BACKPRESSURE,
+                ..Place::default()
+            },
+            ..shows(buffer(frame, frame))
+        };
+        let mut all: Vec<_> = [1, 2].map(|frame| with(vec![pressed(frame)])).into();
+        all.push(Transaction {
+            listeners: vec![listener(50, 1)],
+            ..Transaction::default()
+        });
+        for sent in &mut all {
+            sent.token = None;
+        }
+        let (calls, _) = refresh(&mut state, all);
+        assert_eq!((calls, state.waiting.len()), (vec![(50, 1)], 1));
     }
 
     #[test]
@@ -2137,8 +2298,7 @@ mod tests {
     #[test]
     fn who_listens_is_told_where_the_windows_are() {
         let layers = Layers::default();
-        layers.add(None, 0);
-        layers.add(None, 0);
+        let _held = [layers.add(None, 0), layers.add(None, 0)];
         let mut state = State::default();
         let window = WindowInfo::with_token;
         // At a refresh: the calls, each to whom and with which code, and the

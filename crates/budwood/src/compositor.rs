@@ -41,7 +41,8 @@
 //! their defaults, so the replies give only the fields up to the last one
 //! that matters.
 
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use lx::binder::Sender;
 use lx::binder::host::{BAD_VALUE, HostService, Objects, UNKNOWN_TRANSACTION};
@@ -368,15 +369,16 @@ fn named(displays: &Displays, code: u32, data: &[u8], objects: &Objects) -> Name
         GET_PHYSICAL_DISPLAY_TOKEN | GET_STATIC_DISPLAY_INFO | GET_DYNAMIC_DISPLAY_INFO_FROM_ID => {
             args.i64().map_or(Named::First, |id| displays.with_id(id))
         }
-        GET_DYNAMIC_DISPLAY_INFO_FROM_TOKEN | SET_POWER_MODE | GET_DESIRED_DISPLAY_MODE_SPECS => {
-            displays.at(objects, args.at())
-        }
+        GET_DYNAMIC_DISPLAY_INFO_FROM_TOKEN
+        | SET_POWER_MODE
+        | GET_DISPLAY_STATS
+        | GET_DESIRED_DISPLAY_MODE_SPECS => displays.at(objects, args.at()),
         _ => Named::First,
     }
 }
 
 /// Answers a call that means `other`.
-fn call_other(other: &Other, code: u32, data: &[u8]) -> Result<Parcel, i32> {
+fn call_other(other: &Other, vsync: &Vsync, code: u32, data: &[u8]) -> Result<Parcel, i32> {
     let (display, mode) = other.now();
     match code {
         GET_PHYSICAL_DISPLAY_TOKEN => Parcel::ok(|r| {
@@ -384,6 +386,7 @@ fn call_other(other: &Other, code: u32, data: &[u8]) -> Result<Parcel, i32> {
         }),
         GET_STATIC_DISPLAY_INFO => present(|p| display.write_static(EXTERNAL, p)),
         GET_DESIRED_DISPLAY_MODE_SPECS => present(|p| display.write_specs(mode, p)),
+        GET_DISPLAY_STATS => present(|p| display.write_stats(vsync, p)),
         SET_POWER_MODE => {
             let on = power_mode(data).ok_or(BAD_VALUE)? != POWER_OFF;
             other.screen.light(on);
@@ -407,7 +410,7 @@ impl HostService for Compositor {
     ) -> Result<Parcel, i32> {
         match named(&self.displays, code, data, objects) {
             Named::First => {}
-            Named::Other(other) => return call_other(&other, code, data),
+            Named::Other(other) => return call_other(&other, &self.vsync, code, data),
             // Android hears that it went, if it has not yet.
             Named::Gone if code == GET_PHYSICAL_DISPLAY_TOKEN => {
                 return Parcel::ok(|r| {
@@ -516,7 +519,7 @@ impl HostService for Compositor {
     }
 }
 
-/// The layers: their handles, the first of them layer 1's.
+/// The layers: the handles that programs have.
 #[derive(Debug, Default)]
 pub(crate) struct Layers(Mutex<Made>);
 
@@ -527,7 +530,11 @@ struct Made {
     listened: i64,
     /// Those who no longer are, for each time they were ([`Layers::take_gone`]).
     gone: Vec<u32>,
-    handles: Vec<Arc<dyn HostService>>,
+    /// By the layers' IDs. A layer whose handle no program has any more is not
+    /// here, or soon will not be ([`Layers::take_dead`]).
+    handles: BTreeMap<i32, Weak<dyn HostService>>,
+    /// How many layers were made so far. The last has that ID.
+    made: i32,
     /// Those nobody asked about yet ([`Layers::take_new`]).
     new: Vec<NewLayer>,
 }
@@ -540,6 +547,14 @@ pub(crate) struct NewLayer {
     pub(crate) hidden: bool,
     /// Whether it has a colour of its own to show.
     pub(crate) color: bool,
+}
+
+impl Made {
+    fn id_of(&self, service: &Arc<dyn HostService>) -> Option<i32> {
+        let is_its = |handle: &Weak<_>| std::ptr::addr_eq(handle.as_ptr(), Arc::as_ptr(service));
+        let mut handles = self.handles.iter();
+        handles.find_map(|(&id, handle)| is_its(handle).then_some(id))
+    }
 }
 
 impl Layers {
@@ -556,22 +571,19 @@ impl Layers {
         flags: i32,
     ) -> Option<(i32, Arc<dyn HostService>)> {
         let mut layers = self.lock();
-        let id = |index: usize| i32::try_from(index + 1).expect("few layers");
         let parent = match parent {
-            Some(parent) => {
-                let index = layers.handles.iter().position(|h| Arc::ptr_eq(h, parent))?;
-                Some(id(index))
-            }
+            Some(parent) => Some(layers.id_of(parent)?),
             None => None,
         };
+        layers.made = layers.made.checked_add(1).expect("fewer layers");
         let new = NewLayer {
-            id: id(layers.handles.len()),
+            id: layers.made,
             parent,
             hidden: flags & HIDDEN != 0,
             color: flags & FX_SURFACE_MASK == FX_SURFACE_EFFECT && flags & NO_COLOR_FILL == 0,
         };
         let handle: Arc<dyn HostService> = Arc::new(Token);
-        layers.handles.push(Arc::clone(&handle));
+        layers.handles.insert(new.id, Arc::downgrade(&handle));
         layers.new.push(new);
         Some((new.id, handle))
     }
@@ -579,6 +591,20 @@ impl Layers {
     /// The layers made since this was last asked, in order.
     pub(crate) fn take_new(&self) -> Vec<NewLayer> {
         std::mem::take(&mut self.lock().new)
+    }
+
+    /// The layers whose handles no program has any more, since this was last
+    /// asked. One that is being told of in a call is not among them yet.
+    pub(crate) fn take_dead(&self) -> Vec<i32> {
+        let mut dead = Vec::new();
+        self.lock().handles.retain(|&id, handle| {
+            let lives = handle.strong_count() > 0;
+            if !lives {
+                dead.push(id);
+            }
+            lives
+        });
+        dead
     }
 
     /// Adds `listener`, a handle, to those who are told of windows, and gives
@@ -616,18 +642,12 @@ impl Layers {
 
     /// The ID of the layer whose handle `service` is, if one's.
     pub(crate) fn id_of(&self, service: &Arc<dyn HostService>) -> Option<i32> {
-        let index = self
-            .lock()
-            .handles
-            .iter()
-            .position(|h| Arc::ptr_eq(h, service))?;
-        i32::try_from(index + 1).ok()
+        self.lock().id_of(service)
     }
 
-    /// The handle of layer `id`, if there is one.
+    /// The handle of layer `id`, if a program has it.
     pub(crate) fn handle(&self, id: i32) -> Option<Arc<dyn HostService>> {
-        let index = usize::try_from(id).ok()?.checked_sub(1)?;
-        self.lock().handles.get(index).cloned()
+        self.lock().handles.get(&id)?.upgrade()
     }
 }
 
@@ -878,6 +898,11 @@ mod tests {
         compositor.displays().resize(id, (800, 600));
         assert_eq!((by_id()[0], &by_id()[3..5]), (2, &[800, 600][..]));
         assert_eq!(mode(ask_token(14)), by_id());
+        // When it refreshes, as the first says of itself.
+        assert_eq!(
+            ask_token(10).unwrap().len(),
+            call(&compositor, 10).unwrap().len()
+        );
         let specs = words_of(&ask_token(47).unwrap());
         assert_eq!(specs[3], 2, "the mode it is to have");
         // Its power is its own.
@@ -900,8 +925,12 @@ mod tests {
         for (code, id) in [(4, 1), (5, 2)] {
             let reply = client.call(code, &[], SENDER).unwrap();
             assert_eq!(reply.data()[..4], [0; 4]);
-            assert_eq!(reply.into_parts().1, [12], "a handle");
             assert!(layers.handle(id).is_some());
+            assert_eq!(reply.into_parts().1, [12], "a handle");
+            // Nobody has it any more.
+            assert!(layers.handle(id).is_none());
+            assert_eq!(layers.take_dead(), [id]);
+            assert_eq!(layers.take_dead(), [0; 0], "it is said once");
         }
     }
 

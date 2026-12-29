@@ -21,7 +21,7 @@ use crate::apps::{
 };
 use crate::bundle::Setup;
 use crate::compositor::Display;
-use crate::input::{Button, FIRST, Input};
+use crate::input::{Button, CAPS_LOCK, FIRST, Input};
 use crate::link::{Link, Message, PROTOCOL, talk};
 use crate::permissions::Permission;
 use crate::port::Named;
@@ -221,6 +221,11 @@ impl Input for Far {
     }
 
     fn key(&self, code: u16, down: bool) {
+        if code == CAPS_LOCK {
+            // Another program's window may have changed it since.
+            self.say(Message::Key { code, down });
+            return;
+        }
         let mut keys = lock(&self.keys);
         let changed = if down {
             keys.insert(code)

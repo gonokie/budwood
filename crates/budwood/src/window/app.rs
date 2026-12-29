@@ -84,6 +84,7 @@ struct App {
     dots: f64,
     hertz: u16,
     id: OnceLock<i64>,
+    /// Locked while the layer gets another picture, whoever draws them.
     frames: Mutex<Frames>,
     /// How far Android turned the display.
     turn: AtomicI32,
@@ -282,6 +283,7 @@ pub(super) fn hertz() -> u16 {
 pub(super) fn present(picture: Option<&Surface>, turn: Turn, filled: bool) {
     if let Some(app) = open_ones().first() {
         if let Some(picture) = picture {
+            let _frames = lock(&app.frames);
             picture.show(app.layer);
         }
         app.showed(turn, filled);
@@ -554,20 +556,15 @@ pub(super) fn rotate() -> bool {
     app.is_some() || is_alone()
 }
 
-/// What the app whose window is used shows: its name, and the picture's pixels
-/// and size, unless it shows nothing. None if no app's is used.
-pub(super) fn picture() -> Option<(String, Option<Pixels>)> {
+/// The name of the app whose window is used, and what copies what it shows,
+/// unless it shows nothing. None if no app's is used. The copy is not for the
+/// main thread, which the one that shows frames may wait for.
+pub(super) fn picture() -> Option<(String, impl FnOnce() -> Option<Pixels> + Send)> {
     let mac = send!(class(c"NSApplication"), c"sharedApplication"; Id);
     let used = of(send!(mac, c"keyWindow"; Id));
     let app = used.or_else(|| open_ones().first().filter(|_| is_alone()).cloned())?;
-    let shown = send!(app.layer, c"contents"; Id);
-    let pixels = (!shown.is_null() && app.filled.load(Ordering::Relaxed)).then(|| copy(shown));
-    let pixels = pixels.flatten();
-    if pixels.is_some() {
-        blink(app.layer);
-    }
     let name = lock(&app.label).name.clone();
-    Some((name, pixels))
+    Some((name, move || app.picture()))
 }
 
 /// Has all windows be of `size`, now and from now on.
@@ -1046,6 +1043,21 @@ impl Screen for App {
 }
 
 impl App {
+    /// The pixels and the size of what it shows, if that is anything. It blinks
+    /// as a camera does.
+    fn picture(&self) -> Option<Pixels> {
+        let pixels = pooled(|| {
+            // The layer keeps what it shows, and nothing draws in that, until
+            // it gets another.
+            let _frames = lock(&self.frames);
+            let shown = send!(self.layer, c"contents"; Id);
+            let shows = !shown.is_null() && self.filled.load(Ordering::Relaxed);
+            shows.then(|| copy(shown)).flatten()
+        })?;
+        blink(self.layer);
+        Some(pixels)
+    }
+
     /// It shows something else, turned by `turn`: anything, if it `fills`.
     fn showed(&self, turn: Turn, fills: bool) {
         let before = self.turn.swap(turn.rotation(), Ordering::Relaxed);

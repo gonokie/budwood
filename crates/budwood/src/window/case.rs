@@ -134,12 +134,17 @@ impl Case {
         let clear = send!(class(c"NSColor"), c"clearColor"; Id);
         send!(window, c"setBackgroundColor:", clear => Id; ());
         send!(window, c"setOpaque:", false => bool; ());
+        let (bar, screen) = (bar_ground(content), view(content));
+        for part in [body, glass, bar, screen] {
+            // What it is in has it now, and goes with the window.
+            send!(part, c"release"; ());
+        }
         Self {
             window,
-            bar: bar_ground(content),
+            bar,
             body,
             glass,
-            screen: view(content),
+            screen,
         }
     }
 

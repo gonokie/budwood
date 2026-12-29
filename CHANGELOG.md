@@ -16,6 +16,9 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Fixed
 
+- `/sys/devices/system/cpu` can be listed, and says of each CPU how slow it gets
+  and which others it belongs with, which game engines ask
+  ([#592](https://github.com/gonokie/budwood/issues/592)).
 - A thread that waits for another with `sched_yield`, as those of games do, lets
   it run at once rather than after up to 5 ms, if more threads want to run than
   the Mac has CPUs ([#592](https://github.com/gonokie/budwood/issues/592)).

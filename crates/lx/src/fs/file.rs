@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use super::ids::IdMap;
 use super::owner::{READ, with_mode};
 use super::path::Resolved;
+use crate::cpus::CpuListing;
 use crate::errno::Errno;
 use crate::fuse::Opened;
 use crate::platform::XattrTarget;
@@ -239,6 +240,8 @@ pub enum Listing {
     Process(u32),
     /// `/proc/<pid>/task/<tid>`.
     Thread,
+    /// `/sys/devices/system/cpu`, or one in it.
+    Cpu(CpuListing),
 }
 
 /// `d_type` values (the same on Linux and macOS).
@@ -654,7 +657,7 @@ impl OpenFile {
         let host = opened.map_err(io)?;
         let mode = match listing {
             Listing::Fds => 0o500,
-            Listing::Threads(_) | Listing::Process(_) | Listing::Thread => 0o555,
+            Listing::Threads(_) | Listing::Process(_) | Listing::Thread | Listing::Cpu(_) => 0o555,
         };
         host.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))
             .map_err(io)?;

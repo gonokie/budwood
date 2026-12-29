@@ -9,6 +9,10 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Fixed
 
+- A Mac app can be made of an Android app again when the Vulkan library is one
+  that may not be written to, as Homebrew's is, and it opens and is removed
+  however the Android's folder was named
+  ([#581](https://github.com/gonokie/budwood/issues/581)).
 - Android tells budwood of a change to its tasks once, not once for every app
   opened so far ([#558](https://github.com/gonokie/budwood/issues/558)).
 - Pictures whose format an app leaves to Android are shown

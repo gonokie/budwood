@@ -109,18 +109,24 @@ impl Limits {
 }
 
 impl Process {
-    /// `getrusage(who, usage)`. Every guest thread runs on a host thread of
-    /// its own, but lx keeps no CPU time per process: the calling thread's
-    /// host CPU time stands for the process's and its own, as user time,
-    /// and children (whose times nothing gathers) have used none. The other
+    /// `getrusage(who, usage)`: CPU time, all of it as user time, and the most
+    /// memory the process had. Nothing gathers what children used. The other
     /// fields are 0.
     pub(super) fn sys_getrusage(&mut self, who: u64, usage: u64) -> SysResult {
+        let time = self.cpu_time();
+        time.count();
         let used = match who {
-            RUSAGE_SELF | RUSAGE_THREAD => thread_cpu_time(),
+            RUSAGE_SELF => time.process(),
+            RUSAGE_THREAD => time.thread(),
             RUSAGE_CHILDREN => std::time::Duration::ZERO,
             _ => return Err(Errno::EINVAL.into()),
         };
-        self.mm.write_user(usage, &encode_rusage(used))?;
+        let most = if who == RUSAGE_CHILDREN {
+            0
+        } else {
+            self.mm.peak_resident_bytes()
+        };
+        self.mm.write_user(usage, &encode_rusage(used, most))?;
         Ok(0)
     }
 
@@ -189,27 +195,13 @@ impl Process {
     }
 }
 
-/// The calling host thread's CPU time.
-fn thread_cpu_time() -> std::time::Duration {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid timespec to fill.
-    let ok = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut ts) } == 0;
-    if !ok {
-        return std::time::Duration::ZERO;
-    }
-    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
-    let nanos = u32::try_from(ts.tv_nsec).unwrap_or(0);
-    std::time::Duration::new(secs, nanos)
-}
-
-/// A `struct rusage` with `user` as its user time and nothing else.
-fn encode_rusage(user: std::time::Duration) -> [u8; RUSAGE_SIZE] {
+/// A `struct rusage` with `user` as its user time, `most` bytes of memory at
+/// most, and nothing else.
+fn encode_rusage(user: std::time::Duration, most: u64) -> [u8; RUSAGE_SIZE] {
     let mut out = [0u8; RUSAGE_SIZE];
     out[0..8].copy_from_slice(&user.as_secs().to_le_bytes());
     out[8..16].copy_from_slice(&u64::from(user.subsec_micros()).to_le_bytes());
+    out[32..40].copy_from_slice(&(most / 1024).to_le_bytes());
     out
 }
 
@@ -225,26 +217,28 @@ mod tests {
         Limit::decode(bytes)
     }
 
-    /// The user time a `struct rusage` at `addr` holds, after checking the
-    /// rest is 0.
-    fn user_time(p: &mut Process, addr: u64) -> std::time::Duration {
+    /// The user time a `struct rusage` at `addr` holds, and the most memory in
+    /// KiB, after checking the rest is 0.
+    fn used(p: &mut Process, addr: u64) -> (std::time::Duration, u64) {
         let mut bytes = [0u8; RUSAGE_SIZE];
         p.mm.read_user(addr, &mut bytes).unwrap();
-        assert!(bytes[16..].iter().all(|&b| b == 0), "only the user time");
+        assert!(bytes[16..32].iter().chain(&bytes[40..]).all(|&b| b == 0));
         let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
         assert!(word(8) < 1_000_000, "microseconds");
-        std::time::Duration::from_secs(word(0)) + std::time::Duration::from_micros(word(8))
+        let time =
+            std::time::Duration::from_secs(word(0)) + std::time::Duration::from_micros(word(8));
+        (time, word(32))
     }
 
     #[test]
-    fn rusage_reports_the_threads_cpu_time() {
+    fn rusage_reports_cpu_time_and_memory() {
         let (mut p, scratch) = process();
         p.mm.write_user(scratch, &[0xff; RUSAGE_SIZE + 8]).unwrap();
         assert_eq!(
             p.syscall(nr::GETRUSAGE, [RUSAGE_CHILDREN, scratch, 0, 0, 0, 0]),
             ret(0)
         );
-        assert_eq!(user_time(&mut p, scratch), std::time::Duration::ZERO);
+        assert_eq!(used(&mut p, scratch), (std::time::Duration::ZERO, 0));
         let mut after = [0u8; 8];
         p.mm.read_user(scratch + RUSAGE_SIZE as u64, &mut after)
             .unwrap();
@@ -257,12 +251,35 @@ mod tests {
         }
         for who in [RUSAGE_SELF, RUSAGE_THREAD] {
             assert_eq!(p.syscall(nr::GETRUSAGE, [who, scratch, 0, 0, 0, 0]), ret(0));
-            let used = user_time(&mut p, scratch);
+            let (used, most) = used(&mut p, scratch);
+            assert_eq!(most, p.mm.peak_resident_bytes() / 1024);
+            assert!(most > 0);
             assert!(
                 used >= std::time::Duration::from_millis(5),
                 "{who}: {used:?}"
             );
-            assert!(used <= thread_cpu_time(), "{who}: {used:?}");
+            let host = crate::clock::now(libc::CLOCK_THREAD_CPUTIME_ID);
+            assert!(used <= host, "{who}: {used:?}");
+        }
+        // Another thread, new, has used little; the process as much as before.
+        let before = p.cpu_time().process();
+        let worker = p.add_thread(0);
+        p.switch_to(worker);
+        for (who, is_all) in [(RUSAGE_THREAD, false), (RUSAGE_SELF, true)] {
+            assert_eq!(p.syscall(nr::GETRUSAGE, [who, scratch, 0, 0, 0, 0]), ret(0));
+            let (used, _) = used(&mut p, scratch);
+            assert_eq!(used + std::time::Duration::from_micros(1) >= before, is_all);
+        }
+        for (clock, is_all) in [(3, false), (2, true)] {
+            assert_eq!(
+                p.syscall(nr::CLOCK_GETTIME, [clock, scratch, 0, 0, 0, 0]),
+                ret(0)
+            );
+            let mut bytes = [0; 16];
+            p.mm.read_user(scratch, &mut bytes).unwrap();
+            let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            let time = std::time::Duration::new(word(0), u32::try_from(word(8)).unwrap());
+            assert_eq!(time >= before, is_all, "{clock}: {time:?}");
         }
         assert_eq!(
             p.syscall(nr::GETRUSAGE, [2, scratch, 0, 0, 0, 0]),
@@ -276,10 +293,11 @@ mod tests {
 
     #[test]
     fn rusage_encodes_seconds_and_microseconds() {
-        let bytes = encode_rusage(std::time::Duration::new(3, 456_789_123));
+        let bytes = encode_rusage(std::time::Duration::new(3, 456_789_123), 5 << 20);
         assert_eq!(bytes[0..8], 3u64.to_le_bytes());
         assert_eq!(bytes[8..16], 456_789u64.to_le_bytes());
-        assert!(bytes[16..].iter().all(|&b| b == 0));
+        assert_eq!(bytes[32..40], 5120u64.to_le_bytes(), "in KiB");
+        assert!(bytes[16..32].iter().chain(&bytes[40..]).all(|&b| b == 0));
     }
 
     #[test]

@@ -1346,6 +1346,50 @@ static int many_threads(void) {
     return 0;
 }
 
+#define CLOCK_PROCESS_CPUTIME_ID 2
+#define CLOCK_THREAD_CPUTIME_ID 3
+#define COUNTED 24
+#define COUNTINGS 300
+
+static u64 cpu_time(int clock) {
+    struct timespec now = {0};
+    CHECK(syscall2(NR_clock_gettime, clock, (i64)&now) == 0);
+    return (u64)now.sec * NSEC + (u64)now.nsec;
+}
+
+static volatile u64 counted_by_all;
+
+static int counted(void *arg) {
+    (void)arg;
+    u64 before = 0, all = 0;
+    u64 start = cpu_time(CLOCK_MONOTONIC);
+    for (int i = 0; i < COUNTINGS; i++) {
+        for (volatile int spun = 0; spun < 2000; spun++) {}
+        /* Another thread runs on this CPU then, and this one maybe on another. */
+        struct timespec nap = {0, 20 * 1000};
+        syscall2(NR_nanosleep, (i64)&nap, 0);
+        u64 own = cpu_time(CLOCK_THREAD_CPUTIME_ID);
+        u64 now = cpu_time(CLOCK_PROCESS_CPUTIME_ID);
+        CHECK(own > before && now > all && now >= own);
+        before = own;
+        all = now;
+    }
+    /* Not the time of others. */
+    CHECK(before <= cpu_time(CLOCK_MONOTONIC) - start);
+    __atomic_fetch_add(&counted_by_all, before, __ATOMIC_RELAXED);
+    return 0;
+}
+
+/* A thread's CPU time only grows, and is its own, on whichever CPU it runs. */
+static int cpu_times(void) {
+    struct thread threads[COUNTED] = {0};
+    for (int i = 0; i < COUNTED; i++) spawn(&threads[i], counted, 0);
+    for (int i = 0; i < COUNTED; i++) join(&threads[i]);
+    CHECK(cpu_time(CLOCK_PROCESS_CPUTIME_ID) >= counted_by_all);
+    put("counted apart\n");
+    return 0;
+}
+
 #define NR_membarrier 283
 #define MEMBARRIER_CMD_GLOBAL 1
 #define MEMBARRIER_CMD_PRIVATE_EXPEDITED (1 << 3)
@@ -1625,6 +1669,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "restart")) return restart();
     if (str_eq(what, "userfaultfd")) return userfaults();
     if (str_eq(what, "many-threads")) return many_threads();
+    if (str_eq(what, "cpu-times")) return cpu_times();
     if (str_eq(what, "membarrier")) return membarrier_test();
     if (str_eq(what, "bind-dev-socket")) return bind_dev_socket();
     if (str_eq(what, "copied-pages")) return copied_pages();

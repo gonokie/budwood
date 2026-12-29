@@ -9,6 +9,9 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Fixed
 
+- The CPU time of a thread is its own and never goes back, that of a process is
+  the sum of its threads', and `getrusage` says how much memory was used at most
+  ([#589](https://github.com/gonokie/budwood/issues/589)).
 - `/proc` says who traces a thread, which group and session a process is in, and
   what the kernel can do as it is now; any thread of a process names it to
   `process_vm_readv` and `process_vm_writev`

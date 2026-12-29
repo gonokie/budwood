@@ -27,6 +27,8 @@ const MAP_FAILED: i32 = -5;
 const EXTENSION_NOT_PRESENT: i32 = -7;
 /// `VK_ERROR_INVALID_EXTERNAL_HANDLE`.
 const INVALID_HANDLE: i32 = -1_000_072_003;
+/// `VK_ERROR_FORMAT_NOT_SUPPORTED`.
+const FORMAT_NOT_SUPPORTED: i32 = -11;
 /// `VK_ERROR_UNKNOWN`: what a call gets that Vulkan leaves undefined.
 const UNKNOWN: i32 = -13;
 
@@ -210,6 +212,9 @@ pub struct Driver {
     /// The hardware buffers whose memory the program has as Vulkan's, by its
     /// `VkDeviceMemory`.
     imports: HashMap<u64, Box<dyn HostMemory>>,
+    /// The formats of the images whose program knows them only as external
+    /// ones, by the image.
+    formats: HashMap<u64, u32>,
     /// How each template of descriptors lays them out, by its
     /// `VkDescriptorUpdateTemplate`.
     templates: HashMap<u64, Vec<template::Entry>>,
@@ -236,6 +241,7 @@ impl Driver {
             shared: HashMap::new(),
             buffers: HashMap::new(),
             imports: HashMap::new(),
+            formats: HashMap::new(),
             templates: HashMap::new(),
             wait: None,
             builds: HashMap::new(),
@@ -427,6 +433,19 @@ impl Driver {
             }
             _ => (0, None),
         };
+        // Which the image has that a view is of, and what it is to be on.
+        let (mut format, mut physical) = (None, 0);
+        match function.name {
+            "vkCreateImageView" if !self.formats.is_empty() => {
+                let image = memory::viewed(memory, given[1]).ok()?;
+                format = self.formats.get(&image).copied();
+            }
+            "vkCreateImage" => {
+                let parent = self.objects.owned.get(&given[0])?.parent;
+                physical = self.objects.host(Object::PhysicalDevice, parent)?;
+            }
+            _ => {}
+        }
         let mut call = Call::new(memory, &mut self.objects);
         let arguments = call.arguments(function, &given).ok()?;
         let info = arguments.whole[1];
@@ -448,6 +467,22 @@ impl Driver {
         } else {
             None
         };
+        match (function.name, format) {
+            ("vkCreateImage", _) => {
+                format = memory::own_format(&mut call, info, 24).ok()?;
+                let format = u32::try_from(call.number(info, 24, false).ok()?).ok()?;
+                if !host.has_format(physical, format) {
+                    return Some(result(FORMAT_NOT_SUPPORTED));
+                }
+            }
+            ("vkCreateSamplerYcbcrConversion" | "vkCreateSamplerYcbcrConversionKHR", _) => {
+                memory::own_format(&mut call, info, 16).ok()?;
+            }
+            ("vkCreateImageView", Some(format)) => {
+                memory::view(&mut call, info, format).ok()?;
+            }
+            _ => {}
+        }
         match (function.name, &pixels) {
             ("vkCreateDevice", _) => memory::enable(&mut call, info).ok()?,
             ("vkAllocateMemory", None) => {
@@ -531,6 +566,9 @@ impl Driver {
             self.shared.extend(shared.map(|shared| (made, shared)));
             self.buffers.extend(buffer.map(|buffer| (made, buffer)));
             self.imports.extend(import.map(|import| (made, import)));
+            if function.name == "vkCreateImage" {
+                self.formats.extend(format.map(|format| (made, format)));
+            }
             self.templates
                 .extend(entries.map(|entries| (made, entries)));
         }
@@ -632,6 +670,7 @@ impl Driver {
             let device = self.objects.host(Object::Device, given[0]);
             for guest in gone {
                 self.imports.remove(&guest);
+                self.formats.remove(&guest);
                 self.templates.remove(&guest);
                 if let Some(shared) = self.shared.remove(&guest) {
                     memory.unshare(shared.at, shared.host.size());
@@ -1236,8 +1275,14 @@ mod tests {
     /// Linear images, and others, of the format.
     extern "C" fn format(gpu: u64, format: u32, to: u64) {
         assert_eq!(gpu, GPU);
-        poke(to, 0x1000 | format);
-        poke(to + 4, 0xffffu32);
+        // None, and one that only images that are not linear can have.
+        let (linear, other) = match format {
+            0 | 23 | 129 => (0, 0),
+            157 => (0, 0xffff),
+            _ => (0x1000 | format, 0xffff),
+        };
+        poke(to, linear);
+        poke(to + 4, other);
     }
 
     /// Of host memory, all can be done; of any other, nothing.
@@ -1294,6 +1339,18 @@ mod tests {
         ask(format!("bind {memory:x} {at} of {device:x}"));
         // One that cannot be.
         if image >> 32 == 192 { -1 } else { 0 }
+    }
+
+    extern "C" fn create_view(_: u64, info: u64, _: u64, to: u64) -> i32 {
+        ask(format!("view as {}", peek::<u32>(info + 36)));
+        poke(to, 0xb100u64);
+        0
+    }
+
+    extern "C" fn create_conversion(_: u64, info: u64, _: u64, to: u64) -> i32 {
+        ask(format!("conversion of {}", peek::<u32>(info + 16)));
+        poke(to, 0xb200u64);
+        0
     }
 
     extern "C" fn destroy_image(_: u64, image: u64, _: u64) {
@@ -1429,6 +1486,10 @@ mod tests {
             b"vkGetPhysicalDeviceFormatProperties" => format as *const c_void,
             b"vkGetPhysicalDeviceImageFormatProperties2" => image_format as *const c_void,
             b"vkCreateBuffer" => create_buffer as *const c_void,
+            b"vkCreateImageView" => create_view as *const c_void,
+            b"vkCreateSamplerYcbcrConversion" | b"vkCreateSamplerYcbcrConversionKHR" => {
+                create_conversion as *const c_void
+            }
             b"vkAllocateMemory" => allocate as *const c_void,
             b"vkFreeMemory" => free as *const c_void,
             b"vkCreateImage" => create_image as *const c_void,
@@ -2203,8 +2264,25 @@ mod tests {
 
         /// An image that is to have the memory of a hardware buffer.
         fn unbound(&mut self, device: u64, width: u64, levels: u64) -> (u64, u64) {
-            let external = self.words(&[1_000_072_001, 0, 0x400]);
-            let (first, second) = (37 | width << 32, 50 | 1 << 32);
+            self.image_of(device, (37, 0), width, levels)
+        }
+
+        /// That, of a buffer's external `format`.
+        fn external(&mut self, device: u64, format: u64) -> (u64, u64) {
+            let format = self.words(&[1_000_129_005, 0, format]);
+            self.image_of(device, (0, format), 100, 1)
+        }
+
+        /// That, of `format`, with `next` in its chain.
+        fn image_of(
+            &mut self,
+            device: u64,
+            (format, next): (u64, u64),
+            width: u64,
+            levels: u64,
+        ) -> (u64, u64) {
+            let external = self.words(&[1_000_072_001, next, 0x400]);
+            let (first, second) = (format | width << 32, 50 | 1 << 32);
             let info = [
                 14,
                 external,
@@ -2306,15 +2384,86 @@ mod tests {
         assert_eq!(p.call(about, &[device, buffer, to]), 0);
         // Its size, and the one type that programs may map.
         assert_eq!((p.long(to + 16), p.word(to + 24)), (0x8000, 2));
-        // RGBA, which is 37, and 1 is Android's; what linear images can do.
+        // RGBA, which is 37, also as an external format; what linear images
+        // can do.
         let mut words = |at| [16, 24, 32, 40, 48, 56, 64].map(|i| p.long(at + i));
-        assert_eq!(words(first), [37, 1, 0x1025, 0, 0, 0, 0]);
-        assert_eq!(words(second), [37, 1, 0x1025, 0, 0, 0, 0]);
+        assert_eq!(words(first), [37, 37, 0x1025, 0, 0, 0, 0]);
+        assert_eq!(words(second), [37, 37, 0x1025, 0, 0, 0, 0]);
         // The chain is as it was.
         assert_eq!((p.long(to + 8), p.long(first + 8)), (first, second));
+        // Pixels that Vulkan has no format for: the program is told of one all
+        // the same, of which it can make nothing.
+        p.memory.video.0 = 0x99;
+        assert_eq!(p.call(about, &[device, buffer, to]), 0);
+        assert_eq!(
+            [16, 24, 32].map(|i| p.long(first + i)),
+            [0, 1 << 32 | 0x99, 0]
+        );
+        let (_, done) = p.external(device, 1 << 32 | 0x99);
+        assert_eq!(done, result(UNKNOWN));
         // Not a buffer.
         let other = p.words(&[0; 15]);
         assert_eq!(p.call(about, &[device, other, to]), result(UNKNOWN));
+    }
+
+    #[test]
+    fn external_formats_are_vulkans() {
+        let mut p = Program::new();
+        let device = p.device();
+        asked();
+        let (image, done) = p.external(device, 1_000_156_003);
+        assert_eq!((done, asked()), (0, vec!["image 100x50 1 80".to_owned()]));
+        // What it samples that with, and views it as.
+        let external = p.words(&[1_000_129_005, 0, 1_000_156_003]);
+        let to = p.words(&[0]);
+        for name in [
+            "vkCreateSamplerYcbcrConversion",
+            "vkCreateSamplerYcbcrConversionKHR",
+        ] {
+            let info = p.words(&[1_000_156_000, external, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(p.call(name, &[device, info, 0, to]), 0);
+            assert_eq!(asked(), ["conversion of 1000156003"]);
+        }
+        let view = |p: &mut Program, image, format: u64| {
+            let info = [15, 0, 0, image, 1 | format << 32, 0, 0, 1, 1 << 32, 1];
+            let info = p.words(&info);
+            assert_eq!(p.call("vkCreateImageView", &[device, info, 0, to]), 0);
+            asked().pop().unwrap()
+        };
+        assert_eq!(view(&mut p, image, 0), "view as 1000156003");
+        // Unless it says what as.
+        assert_eq!(view(&mut p, image, 9), "view as 9");
+        // One that has a format of Vulkan's by the program's own word.
+        let (other, done) = p.unbound(device, 100, 1);
+        assert_eq!(done, 0);
+        assert_eq!(view(&mut p, other, 0), "view as 0");
+        p.call("vkDestroyImage", &[device, image, 0]);
+        assert!(p.driver.formats.is_empty());
+        // 0 is no external format.
+        assert_eq!(p.external(device, 0).1, result(FORMAT_NOT_SUPPORTED));
+    }
+
+    #[test]
+    fn images_of_formats_the_host_lacks_are_refused() {
+        let mut p = Program::new();
+        let device = p.device();
+        asked();
+        for (format, expected) in [
+            (0, FORMAT_NOT_SUPPORTED),
+            (23, FORMAT_NOT_SUPPORTED),
+            // Of depth, for which the host has another.
+            (129, 0),
+            // One that linear images cannot have.
+            (157, 0),
+            (37, 0),
+        ] {
+            let info = [14, 0, 1 << 32, format | 100 << 32, 50 | 1 << 32];
+            let info = [&info[..], &[1 | 1 << 32, 1, 4, 0, 0, 0]].concat();
+            let (info, to) = (p.words(&info), p.words(&[0]));
+            let done = p.call("vkCreateImage", &[device, info, 0, to]);
+            assert_eq!(done, result(expected), "{format}");
+            assert_eq!(asked().len(), usize::from(expected == 0), "{format}");
+        }
     }
 
     #[test]
@@ -2643,8 +2792,14 @@ mod tests {
 
     #[test]
     fn results_are_vulkans_numbers() {
-        let results = [INCOMPLETE, MAP_FAILED, EXTENSION_NOT_PRESENT, UNKNOWN];
-        assert_eq!(results, [5, -5, -7, -13]);
+        let results = [
+            INCOMPLETE,
+            MAP_FAILED,
+            EXTENSION_NOT_PRESENT,
+            FORMAT_NOT_SUPPORTED,
+            UNKNOWN,
+        ];
+        assert_eq!(results, [5, -5, -7, -11, -13]);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! VPN apply here too, and what it finds is made a message again.
 
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::io::ErrorKind;
 use std::time::{Duration, Instant};
 
 /// A message's header.
@@ -18,10 +19,17 @@ const NAME_MAX: usize = 255;
 const RESPONSE: u16 = 0x8000;
 const RECURSION_DESIRED: u16 = 0x0100;
 const RECURSION_AVAILABLE: u16 = 0x0080;
+/// The flag of an answer that has not all there is.
+const TRUNCATED: u16 = 0x0200;
+/// The type that asks for records of every type.
+const ANY: u16 = 255;
 /// The largest answer: what Android's library makes room for.
 const ANSWER_MAX: usize = 8192;
 /// How long macOS may take.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// How long to wait for records of other types once macOS said that there are
+/// none of one, when every type is asked for.
+const OTHERS: Duration = Duration::from_secs(1);
 /// Linux's `EINVAL`, `EIO` and `ETIMEDOUT`.
 const EINVAL: i32 = 22;
 const EIO: i32 = 5;
@@ -100,7 +108,7 @@ impl Question {
 
     /// The message that answers it with `records`, as many as fit.
     fn answered(&self, records: &[Record]) -> Vec<u8> {
-        let flags = RESPONSE + (self.flags & RECURSION_DESIRED) + RECURSION_AVAILABLE;
+        let mut flags = RESPONSE + (self.flags & RECURSION_DESIRED) + RECURSION_AVAILABLE;
         let mut message = self.id.to_vec();
         message.extend(flags.to_be_bytes());
         message.extend([0, 1, 0, 0, 0, 0, 0, 0]);
@@ -112,6 +120,7 @@ impl Question {
                 continue;
             };
             if message.len() + size > ANSWER_MAX {
+                flags += TRUNCATED;
                 break;
             }
             message.extend(&record.name);
@@ -122,6 +131,7 @@ impl Question {
             message.extend(&record.data);
             count += 1;
         }
+        message[2..4].copy_from_slice(&flags.to_be_bytes());
         message[6..8].copy_from_slice(&count.to_be_bytes());
         message
     }
@@ -221,6 +231,8 @@ const TIMED_OUT: i32 = -65568;
 struct Found {
     kind: u16,
     records: Vec<Record>,
+    /// Whether there are none of some type, of every one that is asked for.
+    lacks: bool,
     /// How it ended, once it has.
     ended: Option<Result<(), i32>>,
 }
@@ -243,6 +255,13 @@ extern "C" fn on_record(
     let found = unsafe { &mut *context.cast::<Found>() };
     match error {
         0 => {}
+        // It tells of a type at a time. Records of others may follow.
+        NO_SUCH_NAME | NO_SUCH_RECORD if found.kind == ANY && kind != ANY => {
+            found.lacks = true;
+            return;
+        }
+        // macOS says the same whether there is no such name or no such record
+        // of it, so that is not known here either.
         NO_SUCH_NAME | NO_SUCH_RECORD => {
             found.ended = Some(Ok(()));
             return;
@@ -277,7 +296,7 @@ extern "C" fn on_record(
             data,
         }));
     // An alias is followed until there is what was asked for.
-    if flags & MORE_COMING == 0 && kind == found.kind {
+    if flags & MORE_COMING == 0 && (kind == found.kind || found.kind == ANY) {
         found.ended = Some(Ok(()));
     }
 }
@@ -319,13 +338,19 @@ fn look_up(question: &Question) -> Result<Vec<Record>, i32> {
     let service = Service(service);
     // SAFETY: the lookup is live.
     let fd = unsafe { DNSServiceRefSockFD(service.0) };
-    let until = Instant::now() + PATIENCE;
+    let mut until = Instant::now() + PATIENCE;
+    let mut lacks = false;
     loop {
         // SAFETY: only the callback writes it, and only while a result is
         // processed.
         if let Some(ended) = unsafe { (*context).ended } {
             drop(service);
             return ended.map(|()| found.records);
+        }
+        // SAFETY: as above.
+        if !lacks && unsafe { (*context).lacks } {
+            lacks = true;
+            until = until.min(Instant::now() + OTHERS);
         }
         let left = until.saturating_duration_since(Instant::now());
         let mut entry = libc::pollfd {
@@ -336,7 +361,14 @@ fn look_up(question: &Question) -> Result<Vec<Record>, i32> {
         let left = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
         // SAFETY: `entry` is one valid entry.
         match unsafe { libc::poll(&raw mut entry, 1, left) } {
+            0 if lacks => {
+                drop(service);
+                return Ok(found.records);
+            }
             0 => return Err(ETIMEDOUT),
+            -1 if std::io::Error::last_os_error().kind() != ErrorKind::Interrupted => {
+                return Err(EIO);
+            }
             // SAFETY: the lookup is live, and has something to read.
             1 if unsafe { DNSServiceProcessResult(service.0) } != 0 => return Err(EIO),
             _ => {}
@@ -421,6 +453,56 @@ mod tests {
         let answer = question.answered(&vec![record; 1000]);
         assert!(answer.len() <= ANSWER_MAX);
         assert_eq!(u16_at(&answer, 6), Some(480));
+        assert_eq!(u16_at(&answer, 2), Some(0x8380), "it says that some lack");
+    }
+
+    /// Has `found` hear of an address, or with an `error` that there is none
+    /// of type `kind`.
+    fn hear(found: &mut Found, flags: u32, error: i32, kind: u16) {
+        let data = [192, 0, 2, 1];
+        let size = if error == 0 { 4 } else { 0 };
+        on_record(
+            std::ptr::null_mut(),
+            flags,
+            0,
+            error,
+            c"a.".as_ptr(),
+            kind,
+            1,
+            size,
+            data.as_ptr().cast(),
+            300,
+            std::ptr::from_mut(found).cast(),
+        );
+    }
+
+    #[test]
+    fn a_lookup_of_every_type_ends() {
+        let every = || Found {
+            kind: ANY,
+            ..Found::default()
+        };
+        // One type has none, another two.
+        let mut found = every();
+        hear(&mut found, ADD, NO_SUCH_RECORD, 33);
+        assert!(found.lacks && found.ended.is_none());
+        hear(&mut found, ADD + MORE_COMING, 0, 1);
+        assert_eq!(found.ended, None);
+        hear(&mut found, ADD, 0, 1);
+        assert_eq!((found.records.len(), found.ended), (2, Some(Ok(()))));
+        // There are none at all.
+        let mut found = every();
+        hear(&mut found, ADD, NO_SUCH_RECORD, ANY);
+        assert_eq!(found.ended, Some(Ok(())));
+        // One type is asked for: its alias is not all, and none is the end.
+        let mut found = Found {
+            kind: 1,
+            ..Found::default()
+        };
+        hear(&mut found, ADD, 0, 5);
+        assert_eq!(found.ended, None);
+        hear(&mut found, ADD, NO_SUCH_RECORD, 28);
+        assert_eq!((found.lacks, found.ended), (false, Some(Ok(()))));
     }
 
     #[test]

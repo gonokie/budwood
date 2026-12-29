@@ -25,6 +25,7 @@ const DEDICATED_ALLOCATE_INFO: u32 = 1_000_127_001;
 const HARDWARE_BUFFER_USAGE: u32 = 1_000_129_000;
 const HARDWARE_BUFFER_FORMAT: u32 = 1_000_129_002;
 const IMPORT_HARDWARE_BUFFER: u32 = 1_000_129_003;
+const EXTERNAL_FORMAT: u32 = 1_000_129_005;
 const HARDWARE_BUFFER_FORMAT_2: u32 = 1_000_129_006;
 const IMPORT_HOST_POINTER: u32 = 1_000_178_000;
 
@@ -65,6 +66,10 @@ const LINEAR: u64 = 1;
 const COLOR: u32 = 1;
 /// `VK_IMAGE_ASPECT_PLANE_0_BIT`: the next planes' follow.
 const PLANE_0: u32 = 0x10;
+/// In a buffer's external format: that Vulkan has none for its pixels.
+const NO_FORMAT: u64 = 1 << 32;
+/// `VK_FORMAT_X8_D24_UNORM_PACK32` to `VK_FORMAT_D32_SFLOAT_S8_UINT`.
+const DEPTH_FORMATS: std::ops::RangeInclusive<u32> = 125..=130;
 /// The longest chain to look for a graphics buffer in.
 const LONGEST_CHAIN: usize = 64;
 
@@ -163,12 +168,24 @@ impl Host {
     /// What `physical` can do with linear images of `format`, as
     /// `VkFormatFeatureFlags`.
     pub(crate) fn features(self, physical: u64, format: u32) -> u64 {
+        self.all_features(physical, format) & 0xffff_ffff
+    }
+
+    /// Whether `physical` can have images of `format`. Metal ends the process
+    /// when asked for one of a format that Apple's GPUs know nothing of. For
+    /// depth of 24 bits, which they lack too, `MoltenVK` takes another.
+    pub(crate) fn has_format(self, physical: u64, format: u32) -> bool {
+        DEPTH_FORMATS.contains(&format) || self.all_features(physical, format) != 0
+    }
+
+    /// That, and in the upper half what it can do with other images.
+    fn all_features(self, physical: u64, format: u32) -> u64 {
         let properties = Block::new(&[0; 16]);
         let asked = [physical, format.into(), properties.address()];
         // SAFETY: the device is a live one, and the block is no smaller than
         // what the function writes.
         unsafe { self.call("vkGetPhysicalDeviceFormatProperties", &asked) };
-        properties.number(0, false)
+        properties.number(0, true)
     }
 
     /// Whether the host has the pixels of `image`, a linear one of `device`,
@@ -456,9 +473,12 @@ pub(crate) fn describe(
         (colors[0], colors[2]) = (SWIZZLE_B, SWIZZLE_R);
     }
     let colored = |record: Record| colors.iter().fold(record, |record, &word| record.int(word));
-    // The program must be told some format of Android's, though that is never
-    // 0.
-    let external = u64::from(pixels.format.unsigned_abs());
+    // The program may name the format in Vulkan's way, or by a number that
+    // only the driver knows ([`own_format`]) and that is never 0: Vulkan's.
+    let external = match format {
+        0 => NO_FORMAT + u64::from(pixels.format.unsigned_abs()),
+        _ => format.into(),
+    };
     let common = || Record::default().int(format).long(external);
     if let Some(at) = chained(memory, to, HARDWARE_BUFFER_FORMAT)? {
         let features = u32::try_from(features).map_err(|_| Refused)?;
@@ -470,6 +490,41 @@ pub(crate) fn describe(
     // Each after its type and its pointer to the next.
     let written = |(at, record): (u64, Record)| memory.write(at + 16, &record.0);
     write.into_iter().all(written).then_some(()).ok_or(Refused)
+}
+
+/// The image that `vkCreateImageView` is to make a view of, by the program's
+/// name. The program's `VkImageViewCreateInfo` is at `at`.
+pub(crate) fn viewed(memory: &mut dyn Memory, at: u64) -> Result<u64, Refused> {
+    long(memory, at, 24)
+}
+
+/// Has a call whose arguments are copied, and whose `info` has a format at
+/// `offset`, use the one that the program gives as a hardware buffer's
+/// external format, if it does: then, which.
+pub(crate) fn own_format(
+    call: &mut Call<'_>,
+    info: u64,
+    offset: usize,
+) -> Result<Option<u32>, Refused> {
+    let Some(external) = copied(call, info, EXTERNAL_FORMAT)? else {
+        return Ok(None);
+    };
+    let external = call.number(external, 16, true)?;
+    if external == 0 {
+        return Ok(None);
+    }
+    let format = u32::try_from(external).map_err(|_| Refused)?;
+    call.set(info, offset, external, false)?;
+    Ok(Some(format))
+}
+
+/// Has `vkCreateImageView`, whose arguments are copied, use `format`, which
+/// its image was made with as an external one, if the program names none.
+pub(crate) fn view(call: &mut Call<'_>, info: u64, format: u32) -> Result<(), Refused> {
+    if call.number(info, 36, false)? == 0 {
+        call.set(info, 36, format.into(), false)?;
+    }
+    Ok(())
 }
 
 /// Has `vkCreateImage` or `vkCreateBuffer`, whose arguments are copied, make

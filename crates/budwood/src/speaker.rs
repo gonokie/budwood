@@ -508,7 +508,10 @@ impl Stream {
             player.follow(core_audio::changes());
         }
         let frames = player.begin_burst(frames, now());
-        wait_for_room(player, frames);
+        let closed = || self.closed.load(Ordering::Acquire);
+        if !wait_for_room(player, frames, closed) {
+            return player.reply(INVALID_OPERATION, 0, now());
+        }
         let mut samples = vec![0; usize::try_from(frames * frame).expect("in memory")];
         if !self.data.read(&mut samples) {
             return player.reply(BAD_VALUE, 0, now());
@@ -520,22 +523,28 @@ impl Stream {
     }
 }
 
-/// Waits until `player` has room for `frames`. An output that makes none for
+/// Waits until `player` has room for `frames`: false if it is `closed` before
+/// that, as nobody waits for the sound any more. An output that makes none for
 /// longer than wireless headphones take to start is given up: Android's sound
 /// goes on, unheard.
-fn wait_for_room(player: &mut Player, frames: u64) {
+fn wait_for_room(player: &mut Player, frames: u64, closed: impl Fn() -> bool) -> bool {
     const TOO_LONG: Duration = Duration::from_secs(3);
+    /// How often to look whether it is closed.
+    const LOOKS: Duration = Duration::from_millis(20);
     let start = now();
     loop {
         let wait = player.sink.until_room(frames, now());
         if wait.is_zero() {
-            return;
+            return true;
+        }
+        if closed() {
+            return false;
         }
         if now() - start > TOO_LONG && matches!(player.sink, Sink::Mac(_)) {
             player.fall_silent(now());
-            return;
+            return true;
         }
-        std::thread::sleep(wait);
+        std::thread::sleep(wait.min(LOOKS));
     }
 }
 
@@ -774,6 +783,30 @@ mod tests {
         let rest = ask(&kernel, &stream, command::STANDBY, 0);
         assert_eq!((rest[2], rest[12]), (end[2], State::Standby as i32));
         stream.close(&kernel);
+    }
+
+    #[test]
+    fn a_closed_stream_waits_for_no_room() {
+        // Two seconds of sound wait, and more is to come.
+        let full = || {
+            let mut player = Player::new(RATE, false);
+            player.play(now());
+            player.sink.write(&vec![0; (RATE * BUFFERS) as usize]);
+            player
+        };
+        let mut player = full();
+        let start = std::time::Instant::now();
+        assert!(!wait_for_room(&mut player, u64::from(RATE), || true));
+        assert!(start.elapsed() < Duration::from_millis(500));
+        // With room, it is taken all the same.
+        player.sink.flush(now());
+        assert!(wait_for_room(&mut player, 1, || true));
+        // It is closed while it waits.
+        let mut player = full();
+        let start = std::time::Instant::now();
+        let closed = || start.elapsed() > Duration::from_millis(50);
+        assert!(!wait_for_room(&mut player, u64::from(RATE), closed));
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 
     #[test]

@@ -140,6 +140,12 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) to propose a change and
 [CHANGELOG.md](CHANGELOG.md) for release notes. By taking part you agree to the
 [code of conduct](CODE_OF_CONDUCT.md).
 
+## AI disclosure
+
+Large parts of budwood's code, tests, and debugging were written with AI coding
+agents under human direction and review. Every change is gated by CI: unit
+tests, Hypervisor.framework VM tests, clippy, coverage, and mutation testing.
+
 ## The name
 
 Budwood is the cutting of the variety you want to grow, joined onto a sturdy

@@ -26,6 +26,8 @@ const ARGUMENTS: &str = "Contents/Resources/arguments";
 const NAME: &str = "Contents/Resources/name";
 /// Which budwood made it.
 const MAKER: &str = "Contents/Resources/maker";
+/// Its icon as Android has it, if there was one.
+const ICON: &str = "Contents/Resources/icon.png";
 const VULKAN: &str = "Contents/Frameworks/libMoltenVK.dylib";
 /// The attribute by which macOS knows what was downloaded.
 const DOWNLOADED: &CStr = c"com.apple.quarantine";
@@ -252,7 +254,7 @@ fn applications() -> Result<PathBuf, String> {
 
 /// The Mac app of `package`'s app, shown as `label` says: the one there is, or
 /// a new one if the budwood at `program`, started as `setup` says, did not make
-/// that.
+/// that, or had no Vulkan library or icon for it then.
 pub(crate) fn made(
     program: &Path,
     setup: &Setup,
@@ -273,11 +275,14 @@ fn made_in(
     label: &Label,
 ) -> Result<PathBuf, String> {
     let has = |path: &Path, file, what: &[u8]| fs::read(path.join(file)).is_ok_and(|is| is == what);
+    let lacks = |path: &Path, file, is_known| is_known && !path.join(file).is_file();
     let name = file_name(&label.name, package);
     match place(directory, &name, package) {
         Some(path)
             if has(&path, MAKER, &maker(program))
-                && has(&path, ARGUMENTS, &join(setup, package)) =>
+                && has(&path, ARGUMENTS, &join(setup, package))
+                && !lacks(&path, VULKAN, setup.vulkan.is_some())
+                && !lacks(&path, ICON, !label.icon.is_empty()) =>
         {
             Ok(path)
         }
@@ -376,7 +381,7 @@ fn fill(
     fs::write(bundle.join(MAKER), maker(program)).map_err(failed)?;
     let resources = bundle.join("Contents/Resources");
     let has_icon = !label.icon.is_empty() && {
-        let picture = resources.join("icon.png");
+        let picture = bundle.join(ICON);
         let shaped = mac_icon(&label.icon);
         fs::write(&picture, shaped.as_ref().unwrap_or(&label.icon)).map_err(failed)?;
         let icon = resources.join("app.icns");
@@ -384,7 +389,6 @@ fn fill(
         let files = [picture.as_os_str(), OsStr::new("--out"), icon.as_os_str()];
         // An app with no icon is as good.
         let converted = run("/usr/bin/sips", &[&convert[..], &files].concat());
-        fs::remove_file(&picture).map_err(failed)?;
         converted.is_ok() && icon.is_file()
     };
     let info = info(&shown(&label.name), package, has_icon);
@@ -492,6 +496,24 @@ mod tests {
             ..Setup::default()
         };
         assert_eq!((has(&moved).as_ref(), mark.exists()), (Ok(&made), false));
+        // What there was not when it was made, and is there now.
+        let with_vulkan = Setup {
+            vulkan: Some(program.clone()),
+            ..moved.clone()
+        };
+        let with_icon = Label {
+            name: label.name.clone(),
+            icon: b"no picture".to_vec(),
+        };
+        for (setup, label) in [(&with_vulkan, &label), (&with_vulkan, &with_icon)] {
+            let has = || made_in(&directory, &program, setup, "a.b_c", label);
+            fs::write(&mark, "").unwrap();
+            assert_eq!((has().as_ref(), mark.exists()), (Ok(&made), false));
+            fs::write(&mark, "").unwrap();
+            assert_eq!((has().as_ref(), mark.exists()), (Ok(&made), true));
+        }
+        // One that has more is as good.
+        assert_eq!((has(&moved).as_ref(), mark.exists()), (Ok(&made), true));
         // Only that app goes, and only with its own Android.
         let left = || fs::read_dir(&directory).unwrap().count();
         let before = left();

@@ -331,21 +331,29 @@ impl HostService for Changes {
 
 /// The calls that have `tasks`, Android's service for them, ask before an
 /// activity starts ([`web`]) and tell of changes, if this runs Android for
-/// others. They are for each display that gets a stack: the last controller
-/// counts, and `monkey` leaves none.
-pub(crate) fn listen(tasks: u32) -> Option<[(u32, u32, Parcel); 2]> {
-    serving::is_on().then(|| {
-        let mut control = call(TASKS_INTERFACE, &[]);
-        web::control(&mut control);
+/// others. They are for each display that gets a stack. The last controller
+/// counts, and `monkey` leaves none; but every listener is told, so there is
+/// one for each service, the last of which is `heard`.
+pub(crate) fn listen(tasks: u32, heard: &mut Option<u32>) -> Vec<(u32, u32, Parcel)> {
+    if serving::is_on() {
+        listening(tasks, heard)
+    } else {
+        Vec::new()
+    }
+}
+
+fn listening(tasks: u32, heard: &mut Option<u32>) -> Vec<(u32, u32, Parcel)> {
+    let mut control = call(TASKS_INTERFACE, &[]);
+    web::control(&mut control);
+    let mut calls = vec![(tasks, SET_ACTIVITY_CONTROLLER, control)];
+    if heard.replace(tasks) != Some(tasks) {
         let mut listen = call(TASKS_INTERFACE, &[]);
         listen.service(Arc::new(Changes {
             on_change: serving::tasks_changed,
         }));
-        [
-            (tasks, SET_ACTIVITY_CONTROLLER, control),
-            (tasks, REGISTER_TASK_STACK_LISTENER, listen),
-        ]
-    })
+        calls.push((tasks, REGISTER_TASK_STACK_LISTENER, listen));
+    }
+    calls
 }
 
 fn call(interface: &str, arguments: &[i32]) -> Parcel {
@@ -601,6 +609,22 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    #[test]
+    fn each_service_for_tasks_gets_one_listener() {
+        let codes = |tasks, heard: &mut _| -> Vec<_> {
+            let calls = listening(tasks, heard).into_iter();
+            calls.map(|(to, code, _)| (to, code)).collect()
+        };
+        let mut heard = None;
+        let control = |tasks| (tasks, SET_ACTIVITY_CONTROLLER);
+        let listen = |tasks| (tasks, REGISTER_TASK_STACK_LISTENER);
+        assert_eq!(codes(7, &mut heard), [control(7), listen(7)]);
+        // `monkey` may have taken the controller, but not the listener.
+        assert_eq!(codes(7, &mut heard), [control(7)]);
+        // Android's services started again.
+        assert_eq!(codes(9, &mut heard), [control(9), listen(9)]);
+    }
 
     /// A reply with a task of these numbers and names.
     fn reply(bounds: bool, ids: &[i32], names: &[&str]) -> Vec<u8> {

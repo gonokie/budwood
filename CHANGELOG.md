@@ -9,6 +9,10 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Fixed
 
+- Android tells budwood of a change to its tasks once, not once for every app
+  opened so far ([#558](https://github.com/gonokie/budwood/issues/558)).
+- Pictures whose format an app leaves to Android are shown
+  ([#554](https://github.com/gonokie/budwood/issues/554)).
 - The memory of an app's window is given back once it is closed
   ([#553](https://github.com/gonokie/budwood/issues/553)).
 - Saving the screen of an app no longer reads a picture that may be gone
@@ -17,6 +21,14 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
   its kind waits, nor comes after the timer was deleted, and timers count how
   often they went off as Linux does
   ([#549](https://github.com/gonokie/budwood/issues/549)).
+- Named pipes open for exactly those their mode lets read or write them
+  ([#550](https://github.com/gonokie/budwood/issues/550)), are found through
+  `/proc/self/fd`, and `splice` no longer takes one that is empty for one that
+  has ended ([#559](https://github.com/gonokie/budwood/issues/559)).
+- The window of an app no longer takes the keyboard back just after you switch
+  to another Mac app, a phone that is turned again while it turns ends upright,
+  and a Mac app made before its icon or the Vulkan library was there gets them
+  ([#560](https://github.com/gonokie/budwood/issues/560)).
 
 ## [0.1.0-beta.2] - 2026-12-29
 

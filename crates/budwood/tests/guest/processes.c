@@ -602,6 +602,61 @@ static int test_mt_fork_exec(const char *program) {
     return 0;
 }
 
+/* A program that takes the place of one whose threads forked until then: what
+ * they flushed of the old memory is not taken for flushes of the new. */
+static volatile u64 forked_page;
+
+static int test_after_forks(void) {
+    for (u64 i = 0; i < 8; i++) {
+        forked_page = i;
+        i64 child = do_fork();
+        CHECK(child >= 0);
+        if (child == 0) {
+            i64 pause[2] = {0, 50000};
+            syscall2(NR_nanosleep, pause, 0);
+            /* Not what the parent wrote since. */
+            exit_group(forked_page == i ? 0 : 1);
+        }
+        for (u64 n = 0; n < 1000; n++) forked_page = 1000 + n;
+        i32 status = 0;
+        CHECK(syscall4(NR_wait4, child, &status, 0, 0) == child && status == 0);
+    }
+    return 7;
+}
+
+static void forker_main(void) {
+    for (;;) {
+        forked_page++;
+        __atomic_fetch_add(&mt_ready, 1, __ATOMIC_SEQ_CST);
+        i64 child = do_fork();
+        if (child == 0) exit_group(0);
+        i32 status = 0;
+        if (child > 0) syscall4(NR_wait4, child, &status, 0, 0);
+    }
+}
+
+static int test_exec_during_forks(const char *self) {
+    for (int round = 0; round < 150; round++) {
+        i64 child = do_fork();
+        CHECK(child >= 0);
+        if (child == 0) {
+            mt_ready = 0;
+            for (int n = 0; n < 3; n++) spawn_thread(forker_main);
+            while (__atomic_load_n(&mt_ready, __ATOMIC_SEQ_CST) < 6u + (u32)round % 7)
+                forked_page++;
+            const char *argv[3] = {self, "after-forks", 0};
+            const char *envp[1] = {0};
+            syscall3(NR_execve, self, argv, envp);
+            exit_group(97);
+        }
+        i32 status = 0;
+        CHECK(syscall4(NR_wait4, child, &status, 0, 0) == child);
+        CHECK(status == 7 << 8);
+    }
+    put("exec during forks ok\n");
+    return 0;
+}
+
 /* Pass a memfd over SCM_RIGHTS and verify seals + writable mapping tracking cross processes. */
 static int test_memfd_seals(void) {
     int sock = -1;
@@ -1456,6 +1511,8 @@ int main(int argc, char **argv, char **envp) {
         return test_mt_fork_exec(argv[2]);
     }
     if (str_eq(argv[1], "vfork")) return test_vfork(argv[0]);
+    if (str_eq(argv[1], "after-forks")) return test_after_forks();
+    if (str_eq(argv[1], "exec-during-forks")) return test_exec_during_forks(argv[0]);
     if (str_eq(argv[1], "many-processes")) return test_many_processes();
     if (str_eq(argv[1], "sigchld")) return test_sigchld();
     if (str_eq(argv[1], "exit-closes")) return test_exit_closes();

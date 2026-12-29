@@ -12,16 +12,18 @@ mod imp;
 #[cfg(target_os = "macos")]
 pub use imp::system_number;
 
+mod rename;
+
 pub use imp::no_links;
 pub(crate) use imp::{
     CLOCK_BOOTTIME, CLOCK_MONOTONIC, available_memory, chmod_nofollow, counter_ratio,
-    discard_host_pages, fd_name, open_host, pwrite_at, rename_with_flags, reuse_host_pages,
-    stat_fields, sync_fd,
+    discard_host_pages, fd_name, open_host, pwrite_at, reuse_host_pages, stat_fields, sync_fd,
 };
 pub(crate) use imp::{
     SO_LINGER_SECONDS, SocketWatcher, TCP_KEEPIDLE, connect, file_readiness, internet_socket,
     reuse_address, send, send_whole, slow_cpus, socket_name, socket_readiness, tcp_info, unread,
 };
+pub(crate) use rename::{change_modes, rename_with_flags};
 
 /// The descriptor a host call just opened, or its error if it is negative.
 ///

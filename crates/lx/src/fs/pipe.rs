@@ -374,12 +374,16 @@ impl Drop for PipeEnd {
         let mut state = self.pipe.lock();
         if self.write {
             state.writers -= 1;
-            // Readers see end of file.
-            state.queue.notify(events::IN | events::HUP);
+            if state.writers == 0 {
+                // Readers see end of file.
+                state.queue.notify(events::IN | events::HUP);
+            }
         }
         if self.read {
             state.readers -= 1;
-            state.queue.notify(events::OUT | events::ERR);
+            if state.readers == 0 {
+                state.queue.notify(events::OUT | events::ERR);
+            }
         }
     }
 }
@@ -564,6 +568,17 @@ mod tests {
             both.poll(),
             events::IN | events::RDNORM | events::OUT | events::WRNORM
         );
+        // Only the last end to go of its kind is news to the others.
+        let [reader, writer] = [OpenFlags::RDONLY, OpenFlags::WRONLY].map(&mut open);
+        let waits = |end: &PipeEnd, wanted| {
+            let waiter = Arc::new(Waiter::new());
+            end.wait(&waiter, wanted);
+            waiter
+        };
+        assert_eq!(both.read(&mut [0; 9]), Ok(1));
+        let (hears, sees) = (waits(&both, events::HUP), waits(&both, events::ERR));
+        drop((reader, writer));
+        assert_eq!((hears.ended(), sees.ended()), (None, None));
         // What is in it goes with the last end.
         drop(both);
         assert!(!fifo.is_open());

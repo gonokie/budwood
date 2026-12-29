@@ -11,7 +11,7 @@
 
 use std::ffi::CStr;
 use std::fs::File;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -180,6 +180,7 @@ pub fn start(
     // do too, but Zygote may not lead one.
     // SAFETY: the signal is only ignored.
     unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+    begin_log(std::io::stdout().as_fd());
     let path = socket(&setup.root).ok_or("macOS has no temporary directory for its user")?;
     // One that ended by force left its own. No other is there: this has the
     // claim.
@@ -212,6 +213,16 @@ pub fn start(
         hertz: hertz.clamp(1, FASTEST),
     };
     Ok((Arc::new(screen), inputs))
+}
+
+/// Empties the file that `output` goes to, if it is one, of what the last one
+/// that ran this Android wrote. Nobody else writes there for long: this has the
+/// claim.
+fn begin_log(output: BorrowedFd<'_>) {
+    if let Ok(output) = output.try_clone_to_owned() {
+        // A Terminal or a pipe has nothing to empty.
+        let _ = File::from(output).set_len(0);
+    }
 }
 
 /// Whether this process runs Android for others.
@@ -612,10 +623,32 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+
     use super::*;
     use crate::apps::{OnDone, OnInstall, OnLauncher, OnPermissions, OnStart, OnTask, OnUse, Task};
     use crate::link::Heard;
     use crate::port::Named;
+
+    #[test]
+    fn the_log_is_begun_by_the_one_that_runs_android() {
+        let directory = crate::testing::TempDir::new("serving-log");
+        let path = directory.join("log");
+        let open = || {
+            let mut options = File::options();
+            options.append(true).create(true).open(&path).unwrap()
+        };
+        let (mut one, mut other) = (open(), open());
+        one.write_all(b"of the last time").unwrap();
+        begin_log(one.as_fd());
+        one.write_all(b"one\n").unwrap();
+        other.write_all(b"other\n").unwrap();
+        one.write_all(b"one\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"one\nother\none\n");
+        // What is no file is let be.
+        let (_reads, writes) = std::io::pipe().unwrap();
+        begin_log(writes.as_fd());
+    }
 
     /// Writes down what it is asked.
     #[derive(Debug, Default)]

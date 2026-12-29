@@ -9,6 +9,9 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Fixed
 
+- `--app` with a root that has no Android says so at once, and of two apps that
+  start Android at the same time, the second no longer empties the log of the
+  first ([#584](https://github.com/gonokie/budwood/issues/584)).
 - A DNS question for records of every type is answered as soon as macOS has them
   rather than after ten seconds, an answer without room for every record says
   so, and Android has an IPv6 name server on a network without IPv4

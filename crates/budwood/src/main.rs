@@ -24,6 +24,7 @@ use budwood::gatekeeper;
 use budwood::health;
 use budwood::init;
 use budwood::input::{self, Inputs};
+use budwood::layout;
 use budwood::lmkd;
 use budwood::logd;
 use budwood::machine::{self, Launch, Outcome};
@@ -508,6 +509,13 @@ fn run(
                 match Inputs::directory(ids()) {
                     Ok(dir) => tmpfs.push((input::DIRECTORY.as_bytes().to_vec(), dir)),
                     Err(e) => return fail(format!("cannot make the input devices: {e}")),
+                }
+                // An image that has its own there keeps it.
+                if !root.join(&layout::PARTS[1..]).exists() {
+                    match layout::parts() {
+                        Ok(dir) => tmpfs.push((layout::PARTS.as_bytes().to_vec(), dir)),
+                        Err(e) => return fail(format!("cannot set the keyboard up: {e}")),
+                    }
                 }
                 keyboard = Some(inputs);
             }

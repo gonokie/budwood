@@ -13,11 +13,28 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fmt::Write as _;
+use std::io;
+use std::sync::Arc;
+
+use lx::fs::Tmpfs;
 
 /// Where Android looks for the map of a keyboard of that name.
 pub const PATH: &str = "/vendor/usr/keychars/budwood_keyboard.kcm";
 /// Android's own, for any keyboard.
 pub const GENERIC: &str = "system/usr/keychars/Generic.kcm";
+
+/// Where Android reads which parts of its own apps are off.
+pub const PARTS: &str = "/vendor/etc/sysconfig";
+
+/// A directory for [`PARTS`]. The keyboard layouts of Android's own are off:
+/// it would put the one of its language over budwood's map.
+pub fn parts() -> io::Result<Arc<Tmpfs>> {
+    const OFF: &str = "<config>\n<component-override package=\"com.android.inputdevices\" \
+                       class=\".InputDeviceReceiver\" enabled=\"false\"/>\n</config>\n";
+    let tmpfs = Tmpfs::new(0o755).map_err(|e| io::Error::other(format!("{e:?}")))?;
+    std::fs::write(tmpfs.host().join("budwood.xml"), OFF)?;
+    Ok(tmpfs)
+}
 
 /// The keys that type something the layout says: the Mac's code, Linux's, what
 /// Android calls the key there on a US keyboard, and what that types.

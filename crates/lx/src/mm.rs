@@ -1648,7 +1648,7 @@ impl AddressSpace {
         let mut contents = [0u8; to_usize(PAGE_SIZE)];
         let filled = match &vma.backing {
             Backing::Shared { window, offset, .. } => {
-                return self.map_shared_page(page, vma, window, offset + (page - vma.start));
+                return self.map_file_pages(page, vma, window, *offset, PAGE_SIZE);
             }
             Backing::Anonymous => 0,
             Backing::File {
@@ -1656,7 +1656,7 @@ impl AddressSpace {
                 offset,
                 ..
             } if !writes && window.covers(offset + (page - vma.start)) => {
-                return self.map_file_pages(page, vma, window, *offset);
+                return self.map_file_pages(page, vma, window, *offset, FAULT_AROUND);
             }
             Backing::File { file, offset, .. } => {
                 let at = offset + (page - vma.start);
@@ -1669,15 +1669,17 @@ impl AddressSpace {
         Ok(self.install(page, vma, &contents[..filled])?)
     }
 
-    /// Points `page` of private `vma`, which starts at `offset` in the file
-    /// behind `window`, at the file's page, and those around it that are not
-    /// there yet at theirs.
+    /// Points `page` of `vma`, which starts at `offset` in the file behind
+    /// `window`, at the file's page, unless that lies wholly past the end of
+    /// the file. The pages in the same `around` bytes that are not there yet
+    /// are pointed at theirs.
     fn map_file_pages(
         &mut self,
         page: u64,
         vma: &Vma,
         window: &Window,
         offset: u64,
+        around: u64,
     ) -> Result<u64, PopulateError> {
         let size = window.file().size().map_err(|_| PopulateError::Bus)?;
         let at = |page| offset + (page - vma.start);
@@ -1691,10 +1693,10 @@ impl AddressSpace {
             Err(MapError::OutOfMemory) => return Err(PopulateError::OutOfMemory),
             Err(MapError::AlreadyMapped) => unreachable!("populating a mapped page"),
         }
-        let first = align_down(page, FAULT_AROUND);
-        let around = first.max(vma.start)..(first + FAULT_AROUND).min(vma.end);
+        let first = align_down(page, around);
+        let near = first.max(vma.start)..(first + around).min(vma.end);
         let mut mapped = 1;
-        for page in around.step_by(to_usize(PAGE_SIZE)) {
+        for page in near.step_by(to_usize(PAGE_SIZE)) {
             if at(page) < size && window.covers(at(page)) {
                 let ipa = window.ipa_of(at(page));
                 // One that is there stays, and any may be left out.
@@ -1702,34 +1704,8 @@ impl AddressSpace {
             }
         }
         self.count_resident(mapped);
-        // The Mac may have read the file to where other code was.
-        if vma.prot.exec {
-            self.request_icache_flush();
-        }
-        Ok(ipa)
-    }
-
-    /// Points `page` of `vma` at the byte at `offset` in the file behind
-    /// `window`, unless the page lies wholly past the end of the file.
-    fn map_shared_page(
-        &mut self,
-        page: u64,
-        vma: &Vma,
-        window: &Window,
-        offset: u64,
-    ) -> Result<u64, PopulateError> {
-        let size = window.file().size().map_err(|_| PopulateError::Bus)?;
-        if offset >= size {
-            return Err(PopulateError::Bus);
-        }
-        let ipa = window.ipa_of(offset);
-        match self.tables.map(&self.ram, page, ipa, page_perm(vma.prot)) {
-            Ok(()) => {}
-            Err(MapError::OutOfMemory) => return Err(PopulateError::OutOfMemory),
-            Err(MapError::AlreadyMapped) => unreachable!("populating a mapped page"),
-        }
-        self.count_resident(1);
-        // Another mapping may have written code there.
+        // Another mapping may have written code there, or the Mac read the
+        // file to where other code was.
         if vma.prot.exec {
             self.request_icache_flush();
         }

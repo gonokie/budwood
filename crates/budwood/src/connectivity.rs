@@ -53,6 +53,9 @@ const MTU: i32 = 1500;
 const ROUTER_V4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 const ROUTER_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
 const NAMES_V4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
+const NAMES_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 3);
+/// How much it carries each way, in kbit/s, as Android's own Ethernet says.
+const BANDWIDTH: i32 = 100_000;
 
 /// The Mac's network changes in several steps, which this long takes in.
 const SETTLED: Duration = Duration::from_millis(300);
@@ -378,9 +381,14 @@ fn put_link(call: &mut Parcel, link: Link) {
         // Its flags and scope, and no end.
         call.i32(prefix).i32(0).i32(0).i64(-1).i64(-1);
     }
-    // Its name servers.
+    // Its name server, of a kind that it leads to.
     call.i32(1);
-    put_address(call, NAMES_V4.into());
+    let names = if link.ipv4 {
+        NAMES_V4.into()
+    } else {
+        NAMES_V6.into()
+    };
+    put_address(call, names);
     // No validated ones, no private DNS nor its name; no PCSCF servers, and
     // no search domains.
     call.i32(0).bool(false).string(None).i32(0).string(None);
@@ -416,9 +424,9 @@ fn put_capabilities(call: &mut Parcel) {
     let has = CAPABILITIES.iter().fold(0, |all, one| all + (1 << one));
     // What it has, what it must not, and what it goes over.
     call.i32(1).i64(has).i64(0).i64(1 << TRANSPORT_ETHERNET);
-    // Its bandwidth up and down, unknown; no specifier and no transport
-    // information; no signal strength; no users of its own.
-    call.i32(0).i32(0).string(None).string(None);
+    // Its bandwidth up and down; no specifier and no transport information; no
+    // signal strength; no users of its own.
+    call.i32(BANDWIDTH).i32(BANDWIDTH).string(None).string(None);
     call.i32(i32::MIN).i32(-1).i32(0);
     // No SSID, not private DNS's doing, no administrators, no owner, nobody
     // who asked for it, no subscriptions, no enterprise, and no networks
@@ -572,6 +580,36 @@ mod tests {
     }
 
     #[test]
+    fn its_name_server_is_of_a_kind_it_leads_to() {
+        let v6 = Link {
+            ipv4: false,
+            ipv6: true,
+        };
+        for (link, server) in [
+            (V4, IpAddr::from(NAMES_V4)),
+            (BOTH, NAMES_V4.into()),
+            (v6, NAMES_V6.into()),
+        ] {
+            let data = written(|call| put_link(call, link));
+            let mut data = Reader::new(&data);
+            data.i32();
+            data.string();
+            for _ in 0..data.i32().unwrap() {
+                data.string();
+                data.bytes();
+                assert_eq!([(); 3].map(|()| data.i32().is_some()), [true; 3]);
+                assert_eq!([(); 2].map(|()| data.i64()), [Some(-1); 2]);
+            }
+            assert_eq!(data.i32(), Some(1));
+            let expected = match server {
+                IpAddr::V4(server) => server.octets().to_vec(),
+                IpAddr::V6(server) => server.octets().to_vec(),
+            };
+            assert_eq!(data.bytes().unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn it_is_unmetered_and_leads_to_the_internet() {
         let data = written(put_capabilities);
         let mut data = Reader::new(&data);
@@ -586,6 +624,7 @@ mod tests {
             assert_eq!(has & 1 << capability, 0, "{capability}");
         }
         assert_eq!([(); 2].map(|()| data.i64()), [0, 1 << 3].map(Some));
+        assert_eq!([(); 2].map(|()| data.i32()), [BANDWIDTH; 2].map(Some));
     }
 
     #[test]

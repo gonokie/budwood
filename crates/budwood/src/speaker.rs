@@ -745,8 +745,10 @@ mod tests {
         // Silence, so that no one hears the tests.
         let buffer = vec![0; (MIN_FRAMES * FRAME_SIZE) as usize];
         let bytes = i32::try_from(buffer.len()).unwrap();
-        let mut last = 0;
-        for _ in 0..12 {
+        let (mut last, mut bursts) = (0, 0);
+        // Wireless headphones take a while until the first is heard.
+        while bursts < 12 || last == 0 && bursts < 150 {
+            bursts += 1;
             assert!(stream.data.write(&buffer));
             let reply = ask(&kernel, &stream, command::BURST, bytes);
             assert_eq!((reply[0], reply[1], reply[12]), (0, bytes, 3));
@@ -764,7 +766,11 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "it ends");
             std::thread::sleep(MS);
         };
-        assert_eq!(end[2], 12 * MIN_FRAMES.cast_signed(), "all of it was heard");
+        assert_eq!(
+            end[2],
+            bursts * MIN_FRAMES.cast_signed(),
+            "all of it was heard"
+        );
         let rest = ask(&kernel, &stream, command::STANDBY, 0);
         assert_eq!((rest[2], rest[12]), (end[2], State::Standby as i32));
         stream.close(&kernel);

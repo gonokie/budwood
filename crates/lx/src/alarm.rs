@@ -17,9 +17,10 @@ use crate::fs::TimerSetting;
 use crate::process::Tid;
 use crate::signal::Signal;
 
-/// The shortest period a timer goes off with. A process sees signals of a
-/// kind that come faster than it takes them as one, so all that shorter ones
-/// would do is keep the Mac busy.
+/// The shortest time between two signals of a timer. A process sees signals of
+/// a kind that come faster than it takes them as one, so all that more would do
+/// is keep the Mac busy. What a timer with a shorter period goes off besides is
+/// counted.
 const SHORTEST: Duration = Duration::from_micros(100);
 /// What stands for longer times than the Mac's clock can be asked for:
 /// 100 years.
@@ -30,9 +31,40 @@ struct Alarm {
     at: Instant,
     /// The period, or zero to go off once.
     interval: Duration,
+    /// When to say that it went off: `at`, or later if it does so too often.
+    told: Instant,
+    /// How often it went off before `at` with nobody told: its first time was
+    /// past when it was set.
+    before: i32,
 }
 
 impl Alarm {
+    /// One that goes off at `at`, and then every `interval`, if that is not
+    /// zero.
+    fn new(at: Instant, interval: Duration) -> Self {
+        Self {
+            at,
+            interval,
+            told: at,
+            before: 0,
+        }
+    }
+
+    /// One that should have gone off first `late` before `now`.
+    fn late(now: Instant, late: Duration, interval: Duration) -> Self {
+        let past = late.as_nanos();
+        let before = past.checked_div(interval.as_nanos()).unwrap_or(0);
+        let into = past.checked_rem(interval.as_nanos()).unwrap_or(0);
+        let into = u64::try_from(into).map_or(Duration::ZERO, Duration::from_nanos);
+        // The Mac's clock may not go back that far.
+        let at = now.checked_sub(into).unwrap_or(now);
+        Self {
+            told: now,
+            before: count(before),
+            ..Self::new(at, interval)
+        }
+    }
+
     fn setting(self, now: Instant) -> TimerSetting {
         TimerSetting {
             // One about to go off is still running.
@@ -46,12 +78,14 @@ impl Alarm {
         if self.interval.is_zero() {
             return None;
         }
-        let step = self.interval.clamp(SHORTEST, LONGEST);
+        let step = self.interval.min(LONGEST);
         let into = now.duration_since(self.at).as_nanos() % step.as_nanos();
         let into = Duration::from_nanos(u64::try_from(into).expect("below 100 years"));
+        let at = now + (step - into);
+        let told = if step < SHORTEST { now + SHORTEST } else { at };
         Some(Self {
-            at: now + (step - into),
-            ..self
+            told,
+            ..Self::new(at, self.interval)
         })
     }
 
@@ -59,8 +93,13 @@ impl Alarm {
     fn missed(self, now: Instant) -> i32 {
         let late = now.saturating_duration_since(self.at).as_nanos();
         let missed = late.checked_div(self.interval.as_nanos()).unwrap_or(0);
-        i32::try_from(missed).unwrap_or(i32::MAX)
+        self.before.saturating_add(count(missed))
     }
+}
+
+/// `times` as far as a process can be told (`DELAYTIMER_MAX`).
+fn count(times: u128) -> i32 {
+    i32::try_from(times).unwrap_or(i32::MAX)
 }
 
 /// Whose timer: a process's, and which of those it made, if it is one.
@@ -103,6 +142,10 @@ struct State {
     running: BTreeMap<Key, Alarm>,
     /// Those that processes made, by process and number.
     made: BTreeMap<(u32, i32), Made>,
+    /// The number of the next that a process makes, if it made any. One is not
+    /// used again soon, so that what is still on its way from a timer that was
+    /// deleted is not taken for another's.
+    next: BTreeMap<u32, i32>,
     closed: bool,
 }
 
@@ -140,10 +183,8 @@ impl Alarms {
     /// time is zero. Gives how it was set.
     pub(crate) fn set(&self, pid: u32, setting: TimerSetting) -> TimerSetting {
         let now = Instant::now();
-        let alarm = (!setting.value.is_zero()).then(|| Alarm {
-            at: now + setting.value.min(LONGEST),
-            interval: setting.interval,
-        });
+        let alarm = (!setting.value.is_zero())
+            .then(|| Alarm::new(now + setting.value.min(LONGEST), setting.interval));
         let previous = self.lock().start((pid, None), alarm, now);
         self.changed.notify_all();
         previous
@@ -163,9 +204,11 @@ impl Alarms {
         event: Option<Event>,
     ) -> Result<i32, Errno> {
         let mut state = self.lock();
-        let last = state.made.range((pid, 0)..=(pid, i32::MAX)).next_back();
-        let id = last.map_or(Some(0), |(&(_, id), _)| id.checked_add(1));
+        let next = state.next.get(&pid).copied().unwrap_or(0);
+        let mut free = (next..=i32::MAX).chain(0..next);
+        let id = free.find(|&id| !state.made.contains_key(&(pid, id)));
         let id = id.ok_or(Errno::EAGAIN)?;
+        state.next.insert(pid, id.checked_add(1).unwrap_or(0));
         let made = Made {
             clock,
             event,
@@ -195,9 +238,9 @@ impl Alarms {
             Deadline::After(time)
         };
         let now = Instant::now();
-        let alarm = (!time.is_zero()).then(|| Alarm {
-            at: now + deadline.remaining().min(LONGEST),
-            interval: setting.interval,
+        let alarm = (!time.is_zero()).then(|| match deadline.remaining() {
+            Duration::ZERO => Alarm::late(now, deadline.past(), setting.interval),
+            left => Alarm::new(now + left.min(LONGEST), setting.interval),
         });
         let previous = state.start((pid, Some(id)), alarm, now);
         drop(state);
@@ -245,7 +288,9 @@ impl Alarms {
     /// Stops the timers of process `pid`, which ended.
     pub(crate) fn remove(&self, pid: u32) {
         self.delete_all(pid);
-        self.lock().running.remove(&(pid, None));
+        let mut state = self.lock();
+        state.running.remove(&(pid, None));
+        state.next.remove(&pid);
     }
 
     /// Sleeps until a timer goes off that sends a signal, and gives which;
@@ -253,7 +298,7 @@ impl Alarms {
     pub fn next_due(&self) -> Option<Due> {
         let mut state = self.lock();
         while !state.closed {
-            let next = state.running.iter().min_by_key(|(_, alarm)| alarm.at);
+            let next = state.running.iter().min_by_key(|(_, alarm)| alarm.told);
             let Some((&key, &alarm)) = next else {
                 state = self
                     .changed
@@ -262,7 +307,7 @@ impl Alarms {
                 continue;
             };
             let now = Instant::now();
-            if alarm.at <= now {
+            if alarm.told <= now {
                 state.start(key, alarm.after(now), now);
                 let (pid, id) = key;
                 let made = match id {
@@ -277,7 +322,7 @@ impl Alarms {
             }
             state = self
                 .changed
-                .wait_timeout(state, alarm.at - now)
+                .wait_timeout(state, alarm.told - now)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
@@ -347,21 +392,19 @@ mod tests {
     #[test]
     fn a_late_timer_keeps_its_step() {
         let start = Instant::now();
-        let alarm = |interval| Alarm {
-            at: start,
-            interval,
-        };
+        let alarm = |interval| Alarm::new(start, interval);
         let us = Duration::from_micros;
         let next = |interval, late| {
             let again = alarm(interval).after(start + late).expect("again");
             assert_eq!(again.interval, interval);
-            again.at - start
+            (again.at - start, again.told - start)
         };
-        assert_eq!(next(us(1000), us(0)), us(1000));
-        assert_eq!(next(us(1000), us(2300)), us(3000));
-        // Never more often than is of use.
-        assert_eq!(next(us(1), us(30)), SHORTEST);
-        assert_eq!(next(Duration::MAX, us(0)), LONGEST);
+        assert_eq!(next(us(1000), us(0)), (us(1000), us(1000)));
+        assert_eq!(next(us(1000), us(2300)), (us(3000), us(3000)));
+        assert_eq!(next(SHORTEST, us(1)), (SHORTEST, SHORTEST));
+        // Told no more often than is of use.
+        assert_eq!(next(us(20), us(30)), (us(40), us(30) + SHORTEST));
+        assert_eq!(next(Duration::MAX, us(0)), (LONGEST, LONGEST));
         assert!(alarm(Duration::ZERO).after(start).is_none());
         // Due already, it still runs.
         assert_eq!(
@@ -387,7 +430,7 @@ mod tests {
         // One that sends nothing runs out all the same, and one whose time
         // is past goes off at once.
         assert!(alarms.set_made((1, 0), once(ms(1)), false).is_some());
-        let past = setting(ms(1), Duration::from_secs(60));
+        let past = setting(ms(1), Duration::MAX);
         assert_eq!(
             alarms.set_made((1, 1), past, true),
             Some(TimerSetting::default())
@@ -412,26 +455,43 @@ mod tests {
         assert_eq!(alarms.lock().running.len(), 1);
         assert!(alarms.delete((2, 0)));
         assert!(!alarms.delete((2, 0)));
-        assert_eq!(alarms.set_made((2, 0), once(ms(1)), false), None);
+        // Its number is not the next one's.
+        assert_eq!(alarms.make(2, clock, None), Ok(1));
+        assert_eq!(alarms.make(1, clock, None), Ok(2));
+        // Unless all were had, and it is free.
+        alarms.lock().next.insert(2, i32::MAX);
+        assert_eq!(alarms.make(2, clock, None), Ok(i32::MAX));
+        assert_eq!(alarms.make(2, clock, None), Ok(0));
+        assert_eq!(alarms.make(2, clock, None), Ok(2));
+        assert_eq!(alarms.set_made((2, 5), once(ms(1)), false), None);
         alarms.remove(1);
         assert!(alarms.lock().running.is_empty());
+        assert_eq!(alarms.make(1, clock, None), Ok(0), "another process");
     }
 
     #[test]
     fn a_late_timer_counts_what_it_missed() {
         let start = Instant::now();
         let us = Duration::from_micros;
-        let missed = |interval, late| {
-            Alarm {
-                at: start,
-                interval,
-            }
-            .missed(start + late)
-        };
+        let missed = |interval, late| Alarm::new(start, interval).missed(start + late);
         assert_eq!(missed(us(0), us(50)), 0);
         assert_eq!(missed(us(10), us(9)), 0);
         assert_eq!(missed(us(10), us(35)), 3);
         assert_eq!(missed(Duration::from_nanos(1), us(5_000_000)), i32::MAX);
+        // Each time is counted once, though it is not told of each.
+        let fast = Alarm::new(start, us(10));
+        let again = fast.after(start + us(5)).unwrap();
+        assert_eq!(fast.missed(start + us(5)), 0);
+        assert_eq!(again.missed(again.told), 9, "at 10 to 100 of 105");
+        // As are those before it was set.
+        let late = Alarm::late(start, us(35), us(10));
+        assert_eq!((start - late.at, late.told), (us(5), start));
+        assert_eq!(late.missed(start), 3);
+        assert_eq!(late.missed(start + us(5)), 4);
+        assert_eq!(late.after(start).unwrap().missed(start + us(5)), 0);
+        assert_eq!(Alarm::late(start, us(35), us(0)).missed(start), 0);
+        let long_ago = Alarm::late(start, LONGEST, Duration::from_nanos(1));
+        assert_eq!(long_ago.missed(start + us(1)), i32::MAX);
         let alarms = Alarms::default();
         let clock = crate::clock::CLOCK_MONOTONIC;
         assert_eq!(alarms.make(1, clock, None), Ok(0));

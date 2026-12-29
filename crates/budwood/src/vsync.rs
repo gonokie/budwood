@@ -409,7 +409,8 @@ mod tests {
             // One asked for at a refresh is done at the one after.
             again.then(move |second| next.send((first, second)).unwrap());
         });
-        assert!(format!("{vsync:?}").contains("acts: "));
+        // Its thread may have it locked: then the whole says only that.
+        assert!(format!("{:?}", lock(&vsync.waiting)).contains("acts: "));
         let (first, second) = told.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(before < first && first < second);
         assert!(first.is_multiple_of(PERIOD) && second.is_multiple_of(PERIOD));

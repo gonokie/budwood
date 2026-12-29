@@ -10,16 +10,19 @@
 //! the allocator when its last reference goes.
 //!
 //! Freed frames go back to the host in whole 16 KiB host pages: once every
-//! frame of a host page is free, the page is queued, and every
-//! `RELEASE_BATCH` (64) queued pages are handed back to macOS together, so a
-//! process that exits or unmaps memory stops counting toward the runtime's
-//! footprint. Up to a batch of free pages stays resident as a reserve.
+//! frame of a host page is free, the page is queued, and when `RESERVE` (128)
+//! are, the half that was queued first is handed back to macOS, so a process
+//! that exits or unmaps memory stops counting toward the runtime's footprint.
+//! The others stay resident for the next allocations. Those take the free
+//! frames of host pages in use first, which would otherwise be memory that
+//! nobody has, then the queued pages, and only then ones handed back.
 //!
 //! The host never holds references into guest RAM across calls: all access
 //! copies through [`GuestRam::read`] and [`GuestRam::write`]. The guest can
 //! only change this memory while a vCPU runs, and the host only touches it
 //! while every vCPU is stopped.
 
+use std::collections::VecDeque;
 use std::io;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,9 +35,9 @@ use crate::platform;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutOfMemory;
 
-/// Fully free host pages gathered before they go back to the host together
-/// (1 MiB): fewer host calls, and a reserve for the next allocations.
-const RELEASE_BATCH: usize = 64;
+/// Fully free host pages kept for the next allocations (2 MiB). Once there are
+/// as many, half go back to the host.
+const RESERVE: usize = 128;
 /// 4 KiB frames in one 16 KiB host page.
 const FRAMES_PER_BLOCK: u64 = HOST_PAGE_SIZE / PAGE_SIZE;
 
@@ -53,8 +56,10 @@ enum Residency {
 /// One 16 KiB host page of guest RAM.
 #[derive(Debug, Clone, Copy, Default)]
 struct Block {
-    /// Its free frames, of those ever allocated.
-    free: u64,
+    /// Its free frames, of those ever allocated: a bit for each.
+    free: u8,
+    /// Whether [`FrameAllocator::partial`] has it.
+    listed: bool,
     residency: Residency,
 }
 
@@ -67,15 +72,20 @@ struct FrameAllocator {
     /// still zero from the anonymous mapping.
     next_fresh: u64,
     end: u64,
-    /// Freed frames, which may hold stale data.
-    recycled: Vec<u64>,
+    /// The free frames below `next_fresh`, which may hold stale data.
+    free: u64,
+    /// Host pages with free frames and ones in use. A page that is so no
+    /// longer stays until it is found.
+    partial: Vec<usize>,
     /// The references to each frame below `next_fresh`, by frame number;
     /// zero for a free one.
     refs: Vec<u32>,
     /// Each host page below `next_fresh`, by host page number.
     blocks: Vec<Block>,
     /// Host pages whose frames are all free, waiting to go back to the host.
-    pending: Vec<usize>,
+    pending: VecDeque<usize>,
+    /// Host pages handed back to the host.
+    released: Vec<usize>,
 }
 
 /// A frame handed out by [`FrameAllocator`].
@@ -95,10 +105,12 @@ impl FrameAllocator {
             base,
             next_fresh: base,
             end,
-            recycled: Vec::new(),
+            free: 0,
+            partial: Vec::new(),
             refs: Vec::new(),
             blocks: Vec::new(),
-            pending: Vec::new(),
+            pending: VecDeque::new(),
+            released: Vec::new(),
         }
     }
 
@@ -112,17 +124,39 @@ impl FrameAllocator {
         self.base + n as u64 * HOST_PAGE_SIZE
     }
 
-    fn alloc(&mut self) -> Result<Frame, OutOfMemory> {
-        let frame = if let Some(ipa) = self.recycled.pop() {
-            let n = self.block_of(ipa);
+    /// The host page to take a free frame from: one in use if any has one.
+    fn block_with_free(&mut self) -> Option<usize> {
+        while let Some(&n) = self.partial.last() {
             let block = &mut self.blocks[n];
-            block.free -= 1;
-            let residency = block.residency;
-            block.residency = Residency::Resident;
-            if residency == Residency::Pending {
-                self.pending.retain(|&queued| queued != n);
+            if block.residency == Residency::Resident && block.free != 0 {
+                return Some(n);
             }
-            let reclaim = (residency == Residency::Released).then(|| self.block_ipa(n));
+            block.listed = false;
+            self.partial.pop();
+        }
+        let n = self.pending.pop_back().or_else(|| self.released.pop())?;
+        self.list(n);
+        Some(n)
+    }
+
+    /// Has [`Self::partial`] hold host page number `n`.
+    fn list(&mut self, n: usize) {
+        if !std::mem::replace(&mut self.blocks[n].listed, true) {
+            self.partial.push(n);
+        }
+    }
+
+    fn alloc(&mut self) -> Result<Frame, OutOfMemory> {
+        let frame = if let Some(n) = self.block_with_free() {
+            let block = &mut self.blocks[n];
+            let bit = block.free.trailing_zeros();
+            block.free &= !(1 << bit);
+            let released = block.residency == Residency::Released;
+            block.residency = Residency::Resident;
+            self.free -= 1;
+            let page = self.block_ipa(n);
+            let ipa = page + u64::from(bit) * PAGE_SIZE;
+            let reclaim = released.then_some(page);
             Frame {
                 ipa,
                 dirty: true,
@@ -179,27 +213,31 @@ impl FrameAllocator {
         if *refs > 0 {
             return Vec::new();
         }
-        self.recycled.push(ipa);
+        self.free += 1;
         let n = self.block_of(ipa);
+        let bit = (ipa - self.block_ipa(n)) / PAGE_SIZE;
         let block = &mut self.blocks[n];
-        block.free += 1;
-        if block.free < FRAMES_PER_BLOCK {
+        block.free |= 1 << bit;
+        if u64::from(block.free.count_ones()) < FRAMES_PER_BLOCK {
+            self.list(n);
             return Vec::new();
         }
         block.residency = Residency::Pending;
-        self.pending.push(n);
-        if self.pending.len() < RELEASE_BATCH {
+        self.pending.push_back(n);
+        if self.pending.len() < RESERVE {
             return Vec::new();
         }
-        let pending = std::mem::take(&mut self.pending);
-        for &n in &pending {
+        let first = self.released.len();
+        self.released.extend(self.pending.drain(..RESERVE / 2));
+        for &n in &self.released[first..] {
             self.blocks[n].residency = Residency::Released;
         }
-        pending.into_iter().map(|n| self.block_ipa(n)).collect()
+        let released = self.released[first..].iter();
+        released.map(|&n| self.block_ipa(n)).collect()
     }
 
     fn allocated(&self) -> u64 {
-        (self.next_fresh - self.base) / PAGE_SIZE - self.recycled.len() as u64
+        (self.next_fresh - self.base) / PAGE_SIZE - self.free
     }
 
     #[cfg(test)]
@@ -621,92 +659,115 @@ mod tests {
         byte[0]
     }
 
+    /// The frame number of a frame handed out now.
+    fn next(ram: &GuestRam) -> u64 {
+        (ram.alloc_frame().unwrap() - BASE) / PAGE_SIZE
+    }
+
     #[test]
-    fn whole_free_host_pages_go_back_in_batches() {
-        let batch = RELEASE_BATCH as u64;
-        let ram = full_ram(batch + 1);
-        for block in 0..batch - 1 {
+    fn half_the_free_host_pages_go_back_once_there_are_many() {
+        let (reserve, half) = (RESERVE as u64, RESERVE / 2);
+        let ram = full_ram(reserve + 1);
+        for block in 0..reserve - 1 {
             free_block(&ram, block);
         }
         // A partly free page is not queued.
         for i in 0..BLOCK - 1 {
-            ram.free_frame(BASE + ((batch - 1) * BLOCK + i) * PAGE_SIZE);
+            ram.free_frame(BASE + ((reserve - 1) * BLOCK + i) * PAGE_SIZE);
         }
-        assert_eq!(ram.released_pages(), 0, "one short of a batch");
-        ram.free_frame(BASE + (batch * BLOCK - 1) * PAGE_SIZE);
-        assert_eq!(ram.released_pages(), RELEASE_BATCH);
+        assert_eq!(ram.released_pages(), 0, "one short");
+        ram.free_frame(BASE + (reserve * BLOCK - 1) * PAGE_SIZE);
+        assert_eq!(ram.released_pages(), half);
         // The last page is still in use and keeps its contents.
-        assert_eq!(byte_at(&ram, BASE + batch * BLOCK * PAGE_SIZE), 0xaa);
+        assert_eq!(byte_at(&ram, BASE + reserve * BLOCK * PAGE_SIZE), 0xaa);
         #[cfg(not(target_os = "macos"))]
         assert_eq!(byte_at(&ram, BASE), 0, "Linux drops released pages");
 
-        // Allocating from a released page takes it back, zeroed.
-        let frame = ram.alloc_frame().unwrap();
-        assert_eq!(frame, BASE + (batch * BLOCK - 1) * PAGE_SIZE, "last freed");
-        assert_eq!(ram.released_pages(), RELEASE_BATCH - 1);
-        assert_eq!(byte_at(&ram, frame), 0);
-        // Freeing it queues the page again, alone.
-        ram.free_frame(frame);
-        assert_eq!(ram.released_pages(), RELEASE_BATCH - 1);
+        // Those that stayed are used first, from the last freed on.
+        for block in (half as u64..reserve).rev() {
+            for i in 0..BLOCK {
+                assert_eq!(next(&ram), block * BLOCK + i);
+            }
+        }
+        assert_eq!(ram.released_pages(), half);
+        // Then ones that went back, which are taken back, zeroed.
+        assert_eq!(next(&ram), (half as u64 - 1) * BLOCK);
+        assert_eq!(ram.released_pages(), half - 1);
+        assert_eq!(byte_at(&ram, BASE + (half as u64 - 1) * HOST_PAGE_SIZE), 0);
     }
 
     #[test]
-    fn reusing_a_queued_page_takes_it_off_the_queue() {
-        let batch = RELEASE_BATCH as u64;
-        let ram = full_ram(batch + 1);
-        free_block(&ram, 0);
-        let frame = ram.alloc_frame().unwrap();
-        assert_eq!(frame, BASE + (BLOCK - 1) * PAGE_SIZE);
-        ram.fill(frame, PAGE_SIZE, 0x55);
-        for block in 1..batch {
-            free_block(&ram, block);
+    fn free_frames_of_pages_in_use_are_used_first() {
+        // One more than are full, of which one frame was never used.
+        let ram = ram(5 * BLOCK);
+        for _ in 0..4 * BLOCK {
+            ram.alloc_frame().unwrap();
         }
-        assert_eq!(ram.released_pages(), 0, "page 0 left the queue");
-        free_block(&ram, batch);
-        assert_eq!(ram.released_pages(), RELEASE_BATCH);
-        assert_eq!(byte_at(&ram, frame), 0x55, "in-use page kept");
+        for frame in [5, 14, 7, 9] {
+            ram.free_frame(BASE + frame * PAGE_SIZE);
+        }
+        free_block(&ram, 0);
+        assert_eq!(ram.allocated_frames(), 4 * BLOCK - 4 - BLOCK);
+        let frames: Vec<u64> = (0..9).map(|_| next(&ram)).collect();
+        // The last page in use first, then the free one, then a new one.
+        assert_eq!(frames, [9, 14, 5, 7, 0, 1, 2, 3, 16]);
+        assert_eq!(ram.allocated_frames(), 4 * BLOCK + 1);
+        // One that is all in use again, and freed, is found again.
+        ram.free_frame(BASE + 6 * PAGE_SIZE);
+        assert_eq!(next(&ram), 6);
+        assert_eq!(next(&ram), 17);
     }
 
     #[test]
     fn released_pages_are_reclaimed_once_by_address() {
-        let batch = RELEASE_BATCH as u64;
-        let mut frames = FrameAllocator::new(BASE, BASE + (batch + 1) * BLOCK * PAGE_SIZE);
-        for _ in 0..(batch + 1) * BLOCK {
+        let (reserve, half) = (RESERVE as u64, RESERVE as u64 / 2);
+        let mut frames = FrameAllocator::new(BASE, BASE + reserve * HOST_PAGE_SIZE);
+        for _ in 0..reserve * BLOCK {
             frames.alloc().unwrap();
         }
         let page = |n: u64| BASE + n * HOST_PAGE_SIZE;
         let mut released = Vec::new();
-        for frame in 0..batch * BLOCK {
+        for frame in 0..reserve * BLOCK {
             released.extend(frames.free(BASE + frame * PAGE_SIZE));
         }
-        assert_eq!(released, (0..batch).map(page).collect::<Vec<_>>());
+        assert_eq!(released, (0..half).map(page).collect::<Vec<_>>());
+        for _ in 0..half * BLOCK {
+            assert_eq!(frames.alloc().unwrap().reclaim, None);
+        }
 
         // The first frame taken from a released page reclaims it; the next
         // one finds it resident.
         let first = frames.alloc().unwrap();
-        assert_eq!(first.reclaim, Some(page(batch - 1)));
+        assert_eq!(first.reclaim, Some(page(half - 1)));
         assert!(first.dirty);
         let second = frames.alloc().unwrap();
-        assert_eq!(second.ipa, first.ipa - PAGE_SIZE, "same host page");
+        assert_eq!(second.ipa, first.ipa + PAGE_SIZE, "same host page");
         assert_eq!(second.reclaim, None);
         // With two of its frames in use, freeing one leaves it resident.
         assert!(frames.free(first.ipa).is_empty());
         assert!(frames.pending.is_empty(), "page still in use");
         assert!(frames.free(second.ipa).is_empty());
-        assert_eq!(frames.pending, [to_usize(batch - 1)]);
+        assert_eq!(frames.pending, [to_usize(half - 1)]);
+        // Each page is known once, however often it was partly free.
+        for _ in 0..3 {
+            let ipa = frames.alloc().unwrap().ipa;
+            assert_eq!(ipa, first.ipa);
+            frames.free(ipa);
+        }
+        assert!(frames.partial.len() <= frames.blocks.len());
     }
 
     #[test]
     fn shared_frames_keep_their_page_resident() {
-        let batch = RELEASE_BATCH as u64;
-        let ram = full_ram(batch);
+        let reserve = RESERVE as u64;
+        let ram = full_ram(reserve);
         let shared = BASE;
         ram.share_frame(shared);
-        for block in 0..batch {
+        for block in 0..reserve {
             free_block(&ram, block);
         }
         assert_eq!(ram.released_pages(), 0, "page 0 still referenced");
         ram.free_frame(shared);
-        assert_eq!(ram.released_pages(), RELEASE_BATCH);
+        assert_eq!(ram.released_pages(), RESERVE / 2);
     }
 }

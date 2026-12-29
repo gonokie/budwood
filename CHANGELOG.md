@@ -9,6 +9,9 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Changed
 
+- Free memory in pages of the Mac's that are partly in use is used first, so
+  Android keeps some 100 MB less once apps were closed
+  ([#591](https://github.com/gonokie/budwood/issues/591)).
 - Programs that map the same file, such as a library, have it in memory once,
   in the Mac's own cache, and a copy only of the pages they write. Android with
   an app open takes some 40% less memory

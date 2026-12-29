@@ -16,6 +16,9 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Fixed
 
+- A thread that waits for another with `sched_yield`, as those of games do, lets
+  it run at once rather than after up to 5 ms, if more threads want to run than
+  the Mac has CPUs ([#592](https://github.com/gonokie/budwood/issues/592)).
 - An app that asks Vulkan for an image of a format that Apple's GPUs lack is
   told so, which used to end all of Android, and apps can have images of
   hardware buffers by their external formats, as those of video players do

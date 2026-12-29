@@ -493,6 +493,11 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Whether any thread waits for a vCPU.
+    pub(crate) fn has_waiting(&self) -> bool {
+        !self.lock().runnable.is_empty()
+    }
+
     /// Returns whether `tid` should yield its vCPU to another runnable thread,
     /// resetting its preemption flag if it stays on the vCPU.
     pub(crate) fn should_yield(&self, tid: Tid) -> bool {

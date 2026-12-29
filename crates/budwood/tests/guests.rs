@@ -299,6 +299,17 @@ fn the_cpu_time_of_a_thread_is_its_own() {
 }
 
 #[test]
+fn a_thread_that_yields_lets_others_run() {
+    let r = run(&[], &guest("threads", Link::Static), &["yielding"]).success();
+    let took = r
+        .stdout
+        .strip_suffix(" ms\n")
+        .and_then(|ms| ms.parse().ok());
+    // Half a second. If those that spin keep a CPU for 5 ms each, it is 14.
+    assert!(took.is_some_and(|ms: u32| ms < 5000), "{}", r.stdout);
+}
+
+#[test]
 fn pipes_stream_between_blocked_threads() {
     let r = run(&[], &guest("threads", Link::Static), &["pipes"]).success();
     assert_eq!(r.stdout, "piped 1048576\n");

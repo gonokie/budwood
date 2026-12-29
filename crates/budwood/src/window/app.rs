@@ -98,6 +98,8 @@ struct App {
     wide: AtomicBool,
     /// Whether the user has just rotated it, which the app may not take.
     rotated: AtomicBool,
+    /// How many of its new shapes are not as usual yet.
+    settling: AtomicU32,
     /// Whether it shows anything, and how often that changed.
     filled: AtomicBool,
     changes: AtomicU32,
@@ -363,7 +365,10 @@ unsafe extern "C" fn rests(_: Id, _: Id, notification: Id) {
 }
 
 unsafe extern "C" fn usual(id: *mut c_void) {
-    if let Some(app) = on(id) {
+    // Unless it has had another shape since.
+    if let Some(app) = on(id)
+        && app.settling.fetch_sub(1, Ordering::Relaxed) == 1
+    {
         app.rotated.store(false, Ordering::Relaxed);
         let turn = Turn::from_rotation(app.shaped.load(Ordering::Relaxed)).unwrap_or_default();
         *lock(&app.usual) = Some(turn.is_sideways());
@@ -421,11 +426,7 @@ unsafe extern "C" fn appear(id: *mut c_void) {
         });
         // Another Mac app, which may show an app of the same Android, keeps
         // the keyboard. This one gets it once it is used.
-        let is_used = pooled(|| {
-            let mac = send!(class(c"NSApplication"), c"sharedApplication"; Id);
-            send!(mac, c"isActive"; bool)
-        });
-        if is_alone() && !is_used {
+        if is_behind() {
             return;
         }
         // The app may have heard that it lost the keyboard on the display it
@@ -437,6 +438,15 @@ unsafe extern "C" fn appear(id: *mut c_void) {
     }
 }
 
+/// Whether this is the Mac app of one Android app, and another Mac app is used.
+fn is_behind() -> bool {
+    is_alone()
+        && !pooled(|| {
+            let mac = send!(class(c"NSApplication"), c"sharedApplication"; Id);
+            send!(mac, c"isActive"; bool)
+        })
+}
+
 unsafe extern "C" fn refocus(id: *mut c_void) {
     let Some((app, apps)) = on(id).zip(APPS.get()) else {
         return;
@@ -446,7 +456,7 @@ unsafe extern "C" fn refocus(id: *mut c_void) {
         send!(mac, c"keyWindow"; Id)
     });
     // Unless another is used by now, which has the keyboard.
-    if (used.is_null() || used == app.window)
+    if (used == app.window || used.is_null() && !is_behind())
         && let Some(&id) = app.id.get()
     {
         apps.focus(id);
@@ -672,6 +682,7 @@ impl App {
             usual: Mutex::default(),
             wide: AtomicBool::new(false),
             rotated: AtomicBool::new(false),
+            settling: AtomicU32::new(0),
             filled: AtomicBool::new(false),
             changes: AtomicU32::new(0),
             gestures: Mutex::default(),
@@ -904,6 +915,7 @@ impl App {
         // Android may yet turn the display for this shape.
         *lock(&self.usual) = None;
         if let Some(&id) = self.id.get() {
+            self.settling.fetch_add(1, Ordering::Relaxed);
             after(TURNS, usual, without_provenance_mut(number(id)));
         }
     }

@@ -96,7 +96,7 @@ impl SigInfo {
 
     /// The timer it comes from, if that is one the process made, and how
     /// often that went off besides.
-    fn of_timer(&self) -> Option<(i32, i32)> {
+    pub(super) fn of_timer(&self) -> Option<(i32, i32)> {
         let word = |at: usize| i32::from_le_bytes(self.0[at..at + 4].try_into().expect("4 bytes"));
         (self.code() == SI_TIMER).then(|| (word(16), word(20)))
     }
@@ -131,7 +131,7 @@ impl SigInfo {
 
 /// Signals waiting to be taken, in arrival order.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Pending(Vec<SigInfo>);
+pub(crate) struct Pending(pub(super) Vec<SigInfo>);
 
 impl Pending {
     /// The pending signals, as a mask.
@@ -142,10 +142,13 @@ impl Pending {
     }
 
     /// Queues a signal. A standard signal already pending is not queued
-    /// twice.
+    /// twice, but for one of a timer: each has its own.
     pub(super) fn add(&mut self, info: SigInfo) {
         let signal = info.signal();
-        if signal.number() < Signal::FIRST_REALTIME && self.set() & signal.mask_bit() != 0 {
+        if signal.number() < Signal::FIRST_REALTIME
+            && info.of_timer().is_none()
+            && self.set() & signal.mask_bit() != 0
+        {
             return;
         }
         self.0.push(info);
@@ -176,6 +179,14 @@ impl Pending {
             }
         }
         false
+    }
+
+    /// Discards the signals of timer `id`, or of every timer.
+    fn forget_timers(&mut self, id: Option<i32>) {
+        self.0.retain(|info| match info.of_timer() {
+            Some((of, _)) => id.is_some_and(|id| of != id),
+            None => true,
+        });
     }
 
     /// Discards every queued signal whose bit is set in `set`.
@@ -265,6 +276,14 @@ impl Process {
         thread: Option<Tid>,
         info: SigInfo,
     ) -> SignalOutcome {
+        // It was deleted, by the process or for the program it runs now, while
+        // this was on its way.
+        if (self.kernel().alarms())
+            .overrun((self.ids().pid, id))
+            .is_none()
+        {
+            return SignalOutcome::Delivered;
+        }
         let times = info
             .of_timer()
             .map_or(1, |(_, more)| more.saturating_add(1));
@@ -280,6 +299,14 @@ impl Process {
             None => Target::Process,
         };
         self.deliver_to_target(target, info, Origin::Outside)
+    }
+
+    /// Discards what waits of timer `id`, which was deleted, or of all.
+    pub(crate) fn forget_timers(&mut self, id: Option<i32>) {
+        self.signals.pending.forget_timers(id);
+        for thread in self.threads_mut() {
+            thread.signals.pending.forget_timers(id);
+        }
     }
 
     /// Discards pending signals in `set` from the process queue and every

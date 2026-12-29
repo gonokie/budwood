@@ -17,6 +17,10 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
   ([#553](https://github.com/gonokie/budwood/issues/553)).
 - Saving the screen of an app no longer reads a picture that may be gone
   ([#552](https://github.com/gonokie/budwood/issues/552)).
+- A signal of a timer that a program made is no longer lost because another of
+  its kind waits, nor comes after the timer was deleted, and timers count how
+  often they went off as Linux does
+  ([#549](https://github.com/gonokie/budwood/issues/549)).
 - Named pipes open for exactly those their mode lets read or write them
   ([#550](https://github.com/gonokie/budwood/issues/550)), are found through
   `/proc/self/fd`, and `splice` no longer takes one that is empty for one that

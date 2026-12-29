@@ -10,9 +10,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::ids::IdMap;
+use super::owner::{READ, with_mode};
 use super::path::Resolved;
 use crate::errno::Errno;
 use crate::fuse::Opened;
+use crate::platform::XattrTarget;
 use crate::shared::{HostMapping, SharedFile, WriteMapGuard};
 use crate::vma::FileContents;
 
@@ -397,7 +399,7 @@ pub fn statx_of(stat: &[u8; STAT_SIZE]) -> [u8; STATX_SIZE] {
 pub fn stat_path(host: &Path, follow: bool, ids: IdMap) -> Result<[u8; STAT_SIZE], Errno> {
     let st = host_stat(host, follow)?;
     let path = std::ffi::CString::new(host.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
-    let target = crate::platform::XattrTarget::Path(&path);
+    let target = XattrTarget::Path(&path);
     let owner = super::owner::guest_owner(ids, target, (st.st_uid, st.st_gid));
     Ok(stat_with_owner(&st, owner))
 }
@@ -570,7 +572,12 @@ impl OpenFile {
     ///
     /// [`Fifo`]: super::pipe::Fifo
     pub(crate) fn named_pipe(resolved: &Resolved, flags: OpenFlags) -> Result<Self, Errno> {
-        let mut file = Self::open(resolved, OpenFlags(OpenFlags::PATH), 0)?;
+        let host = std::ffi::CString::new(resolved.host.as_os_str().as_bytes())
+            .map_err(|_| Errno::EINVAL)?;
+        // The host lets nobody have a file open who may not read it, but whom
+        // the pipe is for has been checked.
+        let open = || Self::open(resolved, OpenFlags(OpenFlags::PATH), 0);
+        let mut file = with_mode(XattrTarget::Path(&host), READ, open)?;
         file.status = Mutex::new(flags.0 & OpenFlags::STATUS | OpenFlags::LARGEFILE);
         file.is_named_pipe = true;
         Ok(file)
@@ -883,7 +890,7 @@ impl OpenFile {
             return Err(Errno::EBADF);
         }
         let st = self.host_stat()?;
-        let target = crate::platform::XattrTarget::Fd(self.host_fd());
+        let target = XattrTarget::Fd(self.host_fd());
         super::owner::chown(ids, target, (st.st_uid, st.st_gid), uid, gid)
     }
 
@@ -1254,7 +1261,7 @@ impl OpenFile {
     /// through `ids`, or the guest owner it keeps.
     pub fn stat(&self, ids: IdMap) -> Result<[u8; STAT_SIZE], Errno> {
         let st = self.host_stat()?;
-        let target = crate::platform::XattrTarget::Fd(self.host_fd());
+        let target = XattrTarget::Fd(self.host_fd());
         let owner = super::owner::guest_owner(ids, target, (st.st_uid, st.st_gid));
         Ok(stat_with_owner(&st, owner))
     }

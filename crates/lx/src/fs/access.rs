@@ -122,7 +122,12 @@ pub(crate) fn check_open(
 ) -> Result<bool, Errno> {
     let is_fifo = |st: &libc::stat| st.st_mode & libc::S_IFMT == libc::S_IFIFO;
     if ids == IdMap::Identity {
-        return Ok(host_stat(host, false).is_ok_and(|st| is_fifo(&st)));
+        let fifo = host_stat(host, false).is_ok_and(|st| is_fifo(&st));
+        let exclusive = flags.has(OpenFlags::CREAT) && flags.has(OpenFlags::EXCL);
+        if fifo && !exclusive && !flags.has(OpenFlags::DIRECTORY) {
+            host_allows(host, open_wants(flags))?;
+        }
+        return Ok(fifo);
     }
     let mut fifo = false;
     check_as(ids, who, host, |st| {
@@ -140,6 +145,17 @@ pub(crate) fn check_open(
         if fails { 0 } else { want }
     })?;
     Ok(fifo)
+}
+
+/// Checks that the host lets its user do `want` with the file at `host`.
+fn host_allows(host: &Path, want: u32) -> Result<(), Errno> {
+    let path = CString::new(host.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
+    let want = want.cast_signed();
+    // SAFETY: the path is NUL-terminated.
+    match unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), want, libc::AT_EACCESS) } {
+        0 => Ok(()),
+        _ => Err(Errno::last_host()),
+    }
 }
 
 /// What an open with `flags` needs of a file that is there.
@@ -1070,10 +1086,16 @@ mod tests {
         assert_eq!(g.rename("/own/in/open", "/own/fixed", EXCHANGE), EACCES);
         assert_eq!(g.rename("/own/fixed", "/own/still", 0), OK);
         assert_eq!(g.rename("/own/in/open", "/own/open", 0), OK);
+        // But for one that may do anything.
+        g.become_user(0);
+        assert_eq!(g.rename("/own/still", "/own/in/still", 0), OK);
+        assert_eq!(g.owned("own/in/still").2, 0o555);
+        assert_eq!(g.rename("/own/open", "/own/in/still", EXCHANGE), OK);
+        assert_eq!(g.owned("own/open").2, 0o555);
         // The guest's rule, though the host has it too.
         let own = g.dir.path().join("own");
         let app = user(APP, APP, &[]);
-        let (still, moved) = (own.join("still"), own.join("in/still"));
+        let (still, moved) = (own.join("open"), own.join("in/open"));
         let kept = check_rename(g.ids, &app, &still, &moved, false);
         assert_eq!(kept, Err(Errno::EACCES));
         let same = check_rename(

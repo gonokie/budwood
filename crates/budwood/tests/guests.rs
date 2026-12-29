@@ -1006,6 +1006,12 @@ fn a_futex_in_a_shared_mapping_wakes_across_processes() {
 }
 
 #[test]
+fn a_file_cut_short_ends_only_who_reads_past_its_end() {
+    let r = run(&[], &guest("processes", Link::Static), &["cut-short"]).success();
+    assert_eq!(r.stdout, "cut-short ok\n");
+}
+
+#[test]
 fn job_control_stops_and_continues_thread_groups() {
     let r = run(&[], &guest("processes", Link::Static), &["job-control"]).success();
     assert_eq!(r.stdout, "job-control ok\n");

@@ -502,6 +502,12 @@ impl AddressSpace {
         }
     }
 
+    /// Whether guest physical address `ipa` is a page of a file: one the
+    /// guest cannot reach is past the file's end, as another program cut it.
+    pub fn is_of_a_file(&self, ipa: u64) -> bool {
+        self.windows.as_ref().is_some_and(|w| w.has_open(ipa))
+    }
+
     /// Takes away the pages of shared mappings of the file `identity` that
     /// lie wholly past `size`, as truncating a file does: touching them
     /// again raises `SIGBUS`.
@@ -1663,7 +1669,14 @@ impl AddressSpace {
             None => return Ok(None),
         };
         Ok(Some(match &vma.backing {
-            Backing::Shared { window, .. } => Memory::Host(window.host_at(ipa)),
+            Backing::Shared { window, offset, .. } => {
+                // Another program may have cut the file: reaching for what
+                // it no longer has would end the runtime.
+                if offset + (page - vma.start) >= window.file().size()? {
+                    return Err(Errno::EFAULT);
+                }
+                Memory::Host(window.host_at(ipa))
+            }
             _ => Memory::Frame(ipa),
         }))
     }
@@ -3194,6 +3207,30 @@ mod tests {
             let (_, _, unrelated) = setup(1);
             mm.truncate_shared(unrelated.identity(), 0);
             assert!(ipa(&mm, at).is_some());
+        }
+
+        #[test]
+        fn what_another_program_cut_is_not_reached_for() {
+            let (mut mm, _, file) = setup(3);
+            // From the second page on.
+            let at = map(&mut mm, &file, 2 * PAGE_SIZE, PAGE_SIZE);
+            mm.write_user(at, &[7; 2 * 4096]).unwrap();
+            let page = ipa(&mm, at + PAGE_SIZE).unwrap();
+            assert!(mm.is_of_a_file(page));
+            assert!(!mm.is_of_a_file(RAM_IPA_BASE));
+            // It does not say so to this address space.
+            file.truncate(PAGE_SIZE + 1).unwrap();
+            let mut byte = [0u8];
+            assert_eq!(mm.read_user(at, &mut byte), Ok(()));
+            assert_eq!(byte, [7]);
+            let cut = at + PAGE_SIZE;
+            assert_eq!(mm.read_user(cut, &mut byte), Err(Errno::EFAULT));
+            assert_eq!(mm.write_user(cut, &byte), Err(Errno::EFAULT));
+            file.truncate(3 * PAGE_SIZE).unwrap();
+            assert_eq!(mm.read_user(cut, &mut byte), Ok(()));
+            assert_eq!(byte, [0]);
+            mm.close_windows();
+            assert!(!mm.is_of_a_file(page));
         }
 
         #[test]

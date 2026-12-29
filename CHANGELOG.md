@@ -16,6 +16,9 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Fixed
 
+- An app that cuts short a file which another has mapped no longer ends all of
+  Android: only who reads past the file's end gets a `SIGBUS`, as on Linux
+  ([#591](https://github.com/gonokie/budwood/issues/591)).
 - `/sys/devices/system/cpu` can be listed, and says of each CPU how slow it gets
   and which others it belongs with, which game engines ask
   ([#592](https://github.com/gonokie/budwood/issues/592)).

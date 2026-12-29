@@ -1642,6 +1642,37 @@ static int polls_input(void) {
     return 0;
 }
 
+/* More threads than there are CPUs take turns, each spinning with
+ * sched_yield until its own: a thread that yields lets the next one run. */
+
+#define TURN_THREADS 64
+#define TURN_ROUNDS 20
+
+static volatile u32 turn;
+
+static int take_turns(void *arg) {
+    u32 own = (u32)(u64)arg;
+    for (u32 round = 0; round < TURN_ROUNDS; round++) {
+        while (__atomic_load_n(&turn, __ATOMIC_ACQUIRE) != round * TURN_THREADS + own)
+            syscall0(NR_sched_yield);
+        __atomic_fetch_add(&turn, 1, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+
+static int yielding(void) {
+    static struct thread threads[TURN_THREADS];
+    i64 start[2], end[2];
+    CHECK(syscall2(NR_clock_gettime, 1, start) == 0);
+    for (u64 i = 0; i < TURN_THREADS; i++) spawn(&threads[i], take_turns, (void *)i);
+    for (u64 i = 0; i < TURN_THREADS; i++) join(&threads[i]);
+    CHECK(syscall2(NR_clock_gettime, 1, end) == 0);
+    CHECK(turn == TURN_THREADS * TURN_ROUNDS);
+    put_dec((end[0] - start[0]) * 1000 + (end[1] - start[1]) / 1000000);
+    put(" ms\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     CHECK(argc == 2);
     const char *what = argv[1];
@@ -1670,6 +1701,7 @@ int main(int argc, char **argv, char **envp) {
     if (str_eq(what, "userfaultfd")) return userfaults();
     if (str_eq(what, "many-threads")) return many_threads();
     if (str_eq(what, "cpu-times")) return cpu_times();
+    if (str_eq(what, "yielding")) return yielding();
     if (str_eq(what, "membarrier")) return membarrier_test();
     if (str_eq(what, "bind-dev-socket")) return bind_dev_socket();
     if (str_eq(what, "copied-pages")) return copied_pages();

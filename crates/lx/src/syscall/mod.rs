@@ -104,6 +104,9 @@ pub enum SyscallResult {
     /// `rt_sigreturn`: the runtime passes the thread's registers to
     /// [`Process::sigreturn`], which restores them from the signal frame.
     SigReturn,
+    /// `sched_yield`: the runtime has the threads that wait for a CPU go
+    /// first, if there are any, and the thread gets 0 in `x0`.
+    Yield,
     /// `membarrier`: the runtime must force every other running thread of
     /// this process through a host-side barrier and context-synchronizing
     /// exit/entry before returning 0 to the caller.
@@ -345,9 +348,7 @@ impl Process {
             nr::SCHED_GETPARAM => self.sys_sched_getparam(a0, a1),
             nr::SCHED_SETAFFINITY => return outcome(self.sys_sched_setaffinity(a0, a1, a2)),
             nr::SCHED_GETAFFINITY => self.sys_sched_getaffinity(a0, a1, a2),
-            // Each guest thread has a host thread of its own, so yielding
-            // never keeps another guest thread from running.
-            nr::SCHED_YIELD => Ok(0),
+            nr::SCHED_YIELD => return Ok(SyscallResult::Yield),
             nr::GETPRIORITY => return outcome(self.sys_getpriority(a0, a1)),
             nr::SETPRIORITY => return outcome(self.sys_setpriority(a0, a1, a2)),
             nr::PRLIMIT64 => self.sys_prlimit64(a0, a1, a2, a3),
@@ -616,6 +617,6 @@ mod tests {
         assert_eq!(p.syscall(nr::GETEUID, [0; 6]), ret(501));
         assert_eq!(p.syscall(nr::GETGID, [0; 6]), ret(20));
         assert_eq!(p.syscall(nr::GETEGID, [0; 6]), ret(20));
-        assert_eq!(p.syscall(nr::SCHED_YIELD, [0; 6]), ret(0));
+        assert_eq!(p.syscall(nr::SCHED_YIELD, [0; 6]), Ok(SyscallResult::Yield));
     }
 }

@@ -873,18 +873,23 @@ mod tests {
             let peer = UdpSocket::bind(address).unwrap();
             let at = peer.local_addr().unwrap();
             let mut g = Guest::new(&[at]);
-            let fd = g.socket(domain, SOCK_DGRAM);
-            assert_eq!(g.file(fd).poll(), OUT);
-            assert_eq!(g.name(nr::GETSOCKNAME, fd).unwrap().port(), 0);
-            assert_eq!(g.send(fd, b"x", None), err(Errno::EDESTADDRREQ));
-            assert_ne!(g.name(nr::GETSOCKNAME, fd).unwrap().port(), 0);
-            let nowhere = SocketAddr::new(at.ip(), 0);
-            assert_eq!(g.send(fd, b"x", Some(nowhere)), err(Errno::EINVAL));
-            assert_eq!(g.send(fd, b"hello", Some(at)), ret(5));
             let mut buf = vec![0; 65_536];
-            let (n, from) = peer.recv_from(&mut buf).unwrap();
-            assert_eq!(&buf[..n], b"hello");
-            assert_eq!(from.port(), g.name(nr::GETSOCKNAME, fd).unwrap().port());
+            let mut greet = || {
+                let fd = g.socket(domain, SOCK_DGRAM);
+                assert_eq!(g.file(fd).poll(), OUT);
+                assert_eq!(g.name(nr::GETSOCKNAME, fd).unwrap().port(), 0);
+                assert_eq!(g.send(fd, b"x", None), err(Errno::EDESTADDRREQ));
+                assert_ne!(g.name(nr::GETSOCKNAME, fd).unwrap().port(), 0);
+                let nowhere = SocketAddr::new(at.ip(), 0);
+                assert_eq!(g.send(fd, b"x", Some(nowhere)), err(Errno::EINVAL));
+                assert_eq!(g.send(fd, b"hello", Some(at)), ret(5));
+                let (n, from) = peer.recv_from(&mut buf).unwrap();
+                assert_eq!(&buf[..n], b"hello");
+                let port = g.name(nr::GETSOCKNAME, fd).unwrap().port();
+                (from.port() == port).then_some((fd, from))
+            };
+            // The Mac has it at the same port, unless another program has that.
+            let (fd, from) = (0..5).find_map(|_| greet()).expect("the same port");
 
             for message in [&b"first one"[..], b"", b"second", b"third"] {
                 peer.send_to(message, from).unwrap();

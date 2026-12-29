@@ -1280,6 +1280,7 @@ impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
                         SyscallResult::Stopped(_)
                         | SyscallResult::Spawn(_)
                         | SyscallResult::SigReturn
+                        | SyscallResult::Yield
                         | SyscallResult::Membarrier
                         | SyscallResult::Fork(_)
                         | SyscallResult::Exec(_)
@@ -2058,6 +2059,14 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                 self.write_user_regs(&regs)?;
                 return self.return_to_program(process, delivery, &regs, None);
             }
+            Ok(SyscallResult::Yield) => {
+                // Signals it has come first, as after any call.
+                if self.shared.scheduler.has_waiting() && !process.has_deliverable_signal() {
+                    self.set_guest_x0(0)?;
+                    return self.park_for_job_stop(process, None);
+                }
+                0
+            }
             Ok(SyscallResult::Membarrier) => {
                 // Leave `running` and drop the process lock before kicking and
                 // waiting for peer vCPUs so concurrent `membarrier` callers
@@ -2601,7 +2610,9 @@ fn format_trace(
         Ok(SyscallResult::Read(_)) => "reads".into(),
         Ok(SyscallResult::Wait(_)) => "waits".into(),
         Ok(SyscallResult::SigReturn) => "registers restored".into(),
-        Ok(SyscallResult::Membarrier | SyscallResult::Signal(_)) => "0x0".into(),
+        Ok(SyscallResult::Yield | SyscallResult::Membarrier | SyscallResult::Signal(_)) => {
+            "0x0".into()
+        }
         Ok(SyscallResult::Fork(child)) => format!("{:#x} (new process)", child.pid),
         Ok(SyscallResult::Exec(loaded)) => format!("exec entry {:#x}", loaded.entry),
         Err(error) => error.to_string(),

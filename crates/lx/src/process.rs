@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::asid::Switch;
+use crate::cpu::Cpu;
 use crate::cpu_time::CpuTime;
 use crate::creds::Credentials;
 use crate::errno::Errno;
@@ -46,8 +47,8 @@ pub struct ExecArgs<'a> {
     pub args: &'a [Vec<u8>],
     /// `envp`.
     pub env: &'a [Vec<u8>],
-    /// `AT_HWCAP`.
-    pub hwcap: u64,
+    /// What the CPU can do.
+    pub cpu: Cpu,
     /// The bytes `AT_RANDOM` points to.
     pub random: [u8; 16],
 }
@@ -161,8 +162,8 @@ pub struct Process {
     initial_sid: u32,
     /// Signal sent to parent when this process exits (`SIGCHLD` by default).
     exit_signal: Option<Signal>,
-    /// `AT_HWCAP` preserved for subsequent `execve` calls.
-    hwcap: u64,
+    /// What the CPU can do, preserved for subsequent `execve` calls.
+    cpu: Cpu,
     /// Its use of its parent's memory, if `vfork` made it and it has not run
     /// a program.
     pub(crate) borrower: Option<Borrower>,
@@ -264,7 +265,7 @@ impl Process {
             initial_pgid: ids.pid,
             initial_sid: ids.pid,
             exit_signal: Some(Signal::SIGCHLD),
-            hwcap: 0,
+            cpu: Cpu::default(),
             borrower: None,
             forked_child: None,
             retired_mm: None,
@@ -303,14 +304,14 @@ impl Process {
         &self.thread().cpu_time
     }
 
-    /// `AT_HWCAP`: what the CPU has.
-    pub(crate) fn hwcap(&self) -> u64 {
-        self.hwcap
+    /// What the CPU can do.
+    pub(crate) fn cpu(&self) -> Cpu {
+        self.cpu
     }
 
     #[cfg(test)]
-    pub(crate) fn set_hwcap(&mut self, hwcap: u64) {
-        self.hwcap = hwcap;
+    pub(crate) fn set_cpu(&mut self, cpu: Cpu) {
+        self.cpu = cpu;
     }
 
     /// The process's identity.
@@ -708,7 +709,7 @@ impl Process {
     /// Loads the program at guest path `path` (and its interpreter) into the
     /// address space, which must be empty apart from reserved regions.
     pub fn execve(&mut self, path: &[u8], exec: &ExecArgs<'_>) -> Result<Loaded, LoadError> {
-        self.hwcap = exec.hwcap;
+        self.cpu = exec.cpu;
         let (loaded, resolved_guest) =
             load_into(&self.root, &self.cwd, &mut self.mm, &self.creds, path, exec)?;
         self.apply_exec_metadata(path, loaded, resolved_guest);
@@ -783,7 +784,7 @@ impl Process {
             initial_pgid: self.pgid(),
             initial_sid: self.sid(),
             exit_signal,
-            hwcap: self.hwcap,
+            cpu: self.cpu,
             borrower: None,
             forked_child: None,
             retired_mm: None,
@@ -824,7 +825,7 @@ impl Process {
         let exec = ExecArgs {
             args,
             env,
-            hwcap: self.hwcap,
+            cpu: self.cpu,
             random,
         };
         let (loaded, resolved_guest) =
@@ -993,7 +994,7 @@ fn load_into(
                     euid: creds.uid.effective,
                     gid: creds.gid.real,
                     egid: creds.gid.effective,
-                    hwcap: exec.hwcap,
+                    cpu: exec.cpu,
                 },
                 random: exec.random,
             },

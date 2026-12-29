@@ -64,6 +64,17 @@ fn startup_state_matches_linux() {
 }
 
 #[test]
+fn programs_can_use_all_the_cpu_is_said_to_do() {
+    let r = run(&[], &guest("features", Link::Static), &[]).success();
+    let names: Vec<_> = r.stdout.lines().collect();
+    // What the first of Apple's CPUs had, which all others do.
+    for name in ["fp", "asimd", "aes", "sha2", "crc32", "atomics", "asimddp"] {
+        assert!(names.contains(&name), "{name}: {}", r.stdout);
+    }
+    assert_eq!(names.last(), Some(&"features ok"), "{}", r.stdout);
+}
+
+#[test]
 fn low_4gib_is_usable() {
     let r = run(&[], &guest("low4g", Link::Static), &[]).success();
     assert_eq!(r.stdout, "low4g ok\n");

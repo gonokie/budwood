@@ -18,6 +18,7 @@ pub mod cgroup;
 pub mod clock;
 pub mod cpu;
 pub mod cpu_time;
+pub mod cpus;
 pub mod creds;
 pub mod elf;
 pub mod errno;

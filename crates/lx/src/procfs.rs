@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::sync::PoisonError;
 
 use crate::cpu::Cpu;
+use crate::cpus;
 use crate::creds::{Credentials, Ids};
 use crate::errno::Errno;
 use crate::fs::{DirEntry, Listing, OpenFile};
@@ -28,10 +29,6 @@ pub fn cpu_count() -> usize {
         .min(64)
 }
 
-/// How fast the slower CPUs and the others get, in kHz: what the first Apple
-/// Silicon's do, which later ones exceed. macOS does not say.
-const CPU_SPEEDS: [u32; 2] = [2_064_000, 3_204_000];
-
 /// `/proc/cpuinfo`: each CPU, all of which can do what `cpu` can.
 fn cpuinfo(cpu: Cpu) -> String {
     let features: String = cpu.names().map(|name| format!(" {name}")).collect();
@@ -46,22 +43,6 @@ fn cpuinfo(cpu: Cpu) -> String {
             )
         })
         .collect()
-}
-
-/// The file at `path` in `/sys/devices/system/cpu`: which CPUs there are, or
-/// how fast one gets.
-fn cpu_file(path: &[u8]) -> Option<String> {
-    let cpus = cpu_count();
-    let path = std::str::from_utf8(path).ok()?;
-    if matches!(path, "possible" | "present" | "online") {
-        return Some(format!("0-{}\n", cpus - 1));
-    }
-    let (cpu, file) = path.strip_prefix("cpu")?.split_once("/cpufreq/")?;
-    let is_number = !cpu.is_empty() && cpu.bytes().all(|b| b.is_ascii_digit());
-    let cpu: usize = cpu.parse().ok().filter(|&cpu| is_number && cpu < cpus)?;
-    let is_fast = cpu >= crate::platform::slow_cpus();
-    matches!(file, "cpuinfo_max_freq" | "scaling_max_freq")
-        .then(|| format!("{}\n", CPU_SPEEDS[usize::from(is_fast)]))
 }
 
 /// One `/proc/self/maps` line, without the newline. `None` for ranges that
@@ -488,6 +469,9 @@ impl Process {
         while let Some(rest) = path.strip_suffix(b"/") {
             path = rest;
         }
+        if let Some(listing) = cpus::listing(path) {
+            return Some(Listing::Cpu(listing));
+        }
         let path = path.strip_prefix(b"/proc/")?;
         let slash = path.iter().position(|&b| b == b'/');
         let (process, rest) = path.split_at(slash.unwrap_or(path.len()));
@@ -555,6 +539,17 @@ impl Process {
                 let names = (3..).zip(shared.into_iter().chain(own));
                 entries.extend(names.map(|(ino, (name, kind))| entry(ino, kind, name.into())));
             }
+            Listing::Cpu(listing) => {
+                let names = (3..).zip(cpus::names(listing));
+                entries.extend(names.map(|(ino, (name, is_directory))| {
+                    let kind = if is_directory {
+                        libc::DT_DIR
+                    } else {
+                        libc::DT_REG
+                    };
+                    entry(ino, kind, name)
+                }));
+            }
             Listing::Thread => {
                 let names = (3..).zip(["comm", "stat", "status"]);
                 entries.extend(names.map(|(ino, name)| entry(ino, libc::DT_REG, name.into())));
@@ -606,8 +601,8 @@ impl Process {
             };
             return self.kernel().cgroups().membership(pid);
         }
-        if let Some(file) = path.strip_prefix(b"/sys/devices/system/cpu/") {
-            return cpu_file(file).map(String::into_bytes);
+        if let Some(file) = cpus::file(path) {
+            return Some(file.into_bytes());
         }
         match path {
             b"/proc/cpuinfo" => Some(cpuinfo(self.cpu()).into_bytes()),
@@ -1235,25 +1230,15 @@ mod tests {
             .collect();
         assert_eq!(cpus, (0..cpu_count()).collect::<Vec<_>>());
         assert!(text.contains("\nFeatures\t: fp asimd aes\n"));
-        let speed = |cpu: usize| {
-            let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
-            read(&path).map(|speed| speed.trim_end().parse::<u32>().unwrap())
-        };
-        let slow = crate::platform::slow_cpus();
-        if cfg!(target_os = "linux") {
-            assert_eq!(slow, 0);
-        }
-        for cpu in 0..cpu_count() {
-            assert_eq!(speed(cpu), Some(CPU_SPEEDS[usize::from(cpu >= slow)]));
-        }
-        assert_eq!(speed(cpu_count()), None);
-        for none in [
-            "cpu/cpufreq/cpuinfo_max_freq",
-            "cpu+0/cpufreq/cpuinfo_max_freq",
-            "cpu0/x",
-        ] {
-            assert_eq!(read(&format!("/sys/devices/system/cpu/{none}")), None);
-        }
+        assert!(read("/sys/devices/system/cpu/cpu0/online").is_some());
+        // Its directories are there too, and list what they have.
+        let cpus = p.generated_listing(b"/sys/devices/system/cpu/").unwrap();
+        let entries = p.list(cpus);
+        let kind = |name: &[u8]| entries.iter().find(|e| e.name == name).map(|e| e.kind);
+        assert_eq!(kind(b"cpu0"), Some(libc::DT_DIR));
+        assert_eq!(kind(b"online"), Some(libc::DT_REG));
+        let numbers: std::collections::HashSet<_> = entries.iter().map(|e| e.ino).collect();
+        assert_eq!(numbers.len(), entries.len());
     }
 
     #[test]

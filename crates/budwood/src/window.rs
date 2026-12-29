@@ -624,6 +624,7 @@ impl Screen for Window {
                 }
                 .wait();
             } else {
+                let _step = spin::step();
                 at_once(|| {
                     send!(self.stage.layer, c"setContents:", picture => Id; ());
                     self.stage.follow(angle);

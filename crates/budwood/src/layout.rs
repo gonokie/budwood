@@ -29,8 +29,12 @@ pub const PARTS: &str = "/vendor/etc/sysconfig";
 /// A directory for [`PARTS`]. The keyboard layouts of Android's own are off:
 /// it would put the one of its language over budwood's map.
 pub fn parts() -> io::Result<Arc<Tmpfs>> {
-    const OFF: &str = "<config>\n<component-override package=\"com.android.inputdevices\" \
-                       class=\".InputDeviceReceiver\" enabled=\"false\"/>\n</config>\n";
+    const OFF: &str = r#"<config>
+    <component-override package="com.android.inputdevices">
+        <component class=".InputDeviceReceiver" enabled="false"/>
+    </component-override>
+</config>
+"#;
     let tmpfs = Tmpfs::new(0o755).map_err(|e| io::Error::other(format!("{e:?}")))?;
     std::fs::write(tmpfs.host().join("budwood.xml"), OFF)?;
     Ok(tmpfs)

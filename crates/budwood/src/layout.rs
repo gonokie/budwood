@@ -539,6 +539,12 @@ mod tests {
             "Option and L is @"
         );
 
+        let polish = map(&of("PolishPro"), GENERIC);
+        assert!(
+            key(&polish, "A").contains(&r"alt: '\u0105'"),
+            "Option and A is ą"
+        );
+
         let us = map(&of("US"), GENERIC);
         assert_eq!(
             us.matches("map key").count(),

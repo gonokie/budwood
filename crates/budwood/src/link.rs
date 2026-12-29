@@ -344,6 +344,9 @@ mod tests {
                 port: String::new(),
             },
             Message::Leave {},
+            Message::Types {
+                typed: vec![0, 1 << 31, 97],
+            },
             Message::Fingers {
                 first: Some((1, -2)),
                 second: None,

@@ -30,7 +30,7 @@ verifiable program or workload you can run.
 <details>
 <summary><strong>M2a: Processes &amp; scheduling (✅ Done)</strong></summary>
 
-- **Address spaces &amp; TLB isolation:** 16-bit ASID-tagged stage-1 page tables and split ASID-scoped TLB vs I-cache flushes ([#102](https://github.com/gonokie/budwood/issues/102)).
+- **Address spaces &amp; TLB isolation:** ASID-tagged stage-1 page tables and split ASID-scoped TLB vs I-cache flushes ([#102](https://github.com/gonokie/budwood/issues/102)).
 - **M:N scheduler:** persistent vCPU worker pool with preemption and shared deadline timer, supporting >64 guest threads ([#37](https://github.com/gonokie/budwood/issues/37)) and cross-vCPU `membarrier` synchronization ([#99](https://github.com/gonokie/budwood/issues/99)).
 - **Multiple processes:** `fork` (`clone` without `CLONE_VM`) and `vfork` with copy-on-write, `execve`/`execveat` (including `#!` shebang resolution and `O_CLOEXEC`), `wait4`/`waitid`, `SIGCHLD` and `SA_NOCLDWAIT`, process groups and sessions (`setpgid`, `setsid`), cross-process `kill`, and pipes/Unix sockets crossing processes ([#6](https://github.com/gonokie/budwood/issues/6)).
 - **Cross-process `memfd` seals:** seals and live writable `MAP_SHARED` mapping counts shared across `fork`, `SCM_RIGHTS`, and `/proc/self/fd` reopens ([#11](https://github.com/gonokie/budwood/issues/11)).

@@ -311,11 +311,12 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
 
     let kernel = Kernel::new();
     let ram = Arc::new(GuestRam::new(RAM_IPA_BASE, config.ram_size).map_err(RunError::Memory)?);
-    let mm = address_space(&kernel, &ram)?;
+    let mm = address_space(&ram)?;
     // A permanent shim-only page table that outlives every worker vCPU, so
     // newly spawned workers can safely boot their MMU even if the process that
     // spawned them exits or calls `execve` before the worker starts.
-    let boot_mm = address_space(&kernel, &ram)?;
+    // Its ASID is 0, which no process gets.
+    let boot_mm = address_space(&ram)?;
     let boot_ttbr = boot_mm.translation_table_base();
     for (path, contents) in &launch.provided {
         kernel.provide_file(path, Arc::clone(contents));
@@ -449,7 +450,6 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
         .unwrap_or(1);
     let vcpu_cap = usize::try_from(Vm::max_vcpu_count()?).unwrap_or(usize::MAX);
     let scheduler = Scheduler::new(host_cpus.min(vcpu_cap).clamp(1, shim::MAX_TRAP_SLOTS));
-    let initial_ttbr = lock(&process).mm.translation_table_base();
     let main_regs = Box::new(UserRegs {
         pc: loaded.entry,
         sp: loaded.stack_pointer,
@@ -463,7 +463,6 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
         process: Arc::clone(&process),
         regs: main_regs,
         tpidr_el0: 0,
-        ttbr0: initial_ttbr,
     }));
     let shared = Shared {
         config,
@@ -1017,7 +1016,10 @@ fn drive_worker<'scope, 'env>(
         shared,
         scope,
         vcpu: &mut vcpu,
-        loaded_ttbr: shared.boot_ttbr,
+        space: LoadedSpace {
+            slot_id,
+            ttbr0: shared.boot_ttbr,
+        },
         slot,
     };
     let result = worker.run();
@@ -1062,12 +1064,72 @@ fn park_page_wait(scheduler: &Arc<Scheduler>, ctx: ThreadContext, waiter: &Waite
     });
 }
 
+/// The address space a worker's vCPU has loaded.
+struct LoadedSpace {
+    /// The worker's slot, by which the ASIDs know its vCPU.
+    slot_id: usize,
+    /// The `TTBR0_EL1` programmed in the vCPU.
+    ttbr0: u64,
+}
+
+impl LoadedSpace {
+    /// Has `vcpu`, which must not be registered as running, run in
+    /// `process`'s address space from now on. Its registers may change.
+    fn switch(
+        &mut self,
+        shared: &Shared<'_>,
+        vcpu: &mut Vcpu<'_>,
+        process: &mut Process,
+    ) -> Result<(), RunError> {
+        let switch = process.take_on(self.slot_id);
+        if switch.flush_all {
+            // The page tables loaded last may be gone, and those to load may
+            // have the ASID of others that are still in the TLB.
+            self.load(vcpu, shared.boot_ttbr)?;
+            run_flush(shared, vcpu, shim::FLUSH_EVERY_OFFSET)?;
+        }
+        self.load(vcpu, switch.ttbr0)
+    }
+
+    fn load(&mut self, vcpu: &mut Vcpu<'_>, ttbr0: u64) -> Result<(), RunError> {
+        if ttbr0 != self.ttbr0 {
+            vcpu.set_sys_reg(SysReg::TTBR0_EL1, ttbr0)?;
+            self.ttbr0 = ttbr0;
+        }
+        Ok(())
+    }
+}
+
+/// Runs the shim's flush routine at `offset` on `vcpu`, which must not be
+/// registered as running, until it is done, or the program ends.
+fn run_flush(shared: &Shared<'_>, vcpu: &mut Vcpu<'_>, offset: u64) -> Result<(), RunError> {
+    vcpu.set_reg(Reg::PC, KERNEL_BASE + offset)?;
+    vcpu.set_reg(Reg::CPSR, sysreg::CPSR_EL1H_MASKED)?;
+    loop {
+        match vcpu.run()? {
+            VcpuExit::Canceled if shared.stopping() => return Ok(()),
+            VcpuExit::Canceled => {}
+            VcpuExit::Exception { syndrome, .. }
+                if esr::ec(syndrome) == esr::EC_HVC64
+                    && esr::hvc_immediate(syndrome) == shim::VECTOR_FLUSH_DONE =>
+            {
+                vcpu.set_reg(Reg::PC, KERNEL_BASE + shim::RETURN_OFFSET)?;
+                return Ok(());
+            }
+            other => {
+                return Err(RunError::Internal(format!(
+                    "unexpected exit during a TLB flush: {other:?}"
+                )));
+            }
+        }
+    }
+}
+
 struct Worker<'a, 'scope, 'env, 'vm> {
     shared: &'env Shared<'env>,
     scope: &'scope Scope<'scope, 'env>,
     vcpu: &'a mut Vcpu<'vm>,
-    /// The `TTBR0_EL1` currently programmed in `self.vcpu`.
-    loaded_ttbr: u64,
+    space: LoadedSpace,
     /// Host view of this worker's exclusive [`shim::TrapSlot`] in `shim_memory`.
     slot: &'env shim::TrapSlot,
 }
@@ -1082,13 +1144,10 @@ impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
         Ok(None)
     }
 
-    fn load_context(&mut self, ctx: &ThreadContext) -> Result<(), RunError> {
+    fn load_context(&mut self, ctx: &ThreadContext, process: &mut Process) -> Result<(), RunError> {
+        self.space.switch(self.shared, self.vcpu, process)?;
         write_user_regs(self.vcpu, &ctx.regs)?;
         self.vcpu.set_sys_reg(SysReg::TPIDR_EL0, ctx.tpidr_el0)?;
-        if ctx.ttbr0 != self.loaded_ttbr {
-            self.vcpu.set_sys_reg(SysReg::TTBR0_EL1, ctx.ttbr0)?;
-            self.loaded_ttbr = ctx.ttbr0;
-        }
         self.vcpu
             .set_reg(Reg::PC, KERNEL_BASE + shim::RETURN_OFFSET)?;
         self.vcpu.set_reg(Reg::CPSR, sysreg::CPSR_EL1H_MASKED)?;
@@ -1120,12 +1179,12 @@ impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
         &mut self,
         ctx: &ThreadContext,
         process_arc: &'p Arc<Mutex<Process>>,
-        process: MutexGuard<'p, Process>,
+        mut process: MutexGuard<'p, Process>,
         after_block: Option<Option<u64>>,
     ) -> Result<Option<Outcome>, RunError> {
         // Load guest context and register as running while holding `process` so
-        // a concurrent `execve` cannot free `ctx.ttbr0` or collide on `tid`.
-        self.load_context(ctx)?;
+        // a concurrent `execve` cannot free the page tables or collide on `tid`.
+        self.load_context(ctx, &mut process)?;
         let mut exit_loop = ExitLoop::new(
             self.shared,
             self.scope,
@@ -1134,7 +1193,7 @@ impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
             ctx.exec_gen,
             process_arc,
             self.vcpu,
-            &mut self.loaded_ttbr,
+            &mut self.space,
             self.slot,
         );
         let res = match after_block {
@@ -1258,7 +1317,7 @@ struct ExitLoop<'a, 'scope, 'env, 'vm> {
     exec_gen: u64,
     process: &'a Arc<Mutex<Process>>,
     vcpu: &'a mut Vcpu<'vm>,
-    loaded_ttbr: &'a mut u64,
+    space: &'a mut LoadedSpace,
     /// Host view of this worker's exclusive [`shim::TrapSlot`] in `shim_memory`.
     slot: &'env shim::TrapSlot,
     /// True while the vCPU sits at `shim::RELOAD_RETURN_OFFSET` after
@@ -1306,7 +1365,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
         exec_gen: u64,
         process: &'a Arc<Mutex<Process>>,
         vcpu: &'a mut Vcpu<'vm>,
-        loaded_ttbr: &'a mut u64,
+        space: &'a mut LoadedSpace,
         slot: &'env shim::TrapSlot,
     ) -> Self {
         Self {
@@ -1317,7 +1376,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             exec_gen,
             process,
             vcpu,
-            loaded_ttbr,
+            space,
             slot,
             x0_in_slot: false,
             flush: None,
@@ -1411,7 +1470,6 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             process: Arc::clone(self.process),
             regs: Box::new(self.read_user_regs()?),
             tpidr_el0: self.vcpu.sys_reg(SysReg::TPIDR_EL0)?,
-            ttbr0: *self.loaded_ttbr,
         })
     }
 
@@ -1977,7 +2035,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                 self.set_guest_x0(0)?;
                 return self.park_for_job_stop(process, Some(signal));
             }
-            Ok(SyscallResult::Spawn(thread)) => self.spawn(&process, thread)?,
+            Ok(SyscallResult::Spawn(thread)) => self.spawn(thread)?,
             Ok(SyscallResult::Block(_)) => unreachable!("sleeps are parked above"),
             Ok(
                 SyscallResult::ProcessFile(_)
@@ -2036,7 +2094,6 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             }
             Ok(SyscallResult::Exec(loaded)) => {
                 let retired = process.take_retired_mm();
-                let new_ttbr = process.mm.translation_table_base();
                 let new_exec_gen = process.exec_gen();
                 drop(process);
                 let old_tid = self.tid;
@@ -2050,8 +2107,8 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                 }
                 self.tid = self.pid;
                 self.exec_gen = new_exec_gen;
-                self.vcpu.set_sys_reg(SysReg::TTBR0_EL1, new_ttbr)?;
-                *self.loaded_ttbr = new_ttbr;
+                let mut process = lock(self.process);
+                self.space.switch(self.shared, self.vcpu, &mut process)?;
                 let fresh_regs = UserRegs {
                     pc: loaded.entry,
                     sp: loaded.stack_pointer,
@@ -2064,7 +2121,6 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                     .set_reg(Reg::PC, KERNEL_BASE + shim::RETURN_OFFSET)?;
                 self.vcpu.set_reg(Reg::CPSR, sysreg::CPSR_EL1H_MASKED)?;
                 (self.flush, self.last_flush) = (None, 0);
-                let mut process = lock(self.process);
                 process.switch_to(self.tid);
                 self.mark_running();
                 return self.resume(&mut process);
@@ -2161,7 +2217,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
     /// Enqueues a thread `clone` created as a copy of this one, growing the
     /// worker vCPU pool up to its cap if needed. Returns the creator's
     /// `clone` result.
-    fn spawn(&mut self, process: &Process, thread: NewThread) -> Result<u64, RunError> {
+    fn spawn(&mut self, thread: NewThread) -> Result<u64, RunError> {
         let mut regs = Box::new(self.read_user_regs()?);
         // `clone` returns 0 in the new thread.
         regs.x[0] = 0;
@@ -2169,7 +2225,6 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             regs.sp = stack;
         }
         let tpidr_el0 = thread.tls.unwrap_or(self.vcpu.sys_reg(SysReg::TPIDR_EL0)?);
-        let ttbr0 = process.mm.translation_table_base();
         let tid = thread.tid;
         self.shared.scheduler.add_thread(Ready::Run(ThreadContext {
             pid: self.pid,
@@ -2178,7 +2233,6 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             process: Arc::clone(self.process),
             regs,
             tpidr_el0,
-            ttbr0,
         }));
         self.maybe_spawn_worker();
         Ok(tid.into())
@@ -2223,7 +2277,6 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             }
         }
 
-        let child_ttbr = child.mm.translation_table_base();
         let child_arc =
             self.shared.kernel.add(child).map_err(|PidInUse(pid)| {
                 RunError::Internal(format!("process {pid} already exists"))
@@ -2236,7 +2289,6 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             process: child_arc,
             regs: child_regs,
             tpidr_el0: child_tls,
-            ttbr0: child_ttbr,
         }));
         self.maybe_spawn_worker();
         Ok(())
@@ -2247,28 +2299,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
     /// returning to EL2.
     fn run_sync_flush(&mut self) -> Result<(), RunError> {
         self.sync_x0_to_vcpu()?;
-        self.vcpu
-            .set_reg(Reg::PC, KERNEL_BASE + shim::FLUSH_SYNC_OFFSET)?;
-        self.vcpu.set_reg(Reg::CPSR, sysreg::CPSR_EL1H_MASKED)?;
-        loop {
-            match self.vcpu.run()? {
-                VcpuExit::Canceled if self.shared.stopping() => return Ok(()),
-                VcpuExit::Canceled => {}
-                VcpuExit::Exception { syndrome, .. }
-                    if esr::ec(syndrome) == esr::EC_HVC64
-                        && esr::hvc_immediate(syndrome) == shim::VECTOR_FLUSH_DONE =>
-                {
-                    self.vcpu
-                        .set_reg(Reg::PC, KERNEL_BASE + shim::RETURN_OFFSET)?;
-                    return Ok(());
-                }
-                other => {
-                    return Err(RunError::Internal(format!(
-                        "unexpected exit during synchronous TLB flush: {other:?}"
-                    )));
-                }
-            }
-        }
+        run_flush(self.shared, self.vcpu, shim::FLUSH_SYNC_OFFSET)
     }
 
     fn maybe_spawn_worker(&self) {
@@ -2293,14 +2324,9 @@ fn spawn_worker<'scope, 'env>(shared: &'env Shared<'env>, scope: &'scope Scope<'
     }
 }
 
-/// A new address space in `ram`, with its own ASID from `kernel`'s pool,
-/// so that `TLBI ASIDE1IS` scopes invalidations to it, and the shim mapped.
-fn address_space(kernel: &Kernel, ram: &Arc<GuestRam>) -> Result<AddressSpace, RunError> {
+/// A new address space in `ram` with the shim mapped.
+fn address_space(ram: &Arc<GuestRam>) -> Result<AddressSpace, RunError> {
     let mut mm = AddressSpace::new(Arc::clone(ram))?;
-    let (asid, _) = kernel
-        .alloc_asid()
-        .ok_or_else(|| RunError::Internal("no ASID available".into()))?;
-    mm.set_asid(asid);
     let shim_code_len = HOST_PAGE_SIZE;
     mm.map_reserved(KERNEL_BASE, shim_code_len, KERNEL_SIZE - shim_code_len)
         .map_err(|e| RunError::Internal(format!("cannot map the shim: {e:?}")))?;
@@ -2388,7 +2414,7 @@ impl<'env> Shared<'env> {
         }
         let service = services.get(index);
         let pid = self.kernel.alloc_id();
-        let mm = address_space(self.kernel, self.init.ram)?;
+        let mm = address_space(self.init.ram)?;
         let ids = Identity {
             pid,
             ppid: 0,
@@ -2463,7 +2489,6 @@ impl<'env> Shared<'env> {
         process
             .mm
             .set_window_space(Arc::clone(self.init.window_space));
-        let ttbr0 = process.mm.translation_table_base();
         let process = self
             .kernel
             .add(process)
@@ -2483,7 +2508,6 @@ impl<'env> Shared<'env> {
                 ..UserRegs::default()
             }),
             tpidr_el0: 0,
-            ttbr0,
         }));
         spawn_worker(self, scope);
         Ok(None)

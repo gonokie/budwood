@@ -462,7 +462,6 @@ mod tests {
         let dir = TempDir::new();
         let kernel = Kernel::new();
         let (mut parent, scratch) = process_of(&kernel, IDS, dir.path());
-        parent.mm.set_asid(kernel.alloc_asid().unwrap().0);
         parent.mm.write_user(scratch, b"before").unwrap();
         install_action(&mut parent, scratch + 0x80, 10, 0x40_1000, 0);
 
@@ -487,8 +486,7 @@ mod tests {
         assert!(parent.take_forked_child().is_none());
         assert_eq!(child.ids().pid, info.pid);
         assert_eq!(child.ids().ppid, IDS.pid);
-        assert_ne!(child.mm.asid(), 0);
-        assert_ne!(child.mm.asid(), parent.mm.asid());
+        assert_ne!(child.take_on(0).ttbr0 >> 48, parent.take_on(0).ttbr0 >> 48);
 
         // Parent and child TID pointers were written.
         let mut word = [0u8; 4];
@@ -593,7 +591,7 @@ mod tests {
             "auto_reap inherited on kernel.add"
         );
 
-        // Process::drop frees its ASID and worker TIDs; abandon_thread and worker exit free TIDs.
+        // Process::drop frees its worker TIDs; abandon_thread and worker exit free TIDs.
         let worker_tid = parent.add_thread(0);
         parent.abandon_thread(worker_tid);
         assert_eq!(parent.thread_count(), 1);
@@ -607,18 +605,6 @@ mod tests {
         parent.switch_to(IDS.pid);
         kernel.set_next_id_for_test(worker_tid);
         assert_eq!(parent.add_thread(0), worker_tid, "exited worker TID freed");
-        let extra_asid = child2.mm.asid();
-        drop(child2);
-        drop(plain_child);
-        let mut saw_recycled = false;
-        while let Some((asid, reused)) = kernel.alloc_asid() {
-            if reused {
-                assert!(asid == extra_asid || asid != 0);
-                saw_recycled = true;
-                break;
-            }
-        }
-        assert!(saw_recycled);
     }
 
     #[test]
@@ -871,7 +857,6 @@ mod tests {
 
         let kernel = Kernel::new();
         let (mut p, scratch) = process_of(&kernel, IDS, dir.path());
-        p.mm.set_asid(kernel.alloc_asid().unwrap().0);
         p.mm.map_reserved(0x2000_0000, PAGE_SIZE, PAGE_SIZE)
             .unwrap();
         p.mm.write_user(scratch, b"original").unwrap();

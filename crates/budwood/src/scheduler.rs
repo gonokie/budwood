@@ -31,7 +31,6 @@ pub(crate) struct ThreadContext {
     pub(crate) process: Arc<Mutex<Process>>,
     pub(crate) regs: Box<UserRegs>,
     pub(crate) tpidr_el0: u64,
-    pub(crate) ttbr0: u64,
 }
 
 /// Work a worker thread pops from the runnable queue.
@@ -688,7 +687,6 @@ mod tests {
             process: Arc::new(Mutex::new(proc)),
             regs: Box::new(UserRegs::default()),
             tpidr_el0: 0,
-            ttbr0: 0,
         }
     }
 

@@ -39,7 +39,7 @@ flowchart TB
  A small EL1 shim forwards each exception to the host, where Rust code
 implements the Linux system call ABI. Multiple guest processes share the VM's
 guest RAM and stage-2 windows while isolating virtual memory via separate
-16-bit ASID-tagged stage-1 page tables (see
+ASID-tagged stage-1 page tables (see
 [`docs/design/0001-multiple-processes.md`](design/0001-multiple-processes.md)).
 Guest threads are multiplexed M:N onto a pool of persistent vCPU workers so
 sleeping threads hold no vCPUs. The design follows
@@ -53,7 +53,7 @@ sleeping threads hold no vCPUs. The design follows
 | Crate | What it holds |
 |---|---|
 | `crates/hvf` | Safe bindings to Hypervisor.framework (VM, stage-2 memory, vCPUs) |
-| `crates/lx` | The Linux personality: kernel process tree, ASID/PID allocators, guest RAM, page tables, VMAs, ELF loader, initial stack, exception classification, system calls. It never calls the hypervisor, so it is unit-tested and mutation-tested on its own |
+| `crates/lx` | The Linux personality: kernel process tree, ASID and PID allocators, guest RAM, page tables, VMAs, ELF loader, initial stack, exception classification, system calls. It never calls the hypervisor, so it is unit-tested and mutation-tested on its own |
 | `crates/budwood` | The EL1 shim, M:N vCPU worker scheduler, exit loop, what stands in for a phone's daemons and hardware (compositor, input, sound, network and others), the windows, and the CLI |
 | `crates/vulkan` | The Vulkan driver Android loads, which passes its calls to the Mac |
 

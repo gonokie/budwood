@@ -181,7 +181,7 @@ pub mod sysreg {
     }
 
     /// `TCR_EL1` for a 39-bit user address space with 4 KiB pages (3-level
-    /// stage-1 tables starting at level 1), 16-bit ASIDs, translated through
+    /// stage-1 tables starting at level 1), 8-bit ASIDs, translated through
     /// `TTBR0_EL1` only (`TTBR1_EL1` walks disabled), with write-back
     /// cacheable, inner-shareable table walks and top-byte-ignore for user
     /// addresses, which Linux enables and Android relies on for tagged
@@ -198,7 +198,7 @@ pub mod sysreg {
         const ORGN1_WBWA: u64 = 0b01 << 26;
         const SH1_INNER: u64 = 0b11 << 28;
         const TG1_4K: u64 = 0b10 << 30;
-        const AS_16BIT: u64 = 1 << 36;
+        // AS (bit 36) is 0 for 8-bit ASIDs.
         const TBI0: u64 = 1 << 37;
         const FIXED: u64 = T0SZ
             + IRGN0_WBWA
@@ -210,7 +210,6 @@ pub mod sysreg {
             + ORGN1_WBWA
             + SH1_INNER
             + TG1_4K
-            + AS_16BIT
             + TBI0;
         FIXED + ((ips & 0b111) << 32)
     }
@@ -245,9 +244,9 @@ mod tests {
 
     #[test]
     fn tcr_matches_known_good_value() {
-        // 48-bit IPS, 39-bit VA (T0SZ=T1SZ=25), 4 KiB pages, 16-bit ASIDs
-        // (AS, bit 36), TBI0 (bit 37).
-        assert_eq!(sysreg::tcr_el1(5), 0x35_b599_3519);
+        // 48-bit IPS, 39-bit VA (T0SZ=T1SZ=25), 4 KiB pages, 8-bit ASIDs
+        // (AS, bit 36, clear), TBI0 (bit 37).
+        assert_eq!(sysreg::tcr_el1(5), 0x25_b599_3519);
         assert_eq!(sysreg::ips_for_ipa_bits(36), Some(1));
         assert_eq!(sysreg::ips_for_ipa_bits(37), None);
     }

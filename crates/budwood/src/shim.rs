@@ -43,6 +43,9 @@ pub const FLUSH_ICACHE_OFFSET: u64 = 0x180;
 /// exits via [`VECTOR_FLUSH_DONE`] instead of `eret` (used before starting a
 /// forked child, for whatever flush the parent has yet to perform).
 pub const FLUSH_SYNC_OFFSET: u64 = 0x200;
+/// Offset of the routine that drops every address space's TLB entries, which
+/// also exits via [`VECTOR_FLUSH_DONE`]. It leaves the guest's registers alone.
+pub const FLUSH_EVERY_OFFSET: u64 = 0x280;
 /// Offset of the vector table (`VBAR_EL1` requires 2 KiB alignment).
 pub const VECTORS_OFFSET: u64 = 0x800;
 /// Bytes per vector table entry.
@@ -154,8 +157,8 @@ pub const VECTOR_LOWER_EL_SYNC: u16 = 8;
 /// vCPU to cross-thread kicks so a signal cannot overwrite `x0` while it
 /// still holds `SCTLR_EL1`.
 pub const VECTOR_BOOT_DONE: u16 = VECTOR_COUNT;
-/// HVC immediate emitted by `FLUSH_SYNC` once its invalidations
-/// have completed and guest `x0` has been restored.
+/// HVC immediate emitted by `FLUSH_SYNC` and `FLUSH_EVERY` once their
+/// invalidations have completed and guest `x0` is as it was.
 pub const VECTOR_FLUSH_DONE: u16 = VECTOR_COUNT + 1;
 /// Offset of `VECTOR_LOWER_EL_SYNC` within the shim page.
 const LOWER_EL_SYNC_OFFSET: u64 = VECTORS_OFFSET + VECTOR_LOWER_EL_SYNC as u64 * VECTOR_STRIDE;
@@ -209,7 +212,7 @@ const BOOT: [u32; 7] = [
 
 const FLUSH_TLB: [u32; 9] = [
     insn::MSR_TPIDR_EL1_X0, // park guest x0 in EL1-only scratch
-    insn::MRS_X0_TTBR0_EL1, // active 16-bit ASID is in bits [63:48]
+    insn::MRS_X0_TTBR0_EL1, // active ASID is in bits [63:48]
     insn::AND_X0_ASID_MASK, // zero bits [47:0] (RES0 for TLBI ASIDE1IS)
     insn::DSB_ISH,
     insn::TLBI_ASIDE1IS_X0,
@@ -238,6 +241,14 @@ const fn flush_all(exit: u32) -> [u32; 10] {
 
 const FLUSH_ICACHE: [u32; 10] = flush_all(insn::ERET);
 const FLUSH_SYNC: [u32; 10] = flush_all(insn::hvc(VECTOR_FLUSH_DONE));
+
+const FLUSH_EVERY: [u32; 5] = [
+    insn::DSB_ISH,
+    insn::TLBI_VMALLE1IS,
+    insn::DSB_ISH,
+    insn::ISB,
+    insn::hvc(VECTOR_FLUSH_DONE),
+];
 
 /// If `offset` (relative to `KERNEL_BASE`) lies inside a flush routine after
 /// guest `x0` has been parked in `TPIDR_EL1` and before its final `eret`,
@@ -277,6 +288,7 @@ pub fn assemble() -> Vec<u8> {
     place(&mut page, FLUSH_TLB_OFFSET, &FLUSH_TLB);
     place(&mut page, FLUSH_ICACHE_OFFSET, &FLUSH_ICACHE);
     place(&mut page, FLUSH_SYNC_OFFSET, &FLUSH_SYNC);
+    place(&mut page, FLUSH_EVERY_OFFSET, &FLUSH_EVERY);
     for index in 0..VECTOR_COUNT {
         let entry = VECTORS_OFFSET + u64::from(index) * VECTOR_STRIDE;
         if index == VECTOR_LOWER_EL_SYNC {
@@ -302,7 +314,8 @@ mod tests {
         assert!(BOOT_OFFSET + 4 * BOOT.len() as u64 <= FLUSH_TLB_OFFSET);
         assert!(FLUSH_TLB_OFFSET + 4 * FLUSH_TLB.len() as u64 <= FLUSH_ICACHE_OFFSET);
         assert!(FLUSH_ICACHE_OFFSET + 4 * FLUSH_ICACHE.len() as u64 <= FLUSH_SYNC_OFFSET);
-        assert!(FLUSH_SYNC_OFFSET + 4 * FLUSH_SYNC.len() as u64 <= VECTORS_OFFSET);
+        assert!(FLUSH_SYNC_OFFSET + 4 * FLUSH_SYNC.len() as u64 <= FLUSH_EVERY_OFFSET);
+        assert!(FLUSH_EVERY_OFFSET + 4 * FLUSH_EVERY.len() as u64 <= VECTORS_OFFSET);
         assert_eq!(VECTORS_OFFSET % 0x800, 0, "VBAR_EL1 alignment");
         assert!(VECTORS_OFFSET + u64::from(VECTOR_COUNT) * VECTOR_STRIDE <= PAGE_SIZE);
     }

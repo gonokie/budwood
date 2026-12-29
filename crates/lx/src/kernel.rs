@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 
 use crate::alarm::Alarms;
+use crate::asid::Asids;
 use crate::binder;
 use crate::bpf;
 use crate::cgroup::Cgroups;
@@ -228,41 +229,6 @@ impl IdAllocator {
     }
 }
 
-/// Allocates 16-bit ASIDs (`1..=65535`; `0` is left unassigned).
-#[derive(Debug)]
-struct AsidAllocator {
-    next: u16,
-    free: Vec<u16>,
-}
-
-impl Default for AsidAllocator {
-    fn default() -> Self {
-        Self {
-            next: 1,
-            free: Vec::new(),
-        }
-    }
-}
-
-impl AsidAllocator {
-    /// Returns `(asid, reused)`. When `reused` is `true`, the caller must mark
-    /// the address space for a TLB flush before running in it.
-    fn alloc(&mut self) -> Option<(u16, bool)> {
-        if self.next != 0 {
-            let asid = self.next;
-            self.next = asid.wrapping_add(1);
-            return Some((asid, false));
-        }
-        self.free.pop().map(|asid| (asid, true))
-    }
-
-    fn free(&mut self, asid: u16) {
-        if asid != 0 {
-            self.free.push(asid);
-        }
-    }
-}
-
 /// Process-tree metadata kept in the kernel so parent/child relationships,
 /// process groups, zombies, and `wait4` waiters do not require cross-process
 /// locking.
@@ -332,8 +298,8 @@ pub struct Kernel {
     tree: Mutex<ProcessTree>,
     /// System-wide PID and TID allocator.
     ids: Mutex<IdAllocator>,
-    /// 16-bit ASID allocator shared by every address space in the VM.
-    asids: Mutex<AsidAllocator>,
+    /// The ASIDs of every address space in the VM.
+    pub(crate) asids: Asids,
     /// The names Unix sockets are bound to, and the sockets in messages.
     names: Mutex<Namespace>,
     /// Read-only files the runtime provides, by canonical guest path.
@@ -503,18 +469,6 @@ impl Kernel {
     /// The initial (root) process ID registered in this kernel.
     pub fn init_pid(&self) -> Option<u32> {
         lock(&self.tree).init_pid
-    }
-
-    /// Allocates a 16-bit ASID (`1..=65535`). Returns `(asid, reused)`: when
-    /// `reused` is `true`, the caller must schedule a TLB flush before running
-    /// in the address space.
-    pub fn alloc_asid(&self) -> Option<(u16, bool)> {
-        lock(&self.asids).alloc()
-    }
-
-    /// Releases a previously allocated ASID back to the pool.
-    pub fn free_asid(&self, asid: u16) {
-        lock(&self.asids).free(asid);
     }
 
     /// Marks `id` as allocated in the system-wide PID/TID namespace.
@@ -1573,26 +1527,6 @@ mod tests {
             );
             assert!(p.kernel().provided_file(b"/etc/other").is_none());
         }
-    }
-
-    #[test]
-    fn asid_allocator_mints_recycles_and_exhausts() {
-        let kernel = Kernel::new();
-        assert_eq!(kernel.alloc_asid(), Some((1, false)));
-        assert_eq!(kernel.alloc_asid(), Some((2, false)));
-        // Freeing ASID 0 is a no-op; freed non-zero ASIDs wait until fresh IDs wrap.
-        kernel.free_asid(0);
-        kernel.free_asid(1);
-        assert_eq!(kernel.alloc_asid(), Some((3, false)));
-
-        // Fast-forward allocator to exhaustion to test recycling and None.
-        {
-            let mut asids = lock(&kernel.asids);
-            asids.next = u16::MAX;
-        }
-        assert_eq!(kernel.alloc_asid(), Some((u16::MAX, false)));
-        assert_eq!(kernel.alloc_asid(), Some((1, true)));
-        assert_eq!(kernel.alloc_asid(), None);
     }
 
     #[test]

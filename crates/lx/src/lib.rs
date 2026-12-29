@@ -11,6 +11,7 @@ compile_error!("lx requires a 64-bit host");
 
 pub mod alarm;
 pub mod arch;
+pub mod asid;
 pub mod binder;
 pub mod bpf;
 pub mod cgroup;

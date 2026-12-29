@@ -1367,6 +1367,80 @@ static int test_vfork(const char *self) {
     return 0;
 }
 
+/* The CPU tells only so many address spaces apart: 256, if not 65536. Two
+ * processes that take turns, started that many processes apart, each have
+ * pages of their own at the same addresses, and may not see the other's. */
+#define OWN_PAGES 16
+#define MANY 400
+static void take_turns(volatile u64 *pages, u64 value, int from, int to) {
+    for (u64 i = 0; i < OWN_PAGES; i++) pages[i * PAGE / 8] = value + i;
+    u8 turn;
+    while (syscall3(NR_read, from, &turn, 1) == 1) {
+        for (u64 i = 0; i < OWN_PAGES; i++)
+            if (pages[i * PAGE / 8] != value + i) exit_group(1);
+        if (syscall3(NR_write, to, &turn, 1) != 1) break;
+    }
+    exit_group(0);
+}
+static int test_many_processes(void) {
+    volatile u64 *pages = (u64 *)sys_mmap(0, OWN_PAGES * PAGE, PROT_READ | PROT_WRITE,
+                                          MAP_PRIVATE | MAP_ANONYMOUS);
+    CHECK((i64)pages > 0);
+    int to[2][2], back[2];
+    CHECK(syscall2(NR_pipe2, to[0], 0) == 0 && syscall2(NR_pipe2, to[1], 0) == 0);
+    CHECK(syscall2(NR_pipe2, back, 0) == 0);
+    i64 two[2];
+    i32 status = 0;
+    for (int n = 0; n < 2; n++) {
+        two[n] = do_fork();
+        CHECK(two[n] >= 0);
+        if (two[n] == 0) {
+            syscall1(NR_close, to[n][1]);
+            if (n == 1) syscall1(NR_close, to[0][1]);
+            take_turns(pages, (u64)(n + 1) << 32, to[n][0], back[1]);
+        }
+        for (int i = 0; n == 0 && i < 255; i++) {
+            i64 child = do_fork();
+            CHECK(child >= 0);
+            if (child == 0) exit_group(0);
+            CHECK(syscall4(NR_wait4, child, &status, 0, 0) == child && status == 0);
+        }
+    }
+    u8 turn = 0;
+    for (int i = 0; i < 2000; i++) {
+        CHECK(syscall3(NR_write, to[i % 2][1], &turn, 1) == 1);
+        struct { i32 fd; short events, got; } ready = {back[0], 1, 0};
+        i64 second[2] = {5, 0};
+        CHECK(syscall5(NR_ppoll, &ready, 1, second, 0, 0) == 1);
+        CHECK(syscall3(NR_read, back[0], &turn, 1) == 1);
+    }
+    CHECK(syscall1(NR_close, to[0][1]) == 0 && syscall1(NR_close, to[1][1]) == 0);
+    for (int n = 0; n < 2; n++)
+        CHECK(syscall4(NR_wait4, two[n], &status, 0, 0) == two[n] && status == 0);
+
+    /* More than 256 at once: they go on taking the address spaces' numbers
+     * from each other. */
+    for (u64 n = 0; n < MANY; n++) {
+        i64 child = do_fork();
+        CHECK(child >= 0);
+        if (child != 0) continue;
+        for (u64 i = 0; i < OWN_PAGES; i++) pages[i * PAGE / 8] = n << 8 | i;
+        for (int round = 0; round < 100; round++) {
+            i64 pause[2] = {0, 100000};
+            syscall2(NR_nanosleep, pause, 0);
+            for (u64 i = 0; i < OWN_PAGES; i++)
+                if (pages[i * PAGE / 8] != (n << 8 | i)) exit_group(1);
+        }
+        exit_group(0);
+    }
+    for (int n = 0; n < MANY; n++) {
+        CHECK(syscall4(NR_wait4, -1, &status, 0, 0) > 0);
+        CHECK(status == 0);
+    }
+    put("many processes ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     CHECK(argc >= 2);
@@ -1382,6 +1456,7 @@ int main(int argc, char **argv, char **envp) {
         return test_mt_fork_exec(argv[2]);
     }
     if (str_eq(argv[1], "vfork")) return test_vfork(argv[0]);
+    if (str_eq(argv[1], "many-processes")) return test_many_processes();
     if (str_eq(argv[1], "sigchld")) return test_sigchld();
     if (str_eq(argv[1], "exit-closes")) return test_exit_closes();
     if (str_eq(argv[1], "signal-sleeper")) return test_signal_sleeper();

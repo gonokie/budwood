@@ -7,6 +7,13 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ## [Unreleased]
 
+### Fixed
+
+- The memory of an app's window is given back once it is closed
+  ([#553](https://github.com/gonokie/budwood/issues/553)).
+- Saving the screen of an app no longer reads a picture that may be gone
+  ([#552](https://github.com/gonokie/budwood/issues/552)).
+
 ## [0.1.0-beta.2] - 2026-12-29
 
 Android and its apps no longer crash now and then with damaged memory. Quit the

@@ -236,9 +236,9 @@ fn act(command: Command, sender: Id) {
         Command::TurnLeft => turn(true),
         Command::TurnRight => turn(false),
         Command::SaveScreen => {
-            if let Some((name, pixels)) = app::picture() {
+            if let Some((name, picture)) = app::picture() {
                 // It writes a file, for which macOS may ask the user.
-                std::thread::spawn(move || save(pixels, &name));
+                std::thread::spawn(move || save(picture(), &name));
                 return;
             }
             let window = Arc::clone(window);

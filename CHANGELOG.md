@@ -33,6 +33,9 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
   to another Mac app, a phone that is turned again while it turns ends upright,
   and a Mac app made before its icon or the Vulkan library was there gets them
   ([#560](https://github.com/gonokie/budwood/issues/560)).
+- budwood no longer stops with an internal error now and then when one thread of
+  a program forks while another runs a new program
+  ([#589](https://github.com/gonokie/budwood/issues/589)).
 
 ## [0.1.0-beta.2] - 2026-12-29
 

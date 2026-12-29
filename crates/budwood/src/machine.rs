@@ -1660,6 +1660,11 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                 virtual_address,
                 physical_address,
             } if esr::ec(syndrome) != esr::EC_HVC64 => {
+                if matches!(esr::ec(syndrome), esr::EC_DABT_LOWER | esr::EC_IABT_LOWER)
+                    && let Some(next) = self.past_the_end(virtual_address, physical_address)?
+                {
+                    return Ok(next);
+                }
                 // Only the shim's HVCs should reach the host; anything else
                 // (a stage-2 fault, say) is a runtime bug.
                 return Err(RunError::Internal(format!(
@@ -1761,6 +1766,29 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                 self.fault(&mut process, fault, |pc| format!("{cause} at pc {pc:#x}"))
             }
         }
+    }
+
+    /// Handles an exit because the Mac has no memory for `ipa`, which the
+    /// program reached for at `addr`: `SIGBUS` if that is of a file, which
+    /// another program has cut. `None` if it is not.
+    fn past_the_end(&mut self, addr: u64, ipa: u64) -> Result<Option<Next>, RunError> {
+        let in_program = self.vcpu.reg(Reg::CPSR)? & sysreg::PSTATE_MODE == sysreg::SPSR_EL0T;
+        let Some(mut process) = self.relock_live() else {
+            return Ok(Some(Next::Leave));
+        };
+        if !in_program || !process.mm.is_of_a_file(ipa) {
+            return Ok(None);
+        }
+        self.enter_shim()?;
+        let fault = Fault {
+            signal: Signal::SIGBUS,
+            code: BUS_ADRERR,
+            addr,
+        };
+        let next = self.fault(&mut process, fault, |pc| {
+            format!("access to {addr:#x} at pc {pc:#x}, past the end of its file")
+        });
+        next.map(Some)
     }
 
     /// Delivers a fault: its handler runs, or the process ends with

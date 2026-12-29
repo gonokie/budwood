@@ -314,6 +314,13 @@ impl WindowSpace {
         }))
     }
 
+    /// Whether `ipa` is in an open window.
+    pub fn has_open(&self, ipa: u64) -> bool {
+        let state = self.state();
+        let below = state.open.range(..=ipa).next_back();
+        below.is_some_and(|(start, len)| ipa - start < *len)
+    }
+
     /// Takes the window at `ipa` out of guest physical memory, unless the
     /// space has shut down.
     fn close(&self, ipa: u64, len: u64) {
@@ -453,6 +460,11 @@ mod tests {
             ],
             "windows never overlap"
         );
+        let end = WINDOW_IPA_BASE + 3 * HOST_PAGE_SIZE;
+        for ipa in [WINDOW_IPA_BASE, WINDOW_IPA_BASE + HOST_PAGE_SIZE, end - 1] {
+            assert!(space.has_open(ipa), "{ipa:#x}");
+        }
+        assert!(!space.has_open(WINDOW_IPA_BASE - 1) && !space.has_open(end));
         let shared = Arc::clone(&window);
         drop(window);
         assert_eq!(recorder.0.lock().unwrap().len(), 2, "still in use");

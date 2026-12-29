@@ -711,6 +711,7 @@ mod tests {
         let frames: Vec<u64> = (0..9).map(|_| next(&ram)).collect();
         // The last page in use first, then the free one, then a new one.
         assert_eq!(frames, [9, 14, 5, 7, 0, 1, 2, 3, 16]);
+        assert_eq!(ram.allocated_frames(), 4 * BLOCK + 1);
         // One that is all in use again, and freed, is found again.
         ram.free_frame(BASE + 6 * PAGE_SIZE);
         assert_eq!(next(&ram), 6);

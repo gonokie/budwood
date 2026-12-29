@@ -35,6 +35,7 @@ pub mod init;
 pub mod input;
 mod installs;
 mod labels;
+pub mod layout;
 mod link;
 pub mod lmkd;
 pub mod logd;

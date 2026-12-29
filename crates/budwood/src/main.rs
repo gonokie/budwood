@@ -331,6 +331,7 @@ fn run(
     let mut init_services = None;
     let mut audio_module = None;
     let mut input_devices = Vec::new();
+    let mut keyboard = None;
     let mut binder_services: Vec<(String, Arc<dyn HostService>)> = Vec::new();
     if root != Path::new("/") {
         // A separate root is a system image: run as its root user, with
@@ -508,6 +509,7 @@ fn run(
                     Ok(dir) => tmpfs.push((input::DIRECTORY.as_bytes().to_vec(), dir)),
                     Err(e) => return fail(format!("cannot make the input devices: {e}")),
                 }
+                keyboard = Some(inputs);
             }
             let display = Display {
                 hertz: screen.as_ref().map_or(HEADLESS.hertz, |s| s.hertz()),
@@ -558,6 +560,7 @@ fn run(
         bpf,
         vendor,
         inputs: input_devices,
+        keyboard,
         random,
         init_services,
         audio: audio_module,

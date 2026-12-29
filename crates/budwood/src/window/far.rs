@@ -22,6 +22,7 @@ use crate::apps::{
 use crate::bundle::Setup;
 use crate::compositor::Display;
 use crate::input::{Button, CAPS_LOCK, FIRST, Input};
+use crate::layout::Layout;
 use crate::link::{Link, Message, PROTOCOL, talk};
 use crate::permissions::Permission;
 use crate::port::Named;
@@ -81,6 +82,8 @@ pub(crate) struct Far {
     /// What is pressed on this window.
     touched: AtomicBool,
     keys: Mutex<BTreeSet<u16>>,
+    /// What its keys type, if macOS has said.
+    layout: Mutex<Option<Layout>>,
 }
 
 /// The one there is.
@@ -241,6 +244,12 @@ impl Input for Far {
         lock(&self.keys).contains(&code)
     }
 
+    fn types(&self, layout: Layout) {
+        let typed = layout.to_numbers();
+        *lock(&self.layout) = Some(layout);
+        self.say(Message::Types { typed });
+    }
+
     fn release(&self) {
         let touched = self.touched.swap(false, Ordering::Relaxed);
         let keys = std::mem::take(&mut *lock(&self.keys));
@@ -281,6 +290,10 @@ pub(crate) fn join(
                 let far = far();
                 // It is welcome once.
                 let _ = far.link.set(link);
+                let typed = lock(&far.layout).as_ref().map(Layout::to_numbers);
+                if let Some(typed) = typed {
+                    far.say(Message::Types { typed });
+                }
                 LIT.store(lit, Ordering::Relaxed);
                 app::serve(Arc::clone(far));
                 if up {

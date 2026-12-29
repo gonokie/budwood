@@ -23,6 +23,7 @@ use crate::bpf;
 use crate::cgroup::Cgroups;
 use crate::creds::Credentials;
 use crate::errno::Errno;
+use crate::fs::inotify::{IN_CREATE, IN_DELETE};
 use crate::fs::record_lock::RecordLocks;
 use crate::fs::{DatagramService, Ending, Name, Namespace, OpenFile, StreamService};
 use crate::fs::{Fifo, FileId, Inotify, OpenFlags, Opening, PipeEnd};
@@ -1224,6 +1225,17 @@ impl Kernel {
         lock(&self.inputs).push(device);
     }
 
+    /// Tells the programs that watch the directory at the host path `dir` that
+    /// `name` was removed there and made again, as when an input device is
+    /// unplugged and plugged in: they open it anew.
+    pub fn tell_replaced(&self, dir: &Path, name: &str) {
+        if let Ok(st) = crate::fs::host_stat(dir, true) {
+            for mask in [IN_DELETE, IN_CREATE] {
+                self.notify(crate::fs::file_id(&st), mask, 0, name.as_bytes());
+            }
+        }
+    }
+
     /// Opens the input device at the canonical guest path `path`, if there is
     /// one, as a program does.
     pub fn open_input(&self, path: &[u8]) -> Option<crate::input::Handle> {
@@ -1331,6 +1343,26 @@ mod tests {
             kernel.record_exit(mid + 1, ExitStatus::Exited(3))
         });
         assert!(told.is_none());
+    }
+
+    #[test]
+    fn who_watches_a_directory_is_told_of_what_is_replaced() {
+        let kernel = Kernel::new();
+        let inotify = Inotify::new();
+        kernel.add_inotify(&inotify);
+        let dir = crate::fs::testing::TempDir::new();
+        let st = crate::fs::host_stat(dir.path(), true).unwrap();
+        let wd = inotify.add_watch(crate::fs::file_id(&st), 0x300).unwrap();
+        kernel.tell_replaced(&dir.path().join("none"), "event1");
+        assert_eq!(inotify.available(), 0);
+        kernel.tell_replaced(dir.path(), "event1");
+        let mut buf = [0; 128];
+        assert_eq!(inotify.read(&mut buf), Ok(64));
+        for (event, mask) in buf.chunks(32).zip([0x200_u32, 0x100]) {
+            assert_eq!(event[..4], wd.to_le_bytes());
+            assert_eq!(event[4..8], mask.to_le_bytes());
+            assert_eq!(&event[16..23], b"event1\0");
+        }
     }
 
     #[test]

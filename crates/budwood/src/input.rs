@@ -17,11 +17,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use lx::fs::Tmpfs;
 use lx::input::{ABS_MT_SLOT, Axis, Description, Device, Event, kind};
+use lx::kernel::Kernel;
+
+use crate::layout::{self, Layout};
 
 /// Where Android looks for input devices.
 pub const DIRECTORY: &str = "/dev/input";
@@ -106,6 +110,9 @@ const KEYS: &[(u16, u16)] = &[
     (47, 52),
     (44, 53),
     (10, 86),
+    // The Yen and the underscore of a Japanese keyboard.
+    (93, 124),
+    (94, 89),
     // Return, Tab, Space, Delete, and Escape, which goes back.
     (36, 28),
     (48, 15),
@@ -242,6 +249,9 @@ pub trait Input: std::fmt::Debug + Send + Sync {
     /// Lets go of everything, as when the window is no longer the one used.
     fn release(&self);
 
+    /// The Mac's keys type what `layout` has from now on.
+    fn types(&self, layout: Layout);
+
     /// The finger touches `x`, `y`, or moves there, and no other does.
     fn touch(&self, x: i32, y: i32) {
         self.fingers([Some((x, y)), None]);
@@ -282,6 +292,13 @@ pub fn touchscreens() -> Vec<Arc<Device>> {
         .collect()
 }
 
+/// The Mac's keys type what `layout` has from now on, on all displays.
+pub(crate) fn types(layout: Layout) {
+    if let Some(inputs) = BESIDE.get().and_then(|all| all.first()) {
+        inputs.types(layout);
+    }
+}
+
 /// What display `id` is touched with.
 pub(crate) fn beside(id: i64) -> Option<&'static Inputs> {
     let place = usize::try_from(id - FIRST).ok()?;
@@ -310,6 +327,30 @@ struct Keys {
     down: BTreeMap<u16, u16>,
     /// Whether Caps Lock is on.
     is_locked: bool,
+    /// What they type, if macOS has said.
+    layout: Option<Layout>,
+    /// Who is told of that, once there is an Android.
+    told: Option<Told>,
+}
+
+/// Who is told what the keys type.
+#[derive(Debug)]
+struct Told {
+    kernel: Weak<Kernel>,
+    /// [`DIRECTORY`] on the Mac.
+    directory: PathBuf,
+    /// Android's own map of a keyboard.
+    generic: String,
+}
+
+impl Told {
+    /// Has the map of `layout` be the keyboard's.
+    fn provide(&self, layout: &Layout) {
+        if let Some(kernel) = self.kernel.upgrade() {
+            let map = layout::map(layout, &self.generic);
+            kernel.provide_file(layout::PATH.as_bytes(), map.into_bytes().into());
+        }
+    }
 }
 
 /// The devices, and what is pressed on them.
@@ -445,6 +486,25 @@ impl Inputs {
         (along(x, size.0), along(y, size.1))
     }
 
+    /// Tells the Android at `root` that runs on `kernel` what the keys type,
+    /// from now on. `directory` is its [`DIRECTORY`] on the Mac.
+    pub fn attach(&self, kernel: &Arc<Kernel>, root: &Path, directory: &Path) {
+        // Without it there is none of budwood's either.
+        let Ok(generic) = std::fs::read_to_string(root.join(layout::GENERIC)) else {
+            return;
+        };
+        let told = Told {
+            kernel: Arc::downgrade(kernel),
+            directory: directory.to_path_buf(),
+            generic,
+        };
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(layout) = &keys.layout {
+            told.provide(layout);
+        }
+        keys.told = Some(told);
+    }
+
     /// The touchscreen alone.
     pub fn touchscreen(&self) -> &Arc<Device> {
         &self.touchscreen
@@ -561,6 +621,33 @@ impl Input for Inputs {
             .any(|&(mac, key)| mac == code && keys.down.contains_key(&key))
     }
 
+    fn types(&self, layout: Layout) {
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        if keys.layout.as_ref() == Some(&layout) {
+            return;
+        }
+        if let Some(told) = &keys.told {
+            told.provide(&layout);
+            // Android reads the map as it finds the keyboard, which it takes
+            // for another then, with nothing held.
+            let up = keys.down.keys().map(|&key| (kind::KEY, key, 0));
+            let up: Vec<Event> = up.collect();
+            if !up.is_empty() {
+                self.keyboard.send(&up);
+            }
+            if keys.is_locked {
+                self.keyboard.send(&[(kind::KEY, KEY_CAPSLOCK, 1)]);
+                self.keyboard.send(&[(kind::KEY, KEY_CAPSLOCK, 0)]);
+            }
+            if let Some(kernel) = told.kernel.upgrade() {
+                kernel.tell_replaced(&told.directory, KEYBOARD);
+            }
+            keys.down.clear();
+            keys.is_locked = false;
+        }
+        keys.layout = Some(layout);
+    }
+
     fn release(&self) {
         self.lift();
         let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
@@ -583,7 +670,7 @@ mod tests {
 
     /// A device that keeps what happens to it: a second one of the same path,
     /// read as a program would.
-    fn events(kernel: &Arc<lx::kernel::Kernel>, path: &str) -> lx::input::Handle {
+    fn events(kernel: &Arc<Kernel>, path: &str) -> lx::input::Handle {
         kernel.open_input(path.as_bytes()).expect("a device")
     }
 
@@ -602,7 +689,7 @@ mod tests {
 
     fn inputs() -> (Inputs, lx::input::Handle, lx::input::Handle) {
         let inputs = Inputs::new(1080, 2400);
-        let kernel = lx::kernel::Kernel::new();
+        let kernel = Kernel::new();
         for device in inputs.devices() {
             kernel.add_input(device);
         }
@@ -638,7 +725,7 @@ mod tests {
         let (inputs, touchscreen, keyboard) = inputs();
         let other = inputs.beside(2, (100, 50));
         assert_eq!(other.touchscreen().path(), b"/dev/input/event3");
-        let kernel = lx::kernel::Kernel::new();
+        let kernel = Kernel::new();
         kernel.add_input(Arc::clone(other.touchscreen()));
         let its = events(&kernel, "/dev/input/event3");
         // EVIOCGPHYS: the port its display has too.
@@ -765,7 +852,7 @@ mod tests {
 
     #[test]
     fn a_button_is_pressed_and_let_go() {
-        let kernel = lx::kernel::Kernel::new();
+        let kernel = Kernel::new();
         let inputs = Inputs::new(1080, 2400);
         for device in inputs.devices() {
             kernel.add_input(device);
@@ -819,5 +906,28 @@ mod tests {
             let word = |i: usize| i32::from_le_bytes(info[4 * i..4 * i + 4].try_into().unwrap());
             assert_eq!([word(1), word(2)], [0, last], "{axis:#x}");
         }
+    }
+
+    #[test]
+    fn the_keyboard_is_found_again_when_it_types_something_else() {
+        let (inputs, _, keyboard) = inputs();
+        let root = Tmpfs::new(0o755).unwrap();
+        let generic = root.host().join(layout::GENERIC);
+        std::fs::create_dir_all(generic.parent().unwrap()).unwrap();
+        std::fs::write(generic, "type FULL\n").unwrap();
+        let kernel = Kernel::new();
+        inputs.types(Layout::all('a'));
+        inputs.attach(&kernel, root.host(), root.host());
+        inputs.key(0, true);
+        inputs.key(CAPS_LOCK, true);
+        read(&keyboard);
+        inputs.types(Layout::all('a'));
+        assert_eq!(read(&keyboard), [], "the same");
+        inputs.types(Layout::all('b'));
+        let lock = [(1, 58, 1), (1, 58, 0)];
+        assert_eq!(read(&keyboard), [(1, 30, 0), lock[0], lock[1]]);
+        assert!(!inputs.is_down(0));
+        inputs.key(CAPS_LOCK, true);
+        assert_eq!(read(&keyboard), lock, "on again");
     }
 }

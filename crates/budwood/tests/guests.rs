@@ -752,6 +752,13 @@ fn record_locks_keep_processes_apart_as_sqlites_need() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// As many address spaces apart as the CPU tells apart.
+#[test]
+fn many_processes_have_memory_of_their_own() {
+    let r = run(&[], &guest("processes", Link::Static), &["many-processes"]).success();
+    assert_eq!(r.stdout, "many processes ok\n");
+}
+
 #[test]
 fn vfork_waits_for_the_childs_program_or_end() {
     let r = run(&[], &guest("processes", Link::Static), &["vfork"]).success();

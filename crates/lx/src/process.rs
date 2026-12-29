@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::asid::Switch;
 use crate::creds::Credentials;
 use crate::errno::Errno;
 use crate::fs::{FdTable, Follow, OpenFile, Root, access};
@@ -376,9 +377,13 @@ impl Process {
     /// Takes the previous address space replaced by `execve`, to drop once no
     /// sibling vCPU can still reference its page tables.
     pub fn take_retired_mm(&mut self) -> Option<AddressSpace> {
-        let mm = self.retired_mm.take()?;
-        self.kernel.free_asid(mm.asid());
-        Some(mm)
+        self.retired_mm.take()
+    }
+
+    /// What CPU number `cpu` does to run this process's threads. It must do
+    /// it with the process still locked, and before it runs again.
+    pub fn take_on(&mut self, cpu: usize) -> Switch {
+        self.mm.take_on(&self.kernel.asids, cpu)
     }
 
     /// Makes `tid` the thread whose calls and faults are handled next.
@@ -734,14 +739,7 @@ impl Process {
         exit_signal: Option<Signal>,
         clear_child_tid: u64,
     ) -> Result<Self, Errno> {
-        let mut child_mm = self.mm.fork().map_err(|_| Errno::ENOMEM)?;
-        let Some((asid, reused)) = self.kernel.alloc_asid() else {
-            return Err(Errno::ENOMEM);
-        };
-        child_mm.set_asid(asid);
-        if reused {
-            child_mm.mark_tlb_flush();
-        }
+        let child_mm = self.mm.fork().map_err(|_| Errno::ENOMEM)?;
         let child_pid = self.kernel.alloc_id();
         let mut child_thread = self.thread().clone();
         child_thread.signals.pending = Default::default();
@@ -821,22 +819,8 @@ impl Process {
             load_into(&self.root, &self.cwd, &mut fresh, &self.creds, path, &exec)
                 .map_err(|err| err.to_errno())?;
 
-        // Commit point: give the new address space a fresh ASID if available,
-        // else transfer the current ASID with a pending flush.
-        if let Some((new_asid, reused)) = self.kernel.alloc_asid() {
-            fresh.set_asid(new_asid);
-            if reused {
-                fresh.mark_tlb_flush();
-            }
-        } else {
-            fresh.set_asid(self.mm.asid());
-            self.mm.set_asid(0);
-            fresh.mark_tlb_flush();
-        }
-        let old_mm = std::mem::replace(&mut self.mm, fresh);
-        if let Some(prev) = self.retired_mm.replace(old_mm) {
-            self.kernel.free_asid(prev.asid());
-        }
+        // Commit point.
+        self.retired_mm = Some(std::mem::replace(&mut self.mm, fresh));
 
         // Collapse to a single thread with TID == PID, keeping the caller's
         // signal mask, nice value, no_new_privs and filters.
@@ -904,10 +888,6 @@ impl Drop for Process {
             }
         }
         self.kernel.drop_unexited(self.ids.pid);
-        self.kernel.free_asid(self.mm.asid());
-        if let Some(retired) = self.retired_mm.take() {
-            self.kernel.free_asid(retired.asid());
-        }
     }
 }
 

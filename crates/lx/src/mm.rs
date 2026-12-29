@@ -7,7 +7,7 @@
 //! private copy, so later writes stay in the process).
 //!
 //! The guest caches translations in its TLBs (tagged by this address space's
-//! 16-bit ASID) and instructions in its I-cache, and only the guest can
+//! ASID) and instructions in its I-cache, and only the guest can
 //! invalidate them. Whenever a change could leave either stale (a translation
 //! removed or weakened, or a frame newly mapped executable), the address space
 //! records whether only the TLB or also the I-cache must be invalidated, and
@@ -23,6 +23,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::asid::{Asid, Asids, Switch};
 use crate::errno::Errno;
 use crate::layout::{
     HOST_PAGE_SIZE, MMAP_MIN_ADDR, MMAP_TOP, PAGE_SIZE, USER_VA_END, align_down, align_up,
@@ -201,7 +202,7 @@ impl ResidentSet {
 pub struct AddressSpace {
     ram: Arc<GuestRam>,
     tables: PageTables,
-    asid: u16,
+    asid: Asid,
     vmas: VmaSet,
     brk_start: u64,
     brk: u64,
@@ -291,7 +292,7 @@ impl AddressSpace {
         Ok(Self {
             ram,
             tables,
-            asid: 0,
+            asid: Asid::default(),
             vmas: VmaSet::new(),
             brk_start: 0,
             brk: 0,
@@ -320,23 +321,23 @@ impl AddressSpace {
         &self.ram
     }
 
-    /// The 16-bit ASID placed in `TTBR0_EL1[63:48]` to tag this address
-    /// space's non-global TLB entries.
-    pub fn asid(&self) -> u16 {
-        self.asid
+    /// What CPU number `cpu` does to run in this address space.
+    pub(crate) fn take_on(&mut self, asids: &Asids, cpu: usize) -> Switch {
+        let flush_all;
+        (self.asid, flush_all) = asids.take_on(cpu, self.asid);
+        Switch {
+            ttbr0: self.translation_table_base(),
+            flush_all,
+        }
     }
 
-    /// Sets the 16-bit ASID encoded in [`AddressSpace::translation_table_base`].
-    pub fn set_asid(&mut self, asid: u16) {
-        self.asid = asid;
-    }
-
-    /// The value for `TTBR0_EL1`: the 16-bit ASID in bits \[63:48\] and the
-    /// root page table's guest physical address in bits \[47:0\].
+    /// The value for `TTBR0_EL1`: the ASID, which is 0 before a CPU takes the
+    /// address space on, from bit 48 and the root page table's guest physical
+    /// address in bits \[47:0\].
     pub fn translation_table_base(&self) -> u64 {
         let root = self.tables.root();
         debug_assert_eq!(root >> 48, 0, "table root must fit in 48 bits");
-        (u64::from(self.asid) << 48) + root
+        (u64::from(self.asid.number()) << 48) + root
     }
 
     /// The mapped ranges, in address order.
@@ -353,12 +354,6 @@ impl AddressSpace {
         if self.pending_flush == PendingFlush::None {
             self.pending_flush = PendingFlush::Tlb;
         }
-    }
-
-    /// Marks this address space as needing a TLB invalidation before it runs
-    /// (for example, when given a recycled ASID).
-    pub fn mark_tlb_flush(&mut self) {
-        self.request_tlb_flush();
     }
 
     fn request_icache_flush(&mut self) {
@@ -3858,23 +3853,23 @@ mod tests {
         }
 
         #[test]
-        fn asid_is_encoded_in_ttbr0() {
+        fn a_cpu_takes_an_address_space_on_by_its_asid_and_tables() {
+            let asids = Asids::default();
             let mut mm = space();
             let root = mm.translation_table_base();
-            assert_eq!(mm.asid(), 0);
             assert_eq!(root >> 48, 0);
+            let switch = mm.take_on(&asids, 0);
+            assert_eq!(switch.ttbr0, 1 << 48 | root);
+            assert!(!switch.flush_all);
 
-            mm.set_asid(0xabcd);
-            assert_eq!(mm.asid(), 0xabcd);
-            assert_eq!(mm.translation_table_base(), (0xabcd_u64 << 48) | root);
+            let mut child = mm.fork().unwrap();
+            let childs_root = child.translation_table_base();
+            assert_eq!(childs_root >> 48, 0);
+            assert_eq!(child.take_on(&asids, 0).ttbr0, 2 << 48 | childs_root);
+            assert_eq!(mm.take_on(&asids, 0), switch, "it keeps its own");
 
-            mm.set_asid(u16::MAX);
-            assert_eq!(mm.asid(), u16::MAX);
-            assert_eq!(mm.translation_table_base(), (0xffff_u64 << 48) | root);
-
-            let child = mm.fork().unwrap();
-            assert_eq!(child.asid(), 0);
-            assert_eq!(child.translation_table_base() >> 48, 0);
+            while !space().take_on(&asids, 0).flush_all {}
+            assert!(mm.take_on(&asids, 1).flush_all);
         }
 
         #[test]
@@ -4035,7 +4030,7 @@ mod tests {
             mm.finish_flush(returned_icache);
 
             // Returning a TLB-only flush keeps needs_icache false.
-            mm.mark_tlb_flush();
+            mm.request_tlb_flush();
             let tlb_only = mm.take_flush_request(0).expect("tlb");
             mm.return_flush(tlb_only);
             let returned_tlb = mm.take_flush_request(0).expect("returned tlb");
@@ -4047,7 +4042,7 @@ mod tests {
             let mut mm = space();
             assert!(!mm.needs_flush(0));
             assert_eq!(mm.take_flush_request(0), None, "nothing changed yet");
-            mm.mark_tlb_flush();
+            mm.request_tlb_flush();
             assert!(mm.needs_flush(0));
             assert!(mm.needs_flush(1));
             let first = mm.take_flush_request(0).expect("requested");
@@ -4072,7 +4067,7 @@ mod tests {
             let other = mm.take_flush_request(first.number()).expect("a later one");
             assert!(other.needs_icache(), "as the one it stands in for");
             // So does one for a new change, which covers those before it.
-            mm.mark_tlb_flush();
+            mm.request_tlb_flush();
             let third = mm.take_flush_request(0).expect("requested");
             assert!(third.needs_icache());
             // The first finishing late changes nothing.
@@ -4085,13 +4080,13 @@ mod tests {
             assert_eq!(combined.number(), number);
             mm.finish_flush(combined);
             assert_eq!(mm.take_flush_request(0), None);
-            mm.mark_tlb_flush();
+            mm.request_tlb_flush();
             let last = mm.take_flush_request(0).expect("requested");
             assert!(!last.needs_icache(), "the I-cache was flushed");
         }
 
         #[test]
-        fn empty_for_exec_keeps_reserved_and_mark_tlb_flush_is_tlb_only() {
+        fn empty_for_exec_keeps_reserved_and_a_tlb_flush_is_tlb_only() {
             let mut mm = space();
             mm.map_reserved(0x0000_0000_2000_0000, PAGE_SIZE, PAGE_SIZE)
                 .unwrap();
@@ -4108,7 +4103,7 @@ mod tests {
             assert_eq!(vmas[0].end, 0x0000_0000_2000_0000 + 2 * PAGE_SIZE);
             assert!(fresh.take_flush_request(0).is_none());
 
-            fresh.mark_tlb_flush();
+            fresh.request_tlb_flush();
             let flush = fresh.take_flush_request(0).expect("tlb flush");
             assert!(!flush.needs_icache());
             fresh.finish_flush(flush);

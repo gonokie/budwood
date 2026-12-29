@@ -7,6 +7,13 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ## [Unreleased]
 
+### Fixed
+
+- Programs no longer crash now and then because one sees another's memory. That
+  could happen once more than 255 processes had started, as in an Android whose
+  apps are opened and closed for a while: a virtual machine's CPU tells only
+  256 address spaces apart, not 65,536.
+
 ## [0.1.0-beta.1] - 2026-12-29
 
 The first beta: programs have as much address space as on a phone, which some

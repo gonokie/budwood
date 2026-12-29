@@ -231,7 +231,9 @@ pub trait Input: std::fmt::Debug + Send + Sync {
     fn take_back(&self);
 
     /// The Mac's key `code` is pressed (`down`) or let go. A key it has no
-    /// Linux key for does nothing, nor one that already is as it says.
+    /// Linux key for does nothing, nor one that already is as it says. Caps
+    /// Lock ([`CAPS_LOCK`]) is `down` for as long as it is on, not as it is
+    /// pressed.
     fn key(&self, code: u16, down: bool);
 
     /// Whether the Mac's key `code` is down.
@@ -295,6 +297,21 @@ struct Touch {
     slot: usize,
 }
 
+/// The Mac's code of Caps Lock.
+pub(crate) const CAPS_LOCK: u16 = 57;
+/// `KEY_CAPSLOCK`.
+const KEY_CAPSLOCK: u16 = 58;
+
+/// The keyboard's state, which all displays share.
+#[derive(Debug, Default)]
+struct Keys {
+    /// The keys that are down, and the touchscreen of the display whose window
+    /// heard each last.
+    down: BTreeMap<u16, u16>,
+    /// Whether Caps Lock is on.
+    is_locked: bool,
+}
+
 /// The devices, and what is pressed on them.
 #[derive(Debug)]
 pub struct Inputs {
@@ -303,8 +320,10 @@ pub struct Inputs {
     buttons: Arc<Device>,
     touch: Mutex<Touch>,
     next_id: AtomicI32,
-    /// The keys that are down, whichever window heard them.
-    keys: Arc<Mutex<BTreeSet<u16>>>,
+    keys: Arc<Mutex<Keys>>,
+    /// The number of the touchscreen, which tells these from those of the other
+    /// displays.
+    number: u16,
     /// The size of the display, if the touchscreen's is not that.
     size: Option<Mutex<(i32, i32)>>,
 }
@@ -380,6 +399,7 @@ impl Inputs {
             touch: Mutex::default(),
             next_id: AtomicI32::new(0),
             keys: Arc::default(),
+            number: 0,
             size: None,
         }
     }
@@ -398,6 +418,7 @@ impl Inputs {
             touch: Mutex::default(),
             next_id: AtomicI32::new(0),
             keys: Arc::clone(&self.keys),
+            number,
             size: Some(Mutex::new(size)),
         }
     }
@@ -516,10 +537,18 @@ impl Input for Inputs {
             return;
         };
         let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        if key == KEY_CAPSLOCK {
+            // Android turns it on or off each time it goes down.
+            if std::mem::replace(&mut keys.is_locked, down) != down {
+                self.keyboard.send(&[(kind::KEY, key, 1)]);
+                self.keyboard.send(&[(kind::KEY, key, 0)]);
+            }
+            return;
+        }
         let changed = if down {
-            keys.insert(key)
+            keys.down.insert(key, self.number).is_none()
         } else {
-            keys.remove(&key)
+            keys.down.remove(&key).is_some()
         };
         if changed {
             self.keyboard.send(&[(kind::KEY, key, down.into())]);
@@ -529,14 +558,19 @@ impl Input for Inputs {
     fn is_down(&self, code: u16) -> bool {
         let keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         KEYS.iter()
-            .any(|&(mac, key)| mac == code && keys.contains(&key))
+            .any(|&(mac, key)| mac == code && keys.down.contains_key(&key))
     }
 
     fn release(&self) {
         self.lift();
         let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
-        let up: Vec<Event> = keys.iter().map(|&key| (kind::KEY, key, 0)).collect();
-        keys.clear();
+        // Not those that another window has heard since.
+        let own = keys
+            .down
+            .iter()
+            .filter(|&(_, &number)| number == self.number);
+        let up: Vec<Event> = own.map(|(&key, _)| (kind::KEY, key, 0)).collect();
+        keys.down.retain(|_, &mut number| number != self.number);
         if !up.is_empty() {
             self.keyboard.send(&up);
         }
@@ -689,6 +723,44 @@ mod tests {
         assert!(!inputs.is_down(1) && !inputs.is_touched());
         inputs.release();
         assert_eq!(read(&keyboard), []);
+    }
+
+    #[test]
+    fn caps_lock_is_tapped_as_it_changes() {
+        let (inputs, _touchscreen, keyboard) = inputs();
+        let tap = [(1, 58, 1), (1, 58, 0)];
+        for on in [true, false, true] {
+            inputs.key(CAPS_LOCK, on);
+            assert_eq!(read(&keyboard), tap, "{on}");
+            inputs.key(CAPS_LOCK, on);
+            assert_eq!(read(&keyboard), [], "it is so already");
+        }
+        // It stays on, and other windows know.
+        inputs.release();
+        let other = inputs.beside(2, (100, 100));
+        other.key(CAPS_LOCK, true);
+        assert_eq!(read(&keyboard), []);
+        other.key(CAPS_LOCK, false);
+        assert_eq!(read(&keyboard), tap);
+    }
+
+    #[test]
+    fn a_window_lets_go_of_its_own_keys_only() {
+        let (inputs, _touchscreen, keyboard) = inputs();
+        let others = [2, 3].map(|id| inputs.beside(id, (100, 100)));
+        // S in the first, D in the second, and F in the first and then it.
+        inputs.key(1, true);
+        others[0].key(2, true);
+        inputs.key(3, true);
+        others[0].key(3, true);
+        assert_eq!(read(&keyboard).len(), 3);
+        others[1].release();
+        assert_eq!(read(&keyboard), []);
+        inputs.release();
+        assert_eq!(read(&keyboard), [(1, 31, 0)]);
+        assert!(inputs.is_down(2) && inputs.is_down(3), "of all windows");
+        others[0].release();
+        assert_eq!(read(&keyboard), [(1, 32, 0), (1, 33, 0)]);
     }
 
     #[test]

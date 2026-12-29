@@ -22,7 +22,7 @@ use lx::clock;
 use crate::bundle::Setup;
 use crate::compositor::HEADLESS;
 use crate::gestures::{Act, Gestures, Phase};
-use crate::input::{self, Button, Input, Inputs};
+use crate::input::{self, Button, CAPS_LOCK, Input, Inputs};
 use crate::port::Right;
 use crate::priority;
 use crate::scene::{Frame, Rows, Screen};
@@ -1032,10 +1032,11 @@ mod event {
 /// `NSEventSubtypeApplicationDeactivated`.
 const DEACTIVATED: i16 = 2;
 /// `NSEventModifierFlagCommand`, and those of the other keys that change the
-/// flags: Caps Lock, Shift, Control and Option, by the keys' codes.
+/// flags: Shift, Control and Option, by the keys' codes; and that of Caps Lock,
+/// which is set while it is on.
 const COMMAND: u64 = 1 << 20;
-const FLAG_KEYS: [(u16, u64); 7] = [
-    (57, 1 << 16),
+const CAPS: u64 = 1 << 16;
+const FLAG_KEYS: [(u16, u64); 6] = [
     (56, 1 << 17),
     (60, 1 << 17),
     (59, 1 << 18),
@@ -1084,12 +1085,26 @@ fn hear(face: Face, event: Id, inputs: &dyn Input, gestures: &mut Gestures) -> b
         }
         // The menus' keys.
         event::KEY_DOWN if flags & COMMAND != 0 => false,
+        // Those of no window, as when it is in the Dock, or of another. One that
+        // is down may still be let go.
+        event::KEY_DOWN | event::KEY_UP | event::FLAGS_CHANGED if !is_of(view, event) => {
+            let code = send!(event, c"keyCode"; u16);
+            if kind != event::KEY_DOWN && inputs.is_down(code) {
+                inputs.key(code, false);
+            }
+            // AppKit would beep, as no window takes them.
+            kind != event::FLAGS_CHANGED && send!(event, c"window"; Id).is_null()
+        }
         event::KEY_DOWN | event::KEY_UP => {
             let code = send!(event, c"keyCode"; u16);
             let down = kind == event::KEY_DOWN;
             // Nor does the key that woke Android do more while it is held.
             let held = down && !inputs.is_down(code) && send!(event, c"isARepeat"; bool);
             if !(held || down && wake(inputs)) {
+                if down {
+                    // It may have changed while another Mac app was used.
+                    inputs.key(CAPS_LOCK, flags & CAPS != 0);
+                }
                 inputs.key(code, down);
             }
             // AppKit would beep, as nothing in the window takes keys.
@@ -1097,6 +1112,9 @@ fn hear(face: Face, event: Id, inputs: &dyn Input, gestures: &mut Gestures) -> b
         }
         event::FLAGS_CHANGED => {
             let code = send!(event, c"keyCode"; u16);
+            if code == CAPS_LOCK {
+                inputs.key(code, flags & CAPS != 0);
+            }
             if let Some(&(_, flag)) = FLAG_KEYS.iter().find(|&&(key, _)| key == code) {
                 // The flag stays while the other key of a pair is down.
                 inputs.key(code, flags & flag != 0 && !inputs.is_down(code));
@@ -1211,11 +1229,13 @@ fn act(done: Option<Act>, gestures: &Gestures, face: Face, inputs: &dyn Input) {
 
 /// Whether `event`, at `at` as `view` counts, is in it, which has `bounds`.
 fn is_inside(view: Id, event: Id, at: Point, bounds: Rect) -> bool {
-    at.x >= 0.0
-        && at.y >= 0.0
-        && at.x < bounds.width
-        && at.y < bounds.height
-        && send!(event, c"window"; Id) == send!(view, c"window"; Id)
+    at.x >= 0.0 && at.y >= 0.0 && at.x < bounds.width && at.y < bounds.height && is_of(view, event)
+}
+
+/// Whether `event` is of the window that `view` is in.
+fn is_of(view: Id, event: Id) -> bool {
+    let window = send!(event, c"window"; Id);
+    !window.is_null() && window == send!(view, c"window"; Id)
 }
 
 /// Where the touchscreen, as large as a panel of `size`, is touched by `at`, a

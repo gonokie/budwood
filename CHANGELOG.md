@@ -9,6 +9,10 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Fixed
 
+- Caps Lock in Android is on when it is on the Mac, keys typed while an app's
+  window is in the Dock no longer reach the app, and closing a window no longer
+  lets go of the keys that are held in another
+  ([#583](https://github.com/gonokie/budwood/issues/583)).
 - Android tells budwood of a change to its tasks once, not once for every app
   opened so far ([#558](https://github.com/gonokie/budwood/issues/558)).
 - Pictures whose format an app leaves to Android are shown

@@ -106,9 +106,10 @@ fn maps_line(vma: &Vma) -> Option<String> {
     })
 }
 
-/// `ARM64`'s vmalloc area, in KiB, as Linux reports it for 4 KiB pages
-/// and 48-bit addresses.
-const VMALLOC_TOTAL_KB: u64 = 133_141_626_880;
+/// `ARM64`'s vmalloc area, in KiB, as Linux 6.12 has it for 4 KiB pages and
+/// 39-bit addresses: half of the kernel's 512 GiB, without 2 GiB of modules,
+/// 4 GiB of page descriptors, and 1 GiB and 8 MiB beside those.
+const VMALLOC_TOTAL_KB: u64 = 261_087_232;
 
 /// How much of `ram` programs are told there is, is handed out and is free,
 /// in KiB.
@@ -695,8 +696,8 @@ impl Process {
         let fields: [String; 50] = [
             self.state(id)[..1].into(), // 3 state
             ids.ppid.to_string(),       // 4 ppid
-            ids.pid.to_string(),        // 5 pgrp: leads its own group
-            ids.pid.to_string(),        // 6 session
+            self.pgid().to_string(),    // 5 pgrp
+            self.sid().to_string(),     // 6 session
             "0".into(),                 // 7 tty_nr
             "-1".into(),                // 8 tpgid
             "0".into(),                 // 9 flags
@@ -784,8 +785,7 @@ impl Process {
             ("Tgid", ids.pid.to_string()),
             ("Pid", tid.to_string()),
             ("PPid", ids.ppid.to_string()),
-            // Nothing traces: lx has no ptrace.
-            ("TracerPid", "0".into()),
+            ("TracerPid", self.kernel().tracer_of(tid).to_string()),
             ("Uid", four(creds.uid)),
             ("Gid", four(creds.gid)),
             ("Groups", groups),
@@ -1647,6 +1647,34 @@ mod tests {
         // No other call is held up.
         let pid = p.syscall(nr::GETPID, [0; 6]);
         assert_eq!(pid, Ok(SyscallResult::Return(4242)));
+    }
+
+    #[test]
+    fn who_traces_a_thread_and_its_group_are_told() {
+        let (mut p, scratch, other) = two();
+        let kernel = Arc::clone(p.kernel());
+        let mut line = |path: &str| {
+            let text = String::from_utf8(read(&mut p, scratch, path).unwrap()).unwrap();
+            let line = text.lines().find(|line| line.starts_with("TracerPid"));
+            line.unwrap().to_owned()
+        };
+        let worker = lock(&other).add_thread(0);
+        let of_worker = format!("/proc/77/task/{worker}/status");
+        kernel.trace(worker, 4242);
+        assert_eq!(line(&of_worker), "TracerPid:\t4242");
+        assert_eq!(line("/proc/77/status"), "TracerPid:\t0", "each on its own");
+        kernel.untrace(worker);
+        assert_eq!(line(&of_worker), "TracerPid:\t0");
+        // Its group and session, which it need not lead.
+        let ids = crate::process::Identity {
+            pid: 78,
+            ..crate::syscall::testing::IDS
+        };
+        let (mut child, _) = crate::syscall::testing::process_of(&kernel, ids, "/".as_ref());
+        child.set_session(77, 70);
+        let _child = kernel.add(child).unwrap();
+        let stat = stat_fields(&read(&mut p, scratch, "/proc/78/stat").unwrap());
+        assert_eq!((stat[5 - 3].as_str(), stat[6 - 3].as_str()), ("77", "70"));
     }
 
     #[test]

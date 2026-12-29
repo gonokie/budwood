@@ -9,6 +9,10 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Fixed
 
+- `/proc` says who traces a thread, which group and session a process is in, and
+  what the kernel can do as it is now; any thread of a process names it to
+  `process_vm_readv` and `process_vm_writev`
+  ([#589](https://github.com/gonokie/budwood/issues/589)).
 - Caps Lock in Android is on when it is on the Mac, keys typed while an app's
   window is in the Dock no longer reach the app, and closing a window no longer
   lets go of the keys that are held in another

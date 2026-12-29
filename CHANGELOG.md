@@ -9,6 +9,10 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Fixed
 
+- An app that asks Vulkan for an image of a format that Apple's GPUs lack is
+  told so, which used to end all of Android, and apps can have images of
+  hardware buffers by their external formats, as those of video players do
+  ([#586](https://github.com/gonokie/budwood/issues/586)).
 - The CPU time of a thread is its own and never goes back, that of a process is
   the sum of its threads', and `getrusage` says how much memory was used at most
   ([#589](https://github.com/gonokie/budwood/issues/589)).

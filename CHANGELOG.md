@@ -9,6 +9,9 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Fixed
 
+- A sound stream that is closed while the Mac takes no sound ends at once, and
+  no longer holds the Mac's output for up to three seconds
+  ([#588](https://github.com/gonokie/budwood/issues/588)).
 - The CPU time of a thread is its own and never goes back, that of a process is
   the sum of its threads', and `getrusage` says how much memory was used at most
   ([#589](https://github.com/gonokie/budwood/issues/589)).

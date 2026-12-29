@@ -12,7 +12,7 @@
 use std::ffi::c_void;
 use std::ptr::{null_mut, without_provenance_mut};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use super::frame::{Stage, bar_height};
 use super::{
@@ -52,8 +52,9 @@ struct Spin {
 
 /// The turn that goes on, if one does. Whoever has it waits for nothing.
 static SPIN: Mutex<Option<Spin>> = Mutex::new(None);
-/// Held while the thread that shows frames turns the phone a step. A turn ends
-/// before a step or after it: the phone would stay turned otherwise.
+/// Held while the thread that shows frames turns the phone a step, until macOS
+/// has that. A turn ends before a step or after it: the phone would stay turned
+/// otherwise.
 static STEP: Mutex<()> = Mutex::new(());
 /// The number of the last one, by which what was to be done after an older
 /// one is known.
@@ -65,9 +66,14 @@ fn spin<T>(with: impl FnOnce(&mut Option<Spin>) -> T) -> T {
     with(&mut SPIN.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
+/// Begins a step, which is over once what this gives is gone.
+pub(super) fn step() -> MutexGuard<'static, ()> {
+    STEP.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// As [`spin`], once no step is being made.
 fn between_steps<T>(with: impl FnOnce(&mut Option<Spin>) -> T) -> T {
-    let _step = STEP.lock().unwrap_or_else(PoisonError::into_inner);
+    let _step = step();
     spin(with)
 }
 
@@ -232,6 +238,8 @@ impl Stage {
             let content = send!(self.over, c"contentView"; Id);
             let ground = send!(content, c"layer"; Id);
             send!(ground, c"addSublayer:", self.phone => Id; ());
+            // That of a turn this one interrupts.
+            send!(self.phone, c"removeAllAnimations"; ());
             self.lay((new.width, new.height), turn);
             send!(self.layer, c"setContents:", picture => Id; ());
             self.lean(&now, from);
@@ -247,9 +255,8 @@ impl Stage {
 
     /// Turns the phone as far as Android has come in a new frame, in which
     /// its picture is turned by `angle` still, or no longer. On the thread
-    /// that shows frames, in a transaction.
+    /// that shows frames, in a transaction and a [`step`].
     pub(super) fn follow(&self, angle: Option<f64>) {
-        let _step = STEP.lock().unwrap_or_else(PoisonError::into_inner);
         let next = |spin: &mut Option<Spin>| {
             let spin = spin.as_mut().filter(|spin| spin.follows)?;
             let before = *spin;

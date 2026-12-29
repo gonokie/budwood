@@ -1100,8 +1100,9 @@ impl LoadedSpace {
     }
 }
 
-/// Runs the shim's flush routine at `offset` on `vcpu`, which must not be
-/// registered as running, until it is done, or the program ends.
+/// Runs the shim's flush routine at `offset` on `vcpu` until it is done, or the
+/// program ends. If the vCPU is registered as running, the caller is to say
+/// after it that it exited, as this takes the kicks that ask it to.
 fn run_flush(shared: &Shared<'_>, vcpu: &mut Vcpu<'_>, offset: u64) -> Result<(), RunError> {
     vcpu.set_reg(Reg::PC, KERNEL_BASE + offset)?;
     vcpu.set_reg(Reg::CPSR, sysreg::CPSR_EL1H_MASKED)?;
@@ -2264,16 +2265,28 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
                     .scheduler
                     .membarrier(self.shared.vm, self.pid, self.tid)?;
             }
-            self.run_sync_flush()?;
+            // Counted as running, so that a sibling's `execve` waits for the
+            // flush, which needs the page tables, before it frees them.
+            let is_current = self.mark_running_if_current();
+            if is_current {
+                self.run_sync_flush()?;
+                // A sibling may have kicked it out of the flush.
+                self.shared.scheduler.ack_exit(self.tid);
+            }
             let mut parent = lock(self.process);
-            if let Some(f) = flush {
-                parent.mm.finish_flush(f);
+            let is_current = is_current && parent.exec_gen() == self.exec_gen;
+            for flush in flush.into_iter().chain(self.flush.take()) {
+                if is_current {
+                    parent.mm.finish_flush(flush);
+                } else {
+                    // It is not the program's that runs now, and says nothing
+                    // of that one's flushes.
+                    parent.mm.return_flush(flush);
+                }
             }
-            if let Some(f) = self.flush.take() {
-                parent.mm.finish_flush(f);
-            }
-            if parent.exec_gen() == self.exec_gen && parent.has_thread(self.tid) {
-                self.mark_running();
+            drop(parent);
+            if !is_current {
+                self.unmark_running();
             }
         }
 
@@ -2294,9 +2307,22 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
         Ok(())
     }
 
-    /// Runs `shim::FLUSH_SYNC` synchronously on this vCPU (while unmarked
-    /// from `running`) so `TLBI ASIDE1IS; DSB ISH; ISB` completes before
-    /// returning to EL2.
+    /// Registers this thread in `scheduler.running` if it still belongs to the
+    /// program its process runs. Returns whether it does.
+    fn mark_running_if_current(&mut self) -> bool {
+        // Held for as long, as `execve` looks for who runs after it had it.
+        let process = lock(self.process);
+        let is_current = !self.shared.scheduler.is_process_dead(self.pid)
+            && process.exec_gen() == self.exec_gen
+            && process.has_thread(self.tid);
+        if is_current {
+            self.mark_running();
+        }
+        is_current
+    }
+
+    /// Runs `shim::FLUSH_SYNC` synchronously on this vCPU so `TLBI ASIDE1IS;
+    /// DSB ISH; ISB` completes before returning to EL2.
     fn run_sync_flush(&mut self) -> Result<(), RunError> {
         self.sync_x0_to_vcpu()?;
         run_flush(self.shared, self.vcpu, shim::FLUSH_SYNC_OFFSET)

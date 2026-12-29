@@ -114,13 +114,9 @@ pub(crate) fn chmod_nofollow(path: &CStr, mode: u32) -> libc::c_int {
     unsafe { libc::chmod(path.as_ptr(), mode) }
 }
 
-/// Renames `from` to `to` with optional `RENAME_NOREPLACE` or `RENAME_EXCHANGE`.
-pub(crate) fn rename_with_flags(
-    from: &CStr,
-    to: &CStr,
-    noreplace: bool,
-    exchange: bool,
-) -> Result<(), Errno> {
+/// Renames `from` to `to` with optional `RENAME_NOREPLACE` or `RENAME_EXCHANGE`,
+/// if the host lets its user.
+pub(crate) fn rename(from: &CStr, to: &CStr, noreplace: bool, exchange: bool) -> Result<(), Errno> {
     let flags = if noreplace {
         libc::RENAME_NOREPLACE
     } else if exchange {

@@ -17,6 +17,10 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
   ([#553](https://github.com/gonokie/budwood/issues/553)).
 - Saving the screen of an app no longer reads a picture that may be gone
   ([#552](https://github.com/gonokie/budwood/issues/552)).
+- Folders that may not be written to can be exchanged on macOS 15, and moved to
+  another folder by Android's root, and no other file gets their mode if it
+  takes their place meanwhile
+  ([#555](https://github.com/gonokie/budwood/issues/555)).
 
 ## [0.1.0-beta.2] - 2026-12-29
 

@@ -987,6 +987,7 @@ impl Process {
             &to,
             flags == RENAME_NOREPLACE,
             flags == RENAME_EXCHANGE,
+            self.root().ids() != crate::fs::IdMap::Identity,
         )?;
         if let Some(moved) = moved {
             self.notify_moved(

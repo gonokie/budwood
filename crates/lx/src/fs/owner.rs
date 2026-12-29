@@ -7,7 +7,6 @@
 //! and the host owner stays the host user.
 
 use std::ffi::CStr;
-use std::sync::{Mutex, PoisonError};
 
 use super::ids::IdMap;
 use crate::errno::Errno;
@@ -68,10 +67,6 @@ fn chown_host(target: XattrTarget<'_>, uid: u32, gid: u32) -> Result<(), Errno> 
     Ok(())
 }
 
-/// Held while a file has another mode for [`with_mode`], so that no other
-/// takes that mode for the one to put back.
-static MODES: Mutex<()> = Mutex::new(());
-
 /// Runs `call`, a call on `target`'s attributes. The host allows those as
 /// it does the contents, and the file's mode may deny its owner, the host
 /// user: then the mode gains `bit`, the owner's to read or write, for the
@@ -85,7 +80,7 @@ fn with_mode<T>(
         Err(Errno::EACCES) => {}
         result => return result,
     }
-    let _guard = MODES.lock().unwrap_or_else(PoisonError::into_inner);
+    let _guard = crate::platform::change_modes();
     let mode = crate::platform::stat_fields(&stat(target)?).1 & 0o7777;
     set_mode(target, mode | bit)?;
     let result = call();

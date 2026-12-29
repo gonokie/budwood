@@ -4,6 +4,7 @@
 use core::fmt;
 
 use crate::arch::insn;
+use crate::cpu::Cpu;
 use crate::elf::{Elf, ElfError, ElfType, PF_R, PF_W, PF_X, ProgramHeader};
 use crate::errno::Errno;
 use crate::layout::{
@@ -27,8 +28,8 @@ pub struct AuxInfo {
     pub gid: u32,
     /// Effective group ID.
     pub egid: u32,
-    /// `AT_HWCAP`.
-    pub hwcap: u64,
+    /// What the CPU can do.
+    pub cpu: Cpu,
 }
 
 /// What to run: the image and its `execve` arguments.
@@ -351,6 +352,7 @@ pub fn load(
     let code: Vec<u8> = SIGPAGE.iter().flat_map(|word| word.to_le_bytes()).collect();
     mm.write_loader(sigpage, &code).map_err(LoadError::Memory)?;
 
+    let [hwcap, hwcap2] = exec.aux.cpu.words();
     let mut aux = vec![
         (auxv::AT_PHDR, program.phdr),
         (auxv::AT_PHENT, 56),
@@ -363,8 +365,8 @@ pub fn load(
         (auxv::AT_EUID, exec.aux.euid.into()),
         (auxv::AT_GID, exec.aux.gid.into()),
         (auxv::AT_EGID, exec.aux.egid.into()),
-        (auxv::AT_HWCAP, exec.aux.hwcap),
-        (auxv::AT_HWCAP2, 0),
+        (auxv::AT_HWCAP, hwcap),
+        (auxv::AT_HWCAP2, hwcap2),
         (auxv::AT_CLKTCK, 100),
         (auxv::AT_SECURE, 0),
     ];
@@ -411,7 +413,7 @@ mod tests {
         euid: 502,
         gid: 20,
         egid: 21,
-        hwcap: 0b11,
+        cpu: Cpu::LEAST,
     };
 
     fn space() -> AddressSpace {

@@ -16,6 +16,7 @@ pub mod binder;
 pub mod bpf;
 pub mod cgroup;
 pub mod clock;
+pub mod cpu;
 pub mod cpu_time;
 pub mod creds;
 pub mod elf;

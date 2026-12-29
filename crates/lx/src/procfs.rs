@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::sync::PoisonError;
 
+use crate::cpu::Cpu;
 use crate::creds::{Credentials, Ids};
 use crate::errno::Errno;
 use crate::fs::{DirEntry, Listing, OpenFile};
@@ -31,14 +32,9 @@ pub fn cpu_count() -> usize {
 /// Silicon's do, which later ones exceed. macOS does not say.
 const CPU_SPEEDS: [u32; 2] = [2_064_000, 3_204_000];
 
-/// `/proc/cpuinfo`: each CPU, with the features that `hwcap` (`AT_HWCAP`) has.
-fn cpuinfo(hwcap: u64) -> String {
-    /// The features' names, by their bits.
-    const NAMES: [&str; 2] = ["fp", "asimd"];
-    let features: String = (NAMES.iter().enumerate())
-        .filter(|(bit, _)| hwcap & (1 << bit) != 0)
-        .map(|(_, name)| format!(" {name}"))
-        .collect();
+/// `/proc/cpuinfo`: each CPU, all of which can do what `cpu` can.
+fn cpuinfo(cpu: Cpu) -> String {
+    let features: String = cpu.names().map(|name| format!(" {name}")).collect();
     // The architectural timer's rate, doubled, which Linux gives as BogoMIPS.
     // The maker is Apple; which part it is, is not known.
     (0..cpu_count())
@@ -614,7 +610,7 @@ impl Process {
             return cpu_file(file).map(String::into_bytes);
         }
         match path {
-            b"/proc/cpuinfo" => Some(cpuinfo(self.hwcap()).into_bytes()),
+            b"/proc/cpuinfo" => Some(cpuinfo(self.cpu()).into_bytes()),
             b"/proc/version" => {
                 let release = String::from_utf8_lossy(crate::syscall::KERNEL_RELEASE);
                 Some(format!("Linux version {release} (budwood) #1 SMP\n").into_bytes())
@@ -1227,7 +1223,7 @@ mod tests {
     #[test]
     fn programs_are_told_of_every_cpu() {
         let (mut p, _) = crate::syscall::testing::process();
-        p.set_hwcap(0b10);
+        p.set_cpu(Cpu::new(|name| name == c"hw.optional.arm.FEAT_AES"));
         let read = |path: &str| {
             let file = p.generated_file(path.as_bytes())?;
             Some(String::from_utf8(file).unwrap())
@@ -1238,8 +1234,7 @@ mod tests {
             .map(|cpu| cpu.parse::<usize>().unwrap())
             .collect();
         assert_eq!(cpus, (0..cpu_count()).collect::<Vec<_>>());
-        assert!(text.contains("\nFeatures\t: asimd\n"));
-        assert!(cpuinfo(0b11).contains("\nFeatures\t: fp asimd\n"));
+        assert!(text.contains("\nFeatures\t: fp asimd aes\n"));
         let speed = |cpu: usize| {
             let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
             read(&path).map(|speed| speed.trim_end().parse::<u32>().unwrap())

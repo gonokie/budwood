@@ -21,13 +21,14 @@ use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::Scope;
 use std::time::{Duration, Instant};
 
 use hvf::{MemFlags, Reg, Stage2, SysReg, Vcpu, VcpuExit, Vm};
 use lx::arch::{esr, sysreg};
 use lx::binder::host::HostService;
+use lx::cpu::Cpu;
 use lx::creds::Credentials;
 use lx::errno::Errno;
 use lx::exception::{self, SignalAddress, Trap};
@@ -108,9 +109,11 @@ impl InitSocket {
     }
 }
 
-/// `AT_HWCAP` bits for FP and Advanced SIMD, which every Apple Silicon CPU
-/// has. Finer feature reporting comes later.
-const HWCAP_FP_ASIMD: u64 = 0b11;
+/// What the Mac's CPUs can do, which programs run on themselves.
+fn mac_cpu() -> Cpu {
+    static CPU: OnceLock<Cpu> = OnceLock::new();
+    *CPU.get_or_init(|| Cpu::new(|name| lx::system_number(name) == Some(1)))
+}
 
 /// What to run, and where.
 #[derive(Debug)]
@@ -416,7 +419,7 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     let exec = ExecArgs {
         args: launch.args,
         env: &env,
-        hwcap: HWCAP_FP_ASIMD,
+        cpu: mac_cpu(),
         random: launch.random,
     };
     let loaded = process
@@ -2494,7 +2497,7 @@ impl<'env> Shared<'env> {
             let exec = ExecArgs {
                 args: &service.args,
                 env: &env,
-                hwcap: HWCAP_FP_ASIMD,
+                cpu: mac_cpu(),
                 random: self.init.random,
             };
             let loaded = process

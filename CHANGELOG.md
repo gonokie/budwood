@@ -7,6 +7,13 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ## [Unreleased]
 
+### Changed
+
+- Programs are told all that the Mac's CPU can do that they can use, in
+  `AT_HWCAP`, `AT_HWCAP2` and `/proc/cpuinfo`, and use their faster code for
+  encryption, checksums, atomics and pictures
+  ([#590](https://github.com/gonokie/budwood/issues/590)).
+
 ### Fixed
 
 - The CPU time of a thread is its own and never goes back, that of a process is

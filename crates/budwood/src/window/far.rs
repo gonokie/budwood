@@ -455,7 +455,11 @@ fn launch(
     let logs = log.parent().expect("in a directory");
     let failed = |e| format!("cannot write {}: {e}", log.display());
     std::fs::create_dir_all(logs).map_err(failed)?;
-    let file = File::create(&log).map_err(failed)?;
+    // Another app may have started one at the same time, which writes here too:
+    // the one that gets to run Android begins the file anew.
+    let mut options = File::options();
+    let file = options.append(true).create(true).open(&log);
+    let file = file.map_err(failed)?;
     let again = file.try_clone().map_err(failed)?;
     let child = Command::new(program)
         .arg("--serve")

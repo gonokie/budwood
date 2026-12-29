@@ -100,7 +100,8 @@ fn main() -> ExitCode {
             });
             // The budwood that runs Android for this app does the rest.
             if let (Some(package), None) = (&app, serves) {
-                let Some(setup) = setup else {
+                let Some(setup) = setup.filter(|setup| android::is_android_root(&setup.root))
+                else {
                     complain("--app needs --root with an Android system");
                     return ExitCode::from(EXIT_RUNTIME_ERROR);
                 };

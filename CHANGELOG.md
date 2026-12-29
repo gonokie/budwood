@@ -13,6 +13,16 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
   told so, which used to end all of Android, and apps can have images of
   hardware buffers by their external formats, as those of video players do
   ([#586](https://github.com/gonokie/budwood/issues/586)).
+- `--app` with a root that has no Android says so at once, and of two apps that
+  start Android at the same time, the second no longer empties the log of the
+  first ([#584](https://github.com/gonokie/budwood/issues/584)).
+- A DNS question for records of every type is answered as soon as macOS has them
+  rather than after ten seconds, an answer without room for every record says
+  so, and Android has an IPv6 name server on a network without IPv4
+  ([#587](https://github.com/gonokie/budwood/issues/587)).
+- A sound stream that is closed while the Mac takes no sound ends at once, and
+  no longer holds the Mac's output for up to three seconds
+  ([#588](https://github.com/gonokie/budwood/issues/588)).
 - The CPU time of a thread is its own and never goes back, that of a process is
   the sum of its threads', and `getrusage` says how much memory was used at most
   ([#589](https://github.com/gonokie/budwood/issues/589)).

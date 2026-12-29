@@ -19,6 +19,10 @@ const GRND_INSECURE: u64 = 0x4;
 /// `getentropy` returns at most 256 bytes per call.
 const ENTROPY_CHUNK: usize = 256;
 
+/// `CLOCK_PROCESS_CPUTIME_ID` and `CLOCK_THREAD_CPUTIME_ID`.
+const PROCESS_CPUTIME: u64 = 2;
+const THREAD_CPUTIME: u64 = 3;
+
 impl Process {
     pub(super) fn sys_uname(&mut self, buf: u64) -> SysResult {
         let fields: [&[u8]; 6] = [
@@ -57,6 +61,20 @@ impl Process {
     }
 
     pub(super) fn sys_clock_gettime(&mut self, clock: u64, tp: u64) -> SysResult {
+        if let PROCESS_CPUTIME | THREAD_CPUTIME = clock {
+            let time = self.cpu_time();
+            time.count();
+            let used = if clock == THREAD_CPUTIME {
+                time.thread()
+            } else {
+                time.process()
+            };
+            let mut out = [0; 16];
+            out[..8].copy_from_slice(&used.as_secs().to_le_bytes());
+            out[8..].copy_from_slice(&u64::from(used.subsec_nanos()).to_le_bytes());
+            self.mm.write_user(tp, &out)?;
+            return Ok(0);
+        }
         let host = host_clock(clock).ok_or(Errno::EINVAL)?;
         let mut ts = libc::timespec {
             tv_sec: 0,

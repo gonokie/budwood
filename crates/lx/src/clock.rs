@@ -16,14 +16,13 @@ pub const CLOCK_BOOTTIME: libc::clockid_t = crate::platform::CLOCK_BOOTTIME;
 ///
 /// Linux's `CLOCK_MONOTONIC` and `CLOCK_MONOTONIC_RAW` stop during suspend, as
 /// macOS's `CLOCK_UPTIME_RAW` does; `CLOCK_BOOTTIME` keeps counting, as
-/// macOS's `CLOCK_MONOTONIC` does. The coarse clocks use the precise ones.
+/// macOS's `CLOCK_MONOTONIC` does. The coarse clocks use the precise ones. The
+/// two of CPU time have none: [`crate::cpu_time`] counts it.
 pub fn host_clock(linux: u64) -> Option<libc::clockid_t> {
     Some(match linux {
-        0 | 5 => libc::CLOCK_REALTIME,       // REALTIME, REALTIME_COARSE
-        1 | 4 | 6 => CLOCK_MONOTONIC,        // MONOTONIC, MONOTONIC_RAW, MONOTONIC_COARSE
-        2 => libc::CLOCK_PROCESS_CPUTIME_ID, // PROCESS_CPUTIME_ID
-        3 => libc::CLOCK_THREAD_CPUTIME_ID,  // THREAD_CPUTIME_ID
-        7 => CLOCK_BOOTTIME,                 // BOOTTIME
+        0 | 5 => libc::CLOCK_REALTIME, // REALTIME, REALTIME_COARSE
+        1 | 4 | 6 => CLOCK_MONOTONIC,  // MONOTONIC, MONOTONIC_RAW, MONOTONIC_COARSE
+        7 => CLOCK_BOOTTIME,           // BOOTTIME
         _ => return None,
     })
 }

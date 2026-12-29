@@ -1185,6 +1185,7 @@ impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
         // Load guest context and register as running while holding `process` so
         // a concurrent `execve` cannot free the page tables or collide on `tid`.
         self.load_context(ctx, &mut process)?;
+        let cpu_time = Arc::clone(process.cpu_time());
         let mut exit_loop = ExitLoop::new(
             self.shared,
             self.scope,
@@ -1201,6 +1202,7 @@ impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
             None => exit_loop.run_loaded(process),
         };
         exit_loop.cleanup();
+        cpu_time.count();
         res
     }
 

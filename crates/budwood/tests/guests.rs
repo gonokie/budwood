@@ -282,6 +282,12 @@ fn sleeps_keep_time_and_end_early_for_handlers() {
 }
 
 #[test]
+fn the_cpu_time_of_a_thread_is_its_own() {
+    let r = run(&[], &guest("threads", Link::Static), &["cpu-times"]).success();
+    assert_eq!(r.stdout, "counted apart\n");
+}
+
+#[test]
 fn pipes_stream_between_blocked_threads() {
     let r = run(&[], &guest("threads", Link::Static), &["pipes"]).success();
     assert_eq!(r.stdout, "piped 1048576\n");

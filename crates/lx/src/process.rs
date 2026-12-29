@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::asid::Switch;
+use crate::cpu_time::CpuTime;
 use crate::creds::Credentials;
 use crate::errno::Errno;
 use crate::fs::{FdTable, Follow, OpenFile, Root, access};
@@ -78,6 +79,9 @@ pub(crate) struct Thread {
     pub(crate) clear_child_tid: u64,
     /// How `restart_syscall` goes on with the call a signal last cut short.
     pub(crate) restart: Option<RestartBlock>,
+    /// The CPU time it used. A clone shares it, as an exec's surviving thread
+    /// does.
+    pub(crate) cpu_time: Arc<CpuTime>,
     /// The SELinux contexts. A clone shares them, as an exec's surviving
     /// thread does; new threads and processes get a copy.
     pub(crate) security: crate::selinux::SharedAttrs,
@@ -249,6 +253,7 @@ impl Process {
                     cpus: u64::MAX,
                     clear_child_tid: 0,
                     restart: None,
+                    cpu_time: Arc::default(),
                     security: crate::selinux::SharedAttrs::default(),
                     files: 0,
                     tracee: None,
@@ -291,6 +296,11 @@ impl Process {
     /// The kernel the process belongs to.
     pub fn kernel(&self) -> &Arc<Kernel> {
         &self.kernel
+    }
+
+    /// The CPU time of the current thread, for what runs it to count.
+    pub fn cpu_time(&self) -> &Arc<CpuTime> {
+        &self.thread().cpu_time
     }
 
     /// `AT_HWCAP`: what the CPU has.
@@ -558,6 +568,7 @@ impl Process {
             cpus: parent.cpus,
             clear_child_tid,
             restart: None,
+            cpu_time: parent.cpu_time.sibling(),
             security: parent.security.inherit(),
             files: parent.files,
             tracee: None,
@@ -746,6 +757,7 @@ impl Process {
         child_thread.clear_child_tid = clear_child_tid;
         child_thread.restart = None;
         child_thread.tracee = None;
+        child_thread.cpu_time = Arc::default();
         (child_thread.scheduling, child_thread.nice) =
             child_thread.scheduling.inherit(child_thread.nice);
         child_thread.security = child_thread.security.inherit();

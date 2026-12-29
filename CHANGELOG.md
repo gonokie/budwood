@@ -9,6 +9,9 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Fixed
 
+- The CPU time of a thread is its own and never goes back, that of a process is
+  the sum of its threads', and `getrusage` says how much memory was used at most
+  ([#589](https://github.com/gonokie/budwood/issues/589)).
 - Android tells budwood of a change to its tasks once, not once for every app
   opened so far ([#558](https://github.com/gonokie/budwood/issues/558)).
 - Pictures whose format an app leaves to Android are shown

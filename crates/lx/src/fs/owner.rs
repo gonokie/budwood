@@ -16,7 +16,7 @@ use crate::platform::{XattrTarget, get_xattr, remove_xattr, set_xattr};
 const OWNER: &CStr = c"user.budwood.owner";
 
 /// The mode bit that lets an owner read.
-const READ: u32 = 0o400;
+pub(super) const READ: u32 = 0o400;
 /// The mode bit that lets an owner write.
 const WRITE: u32 = 0o200;
 
@@ -67,11 +67,12 @@ fn chown_host(target: XattrTarget<'_>, uid: u32, gid: u32) -> Result<(), Errno> 
     Ok(())
 }
 
-/// Runs `call`, a call on `target`'s attributes. The host allows those as
-/// it does the contents, and the file's mode may deny its owner, the host
+/// Runs `call`, a call on `target`'s attributes, or one that opens it to tell
+/// of it. The host allows those as it does the contents, and the file's mode
+/// may deny its owner, the host
 /// user: then the mode gains `bit`, the owner's to read or write, for the
 /// call.
-fn with_mode<T>(
+pub(super) fn with_mode<T>(
     target: XattrTarget<'_>,
     bit: u32,
     call: impl Fn() -> Result<T, Errno>,

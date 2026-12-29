@@ -290,9 +290,10 @@ impl Process {
             return match entry {
                 ProcEntry::Exe => self.root().resolve(b"/", self.exe(), Follow::Yes),
                 ProcEntry::Fd(fd) => {
-                    // Linux reopens a pipe through its link; that, and
-                    // anything else without a path, is not supported.
-                    let file = self.fds.get(fd)?.host_or(Errno::ENXIO)?;
+                    // Linux reopens a pipe without a name through its link;
+                    // that, and anything else without a path, is not
+                    // supported.
+                    let file = self.fds.get(fd)?.file().ok_or(Errno::ENXIO)?;
                     Ok(Resolved {
                         guest: file.path().to_vec(),
                         host: file.host_path().to_path_buf(),
@@ -872,7 +873,9 @@ impl Process {
         }
         if follow == Follow::Yes
             && let Some(ProcEntry::Fd(fd)) = self.proc_entry(&old)
-            && !self.fds.get(fd)?.host_or(Errno::EXDEV)?.is_linkable()
+            && !(self.fds.get(fd)?.file())
+                .ok_or(Errno::EXDEV)?
+                .is_linkable()
         {
             return Err(Errno::ENOENT.into());
         }
@@ -3280,6 +3283,67 @@ mod tests {
         assert_eq!(open_fifo(&mut g, exclusive), err(Errno::EEXIST));
         assert_eq!(g.call(nr::CLOSE, [both, 0, 0, 0, 0, 0]), ret(0));
         assert_eq!(open_fifo(&mut g, 1 + 0o4000), err(Errno::ENXIO));
+    }
+
+    #[test]
+    fn named_pipes_are_opened_as_their_modes_say() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const NONBLOCK: u64 = OpenFlags::NONBLOCK as u64;
+        let mut g = Guest::new();
+        let named = open_fifo(&mut g, u64::from(OpenFlags::PATH)).unwrap();
+        let host = g._dir.path().join("fifo");
+        let mode = || std::fs::metadata(&host).unwrap().permissions().mode() & 0o7777;
+        let no = Err(Errno::EACCES);
+        // To read, to write, and both.
+        for (allows, results) in [
+            (0o600, [Ok(()), Err(Errno::ENXIO), Ok(())]),
+            (0o400, [Ok(()), no, no]),
+            (0o200, [no, Err(Errno::ENXIO), no]),
+            (0, [no; 3]),
+        ] {
+            let allowed = std::fs::Permissions::from_mode(allows);
+            std::fs::set_permissions(&host, allowed).unwrap();
+            for (access, result) in (0..).zip(results) {
+                let opened = open_fifo(&mut g, access + NONBLOCK);
+                match (&opened, result) {
+                    (&Ok(SyscallResult::Return(fd)), Ok(())) => {
+                        assert_eq!(g.call(nr::CLOSE, [fd, 0, 0, 0, 0, 0]), ret(0));
+                    }
+                    (_, Err(errno)) => assert_eq!(opened, err(errno), "{allows:o}, {access}"),
+                    _ => panic!("{allows:o}, {access}: {opened:?}"),
+                }
+                assert_eq!(mode(), allows, "as it was");
+            }
+            // What is wrong with these comes first.
+            let exclusive = u64::from(OpenFlags::CREAT | OpenFlags::EXCL);
+            assert_eq!(open_fifo(&mut g, exclusive), err(Errno::EEXIST));
+            let directory = open_fifo(&mut g, u64::from(OpenFlags::DIRECTORY));
+            assert_eq!(directory, err(Errno::ENOTDIR));
+        }
+        drop(named);
+    }
+
+    #[test]
+    fn open_named_pipes_are_reached_through_their_descriptors() {
+        let mut g = Guest::new();
+        let Ok(SyscallResult::Return(both)) = open_fifo(&mut g, 2) else {
+            panic!("it is its own other end");
+        };
+        let link = g.string(1, &format!("/proc/self/fd/{both}"));
+        assert_eq!(g.call(nr::FCHMODAT, [CWD, link, 0o600, 0, 0, 0]), ret(0));
+        let host = g._dir.path().join("fifo");
+        let mode = std::os::unix::fs::PermissionsExt::mode(&host.metadata().unwrap().permissions());
+        assert_eq!(mode & 0o7777, 0o600);
+        // The same pipe again.
+        let write = g.value(nr::OPENAT, [CWD, link, 1, 0, 0, 0]);
+        let text = g.string(2, "hello");
+        assert_eq!(g.call(nr::WRITE, [write, text, 5, 0, 0, 0]), ret(5));
+        assert_eq!(g.call(nr::READ, [both, text + 8, 9, 0, 0, 0]), ret(5));
+        // Another name for it.
+        let (empty, other) = (g.string(1, ""), g.string(2, "/other"));
+        let args = [both, empty, CWD, other, AT_EMPTY_PATH, 0];
+        assert_eq!(g.call(nr::LINKAT, args), ret(0));
+        assert!(g._dir.path().join("other").exists());
     }
 
     #[test]

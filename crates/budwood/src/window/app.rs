@@ -28,6 +28,7 @@ use crate::compositor::Display;
 use crate::gestures::Gestures;
 use crate::input::{self, FIRST, Input, MOST};
 use crate::labels::{self, Label};
+use crate::mouse::Mouse;
 use crate::scene::{Frame, Screen};
 use crate::turn::Turn;
 
@@ -620,6 +621,13 @@ pub(super) fn rest() -> Option<std::time::Duration> {
     next
 }
 
+/// The mouse does `what` on display `id`, if Android runs.
+pub(super) fn mouse(id: i64, what: Mouse) {
+    if let Some(apps) = APPS.get() {
+        apps.mouse(id, what);
+    }
+}
+
 /// Lets go of everything, as when another Mac app is used.
 pub(super) fn release() {
     for app in open_ones() {
@@ -873,6 +881,7 @@ impl App {
         let turn = Turn::from_rotation(self.turn.load(Ordering::Relaxed)).unwrap_or_default();
         Face {
             view: self.view,
+            display: self.id.get().copied(),
             // As the panel is, which Android turned.
             size: turn.size((side(width), side(height))),
             turn,

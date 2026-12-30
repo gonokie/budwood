@@ -41,6 +41,7 @@ pub mod lmkd;
 pub mod logd;
 pub mod machine;
 pub mod mapper;
+pub mod mouse;
 pub mod names;
 pub mod netd;
 mod permissions;

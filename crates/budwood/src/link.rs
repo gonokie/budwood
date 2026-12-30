@@ -191,6 +191,14 @@ messages! {
     19 Remove(asked: u32, package: String);
     /// What the Mac's keys type, as `Layout::to_numbers` has it.
     34 Types(typed: Vec<u32>);
+    /// The mouse is there, over the display or with its second button held.
+    35 MouseAt(x: i32, y: i32);
+    /// That button is pressed there.
+    36 MousePressed(x: i32, y: i32);
+    /// It is let go.
+    37 MouseReleased();
+    /// The mouse has left.
+    38 MouseGone();
 
     // Android's.
 
@@ -344,6 +352,8 @@ mod tests {
                 port: String::new(),
             },
             Message::Leave {},
+            Message::MousePressed { x: 1, y: -2 },
+            Message::MouseReleased {},
             Message::Types {
                 typed: vec![0, 1 << 31, 97],
             },

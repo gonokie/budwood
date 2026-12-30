@@ -13,7 +13,7 @@
 
 use std::ffi::{CStr, CString, OsString, c_char, c_void};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -24,6 +24,7 @@ use crate::compositor::HEADLESS;
 use crate::gestures::{Act, Gestures, Phase};
 use crate::input::{self, Button, CAPS_LOCK, Input, Inputs};
 use crate::layout::Layout;
+use crate::mouse::Mouse;
 use crate::port::Right;
 use crate::priority;
 use crate::scene::{Frame, Rows, Screen};
@@ -490,6 +491,8 @@ fn after(seconds: f64, work: Work, context: *mut c_void) {
 #[derive(Debug, Clone, Copy)]
 struct Face {
     view: Id,
+    /// The display it shows, once Android has it.
+    display: Option<i64>,
     /// The panel's size.
     size: (u16, u16),
     /// How far what it shows is turned on that.
@@ -1031,6 +1034,7 @@ fn show(
             );
             let face = Face {
                 view: stage.screen,
+                display: Some(input::FIRST - 1),
                 size: (width, height),
                 turn: turned(),
                 still: !spin::goes_on(),
@@ -1054,7 +1058,12 @@ fn show(
 mod event {
     pub(super) const MOUSE_DOWN: u64 = 1;
     pub(super) const MOUSE_UP: u64 = 2;
+    pub(super) const RIGHT_DOWN: u64 = 3;
+    pub(super) const RIGHT_UP: u64 = 4;
+    pub(super) const MOUSE_MOVED: u64 = 5;
     pub(super) const MOUSE_DRAGGED: u64 = 6;
+    pub(super) const RIGHT_DRAGGED: u64 = 7;
+    pub(super) const MOUSE_EXITED: u64 = 9;
     pub(super) const KEY_DOWN: u64 = 10;
     pub(super) const KEY_UP: u64 = 11;
     pub(super) const FLAGS_CHANGED: u64 = 12;
@@ -1070,6 +1079,7 @@ const DEACTIVATED: i16 = 2;
 /// flags: Shift, Control and Option, by the keys' codes; and that of Caps Lock,
 /// which is set while it is on.
 const COMMAND: u64 = 1 << 20;
+const CONTROL: u64 = 1 << 18;
 const CAPS: u64 = 1 << 16;
 const FLAG_KEYS: [(u16, u64); 6] = [
     (56, 1 << 17),
@@ -1092,6 +1102,9 @@ fn hear(face: Face, event: Id, inputs: &dyn Input, gestures: &mut Gestures) -> b
     let view = face.view;
     let kind = send!(event, c"type"; u64);
     let flags = send!(event, c"modifierFlags"; u64);
+    if point(face, event, inputs, gestures) {
+        return false;
+    }
     match kind {
         event::MOUSE_DOWN | event::MOUSE_DRAGGED => {
             let at = frame::place(view, event);
@@ -1109,6 +1122,10 @@ fn hear(face: Face, event: Id, inputs: &dyn Input, gestures: &mut Gestures) -> b
             if kind == event::MOUSE_DOWN && inside || kind == event::MOUSE_DRAGGED {
                 let (x, y) = on_panel(at, bounds, face.size, face.turn);
                 if kind == event::MOUSE_DOWN || inputs.is_touched() {
+                    // The finger is in the mouse's place.
+                    if kind == event::MOUSE_DOWN {
+                        leave(face);
+                    }
                     inputs.touch(x, y);
                 }
             }
@@ -1164,12 +1181,106 @@ fn hear(face: Face, event: Id, inputs: &dyn Input, gestures: &mut Gestures) -> b
         }
         _ if is_deactivated(event) => {
             gestures.end(now());
+            HELD.store(0, Ordering::Relaxed);
+            leave(face);
             inputs.release();
             app::release();
             false
         }
         _ => false,
     }
+}
+
+/// Which event ends the hold of the mouse's second button, while it is held
+/// since it was pressed on a window, or 0.
+static HELD: AtomicU64 = AtomicU64::new(0);
+/// Whether Android has the mouse on a display.
+static OVER: AtomicBool = AtomicBool::new(false);
+
+/// Has the mouse leave the display it is on, if it is on one. There is one
+/// mouse, whichever display `face` shows.
+fn leave(face: Face) {
+    if let Some(display) = face.display
+        && OVER.swap(false, Ordering::Relaxed)
+    {
+        app::mouse(display, Mouse::Gone);
+    }
+}
+
+/// What an event of the mouse's is, if it is not a finger's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Points {
+    /// Its second button is pressed, until this event.
+    Presses(u64),
+    /// That is let go.
+    Releases,
+    /// It moves.
+    Moves,
+    /// It leaves the view.
+    Leaves,
+    /// Another button is used while that is held, which does nothing.
+    Nothing,
+}
+
+impl Points {
+    /// What an event of `kind` is, with Control or not, while the second button
+    /// is `held` until an event, or 0. The first button is a finger's, and gives
+    /// `None`, unless it is pressed with Control: then it is the second.
+    fn of(kind: u64, control: bool, held: u64) -> Option<Self> {
+        Some(match kind {
+            event::MOUSE_MOVED => Self::Moves,
+            event::MOUSE_EXITED if held == 0 => Self::Leaves,
+            // A button that is held keeps it.
+            event::MOUSE_EXITED => Self::Nothing,
+            event::RIGHT_DOWN if held == 0 => Self::Presses(event::RIGHT_UP),
+            event::MOUSE_DOWN if held == 0 && control => Self::Presses(event::MOUSE_UP),
+            event::MOUSE_UP | event::RIGHT_UP if kind == held => Self::Releases,
+            event::MOUSE_DRAGGED | event::RIGHT_DRAGGED if held != 0 => Self::Moves,
+            event::MOUSE_DOWN | event::MOUSE_UP | event::RIGHT_DOWN | event::RIGHT_UP
+                if held != 0 =>
+            {
+                Self::Nothing
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// Does [`hear`] if `event` is of the mouse, but not of a finger ([`Points`]).
+/// Whether it was.
+fn point(face: Face, event: Id, inputs: &dyn Input, gestures: &mut Gestures) -> bool {
+    let kind = send!(event, c"type"; u64);
+    let control = send!(event, c"modifierFlags"; u64) & CONTROL != 0;
+    let held = HELD.load(Ordering::Relaxed);
+    let Some(points) = Points::of(kind, control, held) else {
+        return false;
+    };
+    let does = |what| {
+        if let Some(display) = face.display {
+            OVER.store(true, Ordering::Relaxed);
+            app::mouse(display, what);
+        }
+    };
+    let at = frame::place(face.view, event);
+    let bounds = send!(face.view, c"bounds"; Rect);
+    let inside = is_inside(face.view, event, at, bounds) && face.still;
+    let (x, y) = on_display(at, bounds, face.turn.size(face.size));
+    match points {
+        // Not while a finger touches, nor to wake Android.
+        Points::Presses(until) if inside && !inputs.is_touched() && !wake(inputs) => {
+            act(gestures.end(now()), gestures, face, inputs);
+            HELD.store(until, Ordering::Relaxed);
+            does(Mouse::Pressed(x, y));
+        }
+        Points::Releases => {
+            HELD.store(0, Ordering::Relaxed);
+            does(Mouse::Released);
+        }
+        Points::Moves if held != 0 || inside && !inputs.is_touched() => does(Mouse::At(x, y)),
+        Points::Moves | Points::Leaves => leave(face),
+        Points::Presses(_) | Points::Nothing => {}
+    }
+    true
 }
 
 /// Whether Android has its display on.
@@ -1370,6 +1481,35 @@ mod tests {
         // Its width, after the first part's length and name.
         assert_eq!(icon[16..20], 1024_u32.to_be_bytes());
         assert_eq!(mac_icon(b"no picture"), None);
+    }
+
+    #[test]
+    fn the_first_button_is_a_finger_and_the_second_is_not() {
+        let of = |kind, held| Points::of(kind, false, held);
+        // A click and a drag, which are not the mouse's.
+        for kind in [event::MOUSE_DOWN, event::MOUSE_DRAGGED, event::MOUSE_UP] {
+            assert_eq!(of(kind, 0), None);
+        }
+        assert_eq!(of(event::SCROLL_WHEEL, 0), None);
+        assert_eq!(of(event::KEY_DOWN, event::RIGHT_UP), None);
+        assert_eq!(of(event::MOUSE_MOVED, 0), Some(Points::Moves));
+        assert_eq!(of(event::MOUSE_EXITED, 0), Some(Points::Leaves));
+
+        let until = event::RIGHT_UP;
+        assert_eq!(of(event::RIGHT_DOWN, 0), Some(Points::Presses(until)));
+        assert_eq!(of(event::RIGHT_DRAGGED, until), Some(Points::Moves));
+        assert_eq!(of(event::MOUSE_EXITED, until), Some(Points::Nothing));
+        assert_eq!(of(event::MOUSE_DOWN, until), Some(Points::Nothing));
+        assert_eq!(of(event::MOUSE_UP, until), Some(Points::Nothing));
+        assert_eq!(of(until, until), Some(Points::Releases));
+        assert_eq!(of(until, 0), None);
+
+        // With Control, until the first button is let go, or Control before it.
+        let until = event::MOUSE_UP;
+        let press = Points::of(event::MOUSE_DOWN, true, 0);
+        assert_eq!(press, Some(Points::Presses(until)));
+        assert_eq!(of(event::MOUSE_DRAGGED, until), Some(Points::Moves));
+        assert_eq!(of(until, until), Some(Points::Releases));
     }
 
     #[test]

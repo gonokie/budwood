@@ -14,6 +14,9 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
   may be switched while Android runs. Quit budwood and the Android apps before
   updating: older ones do not work together with this one
   ([#596](https://github.com/gonokie/budwood/issues/596)).
+- A right-click, or a click with Control, is one in Android too, and opens the
+  menu of a text or a web page. Apps and web pages are told what the mouse is
+  over ([#596](https://github.com/gonokie/budwood/issues/596)).
 - Free memory in pages of the Mac's that are partly in use is used first, so
   Android keeps some 100 MB less once apps were closed
   ([#591](https://github.com/gonokie/budwood/issues/591)).

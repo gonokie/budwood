@@ -26,6 +26,7 @@ use crate::compositor::{Display, HEADLESS};
 use crate::input::{self, Button, Input, Inputs};
 use crate::layout::Layout;
 use crate::link::{Link, Message, PROTOCOL, talk};
+use crate::mouse::Mouse;
 use crate::permissions::Permission;
 use crate::port::Right;
 use crate::scene::{Frame, Screen};
@@ -489,6 +490,7 @@ fn is_press(message: &Message, touched: &AtomicBool) -> bool {
             false
         }
         Message::Key { down, .. } | Message::Button { down, .. } => down,
+        Message::MousePressed { .. } => true,
         _ => false,
     }
 }
@@ -624,6 +626,10 @@ impl Client {
                 }
             }
             Message::Release {} => inputs.release(),
+            Message::MouseAt { x, y } => apps.mouse(id, Mouse::At(x, y)),
+            Message::MousePressed { x, y } => apps.mouse(id, Mouse::Pressed(x, y)),
+            Message::MouseReleased {} => apps.mouse(id, Mouse::Released),
+            Message::MouseGone {} => apps.mouse(id, Mouse::Gone),
             Message::Returned { number } => screen.take_back(number),
             // What only Android says.
             _ => {}
@@ -709,6 +715,10 @@ mod tests {
 
         fn is_covered(&self, _: i64, on_use: OnUse) {
             on_use(*lock(&self.1));
+        }
+
+        fn mouse(&self, id: i64, what: Mouse) {
+            self.note(format!("mouse {id} {what:?}"));
         }
 
         fn focus(&self, id: i64) {
@@ -836,6 +846,8 @@ mod tests {
                 false,
             ),
             (Message::Focus { here: true }, false),
+            (Message::MouseAt { x: 1, y: 2 }, false),
+            (Message::MousePressed { x: 1, y: 2 }, true),
         ] {
             assert_eq!(is_press(&message, &touched), is, "{message:?}");
         }
@@ -928,6 +940,10 @@ mod tests {
             height: 30,
         });
         link.say(Message::Turns { does: false });
+        link.say(Message::MouseAt { x: 5, y: 6 });
+        link.say(Message::MousePressed { x: 5, y: 6 });
+        link.say(Message::MouseReleased {});
+        link.say(Message::MouseGone {});
         link.say(Message::Focus { here: false });
         link.say(Message::IsUsed { asked: 7 });
         assert_eq!(
@@ -954,6 +970,10 @@ mod tests {
             "start 4 Main",
             "resize 4 (1, 30)",
             "turns 4 false",
+            "mouse 4 At(5, 6)",
+            "mouse 4 Pressed(5, 6)",
+            "mouse 4 Released",
+            "mouse 4 Gone",
             "focus 1",
             "close 4",
         ];

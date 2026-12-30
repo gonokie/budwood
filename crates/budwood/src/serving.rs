@@ -846,6 +846,8 @@ mod tests {
                 false,
             ),
             (Message::Focus { here: true }, false),
+            (Message::MouseAt { x: 1, y: 2 }, false),
+            (Message::MousePressed { x: 1, y: 2 }, true),
         ] {
             assert_eq!(is_press(&message, &touched), is, "{message:?}");
         }
@@ -938,6 +940,10 @@ mod tests {
             height: 30,
         });
         link.say(Message::Turns { does: false });
+        link.say(Message::MouseAt { x: 5, y: 6 });
+        link.say(Message::MousePressed { x: 5, y: 6 });
+        link.say(Message::MouseReleased {});
+        link.say(Message::MouseGone {});
         link.say(Message::Focus { here: false });
         link.say(Message::IsUsed { asked: 7 });
         assert_eq!(
@@ -964,6 +970,10 @@ mod tests {
             "start 4 Main",
             "resize 4 (1, 30)",
             "turns 4 false",
+            "mouse 4 At(5, 6)",
+            "mouse 4 Pressed(5, 6)",
+            "mouse 4 Released",
+            "mouse 4 Gone",
             "focus 1",
             "close 4",
         ];

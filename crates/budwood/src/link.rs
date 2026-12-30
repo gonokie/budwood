@@ -352,6 +352,8 @@ mod tests {
                 port: String::new(),
             },
             Message::Leave {},
+            Message::MousePressed { x: 1, y: -2 },
+            Message::MouseReleased {},
             Message::Types {
                 typed: vec![0, 1 << 31, 97],
             },

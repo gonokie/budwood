@@ -35,6 +35,7 @@ use crate::capture::{self, Asked, May, Planned};
 use crate::compositor::Layers;
 use crate::displays::{Displays, FIRST_STACK, Named, Other, Placed};
 use crate::expected;
+use crate::mouse;
 use crate::scene::{Frame, Picture, Place, Rect, Scene, Screen};
 use crate::turn::Turn;
 use crate::vsync::Vsync;
@@ -629,6 +630,8 @@ struct State {
     heard: Option<u32>,
     /// And that for the apps there are.
     packages: Option<u32>,
+    /// And that which takes input.
+    pointed: Option<u32>,
     /// Its service for power, until that is told to keep the screen on.
     power: Option<u32>,
     /// The layers whose handles no program has any more, but which are in
@@ -1154,6 +1157,13 @@ impl Composer {
             };
             expected::expect(&callbacks, apps::PACKAGES, Box::new(on_packages));
             let composer = Arc::downgrade(self);
+            let on_pointed = move |service| {
+                if let Some(composer) = composer.upgrade() {
+                    lock(&composer.state).pointed = Some(service);
+                }
+            };
+            expected::expect(&callbacks, mouse::SERVICE, Box::new(on_pointed));
+            let composer = Arc::downgrade(self);
             let on_power = move |service| {
                 if let Some(composer) = composer.upgrade() {
                     let mut state = lock(&composer.state);
@@ -1235,6 +1245,14 @@ impl Composer {
         // device's lock when it takes that one.
         let tasks = lock(&self.state).tasks;
         self.tell(tasks, code, call);
+    }
+
+    /// Gives Android `events` of the mouse, in order.
+    pub(crate) fn tell_input(&self, events: Vec<Parcel>) {
+        let pointed = lock(&self.state).pointed;
+        for event in events {
+            self.tell(pointed, mouse::INJECT, event);
+        }
     }
 
     fn tell(&self, service: Option<u32>, code: u32, call: Parcel) {

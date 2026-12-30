@@ -5,7 +5,7 @@
 //! is seen. Unlike the phone's own window (`frame.rs`), it has no buttons at
 //! its side, as it is one app and not a whole phone.
 
-use super::frame::{BODY, ROUND, bar_ground, bar_height, body_in, inset, layer_in, view};
+use super::frame::{BODY, ROUND, bar_ground, bar_height, body_in, inset, layer_in, screen};
 use super::{Id, Rect, at_once, class, objc_msgSend, sel_registerName, string};
 
 /// The app's display as it is upright, in Android's own points: about that of
@@ -134,7 +134,7 @@ impl Case {
         let clear = send!(class(c"NSColor"), c"clearColor"; Id);
         send!(window, c"setBackgroundColor:", clear => Id; ());
         send!(window, c"setOpaque:", false => bool; ());
-        let (bar, screen) = (bar_ground(content), view(content));
+        let (bar, screen) = (bar_ground(content), screen(content));
         for part in [body, glass, bar, screen] {
             // What it is in has it now, and goes with the window.
             send!(part, c"release"; ());

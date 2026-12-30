@@ -16,6 +16,7 @@ use lx::binder::parcel::{Parcel, Reader};
 use crate::compositor::Display;
 use crate::displays::{Displays, FIRST_STACK, Named};
 use crate::installs;
+use crate::mouse::{Mouse, Pointer};
 use crate::permissions::{self, Permission};
 use crate::scene::Screen;
 use crate::serving;
@@ -434,6 +435,9 @@ pub trait Manage: std::fmt::Debug + Send + Sync {
     /// Gives the keyboard to what is on display `id`.
     fn focus(&self, id: i64);
 
+    /// The mouse does `what` on display `id`, as large as that is turned.
+    fn mouse(&self, id: i64, what: Mouse);
+
     /// Installs the app whose APKs are at the paths `apks`, and tells
     /// `on_install` why not if that does not work.
     fn install(&self, apks: Vec<String>, on_install: OnInstall);
@@ -455,6 +459,7 @@ pub trait Manage: std::fmt::Debug + Send + Sync {
 pub struct Apps {
     composer: Weak<Composer>,
     displays: Arc<Displays>,
+    pointer: Pointer,
 }
 
 impl Apps {
@@ -462,6 +467,7 @@ impl Apps {
         Self {
             composer: Arc::downgrade(composer),
             displays,
+            pointer: Pointer::default(),
         }
     }
 
@@ -562,6 +568,12 @@ impl Manage for Apps {
     fn focus(&self, id: i64) {
         if let Some((composer, number)) = self.composer.upgrade().zip(self.number(id)) {
             composer.tell_tasks(FOCUS_TOP_TASK, call(TASKS_INTERFACE, &[number]));
+        }
+    }
+
+    fn mouse(&self, id: i64, what: Mouse) {
+        if let Some((composer, number)) = self.composer.upgrade().zip(self.number(id)) {
+            composer.tell_input(self.pointer.calls(number, what));
         }
     }
 

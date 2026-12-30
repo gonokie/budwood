@@ -24,6 +24,7 @@ use crate::compositor::Display;
 use crate::input::{Button, CAPS_LOCK, FIRST, Input};
 use crate::layout::Layout;
 use crate::link::{Link, Message, PROTOCOL, talk};
+use crate::mouse::Mouse;
 use crate::permissions::Permission;
 use crate::port::Named;
 use crate::scene::Screen;
@@ -162,6 +163,15 @@ impl Manage for Arc<Far> {
 
     fn focus(&self, id: i64) {
         self.say(Message::Focus { here: id == FIRST });
+    }
+
+    fn mouse(&self, _: i64, what: Mouse) {
+        self.say(match what {
+            Mouse::At(x, y) => Message::MouseAt { x, y },
+            Mouse::Pressed(x, y) => Message::MousePressed { x, y },
+            Mouse::Released => Message::MouseReleased {},
+            Mouse::Gone => Message::MouseGone {},
+        });
     }
 
     fn install(&self, apks: Vec<String>, on_install: OnInstall) {

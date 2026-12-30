@@ -171,6 +171,33 @@ pub(super) fn view(content: Id) -> Id {
     view
 }
 
+/// A new view of Android's screen in `content`, which hears of the mouse.
+pub(super) fn screen(content: Id) -> Id {
+    let screen = view(content);
+    follow_mouse(screen);
+    screen
+}
+
+/// Has macOS say when the mouse moves in `view`, however large that gets, and
+/// leaves it, while its window is the one used.
+fn follow_mouse(view: Id) {
+    /// `NSTrackingArea`'s options: that it enters and leaves, that it moves,
+    /// only in the window used, and all that is seen of the view.
+    const HOW: u64 = 0x01 | 0x02 | 0x20 | 0x200;
+    let area = send!(class(c"NSTrackingArea"), c"alloc"; Id);
+    let area = send!(
+        area,
+        c"initWithRect:options:owner:userInfo:",
+        Rect::default() => Rect,
+        HOW => u64,
+        view => Id,
+        null_mut() => Id;
+        Id
+    );
+    send!(view, c"addTrackingArea:", area => Id; ());
+    send!(area, c"release"; ());
+}
+
 /// A new layer in `parent`, of a grey and with round corners.
 pub(super) fn layer_in(parent: Id, white: f64, round: f64) -> Id {
     let layer = send!(class(c"CALayer"), c"new"; Id);
@@ -266,7 +293,7 @@ impl Stage {
         let bar = bar_ground(content);
         let stage = Self {
             window,
-            screen: view(content),
+            screen: screen(content),
             phone,
             body,
             glass,

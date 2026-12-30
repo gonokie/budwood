@@ -24,6 +24,7 @@ use crate::compositor::HEADLESS;
 use crate::gestures::{Act, Gestures, Phase};
 use crate::input::{self, Button, CAPS_LOCK, Input, Inputs};
 use crate::layout::Layout;
+use crate::mouse::Mouse;
 use crate::port::Right;
 use crate::priority;
 use crate::scene::{Frame, Rows, Screen};
@@ -490,6 +491,8 @@ fn after(seconds: f64, work: Work, context: *mut c_void) {
 #[derive(Debug, Clone, Copy)]
 struct Face {
     view: Id,
+    /// The display it shows, once Android has it.
+    display: Option<i64>,
     /// The panel's size.
     size: (u16, u16),
     /// How far what it shows is turned on that.
@@ -1031,6 +1034,7 @@ fn show(
             );
             let face = Face {
                 view: stage.screen,
+                display: Some(input::FIRST - 1),
                 size: (width, height),
                 turn: turned(),
                 still: !spin::goes_on(),
@@ -1054,7 +1058,12 @@ fn show(
 mod event {
     pub(super) const MOUSE_DOWN: u64 = 1;
     pub(super) const MOUSE_UP: u64 = 2;
+    pub(super) const RIGHT_DOWN: u64 = 3;
+    pub(super) const RIGHT_UP: u64 = 4;
+    pub(super) const MOUSE_MOVED: u64 = 5;
     pub(super) const MOUSE_DRAGGED: u64 = 6;
+    pub(super) const RIGHT_DRAGGED: u64 = 7;
+    pub(super) const MOUSE_EXITED: u64 = 9;
     pub(super) const KEY_DOWN: u64 = 10;
     pub(super) const KEY_UP: u64 = 11;
     pub(super) const FLAGS_CHANGED: u64 = 12;
@@ -1070,6 +1079,7 @@ const DEACTIVATED: i16 = 2;
 /// flags: Shift, Control and Option, by the keys' codes; and that of Caps Lock,
 /// which is set while it is on.
 const COMMAND: u64 = 1 << 20;
+const CONTROL: u64 = 1 << 18;
 const CAPS: u64 = 1 << 16;
 const FLAG_KEYS: [(u16, u64); 6] = [
     (56, 1 << 17),
@@ -1092,6 +1102,9 @@ fn hear(face: Face, event: Id, inputs: &dyn Input, gestures: &mut Gestures) -> b
     let view = face.view;
     let kind = send!(event, c"type"; u64);
     let flags = send!(event, c"modifierFlags"; u64);
+    if let Some(done) = point(face, event, inputs, gestures) {
+        return done;
+    }
     match kind {
         event::MOUSE_DOWN | event::MOUSE_DRAGGED => {
             let at = frame::place(view, event);
@@ -1109,6 +1122,10 @@ fn hear(face: Face, event: Id, inputs: &dyn Input, gestures: &mut Gestures) -> b
             if kind == event::MOUSE_DOWN && inside || kind == event::MOUSE_DRAGGED {
                 let (x, y) = on_panel(at, bounds, face.size, face.turn);
                 if kind == event::MOUSE_DOWN || inputs.is_touched() {
+                    // The finger is in the mouse's place.
+                    if kind == event::MOUSE_DOWN {
+                        leave(face);
+                    }
                     inputs.touch(x, y);
                 }
             }
@@ -1164,12 +1181,81 @@ fn hear(face: Face, event: Id, inputs: &dyn Input, gestures: &mut Gestures) -> b
         }
         _ if is_deactivated(event) => {
             gestures.end(now());
+            SECOND.store(false, Ordering::Relaxed);
+            leave(face);
             inputs.release();
             app::release();
             false
         }
         _ => false,
     }
+}
+
+/// Whether the mouse's second button is held, since it was pressed on a window.
+static SECOND: AtomicBool = AtomicBool::new(false);
+/// Whether Android has the mouse on a display.
+static OVER: AtomicBool = AtomicBool::new(false);
+
+/// Has the mouse leave the display it is on, if it is on one. There is one
+/// mouse, whichever display `face` shows.
+fn leave(face: Face) {
+    if let Some(display) = face.display
+        && OVER.swap(false, Ordering::Relaxed)
+    {
+        app::mouse(display, Mouse::Gone);
+    }
+}
+
+/// Does [`hear`] if `event` is of the mouse, but not of a finger: it moves,
+/// or its second button is used, which is also the first with Control. None if
+/// it is not, and else what [`hear`] gives.
+fn point(face: Face, event: Id, inputs: &dyn Input, gestures: &mut Gestures) -> Option<bool> {
+    let kind = send!(event, c"type"; u64);
+    let does = |what| {
+        if let Some(display) = face.display {
+            OVER.store(true, Ordering::Relaxed);
+            app::mouse(display, what);
+        }
+    };
+    let held = SECOND.load(Ordering::Relaxed);
+    let presses = match kind {
+        event::RIGHT_DOWN => true,
+        event::MOUSE_DOWN => send!(event, c"modifierFlags"; u64) & CONTROL != 0,
+        event::MOUSE_MOVED | event::MOUSE_EXITED => false,
+        event::MOUSE_DRAGGED | event::MOUSE_UP | event::RIGHT_DRAGGED | event::RIGHT_UP if held => {
+            false
+        }
+        _ => return None,
+    };
+    if kind == event::MOUSE_EXITED {
+        // A button that is held keeps it.
+        if !held {
+            leave(face);
+        }
+        return Some(false);
+    }
+    if matches!(kind, event::MOUSE_UP | event::RIGHT_UP) {
+        SECOND.store(false, Ordering::Relaxed);
+        does(Mouse::Released);
+        return Some(false);
+    }
+    let at = frame::place(face.view, event);
+    let bounds = send!(face.view, c"bounds"; Rect);
+    let inside = is_inside(face.view, event, at, bounds) && face.still;
+    let (x, y) = on_display(at, bounds, face.turn.size(face.size));
+    if presses {
+        // Not while a finger touches, nor to wake Android.
+        if inside && !held && !inputs.is_touched() && !wake(inputs) {
+            act(gestures.end(now()), gestures, face, inputs);
+            SECOND.store(true, Ordering::Relaxed);
+            does(Mouse::Pressed(x, y));
+        }
+    } else if held || inside && !inputs.is_touched() {
+        does(Mouse::At(x, y));
+    } else {
+        leave(face);
+    }
+    Some(false)
 }
 
 /// Whether Android has its display on.

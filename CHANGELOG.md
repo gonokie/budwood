@@ -25,7 +25,8 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 - A program that reads another's files in `/proc` as that one ends no longer
   finds none now and then: it is there until its parent collects it, as on
-  Linux.
+  Linux
+  ([#621](https://github.com/gonokie/budwood/issues/621)).
 - An app that cuts short a file which another has mapped no longer ends all of
   Android: only who reads past the file's end gets a `SIGBUS`, as on Linux
   ([#591](https://github.com/gonokie/budwood/issues/591)).

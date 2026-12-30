@@ -23,6 +23,7 @@ use crate::bundle::Setup;
 use crate::compositor::HEADLESS;
 use crate::gestures::{Act, Gestures, Phase};
 use crate::input::{self, Button, CAPS_LOCK, Input, Inputs};
+use crate::layout::Layout;
 use crate::port::Right;
 use crate::priority;
 use crate::scene::{Frame, Rows, Screen};
@@ -848,6 +849,11 @@ fn new_class(parent: &CStr, name: &CStr, methods: &[(&CStr, Method)]) -> Id {
 /// Has the method `name` of `listener` called when `window` says `what`.
 fn observe(listener: Id, window: Id, name: &CStr, what: &CStr) {
     let center = send!(class(c"NSNotificationCenter"), c"defaultCenter"; Id);
+    observe_at(center, listener, window, name, what);
+}
+
+/// Does [`observe`] at the notification center `center`.
+fn observe_at(center: Id, listener: Id, window: Id, name: &CStr, what: &CStr) {
     send!(
         center,
         c"addObserver:selector:name:object:",
@@ -856,6 +862,34 @@ fn observe(listener: Id, window: Id, name: &CStr, what: &CStr) {
         string(what) => Id,
         window => Id;
         ()
+    );
+}
+
+/// Tells `inputs` what the keys type, if that has changed.
+fn say_layout(inputs: &dyn Input) {
+    if let Some(layout) = Layout::changed() {
+        inputs.types(layout);
+    }
+}
+
+/// Tells `inputs` what the keys type, and has the controls' be told when the
+/// user has them type something else. That is said to an app as it is used
+/// again, if it is not.
+fn follow_layout(inputs: &dyn Input) {
+    unsafe extern "C" fn changes(_: Id, _: Id, _: Id) {
+        if let Some(inputs) = controls::inputs() {
+            say_layout(inputs);
+        }
+    }
+    say_layout(inputs);
+    let center = c"NSDistributedNotificationCenter";
+    let center = send!(class(center), c"defaultCenter"; Id);
+    observe_at(
+        center,
+        listener(c"BudwoodLayout", &[(c"changes:", changes)]),
+        null_mut(),
+        c"changes:",
+        c"com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged",
     );
 }
 
@@ -950,6 +984,7 @@ fn show(
     let stage = window.stage;
     let window = Arc::new(window);
     controls::act_on(Arc::clone(&window), Arc::clone(inputs));
+    follow_layout(&**inputs);
     let shown = pooled(|| {
         app::prepare(stage.window);
         app::open_alone()
@@ -1102,6 +1137,8 @@ fn hear(face: Face, event: Id, inputs: &dyn Input, gestures: &mut Gestures) -> b
             let held = down && !inputs.is_down(code) && send!(event, c"isARepeat"; bool);
             if !(held || down && wake(inputs)) {
                 if down {
+                    // Should macOS not have said yet that it is another.
+                    say_layout(inputs);
                     // It may have changed while another Mac app was used.
                     inputs.key(CAPS_LOCK, flags & CAPS != 0);
                 }

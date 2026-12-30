@@ -24,6 +24,7 @@ use crate::apps::{Launcher, Manage};
 use crate::bundle::Setup;
 use crate::compositor::{Display, HEADLESS};
 use crate::input::{self, Button, Input, Inputs};
+use crate::layout::Layout;
 use crate::link::{Link, Message, PROTOCOL, talk};
 use crate::permissions::Permission;
 use crate::port::Right;
@@ -192,6 +193,10 @@ pub fn start(
     let side = |side: i32| u16::try_from(side).expect("a small display");
     let inputs = Arc::new(Inputs::new(side(HEADLESS.width), side(HEADLESS.height)));
     input::prepare(&inputs);
+    // So that Android need not find its keyboard twice.
+    if let Some(layout) = Layout::now() {
+        inputs.types(layout);
+    }
     let hears = Arc::clone(&serving);
     let rests = move || {
         serving.rest();
@@ -449,7 +454,12 @@ impl Serving {
             self.changed.notify_all();
         }
         while let Some(message) = heard.next() {
-            if let Some(apps) = self.apps.get() {
+            if let Message::Types { typed } = &message {
+                // The keyboard is there before Android is.
+                if let Some(layout) = Layout::from_numbers(typed) {
+                    input::types(layout);
+                }
+            } else if let Some(apps) = self.apps.get() {
                 client.take(message, apps.as_ref(), &self.opening);
             }
         }

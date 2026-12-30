@@ -191,6 +191,11 @@ pub(super) fn act_on(window: Arc<Window>, inputs: Arc<dyn Input>) {
     let _ = ACTS_ON.set((window, inputs));
 }
 
+/// What the controls' keys and buttons go to, once there is a window.
+pub(super) fn inputs() -> Option<&'static dyn Input> {
+    ACTS_ON.get().map(|(_, inputs)| &**inputs)
+}
+
 /// A control's action: `sender` has its place in [`CONTROLS`] for its tag.
 unsafe extern "C" fn acts(_: Id, _: Id, sender: Id) {
     let tag = send!(sender, c"tag"; i64);

@@ -59,6 +59,7 @@ pub mod speaker;
 pub mod suspend;
 #[cfg(test)]
 mod testing;
+pub mod text;
 pub mod transactions;
 pub mod turn;
 mod video;

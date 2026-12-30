@@ -1210,6 +1210,19 @@ impl Kernel {
             .serve(name, service);
     }
 
+    /// Has `ear` hear the calls with `codes` of `interface` that programs make to
+    /// each other through `/dev/binder`, and gives it a way to call what it keeps.
+    pub fn overhear_binder(
+        &self,
+        interface: &'static str,
+        codes: &'static [u32],
+        ear: Arc<dyn binder::host::Ear>,
+    ) -> binder::host::Callbacks {
+        self.binder_device(binder::DEVICES[0])
+            .expect("a Binder device")
+            .overhear(interface, codes, ear)
+    }
+
     /// Makes `service` take the connections made to the socket path `path` (canonical in the guest), as Android's init takes requests to
     /// set properties at `/dev/socket/property_service`.
     pub fn serve_streams(&self, path: &[u8], service: Arc<dyn StreamService>) {
@@ -1416,6 +1429,29 @@ mod tests {
             Ok(SyscallResult::Return(value)) => value,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn who_hears_binder_calls_can_call_on_dev_binder() {
+        #[derive(Debug)]
+        struct Deaf;
+        impl binder::host::Ear for Deaf {
+            fn hear(
+                &self,
+                _: u32,
+                _: &[u8],
+                _: &binder::host::Objects,
+                _: binder::Sender,
+            ) -> binder::host::Heard {
+                binder::host::Heard::default()
+            }
+        }
+        let kernel = Kernel::new();
+        let callbacks = kernel.overhear_binder("test.IHeard", &[1], Arc::new(Deaf));
+        let device = kernel.binder_device(binder::DEVICES[0]).unwrap();
+        assert!(!callbacks.is_there(5));
+        let _open = binder::Binder::open(&device, 5);
+        assert!(callbacks.is_there(5));
     }
 
     #[test]

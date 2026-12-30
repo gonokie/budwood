@@ -165,6 +165,7 @@ pub(crate) mod far;
 mod frame;
 mod lender;
 mod spin;
+mod writing;
 
 use frame::Stage;
 pub(crate) use lender::Lender;
@@ -1114,6 +1115,7 @@ fn hear(face: Face, event: Id, inputs: &dyn Input, gestures: &mut Gestures) -> b
                 return false;
             }
             if kind == event::MOUSE_DOWN {
+                writing::press(view, at);
                 // The mouse has the finger now.
                 act(gestures.end(now()), gestures, face, inputs);
             }
@@ -1152,6 +1154,10 @@ fn hear(face: Face, event: Id, inputs: &dyn Input, gestures: &mut Gestures) -> b
             let down = kind == event::KEY_DOWN;
             // Nor does the key that woke Android do more while it is held.
             let held = down && !inputs.is_down(code) && send!(event, c"isARepeat"; bool);
+            let lit = LIT.load(Ordering::Relaxed);
+            if down && lit && writing::takes(view, event) {
+                return true;
+            }
             if !(held || down && wake(inputs)) {
                 if down {
                     // Should macOS not have said yet that it is another.
@@ -1183,6 +1189,7 @@ fn hear(face: Face, event: Id, inputs: &dyn Input, gestures: &mut Gestures) -> b
             gestures.end(now());
             HELD.store(0, Ordering::Relaxed);
             leave(face);
+            writing::end(view);
             inputs.release();
             app::release();
             false

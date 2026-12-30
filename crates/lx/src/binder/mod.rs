@@ -298,6 +298,8 @@ struct State {
     lent: Vec<u64>,
     /// Its calls that wait for a reply.
     asked: host::Asked,
+    /// Who hears which calls that programs make to each other.
+    ears: Vec<host::Listens>,
 }
 
 /// A Binder process's state.
@@ -697,6 +699,9 @@ impl State {
             self.nested_target(me, sender.tid, target)?
         };
         let payload = payload.map_err(|errno| (BR_FAILED_REPLY, errno))?;
+        let heard = self
+            .ear(tr.code, &payload.data)
+            .map(|ear| (ear, (payload.data.clone(), payload.offsets.clone())));
         let copied = self.copy_in(
             (me, sender.tid),
             target,
@@ -706,6 +711,9 @@ impl State {
             security,
             Some(node_id),
         )?;
+        if let Some((ear, parcel)) = heard {
+            self.tell(ear.as_ref(), (me, sender), tr.code, parcel);
+        }
         let from_parent = self.thread(me, sender.tid).stack;
         let id = self.new_id();
         self.transactions.insert(
@@ -1194,6 +1202,18 @@ impl Context {
     pub fn serve(self: &Arc<Self>, name: &str, service: Arc<dyn host::HostService>) {
         service.served(host::Callbacks::new(self));
         self.lock().serve(name, service);
+    }
+
+    /// Has `ear` hear the calls with `codes` of `interface` that programs make
+    /// to each other, and gives it a way to call what it keeps.
+    pub fn overhear(
+        self: &Arc<Self>,
+        interface: &'static str,
+        codes: &'static [u32],
+        ear: Arc<dyn host::Ear>,
+    ) -> host::Callbacks {
+        self.lock().overhear(interface, codes, ear);
+        host::Callbacks::new(self)
     }
 
     /// The names of the services the runtime answers on it.
@@ -3740,6 +3760,75 @@ mod tests {
         // Before the runtime serves anything it cannot call.
         ask(&Context::new(DEVICES[0]), &told, 0, 7);
         assert_eq!(*told.lock().unwrap(), []);
+    }
+
+    #[test]
+    fn an_ear_hears_calls_between_programs_and_keeps_their_binders() {
+        /// Keeps the first binder of each call it hears, and lets go of the one
+        /// before.
+        #[derive(Debug, Default)]
+        struct Listens(Mutex<Vec<(u32, u32, Option<u32>)>>);
+        impl host::Ear for Listens {
+            fn hear(
+                &self,
+                code: u32,
+                data: &[u8],
+                objects: &host::Objects,
+                sender: Sender,
+            ) -> host::Heard {
+                let mut call = parcel::Reader::new(data);
+                assert_eq!(call.interface_token().as_deref(), Some("test.IHeard"));
+                let mut heard = self.0.lock().unwrap();
+                let before = heard.last().and_then(|&(_, _, handle)| handle);
+                let handle = objects.binders.first().map(|&(_, handle)| handle);
+                heard.push((code, sender.pid, handle));
+                host::Heard {
+                    keeps: handle.into_iter().collect(),
+                    done: before.into_iter().collect(),
+                }
+            }
+        }
+        let (context, manager, client) = manager_and_client();
+        let ear = Arc::new(Listens::default());
+        let callbacks =
+            context.overhear("test.IHeard", &[7], Arc::clone(&ear) as Arc<dyn host::Ear>);
+        let say = |interface: &str, code: u32, binder: Option<u64>| {
+            let mut data = parcel::Parcel::new();
+            data.interface_token(interface);
+            if let Some(binder) = binder {
+                data.binder(binder, 0);
+            }
+            let bytes = data.data().to_vec();
+            let tr = call(code, TF_ONE_WAY);
+            client.send_scattered(20, &tr, data.into_parts(), Vec::new(), &|_| None);
+            // It goes on as it is, but for what a binder is there.
+            let tr = next_call(&manager, 10);
+            assert_eq!(tr.code, code);
+            assert_eq!(manager.data(&tr).len(), bytes.len());
+            manager.binder.free_buffer(10, tr.buffer);
+        };
+        let node = |handle| {
+            let state = context.lock();
+            state.ref_node(state.host.unwrap(), handle)
+        };
+        say("test.IHeard", 8, Some(0x51));
+        say("test.IOther", 7, Some(0x52));
+        assert_eq!(*ear.0.lock().unwrap(), []);
+        let pid = client.binder.pid;
+        say("test.IHeard", 7, Some(0x53));
+        let first = ear.0.lock().unwrap()[0];
+        let handle = first.2.expect("a handle");
+        assert_eq!(first, (7, pid, Some(handle)));
+        assert!(node(handle).is_some(), "kept");
+        // It is called by that, though nobody else has it.
+        client.looper(21);
+        callbacks.send(vec![(handle, 9, parcel::Parcel::new())], &[]);
+        let tr = next_call(&client, 21);
+        assert_eq!((tr.target, tr.code), (0x53, 9));
+        client.binder.free_buffer(21, tr.buffer);
+        say("test.IHeard", 7, None);
+        assert_eq!(ear.0.lock().unwrap()[1], (7, pid, None));
+        assert!(node(handle).is_none(), "let go");
     }
 
     #[test]

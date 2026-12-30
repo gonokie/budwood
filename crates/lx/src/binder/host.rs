@@ -236,6 +236,32 @@ pub trait HostService: Send + Sync + std::fmt::Debug {
     }
 }
 
+/// What hears calls that programs make to each other, as they are sent.
+pub trait Ear: Send + Sync + std::fmt::Debug {
+    /// Hears call `code` with parcel `data` from `sender`, which goes on as it
+    /// is. `objects` are the binders it carries, not files: the runtime's
+    /// handles to them are let go of after, but for those the answer keeps. It
+    /// runs with the device locked, so it must not use Binder itself.
+    fn hear(&self, code: u32, data: &[u8], objects: &Objects, sender: Sender) -> Heard;
+}
+
+/// What an [`Ear`] does with handles.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Heard {
+    /// Those it keeps, once more for each time one is named.
+    pub keeps: Vec<u32>,
+    /// Those it kept before and lets go of, once for each time.
+    pub done: Vec<u32>,
+}
+
+/// The calls that one [`Ear`] hears.
+#[derive(Debug)]
+pub(super) struct Listens {
+    interface: &'static str,
+    codes: &'static [u32],
+    ear: Arc<dyn Ear>,
+}
+
 /// A service, and the name it is registered under, if it is: one a reply
 /// carried is reached through that reply alone.
 #[derive(Debug, Clone)]
@@ -376,6 +402,64 @@ impl State {
         let _ = self.call(host, HOST_SENDER, &tr, Ok(payload));
         // Nothing reads what the runtime's own thread is told.
         self.thread(host, HOST_TID).todo.clear();
+    }
+
+    /// Has `ear` hear the calls with `codes` of `interface`.
+    pub(super) fn overhear(
+        &mut self,
+        interface: &'static str,
+        codes: &'static [u32],
+        ear: Arc<dyn Ear>,
+    ) {
+        self.host_proc();
+        self.ears.push(Listens {
+            interface,
+            codes,
+            ear,
+        });
+    }
+
+    /// Who hears call `code` with parcel `data`, if any does.
+    pub(super) fn ear(&self, code: u32, data: &[u8]) -> Option<Arc<dyn Ear>> {
+        // Most calls end here, by their code.
+        let mut ears = self.ears.iter().filter(|one| one.codes.contains(&code));
+        let interface = |one: &Listens| {
+            let named = super::parcel::Reader::new(data).interface_token();
+            named.as_deref() == Some(one.interface)
+        };
+        ears.find(|one| interface(one))
+            .map(|one| Arc::clone(&one.ear))
+    }
+
+    /// Has `ear` hear call `code` from thread `sender` of process `me`, with
+    /// this data and the offsets of its objects. One that carries more than
+    /// binders is not heard.
+    pub(super) fn tell(
+        &mut self,
+        ear: &dyn Ear,
+        (me, sender): (u64, Sender),
+        code: u32,
+        (data, offsets): (Vec<u8>, Vec<u64>),
+    ) {
+        let payload = Payload {
+            data,
+            offsets,
+            buffers: Vec::new(),
+            files: &|_| None,
+        };
+        let Ok(taken) = self.take_for_host((me, sender.tid), payload) else {
+            return;
+        };
+        let heard = ear.hear(code, &taken.data, &taken.objects, sender);
+        self.bury(taken.objects);
+        let host = self.host.expect("the runtime's own process");
+        for handle in heard.keeps {
+            self.update_ref(host, handle, RefChange::IncStrong);
+        }
+        for handle in heard.done {
+            self.update_ref(host, handle, RefChange::DecStrong);
+        }
+        self.release_holds(host, taken.holds);
     }
 
     /// The names of the services the runtime answers.

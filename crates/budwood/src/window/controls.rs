@@ -68,6 +68,8 @@ enum Command {
     Sizes,
     OpenFront,
     MakeMacApp,
+    /// Has macOS show its emoji.
+    Emoji,
 }
 
 /// The keys that go with Command: `NSEventModifierFlagShift` and
@@ -95,11 +97,12 @@ const fn control(does: Command, name: &'static CStr, key: &'static CStr, with: u
 
 /// The menus' controls. The arrow keys are `NSUpArrowFunctionKey` and those
 /// after it. Those the Simulator has too have its keys.
-const CONTROLS: [Control; 17] = [
+const CONTROLS: [Control; 18] = [
     control(Command::Quit, c"Quit", c"q", 0),
     control(Command::OpenFront, c"Open App in New Window", c"n", 0),
     control(Command::MakeMacApp, c"Make Mac App", c"", 0),
     control(Command::SaveScreen, c"Save Screen", c"s", 0),
+    control(Command::Emoji, c"Emoji & Symbols", c" ", CONTROL),
     control(Command::TurnLeft, c"Rotate Left", c"\u{f702}", 0),
     control(Command::TurnRight, c"Rotate Right", c"\u{f703}", 0),
     control(Command::Press(Button::Home), c"Home", c"h", SHIFT),
@@ -137,6 +140,7 @@ impl Command {
             self,
             Self::Quit
                 | Self::MakeMacApp
+                | Self::Emoji
                 | Self::TurnRight
                 | Self::SaveScreen
                 | Self::Size(_)
@@ -149,9 +153,10 @@ const SIZE_ORDER: [Size; 3] = [Size::Small, Size::Medium, Size::Large];
 
 /// The menus: their titles, and where in [`CONTROLS`] each ends. macOS gives
 /// the first the app's name.
-const MENUS: [(&CStr, usize); 4] = [
+const MENUS: [(&CStr, usize); 5] = [
     (TITLE, 1),
     (c"File", 4),
+    (c"Edit", 5),
     (c"Device", CONTROLS.len() - 4),
     (c"View", CONTROLS.len()),
 ];
@@ -238,6 +243,10 @@ fn act(command: Command, sender: Id) {
         Command::Sizes => offer_sizes(sender),
         Command::OpenFront => app::open_front(),
         Command::MakeMacApp => app::make_mac_app(),
+        Command::Emoji => {
+            let app = send!(class(c"NSApplication"), c"sharedApplication"; Id);
+            send!(app, c"orderFrontCharacterPalette:", sender => Id; ());
+        }
         Command::TurnLeft => turn(true),
         Command::TurnRight => turn(false),
         Command::SaveScreen => {

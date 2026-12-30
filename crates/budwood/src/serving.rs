@@ -30,6 +30,7 @@ use crate::mouse::Mouse;
 use crate::permissions::Permission;
 use crate::port::Right;
 use crate::scene::{Frame, Screen};
+use crate::text::Text;
 use crate::turn::Turn;
 use crate::web;
 use crate::window::Lender;
@@ -148,6 +149,8 @@ struct State {
     /// Whether Android has started, and its display is on.
     up: bool,
     lit: bool,
+    /// Whether a text field has the keyboard.
+    writes: bool,
     /// Whether it ends, and why if it could not go on.
     leaves: bool,
     failed: Option<String>,
@@ -280,6 +283,13 @@ pub fn fail(why: &str) {
 pub fn end() {
     fail("Android has ended");
     std::thread::sleep(TELLS);
+}
+
+/// Tells the apps' windows whether a text field has the keyboard.
+pub(crate) fn writes(is: bool) {
+    if let Some(serving) = SERVING.get() {
+        serving.tell(|state| state.writes = is, &Message::Writes { is });
+    }
 }
 
 /// The first display's screen: nobody sees it.
@@ -451,6 +461,9 @@ impl Serving {
                     lit: state.lit,
                 },
             });
+            if state.writes {
+                link.say(Message::Writes { is: true });
+            }
             state.clients.push(Arc::clone(&client));
             self.changed.notify_all();
         }
@@ -630,6 +643,8 @@ impl Client {
             Message::MousePressed { x, y } => apps.mouse(id, Mouse::Pressed(x, y)),
             Message::MouseReleased {} => apps.mouse(id, Mouse::Released),
             Message::MouseGone {} => apps.mouse(id, Mouse::Gone),
+            Message::Composing { text } => inputs.write(&Text::Composing(text)),
+            Message::Done { text } => inputs.write(&Text::Done(text)),
             Message::Returned { number } => screen.take_back(number),
             // What only Android says.
             _ => {}

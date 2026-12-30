@@ -12,7 +12,7 @@ use std::sync::mpsc::{Sender, channel};
 use crate::port::Right;
 
 /// Changes when the messages do: apps made by another budwood may differ.
-pub(crate) const PROTOCOL: u32 = 6;
+pub(crate) const PROTOCOL: u32 = 7;
 /// The longest message.
 const LONGEST: usize = 1 << 16;
 
@@ -189,6 +189,8 @@ messages! {
     18 Turns(does: bool);
     /// Asks for an app to be removed, with its data.
     19 Remove(asked: u32, package: String);
+    /// What the Mac's keys type, as `Layout::to_numbers` has it.
+    34 Types(typed: Vec<u32>);
 
     // Android's.
 
@@ -342,6 +344,9 @@ mod tests {
                 port: String::new(),
             },
             Message::Leave {},
+            Message::Types {
+                typed: vec![0, 1 << 31, 97],
+            },
             Message::Fingers {
                 first: Some((1, -2)),
                 second: None,

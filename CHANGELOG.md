@@ -9,6 +9,11 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Changed
 
+- The keys type in Android what the Mac's keyboard layout says, such as a
+  French, German or Russian one, with its dead keys and what Option types. It
+  may be switched while Android runs. Quit budwood and the Android apps before
+  updating: older ones do not work together with this one
+  ([#596](https://github.com/gonokie/budwood/issues/596)).
 - Free memory in pages of the Mac's that are partly in use is used first, so
   Android keeps some 100 MB less once apps were closed
   ([#591](https://github.com/gonokie/budwood/issues/591)).

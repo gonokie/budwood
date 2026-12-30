@@ -169,6 +169,8 @@ pub struct Launch<'a> {
     pub vendor: Option<Arc<dyn Vendor>>,
     /// The input devices.
     pub inputs: Vec<Arc<lx::input::Device>>,
+    /// What says what the keyboard types, if there is one.
+    pub keyboard: Option<Arc<crate::input::Inputs>>,
     /// The bytes `AT_RANDOM` points to.
     pub random: [u8; 16],
     /// Init's services, which control messages start and stop, if the
@@ -326,6 +328,12 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     }
     for device in &launch.inputs {
         kernel.add_input(Arc::clone(device));
+    }
+    let at = crate::input::DIRECTORY.as_bytes();
+    if let Some(keyboard) = &launch.keyboard
+        && let Some((_, directory)) = launch.tmpfs.iter().find(|(path, _)| path == at)
+    {
+        keyboard.attach(&kernel, launch.root, directory.host());
     }
     if let Some(reachable) = &config.network {
         let permissions = |pin: &crate::bpfloader::Ready| pin.map(PERMISSIONS).cloned();

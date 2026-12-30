@@ -949,10 +949,12 @@ impl Kernel {
         &self.alarms
     }
 
-    /// What is left of process `pid`, if it ended and was not collected.
+    /// What is left of process `pid`, which is no longer listed, if it was not
+    /// collected. It may not have ended quite: [`Kernel::record_exit`] takes it
+    /// off the list first.
     pub(crate) fn zombie(&self, pid: u32) -> Option<Zombie> {
         let tree = lock(&self.tree);
-        let node = tree.nodes.get(&pid).filter(|n| n.exited.is_some())?;
+        let node = tree.nodes.get(&pid)?;
         Some(Zombie {
             name: node.name,
             ppid: node.ppid,
@@ -1667,6 +1669,18 @@ mod tests {
             Err(Errno::ECHILD)
         );
         drop(init_arc);
+    }
+
+    #[test]
+    fn a_process_that_ends_is_a_zombie_as_soon_as_it_is_not_listed() {
+        let kernel = Kernel::new();
+        let (process, _) = process_of(&kernel, IDS, Path::new("/"));
+        let _process = kernel.add(process).unwrap();
+        // As `record_exit` does first, before it records why.
+        lock(&kernel.processes).remove(&IDS.pid);
+        assert!(kernel.process(IDS.pid).is_none());
+        assert_eq!(kernel.zombie(IDS.pid).map(|z| z.pgid), Some(IDS.pid));
+        assert_eq!(kernel.zombie(IDS.pid + 1), None);
     }
 
     #[test]

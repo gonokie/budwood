@@ -740,7 +740,10 @@ impl State {
     /// those that must wait for the next.
     fn refresh(&mut self, time: i64, period: i64, layers: &Layers) -> News {
         for new in layers.take_new() {
-            self.scene.add(new.id, new.parent, new.hidden, new.color);
+            match new.copies {
+                Some(of) => self.scene.copy(new.id, of),
+                None => (self.scene).add(new.id, new.parent, new.hidden, new.color),
+            }
         }
         let mut news = News::default();
         let mut told: BTreeMap<u32, Vec<Stats>> = BTreeMap::new();

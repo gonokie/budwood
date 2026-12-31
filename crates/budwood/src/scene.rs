@@ -70,6 +70,9 @@ const RGB_565: i32 = 4;
 
 /// A layer deeper than this is not shown, nor one in a loop.
 const MAX_DEPTH: u32 = 50;
+/// The most layers that are visited in copies of others, for one picture: far
+/// more than there are, but copies of copies can be without end.
+const MAX_COPIED: u32 = 10_000;
 
 /// Something that shows what is on the display.
 pub trait Screen: std::fmt::Debug + Send + Sync {
@@ -700,6 +703,8 @@ pub(crate) struct Layer {
     /// Whether it is on the display with no parent: only one that never had
     /// any.
     root: bool,
+    /// The layer it shows a copy of, if any.
+    copies: Option<i32>,
     picture: Option<Arc<Picture>>,
     /// How many times it was given one.
     showings: u64,
@@ -861,6 +866,24 @@ impl Scene {
             ..Layer::default()
         };
         self.layers.insert(id, layer);
+    }
+
+    /// Adds layer `id`, which shows what layer `of` does, with those in it, once
+    /// it is put in another.
+    pub(crate) fn copy(&mut self, id: i32, of: i32) {
+        let layer = Layer {
+            copies: Some(of),
+            ..Layer::default()
+        };
+        self.layers.insert(id, layer);
+    }
+
+    /// Whether layer `id`, or one it is in, is secure.
+    fn is_secure(&self, id: i32) -> bool {
+        let up = |layer: &&Layer| self.layers.get(&layer.place.parent?);
+        std::iter::successors(self.layers.get(&id), up)
+            .take(MAX_DEPTH as usize)
+            .any(|layer| layer.place.flags & SECURE != 0)
     }
 
     /// Changes layer `id`: what of `new` the bits of `what` name.
@@ -1078,6 +1101,8 @@ impl Scene {
             display: Rect::new(0.0, 0.0, width, height),
             placed: BTreeMap::new(),
             items: Vec::new(),
+            copying: Vec::new(),
+            copied: 0,
             picture: None,
             secure: false,
         }
@@ -1093,6 +1118,10 @@ struct Flat<'a> {
     /// Where the layers worked out so far are.
     placed: BTreeMap<i32, Option<Placed>>,
     items: Vec<Item>,
+    /// The layers whose copies are being visited, each within the one before.
+    copying: Vec<i32>,
+    /// How many layers were visited in copies.
+    copied: u32,
     /// The picture it is for, if not the display.
     picture: Option<&'a View<'a>>,
     /// Whether any of the items is secure.
@@ -1103,7 +1132,8 @@ impl Flat<'_> {
     /// Visits layer `id` and those in it: the ones ordered below 0, itself,
     /// and the others.
     fn visit(&mut self, id: i32, hidden: bool, depth: u32) {
-        if depth > MAX_DEPTH {
+        self.copied += u32::from(!self.copying.is_empty());
+        if depth > MAX_DEPTH || self.copied > MAX_COPIED {
             return;
         }
         let Some(placed) = self.place(id, 0) else {
@@ -1127,9 +1157,44 @@ impl Flat<'_> {
             self.secure |= placed.secure && item.is_some();
             self.items.extend(item);
         }
+        if let Some(of) = self.scene.layers[&id].copies {
+            self.copy(of, placed, depth + 1);
+        }
         for &(_, child) in above {
             self.visit(child, hidden, depth + 1);
         }
+    }
+
+    /// Visits layer `of` and those in it as if it were in one at `within`. Where
+    /// it is itself does not count, and nor does what it is in, but that its
+    /// copy is as secure. Copies are seen and take no input.
+    fn copy(&mut self, of: i32, within: Placed, depth: u32) {
+        let Some(layer) = self.scene.layers.get(&of) else {
+            return;
+        };
+        // One in a copy of itself would have no end.
+        if self.copying.contains(&of) {
+            return;
+        }
+        let mut bounds = within.bounds;
+        if !layer.place.crop.is_empty() {
+            bounds = bounds.intersect(layer.place.crop);
+        }
+        if let Some(size) = layer.size() {
+            bounds = bounds.intersect(size);
+        }
+        let placed = Placed {
+            bounds,
+            alpha: within.alpha * layer.place.color[3],
+            hidden: layer.place.flags & HIDDEN != 0,
+            secure: within.secure || self.scene.is_secure(of),
+            ..within
+        };
+        let outside = std::mem::replace(&mut self.placed, BTreeMap::from([(of, Some(placed))]));
+        self.copying.push(of);
+        self.visit(of, false, depth);
+        self.copying.pop();
+        self.placed = outside;
     }
 
     /// Puts layer `id` and those in it in `order`, as [`Flat::visit`] visits
@@ -1224,7 +1289,8 @@ impl Flat<'_> {
         let layer = self.scene.layers.get(&id)?;
         let parent = match layer.place.parent {
             Some(parent) => self.place(parent, depth + 1),
-            None => layer.root.then_some(Placed {
+            // One that is only ordered in what is copied is not in the copy.
+            None => (layer.root && self.copying.is_empty()).then_some(Placed {
                 map: Map::IDENTITY,
                 bounds: self.display,
                 alpha: 1.0,
@@ -2039,6 +2105,161 @@ mod tests {
             },
         );
         assert_eq!(draw(&scene, 1, 1), [GREEN]);
+    }
+
+    #[test]
+    fn a_copy_shows_what_a_layer_does_as_it_changes() {
+        let mut scene = scene();
+        // Red beyond the display, with green in its second pixel, and a blue
+        // one that is only ordered in it.
+        color(
+            &mut scene,
+            2,
+            1,
+            [1.0, 0.0, 0.0],
+            0,
+            Rect::new(0.0, 0.0, 2.0, 1.0),
+        );
+        color(
+            &mut scene,
+            3,
+            2,
+            [0.0, 1.0, 0.0],
+            0,
+            Rect::new(1.0, 0.0, 9.0, 1.0),
+        );
+        color(
+            &mut scene,
+            4,
+            1,
+            [0.0, 0.0, 1.0],
+            0,
+            Rect::new(4.0, 0.0, 5.0, 1.0),
+        );
+        let at = |x| Place {
+            x,
+            ..Place::default()
+        };
+        set(&mut scene, 2, change::POSITION, at(9.0));
+        let relative = Place {
+            z: 1,
+            relative: Some(2),
+            ..Place::default()
+        };
+        set(&mut scene, 4, change::RELATIVE_LAYER, relative);
+        assert_eq!(draw(&scene, 5, 1), [BLACK, BLACK, BLACK, BLACK, BLUE]);
+        // A copy is nowhere until it is put somewhere.
+        scene.copy(5, 2);
+        assert_eq!(draw(&scene, 5, 1), [BLACK, BLACK, BLACK, BLACK, BLUE]);
+        let parent = Place {
+            parent: Some(1),
+            ..Place::default()
+        };
+        set(&mut scene, 5, change::REPARENT, parent);
+        assert_eq!(draw(&scene, 5, 1), [RED, GREEN, BLACK, BLACK, BLUE]);
+        // Moved, and made larger; and both at once, with what it is of.
+        let twice = Place {
+            matrix: [2.0, 0.0, 0.0, 1.0],
+            ..at(1.0)
+        };
+        set(&mut scene, 5, change::POSITION | change::MATRIX, twice);
+        assert_eq!(draw(&scene, 5, 1), [BLACK, RED, RED, GREEN, GREEN]);
+        set(&mut scene, 2, change::POSITION, at(0.0));
+        set(&mut scene, 3, change::COLOR, Place::default());
+        assert_eq!(draw(&scene, 5, 1), [RED, RED, RED, RED, RED]);
+        // It is hidden as that is, and as see-through as both are.
+        let place = |flags| Place {
+            flags,
+            mask: HIDDEN | SECURE,
+            color: [1.0, 1.0, 1.0, 0.5],
+            ..Place::default()
+        };
+        for id in [2, 5] {
+            set(&mut scene, id, change::ALPHA, place(0));
+        }
+        let shown = scene.flatten(0, 5.0, 1.0);
+        assert_eq!(
+            shown.iter().map(|i| i.alpha).collect::<Vec<_>>(),
+            [128, 255, 64]
+        );
+        set(&mut scene, 2, change::FLAGS, place(HIDDEN));
+        assert!(scene.flatten(0, 5.0, 1.0).is_empty());
+        // One that is gone shows nothing, and nor does one of none.
+        scene.remove(2);
+        scene.copy(6, 0);
+        set(&mut scene, 6, change::REPARENT, parent);
+        assert!(scene.flatten(0, 5.0, 1.0).is_empty());
+    }
+
+    #[test]
+    fn a_copy_is_as_secure_and_as_cropped_as_what_it_is_of() {
+        let mut scene = scene();
+        let parent = |id| Place {
+            parent: Some(id),
+            ..Place::default()
+        };
+        // A picture in a secure layer, of which one pixel is to be seen.
+        scene.add(2, None, false, false);
+        picture(&mut scene, 3, (3, 1), &[RED, GREEN, BLUE]);
+        set(&mut scene, 3, change::REPARENT, parent(2));
+        let part = Place {
+            crop: Rect::new(1.0, 0.0, 2.0, 1.0),
+            ..Place::default()
+        };
+        set(&mut scene, 3, change::CROP, part);
+        scene.copy(4, 3);
+        set(&mut scene, 4, change::REPARENT, parent(1));
+        let view = View {
+            layer: Some((1, true)),
+            crop: Rect::new(0.0, 0.0, 4.0, 1.0),
+            scale: (1.0, 1.0),
+            without: &[],
+            secure: false,
+        };
+        let seen = |scene: &Scene| {
+            let (items, secure) = scene.view(&view);
+            let mut pixels = vec![0; 4];
+            Frame(items).draw(4, &mut pixels, 4, &Rows::all(1));
+            (pixels, secure)
+        };
+        assert_eq!(seen(&scene), (vec![BLACK, GREEN, BLACK, BLACK], false));
+        let secure = Place {
+            flags: SECURE,
+            mask: SECURE,
+            ..Place::default()
+        };
+        set(&mut scene, 2, change::FLAGS, secure);
+        assert_eq!(seen(&scene), (vec![BLACK; 4], true));
+        // Without what it is cropped to, all of the picture and no more.
+        set(&mut scene, 3, change::CROP, Place::default());
+        set(&mut scene, 2, change::FLAGS, Place { flags: 0, ..secure });
+        assert_eq!(seen(&scene), (vec![RED, GREEN, BLUE, BLACK], false));
+    }
+
+    #[test]
+    fn copies_of_copies_have_an_end() {
+        let mut scene = scene();
+        color(&mut scene, 2, 1, [1.0, 0.0, 0.0], 0, Rect::default());
+        let parent = |id| Place {
+            parent: Some(id),
+            ..Place::default()
+        };
+        // One of the layer it is in.
+        scene.copy(3, 1);
+        set(&mut scene, 3, change::REPARENT, parent(1));
+        assert_eq!(scene.flatten(0, 1.0, 1.0).len(), 2, "itself and its copy");
+        // Each has two of the one before, and the last would show 2^40.
+        scene.add(10, None, false, true);
+        for step in 1..=40 {
+            let id = 10 * (step + 1);
+            scene.add(id, None, false, false);
+            for copy in [id + 1, id + 2] {
+                scene.copy(copy, 10 * step);
+                set(&mut scene, copy, change::REPARENT, parent(id));
+            }
+        }
+        let shown = scene.flatten(0, 1.0, 1.0).len();
+        assert!((3..=MAX_COPIED as usize).contains(&shown), "{shown}");
     }
 
     #[test]

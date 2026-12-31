@@ -29,6 +29,7 @@ use crate::input::{self, Button, Input, Inputs};
 use crate::layout::Layout;
 use crate::link::{Link, Message, PROTOCOL, talk};
 use crate::mac::Looks;
+use crate::microphone;
 use crate::mouse::Mouse;
 use crate::notices;
 use crate::permissions::Permission;
@@ -181,6 +182,9 @@ struct State {
     /// Whether Android wants pictures of the Mac's camera, and who films.
     wants_film: bool,
     films: Option<Films>,
+    /// Whether Android wants to hear what the Mac does, and who listens.
+    wants_sound: bool,
+    listens: Option<Arc<Client>>,
     /// Whether it ends, and why if it could not go on.
     leaves: bool,
     failed: Option<String>,
@@ -339,6 +343,16 @@ pub(crate) fn film(wanted: bool) {
     }
 }
 
+/// Has the app that is used listen with the Mac's microphone, or no longer. What
+/// it hears goes to `microphone.rs`.
+pub(crate) fn record(wanted: bool) {
+    if let Some(serving) = SERVING.get() {
+        serving.record(wanted);
+    } else if wanted {
+        microphone::cannot_listen();
+    }
+}
+
 /// Has the app that is used ask macOS where the Mac is, or no longer. It says so
 /// by its messages.
 pub(crate) fn locate(wanted: bool) {
@@ -453,6 +467,28 @@ impl Serving {
             films.client.link.say(Message::Film { wanted: false });
         }
         state.find();
+    }
+
+    fn record(&self, wanted: bool) {
+        let mut state = lock(&self.state);
+        state.wants_sound = wanted;
+        if !wanted && let Some(listens) = state.listens.take() {
+            listens.link.say(Message::Listen { wanted: false });
+        }
+        state.find();
+    }
+
+    /// Whether `message` is of what the Mac hears. Only the app that was asked is
+    /// heard.
+    fn is_sound(&self, client: &Arc<Client>, message: &Message) -> bool {
+        let Message::Sound { samples } = message else {
+            return false;
+        };
+        let asked = lock(&self.state).listens.clone();
+        if asked.is_some_and(|asked| Arc::ptr_eq(&asked, client)) {
+            microphone::hears(samples);
+        }
+        true
     }
 
     /// Whether `message` says that there is a picture of the Mac's camera. Only
@@ -652,8 +688,11 @@ impl Serving {
                 }
             } else if self.is_elsewhere(&client, &message) {
                 // The other shows it.
-            } else if self.is_place(&client, &message) || self.is_filmed(&client, &message) {
-                // Android's receiver has it, or its camera.
+            } else if self.is_place(&client, &message)
+                || self.is_filmed(&client, &message)
+                || self.is_sound(&client, &message)
+            {
+                // Android's receiver has it, or its camera, or its microphone.
             } else if let Some(apps) = self.apps.get() {
                 if message == (Message::Focus { here: true }) {
                     self.is_used(&client);
@@ -743,8 +782,8 @@ impl Films {
 }
 
 impl State {
-    /// Has the app that is used ask where the Mac is, or film with its camera, if
-    /// one is to and none does.
+    /// Has the app that is used ask where the Mac is, film with its camera or listen
+    /// with its microphone, if one is to and none does.
     /// Another that is used meanwhile does not: macOS would ask the user for it.
     fn find(&mut self) {
         if self.wants_place
@@ -760,6 +799,13 @@ impl State {
         {
             self.films = Some(Films::new(used));
         }
+        if self.wants_sound
+            && self.listens.is_none()
+            && let Some(used) = &self.used
+        {
+            used.link.say(Message::Listen { wanted: true });
+            self.listens = Some(Arc::clone(used));
+        }
     }
 
     /// `client` has gone.
@@ -768,6 +814,7 @@ impl State {
         self.clients.retain(is_other);
         self.used = self.used.take().filter(is_other);
         self.finds = self.finds.take().filter(is_other);
+        self.listens = self.listens.take().filter(is_other);
         self.films = self.films.take().filter(|films| is_other(&films.client));
         self.find();
     }
@@ -1377,6 +1424,34 @@ mod tests {
         drop(hears_one);
         drop(one);
         wait_for_apps(&serving, 0);
+    }
+
+    #[test]
+    fn the_app_that_is_used_listens() {
+        let _display = lock(&DISPLAY);
+        let (serving, _notes) = serving();
+        input::prepare(&Inputs::new(10, 10));
+        let (link, mut heard, _port) = join(&serving, "listen");
+        heard.next();
+        link.say(Message::Focus { here: true });
+        serving.record(true);
+        assert_eq!(heard.next(), Some(Message::Listen { wanted: true }));
+        let client = lock(&serving.state).clients[0].clone();
+        let sound = Message::Sound {
+            samples: vec![0; 4],
+        };
+        assert!(serving.is_sound(&client, &sound));
+        assert!(!serving.is_sound(&client, &Message::Front {}));
+        drop(client);
+        serving.record(false);
+        assert_eq!(heard.next(), Some(Message::Listen { wanted: false }));
+        // One that goes listens no more.
+        serving.record(true);
+        assert!(lock(&serving.state).listens.is_some());
+        drop(heard);
+        drop(link);
+        wait_for_apps(&serving, 0);
+        assert!(lock(&serving.state).listens.is_none());
     }
 
     #[test]

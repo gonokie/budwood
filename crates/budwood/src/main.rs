@@ -31,6 +31,7 @@ use budwood::layout;
 use budwood::lmkd;
 use budwood::logd;
 use budwood::machine::{self, Launch, Outcome};
+use budwood::microphone;
 use budwood::netd;
 use budwood::power;
 use budwood::prepare::{self, Step};
@@ -71,6 +72,7 @@ fn main() -> ExitCode {
             offline,
             location,
             camera,
+            microphone,
             boots,
             program: _,
             args,
@@ -82,6 +84,12 @@ fn main() -> ExitCode {
                     complain(&format!("cannot show {}: {why}", picture.display()));
                     return ExitCode::from(EXIT_RUNTIME_ERROR);
                 }
+            }
+            if let Some(sound) = microphone
+                && let Err(why) = microphone::play(sound.as_os_str())
+            {
+                complain(&format!("cannot play {}: {why}", sound.display()));
+                return ExitCode::from(EXIT_RUNTIME_ERROR);
             }
             if boots && vulkan.is_none() {
                 vulkan = bundle::vulkan();

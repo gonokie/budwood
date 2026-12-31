@@ -1,11 +1,12 @@
-//! Android's audio HAL, answered by budwood: a device with one speaker.
+//! Android's audio HAL, answered by budwood: a device with one speaker and one
+//! microphone.
 //!
 //! audioserver mixes the sound of every app and hands it to the vendor's
 //! HAL, which it finds by `IModule`. budwood's module has two outputs that
 //! mixed sound is written to, one device it can go to, the speaker, and a
 //! route from both to it. audioserver configures them, joins each with a patch
 //! and opens a stream, which is where the sound goes ([`crate::speaker`]).
-//! There is no microphone.
+//! A third route goes from the microphone to the one input there is.
 //!
 //! Sound that must not be late, as a game's or a key's, goes to the primary
 //! output, which takes little at a time. Music and videos go to the other, as
@@ -19,6 +20,7 @@
 //! and `android.hardware.audio.effect`, as the image's libraries have them.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use lx::binder::Sender;
@@ -28,9 +30,9 @@ use lx::kernel::Kernel;
 use lx::message_queue::MessageQueue;
 
 use crate::android::DeclaredHal;
+use crate::microphone;
 use crate::speaker::{
-    COMMAND_SIZE, DEEP_FRAMES, FAST_FRAMES, FRAME_SIZE, MAX_FRAMES, RATE, REPLY_SIZE, Stream,
-    latency_ms,
+    COMMAND_SIZE, DEEP_FRAMES, End, FAST_FRAMES, MAX_FRAMES, RATE, REPLY_SIZE, Stream, latency_ms,
 };
 
 /// The HAL's package, as a manifest declares it.
@@ -73,7 +75,7 @@ pub const DECLARED: [DeclaredHal; 3] = [
     },
 ];
 
-const REFUSAL: &str = "budwood has one speaker, and does only what it needs";
+const REFUSAL: &str = "budwood has one speaker and one microphone, and does only what they need";
 
 /// `EX_ILLEGAL_ARGUMENT`: an argument that names nothing there is.
 const EX_ILLEGAL_ARGUMENT: i32 = -3;
@@ -148,22 +150,28 @@ fn tagged(r: &mut Reader<'_>) -> Option<(i32, i32)> {
     Some((r.i32()?, r.i32()?))
 }
 
-/// The ports: the two outputs, and the device.
+/// The ports: the two outputs and their device, and the input and its.
 const MIX_PORT: i32 = 1;
 const SPEAKER_PORT: i32 = 2;
 const DEEP_PORT: i32 = 3;
-const PORTS: [i32; 3] = [MIX_PORT, SPEAKER_PORT, DEEP_PORT];
+const INPUT_PORT: i32 = 4;
+const MIC_PORT: i32 = 5;
+const PORTS: [i32; 5] = [MIX_PORT, SPEAKER_PORT, DEEP_PORT, INPUT_PORT, MIC_PORT];
 /// The first number a configuration or a patch gets.
 const FIRST_ID: i32 = 1;
 
-/// `AudioFormatDescription`: 32-bit floats, what audioserver mixes in.
+/// `AudioFormatDescription`: 32-bit floats, what audioserver mixes in, and
+/// integers of 16 bits, what it records.
 const PCM: i32 = 1;
 const FLOAT_32_BIT: i32 = 4;
-/// `AudioChannelLayout.layoutMask`, front left and front right.
+const INT_16_BIT: i32 = 1;
+/// `AudioChannelLayout.layoutMask`, front left and front right, or one alone.
 const STEREO: (i32, i32) = (3, 3);
+const MONO: (i32, i32) = (3, 1);
 /// `AudioIoFlags.output`, and in it `AudioOutputFlags.PRIMARY`: the output
 /// audioserver wants there to be.
 const OUTPUT: i32 = 1;
+const INPUT: i32 = 0;
 const PRIMARY: i32 = 1 << 1;
 /// `FAST`: for sound that must not be late.
 const FAST: i32 = 1 << 2;
@@ -174,6 +182,8 @@ const EXT_DEVICE: i32 = 1;
 const EXT_MIX: i32 = 2;
 /// `AudioDeviceType.OUT_SPEAKER`.
 const OUT_SPEAKER: i32 = 140;
+/// `AudioDeviceType.IN_MICROPHONE`.
+const IN_MICROPHONE: i32 = 9;
 /// `AudioPortDeviceExt.flags`: the device sound goes to if nothing says
 /// otherwise.
 const DEFAULT_DEVICE: i32 = 1;
@@ -185,20 +195,35 @@ fn flags(port: i32) -> (i32, i32) {
         DEEP_PORT => DEEP_BUFFER,
         _ => 0,
     };
-    (OUTPUT, flags)
+    (if is_input(port) { INPUT } else { OUTPUT }, flags)
 }
 
-/// Whether `port` is an output, and not the device.
-fn is_mix(port: i32) -> bool {
-    port != SPEAKER_PORT
+/// Whether `port` is where sound comes in.
+fn is_input(port: i32) -> bool {
+    matches!(port, INPUT_PORT | MIC_PORT)
 }
 
-/// How many frames output `port` is given at a time, at least.
-fn frames_of(port: i32) -> u32 {
-    if port == MIX_PORT {
-        FAST_FRAMES
+/// The channels and the samples of port `port`.
+fn sound(port: i32) -> ((i32, i32), i32) {
+    if is_input(port) {
+        (MONO, INT_16_BIT)
     } else {
-        DEEP_FRAMES
+        (STEREO, FLOAT_32_BIT)
+    }
+}
+
+/// Whether `port` is an output or the input, and not a device.
+fn is_mix(port: i32) -> bool {
+    !matches!(port, SPEAKER_PORT | MIC_PORT)
+}
+
+/// How many frames output `port` is given at a time, or the input gives, at
+/// least.
+fn frames_of(port: i32) -> u32 {
+    match port {
+        MIX_PORT => FAST_FRAMES,
+        INPUT_PORT => microphone::FRAMES,
+        _ => DEEP_FRAMES,
     }
 }
 
@@ -208,10 +233,10 @@ type Mix = (i32, (i32, i32));
 /// A mix port's, until one says.
 const NO_USE: Mix = (0, (0, 0));
 
-fn put_format(p: &mut Parcel) {
+fn put_format(p: &mut Parcel, samples: i32) {
     put(p, |p| {
         // No encoding: it is not compressed.
-        p.i32(PCM).i32(FLOAT_32_BIT).string(Some(""));
+        p.i32(PCM).i32(samples).string(Some(""));
     });
 }
 
@@ -237,7 +262,12 @@ fn put_ext(p: &mut Parcel, port: i32, (handle, usecase): Mix, streams: i32) {
             put(p, |p| {
                 put(p, |p| {
                     // Built in, so no way of connecting it.
-                    p.i32(OUT_SPEAKER).string(Some(""));
+                    let device = if is_input(port) {
+                        IN_MICROPHONE
+                    } else {
+                        OUT_SPEAKER
+                    };
+                    p.i32(device).string(Some(""));
                 });
                 // Its address, by an empty name: there is no other.
                 p.i32(1).i32(0).string(Some(""));
@@ -254,14 +284,17 @@ fn put_port(p: &mut Parcel, port: i32) {
     let name = match port {
         MIX_PORT => "primary output",
         DEEP_PORT => "deep buffer",
+        INPUT_PORT => "primary input",
+        MIC_PORT => "Built-In Mic",
         _ => "Speaker",
     };
+    let (channels, samples) = sound(port);
     p.i32(port).string(Some(name));
     put_all(p, &[()], |p, ()| {
         p.string(Some(""));
-        put_format(p);
+        put_format(p, samples);
         p.i32(1);
-        put_tagged(p, STEREO);
+        put_tagged(p, channels);
         put_ints(p, &[RATE.cast_signed()]);
         // Not encapsulated.
         p.i32(0);
@@ -286,8 +319,9 @@ fn put_config(p: &mut Parcel, config: &PortConfig) {
     put(p, |p| {
         p.i32(RATE.cast_signed());
     });
-    put_tagged(p, STEREO);
-    put_format(p);
+    let (channels, samples) = sound(config.port);
+    put_tagged(p, channels);
+    put_format(p, samples);
     // No gain.
     p.i32(0);
     put_tagged(p, flags(config.port));
@@ -348,10 +382,11 @@ impl Asked {
     /// Whether the one configuration of `port` is what it asks for: `None`
     /// if it leaves some of it open.
     fn fits(&self, port: i32) -> Option<bool> {
-        let format = (PCM, FLOAT_32_BIT, String::new());
+        let (channels, samples) = sound(port);
+        let format = (PCM, samples, String::new());
         let checks = [
             self.rate.map(|rate| rate == RATE.cast_signed()),
-            self.channels.map(|channels| channels == STEREO),
+            self.channels.map(|asked| asked == channels),
             self.format.as_ref().map(|asked| *asked == format),
             self.flags.map(|asked| asked == flags(port)),
         ];
@@ -362,7 +397,8 @@ impl Asked {
     }
 }
 
-/// An `AudioPatch`: which mix configurations sound at which devices'.
+/// An `AudioPatch`: which mix configurations sound at which devices', or which
+/// device's sound goes to which.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Patch {
     id: i32,
@@ -383,7 +419,7 @@ impl Patch {
     }
 }
 
-/// `AudioPatch` `patch`, for outputs given `frames` at a time.
+/// `AudioPatch` `patch`, for streams of `frames` at a time.
 fn put_patch(p: &mut Parcel, patch: &Patch, frames: u32) {
     p.i32(patch.id);
     put_ints(p, &patch.sources);
@@ -392,11 +428,18 @@ fn put_patch(p: &mut Parcel, patch: &Patch, frames: u32) {
     put_ints(p, &vec![latency_ms(frames); patch.sinks.len()]);
 }
 
-/// The one route: from the outputs to the speaker, which any number of
-/// patches may use.
-fn put_route(p: &mut Parcel) {
-    put_ints(p, &[MIX_PORT, DEEP_PORT]);
-    p.i32(SPEAKER_PORT).bool(false);
+/// The routes: the ports that sound comes from, which any number of patches may
+/// use, and the one it goes to.
+const ROUTES: [(&[i32], i32); 2] = [
+    (&[MIX_PORT, DEEP_PORT], SPEAKER_PORT),
+    (&[MIC_PORT], INPUT_PORT),
+];
+
+fn put_routes(p: &mut Parcel, routes: &[(&[i32], i32)]) {
+    put_all(p, routes, |p, (sources, sink)| {
+        put_ints(p, sources);
+        p.i32(*sink).bool(false);
+    });
 }
 
 /// `MQDescriptor`: where `queue`, of messages of `size` bytes, is.
@@ -423,7 +466,7 @@ fn put_queue(p: &mut Parcel, queue: &MessageQueue, size: usize) {
 fn put_stream(p: &mut Parcel, stream: &Stream) {
     put_queue(p, &stream.commands, COMMAND_SIZE);
     put_queue(p, &stream.replies, REPLY_SIZE);
-    p.i32(FRAME_SIZE.cast_signed());
+    p.i32(stream.end.frame_size().cast_signed());
     p.i64(stream.frames.into());
     // `AudioBuffer.fmq`: a queue of bytes, not memory the device plays.
     p.i32(1).i32(0);
@@ -443,6 +486,7 @@ mod module {
     pub(super) const GET_AUDIO_PORTS: u32 = 11;
     pub(super) const GET_AUDIO_ROUTES: u32 = 12;
     pub(super) const GET_AUDIO_ROUTES_FOR_AUDIO_PORT: u32 = 13;
+    pub(super) const OPEN_INPUT_STREAM: u32 = 14;
     pub(super) const OPEN_OUTPUT_STREAM: u32 = 15;
     pub(super) const GET_SUPPORTED_PLAYBACK_RATE_FACTORS: u32 = 16;
     pub(super) const SET_AUDIO_PATCH: u32 = 17;
@@ -473,8 +517,8 @@ struct Setup {
     patches: Vec<Patch>,
     /// How many configurations and patches there have been.
     made: i32,
-    mic_muted: bool,
-    /// The stream it has open on each output.
+    mic_muted: Arc<AtomicBool>,
+    /// The stream it has open on each output, and on the input.
     streams: BTreeMap<i32, Arc<Stream>>,
 }
 
@@ -519,24 +563,36 @@ impl Setup {
         config.map(|config| config.port)
     }
 
-    /// Whether `ids` are some configurations, all of outputs, or of the device
-    /// if not `mix`.
-    fn are_of(&self, ids: &[i32], mix: bool) -> bool {
-        let fits = |&id: &i32| self.port_of(id).is_some_and(|port| is_mix(port) == mix);
+    /// Whether `ids` are some configurations of the ports that `are`.
+    fn are_of(&self, ids: &[i32], are: impl Fn(i32) -> bool) -> bool {
+        let fits = |&id: &i32| self.port_of(id).is_some_and(&are);
         !ids.is_empty() && ids.iter().all(fits)
     }
 
-    /// How many frames the outputs `patch` joins are given at a time: as many
-    /// as the one that is given the most.
+    /// Whether sound goes from the ports of `patch` to where it goes to.
+    fn is_routed(&self, patch: &Patch) -> bool {
+        ROUTES.iter().any(|&(sources, sink)| {
+            self.are_of(&patch.sources, |port| sources.contains(&port))
+                && self.are_of(&patch.sinks, |port| port == sink)
+        })
+    }
+
+    /// How many frames the streams `patch` joins have at a time: as many as the
+    /// one that has the most.
     fn frames(&self, patch: &Patch) -> u32 {
-        let ports = patch.sources.iter().filter_map(|&id| self.port_of(id));
-        ports.map(frames_of).max().unwrap_or(DEEP_FRAMES)
+        let ids = patch.sources.iter().chain(&patch.sinks);
+        let ports = ids.filter_map(|&id| self.port_of(id));
+        ports
+            .filter(|&port| is_mix(port))
+            .map(frames_of)
+            .max()
+            .unwrap_or(DEEP_FRAMES)
     }
 
     /// `setAudioPatch`: `patch` with its number, or `None` if there is no
     /// such route.
     fn connect(&mut self, mut patch: Patch) -> Option<Patch> {
-        if !self.are_of(&patch.sources, true) || !self.are_of(&patch.sinks, false) {
+        if !self.is_routed(&patch) {
             return None;
         }
         if patch.id == 0 {
@@ -550,7 +606,7 @@ impl Setup {
     }
 }
 
-/// `IModule`: the speaker, and what plays through it.
+/// `IModule`: the speaker, what plays through it, and the microphone.
 #[derive(Debug, Default)]
 pub struct Module {
     setup: Mutex<Setup>,
@@ -578,20 +634,23 @@ impl Module {
         self.setup.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `openOutputStream`. Its stream takes the place of one still open on
-    /// that output, whose audioserver has died.
-    fn open(&self, r: &mut Reader<'_>) -> Option<Parcel> {
+    /// `openOutputStream`, or `openInputStream` if it is an `input`. Its stream
+    /// takes the place of one still open there, whose audioserver has died.
+    fn open(&self, r: &mut Reader<'_>, input: bool) -> Option<Parcel> {
         r.i32()?;
         r.i32()?;
         let config = r.i32()?;
-        // What will play.
+        // What will play, or record.
         optional(r, Reader::skip_parcelable)?;
-        // And if it is compressed, how, which it is not.
-        optional(r, Reader::skip_parcelable)?;
+        if !input {
+            // And if it is compressed, how, which it is not.
+            optional(r, Reader::skip_parcelable)?;
+        }
         let frames = r.i64()?;
         let mut setup = self.setup();
-        let Some(port) = setup.port_of(config).filter(|&port| is_mix(port)) else {
-            return Some(illegal_argument("not an output's configuration"));
+        let fits = |&port: &i32| is_mix(port) && is_input(port) == input;
+        let Some(port) = setup.port_of(config).filter(fits) else {
+            return Some(illegal_argument("not a configuration of such a stream"));
         };
         let frames = u32::try_from(frames).unwrap_or(0);
         if !(frames_of(port)..=MAX_FRAMES).contains(&frames) {
@@ -600,7 +659,14 @@ impl Module {
         let Some(kernel) = self.kernel.get().and_then(Weak::upgrade) else {
             return Some(illegal_state("nothing runs"));
         };
-        let opened = Stream::new(frames, self.heard).map(Arc::new).ok();
+        let end = if input {
+            End::Microphone {
+                muted: Arc::clone(&setup.mic_muted),
+            }
+        } else {
+            End::Speaker { heard: self.heard }
+        };
+        let opened = Stream::new(frames, end).map(Arc::new).ok();
         let Some(stream) = opened.filter(|s| Arc::clone(s).serve(Arc::clone(&kernel)).is_ok())
         else {
             return Some(illegal_state("no memory or thread for a stream"));
@@ -614,7 +680,11 @@ impl Module {
         });
         Parcel::ok(|p| {
             put(p, |p| {
-                p.service(Arc::new(StreamOut { common }));
+                p.service(if input {
+                    Arc::new(StreamIn { common }) as Arc<dyn HostService>
+                } else {
+                    Arc::new(StreamOut { common })
+                });
                 put(p, |p| put_stream(p, &stream));
             });
         })
@@ -661,7 +731,7 @@ impl Module {
                 Parcel::ok(|_| {})
             }
             module::SET_MIC_MUTE => {
-                setup.mic_muted = r.i32()? != 0;
+                setup.mic_muted.store(r.i32()? != 0, Ordering::Relaxed);
                 Parcel::ok(|_| {})
             }
             _ => return None,
@@ -690,14 +760,18 @@ impl HostService for Module {
             | RESET_AUDIO_PATCH
             | RESET_AUDIO_PORT_CONFIG
             | SET_MIC_MUTE => self.change(code, &mut r).ok_or(BAD_VALUE),
-            OPEN_OUTPUT_STREAM => self.open(&mut r).ok_or(BAD_VALUE),
+            OPEN_OUTPUT_STREAM => self.open(&mut r, false).ok_or(BAD_VALUE),
+            OPEN_INPUT_STREAM => self.open(&mut r, true).ok_or(BAD_VALUE),
             GET_AUDIO_PORTS => Parcel::ok(|p| {
                 put_all(p, &PORTS, |p, &port| put_port(p, port));
             }),
-            // Every port is on the one route.
-            GET_AUDIO_ROUTES | GET_AUDIO_ROUTES_FOR_AUDIO_PORT => Parcel::ok(|p| {
-                put_all(p, &[()], |p, ()| put_route(p));
-            }),
+            GET_AUDIO_ROUTES => Parcel::ok(|p| put_routes(p, &ROUTES)),
+            GET_AUDIO_ROUTES_FOR_AUDIO_PORT => {
+                let port = r.i32().ok_or(BAD_VALUE)?;
+                let has = |route: &&(&[i32], i32)| route.0.contains(&port) || route.1 == port;
+                let routes: Vec<_> = ROUTES.iter().filter(has).copied().collect();
+                Parcel::ok(|p| put_routes(p, &routes))
+            }
             GET_AUDIO_PORT_CONFIGS => Parcel::ok(|p| put_all(p, &self.setup().configs, put_config)),
             GET_AUDIO_PATCHES => Parcel::ok(|p| {
                 let setup = self.setup();
@@ -712,7 +786,7 @@ impl HostService for Module {
                 });
             }),
             GET_MIC_MUTE => Parcel::ok(|p| {
-                p.bool(self.setup().mic_muted);
+                p.bool(self.setup().mic_muted.load(Ordering::Relaxed));
             }),
             // What a device may do without.
             GET_TELEPHONY | GET_BLUETOOTH | GET_BLUETOOTH_A2DP | GET_BLUETOOTH_LE
@@ -739,7 +813,7 @@ impl HostService for Module {
             | UPDATE_SCREEN_ROTATION
             | UPDATE_SCREEN_STATE
             | SET_VENDOR_PARAMETERS => Parcel::ok(|_| {}),
-            // Other devices, input, the hardware's own volume, effects on
+            // Other devices, the hardware's own volume, effects on
             // a device, and clocks shared with video.
             1..=PREPARE_TO_DISCONNECT_EXTERNAL_DEVICE => Parcel::unsupported(REFUSAL),
             _ => Err(UNKNOWN_TRANSACTION),
@@ -773,6 +847,42 @@ impl HostService for StreamOut {
             UPDATE_METADATA => Parcel::ok(|_| {}),
             // audioserver sets the volume and the speed itself.
             3..=SELECT_PRESENTATION => Parcel::unsupported(REFUSAL),
+            _ => Err(UNKNOWN_TRANSACTION),
+        }
+    }
+}
+
+/// `IStreamIn`: the open input, but for its sound.
+#[derive(Debug)]
+struct StreamIn {
+    common: Arc<StreamCommon>,
+}
+
+impl HostService for StreamIn {
+    fn descriptor(&self) -> &str {
+        "android.hardware.audio.core.IStreamIn"
+    }
+
+    fn version(&self) -> Option<Version> {
+        Some(VERSION)
+    }
+
+    fn call(&self, code: u32, _data: &[u8], _sender: Sender) -> Result<Parcel, i32> {
+        const GET_STREAM_COMMON: u32 = 1;
+        const GET_ACTIVE_MICROPHONES: u32 = 2;
+        const UPDATE_METADATA: u32 = 7;
+        const SET_HW_GAIN: u32 = 9;
+        match code {
+            GET_STREAM_COMMON => Parcel::ok(|p| {
+                p.service(Arc::clone(&self.common) as Arc<dyn HostService>);
+            }),
+            // Nothing is known of where they are.
+            GET_ACTIVE_MICROPHONES => Parcel::ok(|p| {
+                p.i32(0);
+            }),
+            UPDATE_METADATA => Parcel::ok(|_| {}),
+            // Where it is turned to, and its gain.
+            3..=SET_HW_GAIN => Parcel::unsupported(REFUSAL),
             _ => Err(UNKNOWN_TRANSACTION),
         }
     }
@@ -1025,6 +1135,8 @@ mod tests {
             (MIX_PORT, Some(HANDLE)),
             (DEEP_PORT, Some(HANDLE)),
             (SPEAKER_PORT, None),
+            (INPUT_PORT, Some(HANDLE)),
+            (MIC_PORT, None),
         ] {
             let config = PortConfig {
                 id: 7,
@@ -1034,12 +1146,13 @@ mod tests {
             let data = written(|p| put(p, |p| put_config(p, &config)));
             let mut r = Reader::new(&data);
             let asked = Asked::read(&mut r).unwrap();
+            let (channels, samples) = sound(port);
             let expected = Asked {
                 id: 7,
                 port,
                 rate: Some(48_000),
-                channels: Some(STEREO),
-                format: Some((PCM, FLOAT_32_BIT, String::new())),
+                channels: Some(channels),
+                format: Some((PCM, samples, String::new())),
                 flags: Some(flags(port)),
                 mix,
             };
@@ -1132,7 +1245,7 @@ mod tests {
             ..whole
         };
         assert_eq!(setup.configure(&speaker).unwrap().1.mix, NO_USE);
-        for (id, port) in [(0, 0), (0, 4), (9, MIX_PORT)] {
+        for (id, port) in [(0, 0), (0, 6), (9, MIX_PORT)] {
             assert_eq!(setup.configure(&open_request(id, port)), None);
         }
     }
@@ -1196,10 +1309,10 @@ mod tests {
     }
 
     #[test]
-    fn there_are_two_outputs_and_a_route_to_the_speaker() {
+    fn there_are_two_outputs_an_input_and_their_routes() {
         let module = Module::default();
         let port = |port| written(|p| put(p, |p| put_port(p, port)));
-        let ports = [words(&[0, 3]), port(1), port(2), port(3)].concat();
+        let ports = [words(&[0, 5]), port(1), port(2), port(3), port(4), port(5)].concat();
         assert_eq!(reply(&module, module::GET_AUDIO_PORTS), Ok(ports));
         let get = |number| {
             ask(&module, module::GET_AUDIO_PORT, |p| {
@@ -1210,15 +1323,80 @@ mod tests {
             get(SPEAKER_PORT).into_data(),
             [words(&[0]), port(SPEAKER_PORT)].concat()
         );
-        assert_eq!(exception(&get(4)), EX_ILLEGAL_ARGUMENT);
-        // One route: from two ports, to the speaker, shared.
-        let route = words(&[0, 1, 1, 24, 2, MIX_PORT, DEEP_PORT, SPEAKER_PORT, 0]);
-        for code in [
-            module::GET_AUDIO_ROUTES,
-            module::GET_AUDIO_ROUTES_FOR_AUDIO_PORT,
+        assert_eq!(exception(&get(6)), EX_ILLEGAL_ARGUMENT);
+        // From two ports, to the speaker, shared; and from the microphone.
+        let out = words(&[1, 24, 2, MIX_PORT, DEEP_PORT, SPEAKER_PORT, 0]);
+        let mic = words(&[1, 20, 1, MIC_PORT, INPUT_PORT, 0]);
+        let both = [words(&[0, 2]), out.clone(), mic.clone()].concat();
+        assert_eq!(reply(&module, module::GET_AUDIO_ROUTES), Ok(both));
+        for (port, route) in [
+            (MIX_PORT, &out),
+            (SPEAKER_PORT, &out),
+            (INPUT_PORT, &mic),
+            (MIC_PORT, &mic),
         ] {
-            assert_eq!(reply(&module, code), Ok(route.clone()));
+            let code = module::GET_AUDIO_ROUTES_FOR_AUDIO_PORT;
+            let its = ask(&module, code, |p| {
+                p.i32(port);
+            });
+            assert_eq!(its.into_data(), [&words(&[0, 1]), &route[..]].concat());
         }
+    }
+
+    #[test]
+    fn the_input_records_what_the_microphone_hears() {
+        let module = Module::default();
+        let kernel = Kernel::new();
+        module.attach(&kernel);
+        let (input, mic) = (configure(&module, INPUT_PORT), configure(&module, MIC_PORT));
+        let mix = configure(&module, MIX_PORT);
+        let patch = |sources: &[i32], sinks: &[i32]| Patch {
+            id: 0,
+            sources: sources.to_vec(),
+            sinks: sinks.to_vec(),
+        };
+        let mut setup = module.setup();
+        let made = setup.connect(patch(&[mic], &[input])).unwrap();
+        assert_eq!(setup.frames(&made), microphone::FRAMES);
+        for (source, sink) in [(input, mic), (mix, input), (mic, mix), (mix, mic)] {
+            assert_eq!(setup.connect(patch(&[source], &[sink])), None);
+        }
+        drop(setup);
+        let open = |config| {
+            ask(&module, module::OPEN_INPUT_STREAM, |p| {
+                put(p, |p| {
+                    p.i32(config);
+                    put(p, |p| {
+                        p.i32(0);
+                    });
+                    p.i64(microphone::FRAMES.into());
+                });
+            })
+        };
+        for other in [mix, mic] {
+            assert_eq!(exception(&open(other)), EX_ILLEGAL_ARGUMENT);
+        }
+        let opened = open(input);
+        assert_eq!((exception(&opened), opened.files().len()), (0, 3));
+        let stream = module.setup().streams[&INPUT_PORT].clone();
+        let End::Microphone { muted } = &stream.end else {
+            panic!("the microphone");
+        };
+        ask(&module, module::SET_MIC_MUTE, |p| {
+            p.bool(true);
+        });
+        assert!(muted.load(Ordering::Relaxed));
+        let common = Arc::new(StreamCommon {
+            stream: Arc::clone(&stream),
+            kernel: Arc::downgrade(&kernel),
+        });
+        let input = StreamIn { common };
+        assert_eq!(exception(&input.call(1, &[], SENDER).unwrap()), 0);
+        assert_eq!(reply(&input, 2), Ok(words(&[0, 0])));
+        assert_eq!(exception(&input.call(3, &[], SENDER).unwrap()), -7);
+        assert_eq!(reply(&input, 7), Ok(words(&[0])));
+        assert_eq!(reply(&input, 10), Err(UNKNOWN_TRANSACTION));
+        stream.close(&kernel);
     }
 
     #[test]
@@ -1324,9 +1502,9 @@ mod tests {
             reply(&module, module::GET_SUPPORTED_PLAYBACK_RATE_FACTORS),
             Ok(words(&[0, 1, 20, one, one, one, one]))
         );
-        // connectExternalDevice, openInputStream, getMasterVolume, and
+        // connectExternalDevice, getMasterVolume, and
         // prepareToDisconnectExternalDevice.
-        for code in [6, 14, 23, 41] {
+        for code in [6, 23, 41] {
             let refused = module.call(code, &arguments(|_| {}), SENDER).unwrap();
             assert_eq!(exception(&refused), -7, "{code}");
         }
@@ -1334,7 +1512,11 @@ mod tests {
             assert_eq!(reply(&module, code), Err(UNKNOWN_TRANSACTION));
         }
         // Arguments that end too soon.
-        for code in [module::SET_AUDIO_PATCH, module::OPEN_OUTPUT_STREAM] {
+        for code in [
+            module::SET_AUDIO_PATCH,
+            module::OPEN_OUTPUT_STREAM,
+            module::OPEN_INPUT_STREAM,
+        ] {
             assert_eq!(reply(&module, code), Err(BAD_VALUE));
         }
     }

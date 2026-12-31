@@ -19,7 +19,7 @@ use super::{
     pooled, sel_registerName, selector,
 };
 use crate::bundle;
-use crate::camera::{self, Frame};
+use crate::camera::{Frame, cannot_film};
 use crate::link::Message;
 use crate::port::Right;
 
@@ -212,7 +212,7 @@ pub(super) fn again(number: u32) {
 pub(super) fn want(wanted: bool) {
     if !bundle::is_own() {
         if wanted {
-            camera::cannot_film();
+            cannot_film();
         }
         return;
     }
@@ -228,11 +228,14 @@ pub(super) fn want(wanted: bool) {
 /// The queue it films on: it takes a while to start, which no window waits for.
 fn queue() -> Id {
     static QUEUE: OnceLock<usize> = OnceLock::new();
-    let made = QUEUE.get_or_init(|| {
-        // SAFETY: a C string, and no attributes: one after another.
-        unsafe { dispatch_queue_create(c"budwood.film".as_ptr(), null()) }.addr()
-    });
-    std::ptr::with_exposed_provenance_mut(*made)
+    queue_of(&QUEUE, c"budwood.film")
+}
+
+/// The queue in `made`, with that name, which does one thing after another.
+pub(super) fn queue_of(made: &OnceLock<usize>, name: &CStr) -> Id {
+    // SAFETY: a C string, and no attributes.
+    let make = || unsafe { dispatch_queue_create(name.as_ptr(), null()) }.expose_provenance();
+    std::ptr::with_exposed_provenance_mut(*made.get_or_init(make))
 }
 
 fn soon() {
@@ -255,7 +258,7 @@ unsafe extern "C" fn follow(_: *mut c_void) {
         let wanted = lent().wanted;
         let mut session = SESSION.lock().unwrap_or_else(PoisonError::into_inner);
         match (wanted, *session) {
-            (true, None) if may() => {
+            (true, None) if may(&camera()) => {
                 *session = begin().map(<*mut c_void>::expose_provenance);
                 if session.is_none() {
                     eprintln!("budwood: an app wants to take pictures, and the Mac has no camera");
@@ -273,35 +276,60 @@ unsafe extern "C" fn follow(_: *mut c_void) {
     });
 }
 
-/// Whether the user lets it film. If they have not been asked they are, and what
-/// follows then looks again.
-fn may() -> bool {
+fn camera() -> Device {
+    Device {
+        // SAFETY: a constant of the framework's.
+        media: unsafe { AVMediaTypeVideo },
+        why: "NSCameraUsageDescription",
+        does: "film",
+        setting: "Camera",
+        answered: &ANSWERED,
+    }
+}
+
+/// A device that macOS lets an app use only if the user does.
+pub(super) struct Device {
+    pub(super) media: Id,
+    /// Where the app's `Info.plist` says why it wants it.
+    pub(super) why: &'static str,
+    /// What it does with it, and what macOS's settings call it.
+    pub(super) does: &'static str,
+    pub(super) setting: &'static str,
+    /// What is called once the user has said whether it may.
+    pub(super) answered: &'static Block<unsafe extern "C" fn(Id, bool)>,
+}
+
+/// Whether the user lets the app use `device`. If they have not been asked they
+/// are, and what is called then is to look again.
+pub(super) fn may(device: &Device) -> bool {
     /// `AVAuthorizationStatus`.
     const NOT_ASKED: i64 = 0;
     const MAY: i64 = 3;
-    let why = text("NSCameraUsageDescription");
     let bundle = send!(class(c"NSBundle"), c"mainBundle"; Id);
+    let why = text(device.why);
     if send!(bundle, c"objectForInfoDictionaryKey:", why => Id; Id).is_null() {
         // macOS ends a program that asks and does not say why.
-        eprintln!("budwood: this Mac app is of before it could film. Make it again");
+        eprintln!(
+            "budwood: this Mac app is of before it could {}. Make it again",
+            device.does
+        );
         return false;
     }
-    // SAFETY: a constant of the framework's.
-    let video = unsafe { AVMediaTypeVideo };
-    let device = class(c"AVCaptureDevice");
-    match send!(device, c"authorizationStatusForMediaType:", video => Id; i64) {
+    let devices = class(c"AVCaptureDevice");
+    match send!(devices, c"authorizationStatusForMediaType:", device.media => Id; i64) {
         MAY => return true,
         NOT_ASKED => {
-            let done = (&raw const ANSWERED).cast_mut().cast();
+            let done = std::ptr::from_ref(device.answered).cast_mut().cast();
             send!(
-                device,
+                devices,
                 c"requestAccessForMediaType:completionHandler:",
-                video => Id, done => Id; ()
+                device.media => Id, done => Id; ()
             );
         }
         _ => eprintln!(
-            "budwood: macOS does not let this app film: it can be allowed in System Settings > \
-             Privacy & Security > Camera"
+            "budwood: macOS does not let this app {}: it can be allowed in System Settings > \
+             Privacy & Security > {}",
+            device.does, device.setting
         ),
     }
     false

@@ -63,7 +63,7 @@ See [How it compares](docs/comparison.md) for trade-offs, and
   **SuperTuxKart**, **Mindustry**, **Shattered Pixel Dungeon**, **OpenTTD**,
   **Luanti**, **Freedoom**, **KOReader**, and **AntennaPod**. See the
   [full tested apps list](docs/apps.md).
-- **Not yet supported:** Google Play services, microphone, and Wi-Fi.
+- **Not yet supported:** Google Play services and Wi-Fi.
   Most other apps are untested. See [what works and what does not](docs/status.md).
 
 <div align="center">

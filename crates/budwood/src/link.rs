@@ -221,6 +221,8 @@ messages! {
     );
     /// A picture of the Mac's camera is in that sheet, and how large it is.
     54 Filmed(number: u32, size: (u32, u32));
+    /// The Mac's microphone hears these samples, of 16 bits each.
+    57 Sound(samples: Vec<u8>);
 
     // Android's.
 
@@ -275,6 +277,8 @@ messages! {
     53 Sheet(number: u32);
     /// What was in that sheet was seen, and the next may be put there.
     55 Seen(number: u32);
+    /// Whether this app is to listen with the Mac's microphone.
+    56 Listen(wanted: bool);
     /// The answer to `Start` if the app is open in another process, with this
     /// ID, which shows it. This one is to end.
     49 Elsewhere(pid: u32);

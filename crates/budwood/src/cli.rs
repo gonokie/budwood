@@ -77,6 +77,10 @@ Options:
                        Have Android's cameras see the picture in this file,
                        and not what the Mac's camera does. Only an app that
                        was made a Mac app can use that
+      --microphone <SOUND>
+                       Have Android's microphone hear the sound in this file,
+                       over and over, and not what the Mac's does. Only an app
+                       that was made a Mac app can use that
       --prepare <DIR>  Make an Android root at DIR, for --root. Android's
                        image, of 811 MB, is downloaded from Google, whose
                        terms have to be accepted with --accept-terms, unless
@@ -115,6 +119,8 @@ pub enum Command {
         location: Option<Position>,
         /// The picture Android's cameras see, if not what the Mac's does.
         camera: Option<PathBuf>,
+        /// The sound its microphone hears, if not what the Mac's does.
+        microphone: Option<PathBuf>,
         /// Whether the network was turned off, and so stays off for Android.
         offline: bool,
         /// Whether no program was given, and so Android starts.
@@ -170,6 +176,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
     let mut serves = None;
     let mut location = None;
     let mut camera = None;
+    let mut microphone = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(Command::Help),
@@ -234,6 +241,10 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
             Some("--camera") => {
                 camera = Some(PathBuf::from(args.next().ok_or("--camera needs a value")?));
             }
+            Some("--microphone") => {
+                let sound = args.next().ok_or("--microphone needs a value")?;
+                microphone = Some(PathBuf::from(sound));
+            }
             Some("--vulkan") => {
                 vulkan = Some(PathBuf::from(args.next().ok_or("--vulkan needs a value")?));
             }
@@ -241,6 +252,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
                 let program = args.next().ok_or("missing program")?;
                 let options = (
                     root, sockets, vulkan, window, app, offline, serves, location, camera,
+                    microphone,
                 );
                 return Ok(run(config, options, program, args));
             }
@@ -250,6 +262,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
             _ => {
                 let options = (
                     root, sockets, vulkan, window, app, offline, serves, location, camera,
+                    microphone,
                 );
                 return Ok(run(config, options, arg, args));
             }
@@ -268,7 +281,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
         }
     }
     let options = (
-        root, sockets, vulkan, window, app, offline, serves, location, camera,
+        root, sockets, vulkan, window, app, offline, serves, location, camera, microphone,
     );
     let zygote = ZYGOTE.iter().map(OsString::from);
     let mut command = run(config, options, "/system/bin/app_process64".into(), zygote);
@@ -323,11 +336,12 @@ type Options = (
     Option<u16>,
     Option<Position>,
     Option<PathBuf>,
+    Option<PathBuf>,
 );
 
 fn run(
     config: Config,
-    (root, sockets, vulkan, window, app, offline, serves, location, camera): Options,
+    (root, sockets, vulkan, window, app, offline, serves, location, camera, microphone): Options,
     program: OsString,
     rest: impl Iterator<Item = OsString>,
 ) -> Command {
@@ -343,6 +357,7 @@ fn run(
         serves,
         location,
         camera,
+        microphone,
         boots: false,
         program,
         args,
@@ -538,6 +553,7 @@ mod tests {
             serves: None,
             location: None,
             camera: None,
+            microphone: None,
             boots,
             program,
             args,
@@ -631,6 +647,17 @@ mod tests {
         assert_eq!(camera, Some("a.png".into()));
         let error = parse_strs(&["--camera"]);
         assert_eq!(error, Err("--camera needs a value".into()));
+    }
+
+    #[test]
+    fn a_sound_may_be_what_the_microphone_hears() {
+        let parsed = parse_strs(&["--microphone", "a.wav", "p"]);
+        let Ok(Command::Run { microphone, .. }) = parsed else {
+            panic!("expected Run");
+        };
+        assert_eq!(microphone, Some("a.wav".into()));
+        let error = parse_strs(&["--microphone"]);
+        assert_eq!(error, Err("--microphone needs a value".into()));
     }
 
     #[test]

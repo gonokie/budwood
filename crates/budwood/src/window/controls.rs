@@ -11,11 +11,12 @@ use std::sync::{Arc, OnceLock};
 
 use super::case::Size;
 use super::{
-    ASK, Id, Pixels, Point, Rect, TITLE, Window, app, blink, class, frame, listener, objc_msgSend,
-    photo, pooled, sel_registerName, selector, soon, string, turned,
+    ASK, Id, Pixels, Point, Rect, TITLE, Window, app, blink, board, class, frame, listener,
+    objc_msgSend, photo, pooled, sel_registerName, selector, soon, string, turned, writing,
 };
 use crate::bundle;
 use crate::input::{Button, Input};
+use crate::text::Edit;
 use crate::{mac, text};
 
 #[link(name = "AppKit", kind = "framework")]
@@ -42,6 +43,10 @@ enum Command {
     Sizes,
     OpenFront,
     MakeMacApp,
+    /// Edits the text field that has the keyboard.
+    Edit(Edit),
+    /// Writes the text the Mac has copied into it.
+    Paste,
     /// Has macOS show its emoji.
     Emoji,
     Minimize,
@@ -74,11 +79,15 @@ const fn control(does: Command, name: &'static CStr, key: &'static CStr, with: u
 
 /// The menus' controls. The arrow keys are `NSUpArrowFunctionKey` and those
 /// after it. Those the Simulator has too have its keys.
-const CONTROLS: [Control; 21] = [
+const CONTROLS: [Control; 25] = [
     control(Command::Quit, c"Quit", c"q", 0),
     control(Command::OpenFront, c"Open App in New Window", c"n", 0),
     control(Command::MakeMacApp, c"Make Mac App", c"", 0),
     control(Command::SaveScreen, c"Save Screen", c"s", 0),
+    control(Command::Edit(Edit::Cut), c"Cut", c"x", 0),
+    control(Command::Edit(Edit::Copy), c"Copy", c"c", 0),
+    control(Command::Paste, c"Paste", c"v", 0),
+    control(Command::Edit(Edit::SelectAll), c"Select All", c"a", 0),
     control(Command::CopyScreen, c"Copy Screen", c"c", SHIFT),
     control(Command::Emoji, c"Emoji & Symbols", c" ", CONTROL),
     control(Command::TurnLeft, c"Rotate Left", c"\u{f702}", 0),
@@ -121,7 +130,7 @@ impl Command {
             Self::MakeMacApp => app::is_shown().is_some(),
             Self::SaveScreen | Self::CopyScreen => app::is_shown().unwrap_or(true),
             // Without a text field there is nothing to write them in.
-            Self::Emoji => text::is_wanted(),
+            Self::Emoji | Self::Paste | Self::Edit(Edit::Cut) => text::is_wanted(),
             Self::TurnLeft | Self::TurnRight => {
                 app::can_rotate().unwrap_or_else(|| ASK.get().is_some())
             }
@@ -137,6 +146,8 @@ impl Command {
             self,
             Self::Quit
                 | Self::MakeMacApp
+                | Self::Edit(_)
+                | Self::Paste
                 | Self::Emoji
                 | Self::Minimize
                 | Self::Float
@@ -156,7 +167,7 @@ const SIZE_ORDER: [Size; 3] = [Size::Small, Size::Medium, Size::Large];
 const MENUS: [(&CStr, usize); 6] = [
     (TITLE, 1),
     (c"File", 4),
-    (c"Edit", 6),
+    (c"Edit", 10),
     (c"Device", CONTROLS.len() - 6),
     (c"View", CONTROLS.len() - 2),
     (WINDOW, CONTROLS.len()),
@@ -274,6 +285,17 @@ fn act(command: Command, sender: Id) {
         Command::Sizes => offer_sizes(sender),
         Command::OpenFront => app::open_front(),
         Command::MakeMacApp => app::make_mac_app(),
+        Command::Edit(edit) => inputs.edit(edit),
+        Command::Paste => match board::text_to_paste() {
+            Ok(text) => {
+                let view = send!(key_window(), c"firstResponder"; Id);
+                writing::paste(view, text);
+            }
+            Err(why) => {
+                eprintln!("budwood: cannot paste: {why}");
+                beep();
+            }
+        },
         Command::Emoji => {
             let app = send!(class(c"NSApplication"), c"sharedApplication"; Id);
             send!(app, c"orderFrontCharacterPalette:", sender => Id; ());
@@ -352,7 +374,16 @@ fn tag_of(command: Command) -> i64 {
 
 /// Gives the app its menus, and `window` its buttons.
 pub(super) fn add(app: Id, window: Id) {
-    let target = listener(c"BudwoodControls", &[(c"acts:", acts)]);
+    let target = listener(
+        c"BudwoodControls",
+        &[
+            (c"acts:", acts),
+            (c"cut:", acts),
+            (c"copy:", acts),
+            (c"paste:", acts),
+            (c"selectAll:", acts),
+        ],
+    );
     let asks = selector(c"validateMenuItem:");
     let offers = offers as *const c_void;
     // SAFETY: the method takes an object and returns whether, as its type says.
@@ -378,6 +409,15 @@ fn add_item(menu: Id, control: &Control, target: Id, action: Id) {
     let name = match control.does {
         Command::TurnRight if app::is_alone() => ROTATE,
         _ => control.name,
+    };
+    // macOS knows these by their actions: only what it knows for pasting may read
+    // the clipboard without a question.
+    let action = match control.does {
+        Command::Edit(Edit::Cut) => selector(c"cut:"),
+        Command::Edit(Edit::Copy) => selector(c"copy:"),
+        Command::Edit(Edit::SelectAll) => selector(c"selectAll:"),
+        Command::Paste => selector(c"paste:"),
+        _ => action,
     };
     let item = send!(
         menu,

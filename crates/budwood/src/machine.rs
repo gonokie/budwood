@@ -51,6 +51,7 @@ use lx::vendor::Vendor;
 use lx::wait::Waiter;
 
 use crate::bpfloader::PERMISSIONS;
+use crate::clipboard;
 use crate::init::{Request, Services};
 use crate::lmkd::{Apps, Pressure, Victim};
 use crate::names::{self, Names};
@@ -361,6 +362,7 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     }
     if !launch.inputs.is_empty() {
         text::follow(|interface, codes, ear| kernel.overhear_binder(interface, codes, ear));
+        clipboard::follow(|interface, codes, ear| kernel.overhear_binder(interface, codes, ear));
     }
     for (name, service) in &launch.binder_services {
         kernel.serve_binder(name, Arc::clone(service));

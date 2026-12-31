@@ -31,6 +31,8 @@ const CONNECTION: &str = "com.android.internal.inputmethod.IRemoteInputConnectio
 const SET_COMPOSING: u32 = 7;
 const COMMIT: u32 = 10;
 
+const PERFORM_CONTEXT_MENU_ACTION: u32 = 16;
+
 /// How long a binder is in a parcel, with its stability.
 const BINDER: usize = 24 + 4;
 
@@ -41,6 +43,30 @@ pub enum Text {
     Composing(String),
     /// This is, and takes its place too.
     Done(String),
+}
+
+/// What the Edit menu has a text field do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edit {
+    /// Copies what is selected, and deletes it.
+    Cut,
+    /// Copies what is selected.
+    Copy,
+    /// Selects all there is.
+    SelectAll,
+}
+
+impl Edit {
+    pub(crate) const ALL: [Self; 3] = [Self::Cut, Self::Copy, Self::SelectAll];
+
+    /// Android's number for it: `R.id.cut`, `R.id.copy` and `R.id.selectAll`.
+    fn id(self) -> i32 {
+        match self {
+            Self::Cut => 0x0102_0020,
+            Self::Copy => 0x0102_0021,
+            Self::SelectAll => 0x0102_001f,
+        }
+    }
 }
 
 /// The text field that has Android's keyboard.
@@ -84,6 +110,17 @@ pub(crate) fn write(text: &Text) {
     }
 }
 
+/// Has the text field that has the keyboard do `edit`. Whether one has.
+pub(crate) fn edit(edit: Edit) -> bool {
+    FIELD.get().is_some_and(|field| {
+        field.call(|session| {
+            let mut call = begin(session);
+            call.i32(edit.id());
+            (PERFORM_CONTEXT_MENU_ACTION, call)
+        })
+    })
+}
+
 /// Whether a text field has the keyboard.
 pub(crate) fn is_wanted() -> bool {
     WANTED.load(Ordering::Relaxed)
@@ -107,6 +144,12 @@ impl Field {
 
     /// Writes `text` into it. Whether there is one.
     fn write(&self, text: &Text) -> bool {
+        self.call(|session| call(session, text))
+    }
+
+    /// Makes the call to it that `makes` gives for its session, with its code.
+    /// Whether there is one.
+    fn call(&self, makes: impl FnOnce(i32) -> (u32, Parcel)) -> bool {
         // Not with it locked: a call that is heard holds the device's lock.
         let State {
             connection,
@@ -115,11 +158,19 @@ impl Field {
         let Some(connection) = connection else {
             return false;
         };
-        let (code, call) = call(session, text);
+        let (code, call) = makes(session);
         let callbacks = lock(&self.callbacks).clone();
         callbacks.send(vec![(connection, code, call)], &[]);
         true
     }
+}
+
+/// A call to the connection, in `session`.
+fn begin(session: i32) -> Parcel {
+    let mut call = Parcel::new();
+    // The header is there.
+    call.interface_token(CONNECTION).i32(1).i32(session);
+    call
 }
 
 /// The call that writes `text` in `session`, and its code.
@@ -128,16 +179,9 @@ fn call(session: i32, text: &Text) -> (u32, Parcel) {
         Text::Composing(text) => (SET_COMPOSING, text),
         Text::Done(text) => (COMMIT, text),
     };
-    let mut call = Parcel::new();
-    // The header is there, and so is the text, which has no style. The cursor
-    // goes after it.
-    call.interface_token(CONNECTION)
-        .i32(1)
-        .i32(session)
-        .i32(1)
-        .i32(1)
-        .string8(Some(text))
-        .i32(1);
+    let mut call = begin(session);
+    // The text is there, and has no style. The cursor goes after it.
+    call.i32(1).i32(1).string8(Some(text)).i32(1);
     (code, call)
 }
 

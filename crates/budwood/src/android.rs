@@ -49,8 +49,9 @@ const DEVICE_PROPERTIES: &[(&str, &str)] = &[
     // Of Android's two ways to find what decodes sound and video, the one its
     // own decoders are found by.
     ("media.c2.hal.selection", "aidl"),
-    // It has no camera service, which apps would wait for without end.
-    ("config.disable_cameraservice", "true"),
+    // What videos its cameras make: Android looks for it from the directory it
+    // is in, and finds files of budwood's by their whole paths only.
+    ("media.settings.xml", crate::camera::PROFILES_PATH),
     // Its processor runs 64-bit programs only, so of ART's two compilers it
     // has this one; `artd` takes the other unless told.
     ("dalvik.vm.dex2oat64.enabled", "true"),
@@ -191,7 +192,10 @@ pub const FEATURES_PATH: &[u8] = b"/vendor/etc/permissions";
 /// (`handheld_core_hardware.xml`). Android starts the services of these alone:
 /// the launcher crashes with no widgets, and games made with SDL with no USB
 /// service, though there are no devices.
-const FEATURES: [&str; 12] = [
+const FEATURES: [&str; 15] = [
+    "android.hardware.camera",
+    "android.hardware.camera.any",
+    "android.hardware.camera.front",
     "android.hardware.location",
     "android.hardware.location.gps",
     "android.hardware.screen.landscape",
@@ -1074,7 +1078,7 @@ mod tests {
         let xml = std::fs::read_to_string(features.host().join("budwood.xml")).unwrap();
         let lines: Vec<&str> = xml.lines().collect();
         assert_eq!(lines.len(), 2 + FEATURES.len());
-        assert_eq!((lines[0], lines[13]), ("<permissions>", "</permissions>"));
+        assert_eq!((lines[0], lines[16]), ("<permissions>", "</permissions>"));
         let widgets = "    <feature name=\"android.software.app_widgets\" />";
         assert!(lines.contains(&widgets));
         std::fs::create_dir_all(root.host().join("vendor/etc/permissions")).unwrap();
@@ -1608,7 +1612,6 @@ mod tests {
         let get = |name: &str| props.get(name).map(String::as_str);
         assert_eq!(get("dalvik.vm.heapgrowthlimit"), Some("256m"));
         assert_eq!(get("qemu.hw.mainkeys"), Some("0"), "no buttons");
-        assert_eq!(get("config.disable_cameraservice"), Some("true"));
         assert_eq!(get("dalvik.vm.dex2oat64.enabled"), Some("true"));
         assert_eq!(get("dalvik.vm.heapsize"), Some("1g"));
         for (mib, growth, utilization) in [

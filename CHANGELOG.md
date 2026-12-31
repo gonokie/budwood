@@ -19,6 +19,12 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
   others, and lasts only while an app of Android's wants to know.
   `--location 48.8584,2.2945` tells Android a place of your choice instead
   ([#595](https://github.com/gonokie/budwood/issues/595)).
+- Android has a camera on its back and one that faces you, for photos and for
+  apps that look through it. Both see what the Mac's camera does, in an app that
+  was made a Mac app, once Android and macOS have asked you.
+  `--camera picture.png` has them see a picture instead. Videos with sound need a
+  microphone, which Android does not have yet
+  ([#595](https://github.com/gonokie/budwood/issues/595)).
 
 ### Changed
 

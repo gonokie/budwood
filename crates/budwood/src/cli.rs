@@ -73,6 +73,10 @@ Options:
                        Tell Android that it is there, such as 48.8584,2.2945,
                        and not ask macOS where the Mac is. Only an app that
                        was made a Mac app can ask macOS
+      --camera <PICTURE>
+                       Have Android's cameras see the picture in this file,
+                       and not what the Mac's camera does. Only an app that
+                       was made a Mac app can use that
       --prepare <DIR>  Make an Android root at DIR, for --root. Android's
                        image, of 811 MB, is downloaded from Google, whose
                        terms have to be accepted with --accept-terms, unless
@@ -85,6 +89,10 @@ if budwood itself fails.";
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "there is one, and mostly the largest"
+)]
 pub enum Command {
     /// Run a program.
     Run {
@@ -105,6 +113,8 @@ pub enum Command {
         serves: Option<u16>,
         /// Where Android is told that it is, if not where macOS says.
         location: Option<Position>,
+        /// The picture Android's cameras see, if not what the Mac's does.
+        camera: Option<PathBuf>,
         /// Whether the network was turned off, and so stays off for Android.
         offline: bool,
         /// Whether no program was given, and so Android starts.
@@ -159,6 +169,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
     let mut offline = false;
     let mut serves = None;
     let mut location = None;
+    let mut camera = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(Command::Help),
@@ -220,13 +231,16 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
                     format!("invalid --location value {}", value.to_string_lossy())
                 })?);
             }
+            Some("--camera") => {
+                camera = Some(PathBuf::from(args.next().ok_or("--camera needs a value")?));
+            }
             Some("--vulkan") => {
                 vulkan = Some(PathBuf::from(args.next().ok_or("--vulkan needs a value")?));
             }
             Some("--") => {
                 let program = args.next().ok_or("missing program")?;
                 let options = (
-                    root, sockets, vulkan, window, app, offline, serves, location,
+                    root, sockets, vulkan, window, app, offline, serves, location, camera,
                 );
                 return Ok(run(config, options, program, args));
             }
@@ -235,7 +249,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
             }
             _ => {
                 let options = (
-                    root, sockets, vulkan, window, app, offline, serves, location,
+                    root, sockets, vulkan, window, app, offline, serves, location, camera,
                 );
                 return Ok(run(config, options, arg, args));
             }
@@ -254,7 +268,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
         }
     }
     let options = (
-        root, sockets, vulkan, window, app, offline, serves, location,
+        root, sockets, vulkan, window, app, offline, serves, location, camera,
     );
     let zygote = ZYGOTE.iter().map(OsString::from);
     let mut command = run(config, options, "/system/bin/app_process64".into(), zygote);
@@ -308,11 +322,12 @@ type Options = (
     bool,
     Option<u16>,
     Option<Position>,
+    Option<PathBuf>,
 );
 
 fn run(
     config: Config,
-    (root, sockets, vulkan, window, app, offline, serves, location): Options,
+    (root, sockets, vulkan, window, app, offline, serves, location, camera): Options,
     program: OsString,
     rest: impl Iterator<Item = OsString>,
 ) -> Command {
@@ -327,6 +342,7 @@ fn run(
         offline,
         serves,
         location,
+        camera,
         boots: false,
         program,
         args,
@@ -521,6 +537,7 @@ mod tests {
             offline,
             serves: None,
             location: None,
+            camera: None,
             boots,
             program,
             args,
@@ -603,6 +620,17 @@ mod tests {
         ] {
             assert_eq!(parse_strs(args), Err(why.into()));
         }
+    }
+
+    #[test]
+    fn a_picture_may_be_what_the_cameras_see() {
+        let parsed = parse_strs(&["--camera", "a.png", "p"]);
+        let Ok(Command::Run { camera, .. }) = parsed else {
+            panic!("expected Run");
+        };
+        assert_eq!(camera, Some("a.png".into()));
+        let error = parse_strs(&["--camera"]);
+        assert_eq!(error, Err("--camera needs a value".into()));
     }
 
     #[test]

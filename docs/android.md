@@ -69,6 +69,10 @@ starts, which is not seen itself. Closing the window quits the app.
 - **Where the Mac is**, an app that you [made a Mac app](#make-a-mac-app-of-it) can
   know. Android asks you first, and then macOS does, once for each Mac app. For
   others, `--location 48.8584,2.2945` tells Android a place as it starts.
+- **The camera** is the Mac's, for an app that you made a Mac app. Android and
+  macOS both ask you, as for the place. A phone's cameras stand upright, so apps
+  see the middle of the Mac's wide picture. For others, `--camera picture.png` has
+  Android's cameras see that picture.
 - **Links** to web pages open in the Mac's browser, one for each click or key in
   an app, within ten seconds of it. Others open in Android's, over the app.
 - **Signing in** opens the page in the Mac's browser too, if its address says that

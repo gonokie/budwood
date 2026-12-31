@@ -174,10 +174,12 @@ mod block;
 mod case;
 mod controls;
 pub(crate) mod far;
+pub(crate) mod film;
 mod frame;
 pub(crate) mod gpu;
 mod lender;
 mod notify;
+pub(crate) mod photo;
 mod place;
 mod signs;
 mod spin;
@@ -267,10 +269,17 @@ impl Buffer {
 
 impl Surface {
     fn new(width: usize, height: usize) -> Option<Self> {
+        let surface = Self::of((width, height), 4, RGBA)?;
+        surface.color(false);
+        Some(surface)
+    }
+
+    /// One whose pixels have `element` bytes, of `format`.
+    fn of((width, height): (usize, usize), element: i64, format: i64) -> Option<Self> {
         let number =
             |value: i64| send!(class(c"NSNumber"), c"numberWithLongLong:", value => i64; Id);
         let side = |side: usize| i64::try_from(side).ok().map(number);
-        let values = [side(width)?, side(height)?, number(4), number(RGBA)];
+        let values = [side(width)?, side(height)?, number(element), number(format)];
         // SAFETY: constants of the framework's, set when it is loaded.
         let width = unsafe { kIOSurfaceWidth };
         // SAFETY: as above.
@@ -290,9 +299,7 @@ impl Surface {
         );
         // SAFETY: a dictionary is a `CFDictionaryRef` too.
         let surface = unsafe { IOSurfaceCreate(properties) };
-        let surface = (!surface.is_null()).then_some(Self(surface))?;
-        surface.color(false);
-        Some(surface)
+        (!surface.is_null()).then_some(Self(surface))
     }
 
     /// Says that its colours are Display P3's, if `wide`, or sRGB's. Otherwise

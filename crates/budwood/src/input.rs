@@ -26,6 +26,7 @@ use lx::input::{ABS_MT_SLOT, Axis, Description, Device, Event, kind};
 use lx::kernel::Kernel;
 
 use crate::layout::{self, Layout};
+use crate::text::{self, Text};
 
 /// Where Android looks for input devices.
 pub const DIRECTORY: &str = "/dev/input";
@@ -251,6 +252,10 @@ pub trait Input: std::fmt::Debug + Send + Sync {
 
     /// The Mac's keys type what `layout` has from now on.
     fn types(&self, layout: Layout);
+
+    /// macOS writes `text` into the text field that has the keyboard, if one
+    /// has.
+    fn write(&self, text: &Text);
 
     /// The finger touches `x`, `y`, or moves there, and no other does.
     fn touch(&self, x: i32, y: i32) {
@@ -619,6 +624,11 @@ impl Input for Inputs {
         let keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         KEYS.iter()
             .any(|&(mac, key)| mac == code && keys.down.contains_key(&key))
+    }
+
+    fn write(&self, text: &Text) {
+        // There is one, whichever display it is on.
+        text::write(text);
     }
 
     fn types(&self, layout: Layout) {

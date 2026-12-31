@@ -58,6 +58,7 @@ use crate::priority;
 use crate::properties::PropertyService;
 use crate::scheduler::{Ready, Scheduler, ThreadContext};
 use crate::shim;
+use crate::text;
 
 /// How to run the program.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -355,6 +356,9 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     }
     for (path, service) in &launch.connection_services {
         kernel.serve_streams(path, Arc::clone(service));
+    }
+    if !launch.inputs.is_empty() {
+        text::follow(|interface, codes, ear| kernel.overhear_binder(interface, codes, ear));
     }
     for (name, service) in &launch.binder_services {
         kernel.serve_binder(name, Arc::clone(service));

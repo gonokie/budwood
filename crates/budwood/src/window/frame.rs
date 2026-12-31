@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
     DEACTIVATED, Id, Point, Rect, STYLE, TURNED, around, at_once, class, event, fit, objc_msgSend,
-    sel_registerName, spin, string, turned,
+    sel_registerName, spin, string, turned, writing,
 };
 use crate::input::{Button, Input};
 use crate::turn::Turn;
@@ -173,7 +173,8 @@ pub(super) fn view(content: Id) -> Id {
 
 /// A new view of Android's screen in `content`, which hears of the mouse.
 pub(super) fn screen(content: Id) -> Id {
-    let screen = view(content);
+    let screen = send!(writing::view_class(), c"new"; Id);
+    send!(content, c"addSubview:", screen => Id; ());
     follow_mouse(screen);
     screen
 }

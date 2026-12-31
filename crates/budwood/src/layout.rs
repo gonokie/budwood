@@ -398,6 +398,23 @@ pub fn map(layout: &Layout, generic: &str) -> String {
     map + &own
 }
 
+/// Whether the Mac's keys go to an input method, and not only to a layout.
+pub(crate) fn is_method() -> bool {
+    // SAFETY: it returns an input source to let go of, or null.
+    let source = Owned(unsafe { TISCopyCurrentKeyboardInputSource() });
+    if source.0.is_null() {
+        return false;
+    }
+    // SAFETY: a constant of the framework's, set when it is loaded.
+    let key = unsafe { kTISPropertyInputSourceType };
+    // SAFETY: this is an input source.
+    let kind = unsafe { TISGetInputSourceProperty(source.0, key) };
+    // SAFETY: as above.
+    let layout = unsafe { kTISTypeKeyboardLayout };
+    // SAFETY: both are strings, if there is one.
+    !kind.is_null() && unsafe { CFEqual(kind, layout) } == 0
+}
+
 /// Something of Core Foundation's to let go of, or null.
 #[derive(Debug)]
 struct Owned(*const c_void);
@@ -424,6 +441,10 @@ impl Drop for Owned {
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
     static kTISPropertyUnicodeKeyLayoutData: *const c_void;
+    static kTISPropertyInputSourceType: *const c_void;
+    static kTISTypeKeyboardLayout: *const c_void;
+    fn TISCopyCurrentKeyboardInputSource() -> *const c_void;
+    fn CFEqual(one: *const c_void, other: *const c_void) -> u8;
     fn TISCopyCurrentKeyboardLayoutInputSource() -> *const c_void;
     fn TISGetInputSourceProperty(source: *const c_void, key: *const c_void) -> *const c_void;
     fn LMGetKbdType() -> u8;

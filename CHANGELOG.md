@@ -9,6 +9,11 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Changed
 
+- macOS's input methods, as for Chinese, Japanese and Korean, write into
+  Android's text fields, with what is not finished shown there, and so do its
+  emoji: Edit > Emoji & Symbols. Where Android has no text field, as in a game,
+  the keys stay keys
+  ([#596](https://github.com/gonokie/budwood/issues/596)).
 - The keys type in Android what the Mac's keyboard layout says, such as a
   French, German or Russian one, with its dead keys and what Option types. It
   may be switched while Android runs. Quit budwood and the Android apps before

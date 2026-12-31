@@ -54,6 +54,11 @@ starts, which is not seen itself. Closing the window quits the app.
   it. **Escape** is Back. So is a button in the title bar, which is there while a
   page or another screen covers the app's first. Many apps quit if they are told
   to go back from that.
+- **A right-click**, or a click with Control, opens the menu of a text or a web
+  page.
+- **The keys** type what the Mac's keyboard layout says. Input methods, as for
+  Chinese, Japanese and Korean, write into Android's text fields, and so do
+  macOS's emoji, in Edit > Emoji & Symbols.
 - **Links** to web pages open in the Mac's browser, one for each click or key in
   an app, within ten seconds of it. Others open in Android's, over the app, and
   so do pages that look like ones to sign in at, which have to lead back to it.

@@ -29,6 +29,7 @@ use crate::permissions::Permission;
 use crate::port::Named;
 use crate::scene::Screen;
 use crate::serving;
+use crate::text::{self, Text};
 use crate::turn::Turn;
 
 /// How long a budwood that was started may take to listen, and how long to
@@ -260,6 +261,13 @@ impl Input for Far {
         self.say(Message::Types { typed });
     }
 
+    fn write(&self, text: &Text) {
+        self.say(match text.clone() {
+            Text::Composing(text) => Message::Composing { text },
+            Text::Done(text) => Message::Done { text },
+        });
+    }
+
     fn release(&self) {
         let touched = self.touched.swap(false, Ordering::Relaxed);
         let keys = std::mem::take(&mut *lock(&self.keys));
@@ -346,6 +354,7 @@ impl Shows {
             Message::Refused { why } => return Err(why),
             Message::Up {} => (self.on_up)(),
             Message::Lit { on } => LIT.store(on, Ordering::Relaxed),
+            Message::Writes { is } => text::want(is),
             Message::Opens { asked, known } => {
                 if let Some(Waits::Opens(on_launcher)) = far.answered(asked) {
                     let launcher = |(package, class)| Launcher { package, class };

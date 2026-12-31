@@ -199,6 +199,10 @@ messages! {
     37 MouseReleased();
     /// The mouse has left.
     38 MouseGone();
+    /// macOS writes this into the text field, and has not finished.
+    39 Composing(text: String);
+    /// It has.
+    40 Done(text: String);
 
     // Android's.
 
@@ -232,6 +236,8 @@ messages! {
     31 Permitted(asked: u32, why: Option<String>);
     /// Whether something covers the app's first activity.
     32 Covered(is: bool);
+    /// Whether a text field has the keyboard.
+    41 Writes(is: bool);
     /// The answer to `Remove`: why it was not, if it was not.
     33 Removed(asked: u32, why: Option<String>);
 }

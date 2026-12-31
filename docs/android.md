@@ -127,7 +127,8 @@ have all of these:
 | Small, Medium, Large: the size of apps' windows | Command-1, Command-2, Command-3 |
 | Open App in New Window: the app in front, by itself | Command-N |
 | Make Mac App, of the app whose window is in front | |
-| Save Screen, or an app's, on the desktop | Command-S |
+| Save Screen, or an app's, where macOS saves its screenshots | Command-S |
+| Copy Screen, or an app's, to paste in a Mac app | Shift-Command-C |
 | Show Frame: the phone, or the screen alone | Command-B |
 | Minimize | Command-M |
 | Float on Top: the window stays over those of other Mac apps | |

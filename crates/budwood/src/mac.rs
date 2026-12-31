@@ -214,21 +214,64 @@ fn language() -> Option<String> {
     }
     // SAFETY: it has a first one, a string that it holds.
     let first = unsafe { CFArrayGetValueAtIndex(languages.0, 0) };
-    let mut name = [0; 64];
-    // SAFETY: the buffer is as long as said.
-    if unsafe { CFStringGetCString(first, name.as_mut_ptr(), 64, UTF_8) } == 0 {
+    text(first)
+}
+
+/// The directory where macOS saves its own screenshots, if the user chose one
+/// that is there.
+pub(crate) fn screenshots() -> Option<PathBuf> {
+    let app = new_string(c"com.apple.screencapture");
+    // Others may have changed it since.
+    // SAFETY: a string.
+    unsafe { CFPreferencesAppSynchronize(app.0) };
+    // The second is also for films, and was the only one in earlier versions.
+    let names = [c"location-screenshot", c"location"];
+    let mut chosen = names.into_iter().filter_map(|name| {
+        let name = new_string(name);
+        // SAFETY: both are strings, and it returns something to let go of, or
+        // null.
+        let value = Owned(unsafe { CFPreferencesCopyAppValue(name.0, app.0) });
+        from_home(&text(value.0)?, std::env::home_dir())
+    });
+    chosen.find(|directory| directory.is_dir())
+}
+
+/// The directory `path`, which may start with a `~` for `home`.
+fn from_home(path: &str, home: Option<PathBuf>) -> Option<PathBuf> {
+    let path = Path::new(path);
+    let path = match path.strip_prefix("~") {
+        Ok(rest) => home?.join(rest),
+        Err(_) => path.to_owned(),
+    };
+    path.is_absolute().then_some(path)
+}
+
+/// What `value` says, if it is a string, and of a path's length at most.
+fn text(value: *const c_void) -> Option<String> {
+    const LONGEST: usize = 1024;
+    // SAFETY: it takes nothing.
+    let strings = unsafe { CFStringGetTypeID() };
+    // SAFETY: something of Core Foundation's, if it is not null.
+    let is_text = !value.is_null() && unsafe { CFGetTypeID(value) } == strings;
+    let mut bytes = [0; LONGEST];
+    let size = LONGEST.cast_signed();
+    // SAFETY: a string, and the buffer is as long as said.
+    if !is_text || unsafe { CFStringGetCString(value, bytes.as_mut_ptr(), size, UTF_8) } == 0 {
         return None;
     }
     // SAFETY: a C string was written there.
-    let name = unsafe { CStr::from_ptr(name.as_ptr()) };
-    name.to_str().ok().map(str::to_owned)
+    let text = unsafe { CStr::from_ptr(bytes.as_ptr()) };
+    text.to_str().ok().map(str::to_owned)
+}
+
+fn new_string(text: &CStr) -> Owned {
+    // SAFETY: a C string, and it returns one to let go of, or null.
+    Owned(unsafe { CFStringCreateWithCString(ptr::null(), text.as_ptr(), UTF_8) })
 }
 
 /// Whether the Mac is dark, as it may be only at night.
 fn is_dark() -> bool {
-    let name = c"AppleInterfaceStyle".as_ptr();
-    // SAFETY: a C string, and it returns one to let go of, or null.
-    let name = Owned(unsafe { CFStringCreateWithCString(ptr::null(), name, UTF_8) });
+    let name = new_string(c"AppleInterfaceStyle");
     // SAFETY: a constant of the framework's, set when it is loaded.
     let any = unsafe { kCFPreferencesAnyApplication };
     // SAFETY: both are strings, and it returns something to let go of, or null.
@@ -254,6 +297,9 @@ unsafe extern "C" {
         string: *const c_char,
         encoding: u32,
     ) -> *const c_void;
+    fn CFGetTypeID(object: *const c_void) -> usize;
+    fn CFStringGetTypeID() -> usize;
+    fn CFPreferencesAppSynchronize(app: *const c_void) -> u8;
     fn CFPreferencesCopyAppValue(key: *const c_void, app: *const c_void) -> *const c_void;
 }
 
@@ -285,6 +331,27 @@ mod tests {
             (service, code, interface, says)
         });
         read.collect()
+    }
+
+    #[test]
+    fn a_directory_may_be_in_the_users_own() {
+        let at = |path| from_home(path, Some("/Users/a".into()));
+        assert_eq!(at("~/b c"), Some("/Users/a/b c".into()));
+        assert_eq!(at("~"), Some("/Users/a".into()));
+        assert_eq!(at("/tmp"), Some("/tmp".into()));
+        assert_eq!((at("b"), at(""), at("~other/b")), (None, None, None));
+        assert_eq!(from_home("~/b", None), None);
+    }
+
+    #[test]
+    fn only_text_is_read() {
+        assert_eq!(text(new_string(c"~/b").0).as_deref(), Some("~/b"));
+        assert_eq!(text(ptr::null()), None);
+        let long = std::ffi::CString::new("a".repeat(2000)).unwrap();
+        assert_eq!(text(new_string(&long).0), None);
+        // SAFETY: it returns an array to let go of, or null.
+        let array = Owned(unsafe { CFLocaleCopyPreferredLanguages() });
+        assert_eq!(text(array.0), None);
     }
 
     #[test]

@@ -9,6 +9,9 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Changed
 
+- Copy Screen, in the Edit menu, copies a picture of the app or the phone. Save
+  Screen saves one where macOS saves its own screenshots, and both blink only
+  once that worked ([#597](https://github.com/gonokie/budwood/issues/597)).
 - There is a Window menu, with Minimize and Float on Top, and the menus offer
   only what does something now. An app that is opened twice comes to the front,
   where a second window took it from the first. A window that waits says for

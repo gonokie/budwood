@@ -22,6 +22,7 @@ use lx::gralloc::format::IMPLEMENTATION_DEFINED;
 use lx::shared::HostMapping;
 
 use crate::displays::FIRST_STACK;
+use crate::gamut::{half, tens};
 use crate::priority;
 use crate::turn::Turn;
 use crate::video::{BLOCK, Colors};
@@ -67,6 +68,9 @@ const ROT_90: i32 = 4;
 pub(crate) const RGBA_8888: i32 = 1;
 const RGBX_8888: i32 = 2;
 const RGB_565: i32 = 4;
+/// `HAL_PIXEL_FORMAT_RGBA_FP16` and `HAL_PIXEL_FORMAT_RGBA_1010102`.
+const RGBA_FP16: i32 = 0x16;
+const RGBA_1010102: i32 = 0x2b;
 
 /// A layer deeper than this is not shown, nor one in a loop.
 const MAX_DEPTH: u32 = 50;
@@ -159,6 +163,14 @@ impl Frame {
             matches!(&item.paint, Paint::Picture { picture, .. }
                 if matches!(picture.layout, Layout::Video(_)))
         })
+    }
+
+    /// Whether something that may have colours sRGB has not is seen on a display
+    /// of `size`.
+    pub(crate) fn is_wide(&self, size: (usize, usize)) -> bool {
+        self.seen(size).iter().any(
+            |item| matches!(&item.paint, Paint::Picture { colors, .. } if colors.gamut.is_wide()),
+        )
     }
 
     /// What is to be drawn of it on a display of `size`, from the back to the
@@ -455,6 +467,10 @@ enum Layout {
     Wide,
     /// Of 16 bits, `RGB_565`.
     Small,
+    /// Of 16 bits a channel, `RGBA_FP16`.
+    Halves,
+    /// Of 10 bits a channel, `RGBA_1010102`.
+    Tens,
     /// As a video decoder gives them: how bright, how blue and how red.
     Video([Samples; 3]),
 }
@@ -476,13 +492,18 @@ impl Picture {
         let layout = match buffer.descriptor.format {
             RGBA_8888 | RGBX_8888 => Layout::Wide,
             RGB_565 => Layout::Small,
+            RGBA_FP16 => Layout::Halves,
+            RGBA_1010102 => Layout::Tens,
             // As gralloc chose: `RGBA_8888` if not as a video's.
             IMPLEMENTATION_DEFINED => buffer.video().map_or(Layout::Wide, Layout::Video),
             _ => Layout::Video(buffer.video()?),
         };
         let format = buffer.descriptor.format;
-        let alpha =
-            format == RGBA_8888 || format == IMPLEMENTATION_DEFINED && layout == Layout::Wide;
+        let alpha = match layout {
+            Layout::Wide => format != RGBX_8888,
+            Layout::Halves | Layout::Tens => true,
+            Layout::Small | Layout::Video(_) => false,
+        };
         let side = |n: i32| usize::try_from(n).ok();
         let picture = Self {
             width: side(buffer.descriptor.width)?,
@@ -496,7 +517,8 @@ impl Picture {
         // Every row is in the mapping: `row` relies on it.
         let size = picture.stride.checked_mul(picture.height)?;
         let size = match layout {
-            Layout::Wide => size.checked_mul(4)?,
+            Layout::Wide | Layout::Tens => size.checked_mul(4)?,
+            Layout::Halves => size.checked_mul(8)?,
             Layout::Small => size.checked_mul(2)?,
             Layout::Video(parts) => {
                 let mut end = 0;
@@ -519,6 +541,8 @@ impl Picture {
         let (kind, parts) = match self.layout {
             Layout::Wide => (1, [0; 9]),
             Layout::Small => (2, [0; 9]),
+            Layout::Halves => (4, [0; 9]),
+            Layout::Tens => (5, [0; 9]),
             Layout::Video(parts) => {
                 let mut all = [0; 9];
                 for (to, part) in all.as_chunks_mut::<3>().0.iter_mut().zip(parts) {
@@ -536,6 +560,7 @@ impl Picture {
             stride: number(self.stride),
             parts,
             colors: colors.parts(),
+            gamut: colors.gamut.bits(),
         }
     }
 
@@ -592,9 +617,18 @@ impl Picture {
         }
     }
 
-    /// Reads row `y` into `row`, from its pixel `x` on: in `colors`, if it is a
-    /// video's. A program that draws meanwhile, which none should, may tear it.
+    /// Reads row `y` into `row`, from its pixel `x` on, as sRGB has what it is in
+    /// `colors`. A program that draws meanwhile, which none should, may tear it.
     fn row(&self, x: usize, y: usize, colors: Colors, row: &mut [u32]) {
+        self.own_row(x, y, colors, row);
+        // The others' pixels are made of more than 8 bits.
+        if !matches!(self.layout, Layout::Halves | Layout::Tens) {
+            colors.gamut.make_srgb(row);
+        }
+    }
+
+    /// Reads it, with the numbers of 8 bits as they are.
+    fn own_row(&self, x: usize, y: usize, colors: Colors, row: &mut [u32]) {
         assert!(y < self.height && x <= self.width && row.len() <= self.width - x);
         if let Layout::Video(parts) = self.layout {
             self.video_row(parts, colors, (x, y), row);
@@ -614,6 +648,19 @@ impl Picture {
             }
             return;
         }
+        if self.layout == Layout::Halves {
+            let base: NonNull<[u16; 4]> = self.pixels.base().cast();
+            // SAFETY: as above.
+            let from = unsafe { base.add(y * self.stride + x) };
+            for (at, pixel) in row.iter_mut().enumerate() {
+                // SAFETY: as above, for each pixel of the row.
+                let from = unsafe { from.add(at) };
+                // SAFETY: as above, and any bits are four `u16`s.
+                let color = unsafe { from.read_volatile() };
+                *pixel = colors.gamut.pixel(color.map(half));
+            }
+            return;
+        }
         let base: NonNull<u32> = self.pixels.base().cast();
         // SAFETY: the row is in the mapping, as `of` checked, and that is
         // aligned to a page.
@@ -621,6 +668,11 @@ impl Picture {
         // SAFETY: as above, `row` is memory of the host's alone, and any
         // bits are a `u32`.
         unsafe { from.copy_to_nonoverlapping(NonNull::from(&mut *row).cast(), row.len()) };
+        if self.layout == Layout::Tens {
+            for pixel in row {
+                *pixel = colors.gamut.pixel(tens(*pixel));
+            }
+        }
     }
 }
 
@@ -628,7 +680,7 @@ impl Picture {
     /// The pixel at `x`, `y`: for those that are not wanted by the row.
     fn pixel(&self, x: usize, y: usize, colors: Colors) -> u32 {
         assert!(y < self.height && x < self.width);
-        if self.layout != Layout::Wide {
+        if self.layout != Layout::Wide || colors.gamut.is_wide() {
             let mut one = [0];
             self.row(x, y, colors, &mut one);
             return one[0];
@@ -813,6 +865,7 @@ pub(crate) struct DrawnPicture<'a> {
     pub(crate) stride: u32,
     pub(crate) parts: [u32; 9],
     pub(crate) colors: [f32; 6],
+    pub(crate) gamut: u32,
 }
 
 /// Where a layer is on the display, worked out from its parents'.
@@ -1837,12 +1890,12 @@ mod tests {
             assert!(frame.has_video((40, 30)));
             let mut wanted = vec![0; 1200];
             frame.draw(40, &mut wanted, 40, &Rows::all(30));
-            let Some(drawn) = gpu::drawn(&frame, (40, 30), &Rows::all(30), WHITE) else {
+            let Some(drawn) = gpu::drawn(&frame, (40, 30), &Rows::all(30), WHITE, false) else {
                 return;
             };
             assert!(is_alike(&drawn, &wanted), "{format:x}");
             // The other rows stay as they were.
-            let drawn = gpu::drawn(&frame, (40, 30), &rows(30, &[(5, 9)]), WHITE).unwrap();
+            let drawn = gpu::drawn(&frame, (40, 30), &rows(30, &[(5, 9)]), WHITE, false).unwrap();
             assert!(is_alike(&drawn[5 * 40..9 * 40], &wanted[5 * 40..9 * 40]));
             assert!(
                 drawn[..5 * 40]
@@ -1850,6 +1903,59 @@ mod tests {
                     .chain(&drawn[9 * 40..])
                     .all(|&p| p == WHITE)
             );
+        }
+    }
+
+    /// `HAL_DATASPACE_DISPLAY_P3`, and `HAL_DATASPACE_V0_SCRGB_LINEAR`.
+    const P3: i32 = 143_261_696;
+    const SCRGB_LINEAR: i32 = 406_913_024;
+
+    #[test]
+    fn a_picture_may_have_wide_colors() {
+        // Red of each kind of picture, and half as much of white.
+        let halves = file(
+            4,
+            2,
+            RGBA_FP16,
+            &[0x3c00, 0x3c00_0000, 0x3800_3800, 0x3800_3800],
+        );
+        let tens = file(4, 1, RGBA_1010102, &[0xc000_03ff, 0xaaaa_aaaa]);
+        let bytes = file(4, 1, RGBA_8888, &[RED, 0x8080_8080]);
+        for (buffer, linear) in [(bytes, false), (tens, false), (halves, true)] {
+            let mut scene = scene();
+            picture(&mut scene, 2, (1, 1), &[0]);
+            scene.show(2, Some(Arc::new(Picture::of(&buffer).unwrap())));
+            color(
+                &mut scene,
+                3,
+                1,
+                [1.0, 0.0, 0.0],
+                -1,
+                Rect::new(3.0, 0.0, 4.0, 1.0),
+            );
+            let frame = |scene: &Scene| Frame(scene.flatten(0, 4.0, 1.0));
+            assert!(!frame(&scene).is_wide((4, 1)), "nothing says so");
+            let space = Place {
+                dataspace: if linear { SCRGB_LINEAR } else { P3 },
+                ..Place::default()
+            };
+            set(&mut scene, 2, change::DATASPACE, space);
+            let frame = frame(&scene);
+            assert!(frame.is_wide((4, 1)) && !frame.has_video((4, 1)));
+            let mut srgb = vec![0; 4];
+            frame.draw(4, &mut srgb, 4, &Rows::all(1));
+            assert_eq!(srgb[0], RED, "the most there is");
+            let all = Rows::all(1);
+            let Some(narrow) = gpu::drawn(&frame, (4, 1), &all, 0, false) else {
+                return;
+            };
+            assert!(is_alike(&narrow, &srgb), "{narrow:x?} {srgb:x?}");
+            // In Display P3, its own red stays, and that of sRGB is weaker.
+            let wide = gpu::drawn(&frame, (4, 1), &all, 0, true).unwrap();
+            let weaker = 0xff23_33ea;
+            let first = if linear { weaker } else { RED };
+            assert!(is_alike(&[wide[0], wide[3]], &[first, weaker]), "{wide:x?}");
+            assert!(is_alike(&wide[1..2], &srgb[1..2]), "greys are the same");
         }
     }
 
@@ -1874,7 +1980,7 @@ mod tests {
             place,
         );
         let frame = Frame(scene.flatten(0, 32.0, 16.0));
-        let Some(drawn) = gpu::drawn(&frame, (32, 16), &Rows::all(16), 0) else {
+        let Some(drawn) = gpu::drawn(&frame, (32, 16), &Rows::all(16), 0, false) else {
             return;
         };
         let row: Vec<u8> = drawn[32 * 8..][..32]

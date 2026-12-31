@@ -356,6 +356,9 @@ fn run(
                     Arc::from(budwood::vulkan::library()),
                 ));
             }
+            for (name, value) in compositor::PROPERTIES {
+                properties.insert((*name).to_owned(), (*value).to_owned());
+            }
             for (name, value) in budwood::mac::start(&root) {
                 properties.insert(name.to_owned(), value);
             }

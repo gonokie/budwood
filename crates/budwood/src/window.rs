@@ -91,6 +91,8 @@ unsafe extern "C" {
     static kIOSurfaceHeight: Id;
     static kIOSurfaceBytesPerElement: Id;
     static kIOSurfacePixelFormat: Id;
+    static kIOSurfaceColorSpace: Id;
+    fn IOSurfaceSetValue(surface: Id, key: Id, value: Id);
     fn IOSurfaceCreate(properties: Id) -> Id;
     fn IOSurfaceLock(surface: Id, options: u32, seed: *mut u32) -> i32;
     fn IOSurfaceUnlock(surface: Id, options: u32, seed: *mut u32) -> i32;
@@ -101,6 +103,14 @@ unsafe extern "C" {
     fn IOSurfaceIsInUse(surface: Id) -> bool;
     fn IOSurfaceCreateMachPort(surface: Id) -> u32;
     fn IOSurfaceLookupFromMachPort(port: u32) -> Id;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    static kCGColorSpaceSRGB: Id;
+    static kCGColorSpaceDisplayP3: Id;
+    fn CGColorSpaceCreateWithName(name: Id) -> Id;
+    fn CGColorSpaceCopyPropertyList(space: Id) -> Id;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -193,6 +203,8 @@ struct Surface(Id);
 #[derive(Debug)]
 struct Buffer {
     surface: Surface,
+    /// Whether it is of Display P3, and not of sRGB.
+    wide: bool,
     stale: Rows,
     /// The number another process knows it by, and whether that has it now, if
     /// such a one shows it.
@@ -204,6 +216,7 @@ impl Buffer {
     fn new((width, height): (usize, usize)) -> Option<Self> {
         Some(Self {
             surface: Surface::new(width, height)?,
+            wide: false,
             stale: Rows::all(height),
             lent: None,
         })
@@ -215,6 +228,30 @@ impl Buffer {
         let mut buffer = Self::new(size)?;
         buffer.lent = Some((NEXT.fetch_add(1, Ordering::Relaxed), false));
         Some(buffer)
+    }
+
+    /// Has it be of Display P3, or of sRGB, for a display of `height`.
+    fn widen(&mut self, wide: bool, height: usize) {
+        if wide != self.wide {
+            self.surface.color(wide);
+            self.wide = wide;
+            // What is there is of the other.
+            self.stale = Rows::all(height);
+        }
+    }
+
+    /// Draws what of `frame` it does not have yet, on a display of `size`.
+    /// Whether it could.
+    fn draw(&mut self, frame: &Frame, size: (usize, usize)) -> bool {
+        self.widen(gpu::widens(frame, size), size.1);
+        let drawn = gpu::draw(self.surface.0, frame, size, &self.stale, self.wide) || {
+            self.widen(false, size.1);
+            self.surface.draw(frame, size, &self.stale)
+        };
+        if drawn {
+            self.stale = Rows::none(size.1);
+        }
+        drawn
     }
 
     /// Whether what it shows may still be read.
@@ -252,7 +289,33 @@ impl Surface {
         );
         // SAFETY: a dictionary is a `CFDictionaryRef` too.
         let surface = unsafe { IOSurfaceCreate(properties) };
-        (!surface.is_null()).then_some(Self(surface))
+        let surface = (!surface.is_null()).then_some(Self(surface))?;
+        surface.color(false);
+        Some(surface)
+    }
+
+    /// Says that its colours are Display P3's, if `wide`, or sRGB's. Otherwise
+    /// macOS takes them for the screen's own, which are stronger.
+    fn color(&self, wide: bool) {
+        let name = if wide {
+            // SAFETY: a constant of the framework's, set when it is loaded.
+            unsafe { kCGColorSpaceDisplayP3 }
+        } else {
+            // SAFETY: as above.
+            unsafe { kCGColorSpaceSRGB }
+        };
+        // SAFETY: as above.
+        let key = unsafe { kIOSurfaceColorSpace };
+        // SAFETY: the name of one there is.
+        let space = unsafe { CGColorSpaceCreateWithName(name) };
+        // SAFETY: a colour space, made above.
+        let list = unsafe { CGColorSpaceCopyPropertyList(space) };
+        // SAFETY: a surface, one of its keys, and what goes there.
+        unsafe { IOSurfaceSetValue(self.0, key, list) };
+        for made in [list, space] {
+            // SAFETY: made above, and not used again.
+            unsafe { CFRelease(made) };
+        }
     }
 
     /// The one that `right` stands for.
@@ -286,9 +349,6 @@ impl Surface {
     /// Draws the rows `which` of `frame` in it, `width` by `height`. Whether
     /// it could.
     fn draw(&self, frame: &Frame, (width, height): (usize, usize), which: &Rows) -> bool {
-        if gpu::draw(self.0, frame, (width, height), which) {
-            return true;
-        }
         // SAFETY: a surface; the CPU has it until it is unlocked.
         if unsafe { IOSurfaceLock(self.0, 0, null_mut()) } != 0 {
             return false;
@@ -439,10 +499,9 @@ impl Frames {
         }
         let i = free.unwrap_or(self.next);
         let buffer = &mut self.buffers[i];
-        if !buffer.surface.draw(&self.last, size, &buffer.stale) {
+        if !buffer.draw(&self.last, size) {
             return None;
         }
-        buffer.stale = Rows::none(size.1);
         self.missed = false;
         self.next = (i + 1) % self.buffers.len();
         Some(i)
@@ -1635,6 +1694,41 @@ mod tests {
         assert!(!frames.buffers[i].is_in_use());
         assert!(draw(&mut frames).is_some());
         assert_eq!(draw(&mut frames), None);
+    }
+
+    #[test]
+    fn a_surface_says_which_colors_it_has() {
+        // SAFETY: as declared in IOSurface's headers.
+        unsafe extern "C" {
+            fn IOSurfaceCopyValue(surface: Id, key: Id) -> Id;
+        }
+        let said = |surface: &Surface| {
+            // SAFETY: a constant of the framework's.
+            let key = unsafe { kIOSurfaceColorSpace };
+            // SAFETY: a surface and one of its keys.
+            let list = unsafe { IOSurfaceCopyValue(surface.0, key) };
+            assert!(!list.is_null());
+            let said = send!(list, c"hash"; u64);
+            // SAFETY: a copy made above.
+            unsafe { CFRelease(list) };
+            said
+        };
+        let size = (2, 200);
+        let mut buffer = pooled(|| Buffer::new(size)).unwrap();
+        let srgb = said(&buffer.surface);
+        assert!(buffer.draw(&Frame::default(), size));
+        assert_eq!((buffer.wide, buffer.stale.is_empty()), (false, true));
+        buffer.widen(false, size.1);
+        assert!(buffer.stale.is_empty(), "as it was");
+        buffer.widen(true, size.1);
+        assert_eq!(buffer.stale, Rows::all(size.1));
+        assert_ne!(said(&buffer.surface), srgb);
+        // The process it is lent to is told too.
+        let other = Surface::from_right(&buffer.surface.right().unwrap()).unwrap();
+        assert_eq!(said(&other), said(&buffer.surface));
+        // Nothing in the next is wide.
+        assert!(buffer.draw(&Frame::default(), size));
+        assert_eq!((buffer.wide, said(&buffer.surface)), (false, srgb));
     }
 
     #[test]

@@ -1,4 +1,5 @@
-//! Frames with a video in them, drawn by the Mac's GPU. It reads each picture
+//! Frames with a video or with wide colours in them, drawn by the Mac's GPU. It
+//! reads each picture
 //! where the program that drew it left it, turns a video's brightness and
 //! colours into red, green and blue, and scales it smoothly. Other frames are
 //! drawn by [`Frame::draw`]: little of them changes at a time.
@@ -80,10 +81,23 @@ fn ready() -> Option<&'static Gpu> {
     GPU.get()?.as_ref()
 }
 
+/// Whether it can draw `frame`, of `size`, in Display P3, and is to.
+pub(super) fn widens(frame: &Frame, size: (usize, usize)) -> bool {
+    frame.is_wide(size) && ready().is_some()
+}
+
 /// Draws the rows `which` of `frame` in the `IOSurface` `surface`, which is
-/// `size` large, if it has a video in it. Whether it did.
-pub(super) fn draw(surface: Id, frame: &Frame, size: (usize, usize), which: &Rows) -> bool {
-    frame.has_video(size) && ready().is_some_and(|gpu| gpu.draw(surface, frame, size, which))
+/// `size` large and of Display P3 if `wide`, if it is that or has a video in it.
+/// Whether it did.
+pub(super) fn draw(
+    surface: Id,
+    frame: &Frame,
+    size: (usize, usize),
+    which: &Rows,
+    wide: bool,
+) -> bool {
+    (wide || frame.has_video(size))
+        && ready().is_some_and(|gpu| gpu.draw(surface, frame, size, which, wide))
 }
 
 /// `Item` in `gpu.metal`, which says what each is.
@@ -103,11 +117,15 @@ struct Item {
     stride: u32,
     parts: [u32; 9],
     looks: [u32; 2],
+    gamut: u32,
+    wide: u32,
 }
 
-impl From<&Drawn<'_>> for Item {
-    fn from(drawn: &Drawn<'_>) -> Self {
+impl Item {
+    /// `drawn`, in a frame that is `wide` or not.
+    fn new(drawn: &Drawn<'_>, wide: bool) -> Self {
         let mut item = Self {
+            wide: wide.into(),
             area: drawn.area,
             bounds: drawn.bounds,
             layer: drawn.layer.parts(),
@@ -131,6 +149,7 @@ impl From<&Drawn<'_>> for Item {
             item.kind = shown.kind;
             item.stride = shown.stride;
             item.parts = shown.parts;
+            item.gamut = shown.gamut;
             item.looks = [looks(map.a, map.c), looks(map.b, map.d)];
         }
         item
@@ -244,7 +263,14 @@ impl Gpu {
     }
 
     /// Does [`draw`], and waits until that is done.
-    fn draw(&self, surface: Id, frame: &Frame, size: (usize, usize), which: &Rows) -> bool {
+    fn draw(
+        &self,
+        surface: Id,
+        frame: &Frame,
+        size: (usize, usize),
+        which: &Rows,
+        wide: bool,
+    ) -> bool {
         /// `MTLPrimitiveTypeTriangleStrip`.
         const STRIP: u64 = 4;
         /// `MTLCommandBufferStatusCompleted`.
@@ -296,7 +322,7 @@ impl Gpu {
             let size = [size.0 as f32, size.1 as f32];
             send!(encoder, c"setVertexBytes:length:atIndex:", &raw const size => *const [f32; 2], size_of_val(&size) => usize, 1 => usize; ());
             for (drawn, memory) in all.iter().zip(memories) {
-                let item = Item::from(drawn);
+                let item = Item::new(drawn, wide);
                 send!(encoder, c"setVertexBytes:length:atIndex:", &raw const item => *const Item, size_of::<Item>() => usize, 0 => usize; ());
                 send!(encoder, c"setFragmentBytes:length:atIndex:", &raw const item => *const Item, size_of::<Item>() => usize, 0 => usize; ());
                 if memory.is_null() {
@@ -343,6 +369,7 @@ pub(crate) fn drawn(
     (width, height): (usize, usize),
     which: &Rows,
     before: u32,
+    wide: bool,
 ) -> Option<Vec<u32>> {
     use super::{IOSurfaceGetBaseAddress, IOSurfaceGetBytesPerRow, IOSurfaceLock, IOSurfaceUnlock};
     let gpu = GPU.get_or_init(Gpu::new).as_ref()?;
@@ -363,7 +390,7 @@ pub(crate) fn drawn(
         unsafe { IOSurfaceUnlock(surface.0, 0, null_mut()) };
     };
     used(&mut |pixels, _| pixels.fill(before));
-    assert!(gpu.draw(surface.0, frame, (width, height), which));
+    assert!(gpu.draw(surface.0, frame, (width, height), which, wide));
     let mut all = Vec::new();
     used(&mut |pixels, stride| {
         for row in pixels.chunks(stride) {

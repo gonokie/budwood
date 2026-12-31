@@ -12,8 +12,9 @@ use std::sync::{Arc, OnceLock};
 
 use super::case::Size;
 use super::{
-    ASK, Id, Pixels, Point, Rect, TITLE, Window, app, blink, class, frame, listener, objc_msgSend,
-    pooled, sel_registerName, selector, soon, string, turned,
+    ASK, CGColorSpaceCreateWithName, Id, Pixels, Point, Rect, TITLE, Window, app, blink, class,
+    frame, kCGColorSpaceSRGB, listener, objc_msgSend, pooled, sel_registerName, selector, soon,
+    string, turned,
 };
 use crate::bundle;
 use crate::input::{Button, Input};
@@ -21,8 +22,6 @@ use crate::{mac, text};
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
-    static kCGColorSpaceSRGB: Id;
-    fn CGColorSpaceCreateWithName(name: Id) -> Id;
     fn CGBitmapContextCreate(
         data: *mut c_void,
         width: usize,

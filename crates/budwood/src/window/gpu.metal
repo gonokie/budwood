@@ -28,11 +28,26 @@ struct Item {
     uint parts[9];
     // How often to look for a pixel, across and down.
     uint looks[2];
+    // What its colours are: 1 if Display P3's, and 2 more if as much light as
+    // they say.
+    uint gamut;
+    // Whether the frame is in Display P3, and not in sRGB.
+    uint wide;
 };
 
 constant uint COLOR = 0;
 constant uint WIDE = 1;
 constant uint SMALL = 2;
+constant uint HALVES = 4;
+constant uint TENS = 5;
+
+// From light in sRGB to light in Display P3, and back.
+constant float3x3 TO_P3 = float3x3(float3(0.8224621, 0.0331941, 0.0170827),
+                                   float3(0.1775380, 0.9668058, 0.0723974),
+                                   float3(0, 0, 0.9105199));
+constant float3x3 TO_SRGB = float3x3(float3(1.2249401, -0.0420569, -0.0196376),
+                                     float3(-0.2249404, 1.0420571, -0.0786361),
+                                     float3(0, 0, 1.0982735));
 
 struct Corner {
     float4 position [[position]];
@@ -81,6 +96,18 @@ static float4 look(constant Item &item, device const uchar *pixels, float2 at) {
                           float(pixel & 31) / 31, 1);
         });
     }
+    if (item.kind == HALVES) {
+        device const half4 *all = (device const half4 *)pixels;
+        return between(at, from, to, [&](int2 p) {
+            return float4(all[uint(p.y) * stride + uint(p.x)]);
+        });
+    }
+    if (item.kind == TENS) {
+        device const uint *all = (device const uint *)pixels;
+        return between(at, from, to, [&](int2 p) {
+            return unpack_unorm10a2_to_float(all[uint(p.y) * stride + uint(p.x)]);
+        });
+    }
     auto part = [&](uint which, int2 p) {
         return float(pixels[item.parts[3 * which] + uint(p.y) * item.parts[3 * which + 1] +
                             uint(p.x) * item.parts[3 * which + 2]]);
@@ -98,6 +125,26 @@ static float4 look(constant Item &item, device const uchar *pixels, float2 at) {
                                    -item.colors[3] * blue - item.colors[4] * red,
                                    item.colors[5] * blue);
     return float4(saturate(mixed / 255), 1);
+}
+
+// The premultiplied `color` of `item`, as the frame has it. `gamut.rs` does it
+// for sRGB, and says what each step is.
+static float4 converted(constant Item &item, float4 color) {
+    if (item.gamut == item.wide || color.a <= 0) {
+        return color;
+    }
+    float3 own = color.rgb / color.a;
+    if (!(item.gamut & 2)) {
+        float3 size = abs(own);
+        own = sign(own) * select(pow((size + 0.055) / 1.055, 2.4), size / 12.92, size <= 0.04045);
+    }
+    if (item.wide && !(item.gamut & 1)) {
+        own = TO_P3 * own;
+    } else if (!item.wide && (item.gamut & 1)) {
+        own = TO_SRGB * own;
+    }
+    own = select(1.055 * pow(max(own, 0), 1 / 2.4) - 0.055, own * 12.92, own <= 0.0031308);
+    return float4(saturate(own) * color.a, color.a);
 }
 
 fragment float4 pixel(Corner in [[stage_in]],
@@ -127,5 +174,5 @@ fragment float4 pixel(Corner in [[stage_in]],
     if (item.opaque) {
         color.a = 1;
     }
-    return color * item.alpha;
+    return converted(item, color) * item.alpha;
 }

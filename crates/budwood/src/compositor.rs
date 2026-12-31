@@ -17,8 +17,8 @@
 //!   device. Each is told of the display's refreshes when it asks
 //!   ([`crate::vsync`]), and when a display comes, goes or changes.
 //! - Client connections (`ISurfaceComposerClient`), which make layers:
-//!   each has a handle and its own ID. A copy of a layer or a display is a
-//!   layer that stays empty.
+//!   each has a handle and its own ID. A copy of a layer shows what that
+//!   does; one of a display stays empty.
 //! - Transactions, which libgui sends to the older `ISurfaceComposer`
 //!   (as `SurfaceFlinger`): applied and answered ([`crate::transactions`]).
 //! - Listeners for region sampling, FPS, tunnel mode and HDR layers are
@@ -28,8 +28,8 @@
 //!   without the GPU's help: plain sRGB ones, as nothing composes any
 //!   other yet. An app's renderer asks for them before it draws.
 //! - The composition preference, the colours and format that buffers do best
-//!   to have: plain sRGB too, also for wide colours. An app's renderer stops
-//!   the app if it cannot have it.
+//!   to have: plain sRGB too, and Display P3 for wide colours. An app's
+//!   renderer stops the app if it cannot have it.
 //! - The display's power: the window is dark while Android has it off.
 //! - Pictures of the display and of layers (`capture`).
 //! - Boot display modes and brightness are unsupported; every other call
@@ -56,6 +56,9 @@ use crate::scene::Screen;
 use crate::transactions::{Composer, Transactions};
 use crate::vsync::{Connection, Vsync};
 
+/// What has Android let apps use wide colours.
+pub const PROPERTIES: &[(&str, &str)] = &[("ro.surface_flinger.has_wide_color_display", "true")];
+
 /// The compositor's name in servicemanager.
 pub const NAME: &str = "SurfaceFlingerAIDL";
 /// The name of its older interface, which takes transactions.
@@ -76,6 +79,7 @@ const GET_BOOT_DISPLAY_MODE_SUPPORT: u32 = 19;
 const GET_COMPOSITION_PREFERENCE: u32 = 34;
 const GET_DESIRED_DISPLAY_MODE_SPECS: u32 = 47;
 const GET_DISPLAY_BRIGHTNESS_SUPPORT: u32 = 48;
+const IS_WIDE_COLOR_DISPLAY: u32 = 39;
 /// The listeners' registrations: region sampling, FPS, tunnel mode and
 /// HDR layer information, each added and then removed.
 const ADD_REGION_SAMPLING_LISTENER: u32 = 40;
@@ -121,8 +125,10 @@ const INTERNAL: i32 = 0;
 const EXTERNAL: i32 = 1;
 /// `Rotation.ROTATION_0`.
 const ROTATION_0: i32 = 0;
-/// `ColorMode.NATIVE`.
+/// `ColorMode.NATIVE`, `ColorMode.SRGB` and `ColorMode.DISPLAY_P3`.
 const NATIVE: i32 = 0;
+const SRGB: i32 = 7;
+const DISPLAY_P3: i32 = 9;
 /// The first display's one mode, and the group of every display's.
 const MODE: i32 = 0;
 /// `HAL_PIXEL_FORMAT_RGBA_8888`.
@@ -130,6 +136,8 @@ const RGBA_8888: i32 = 1;
 /// The parts of the sRGB dataspace: `HAL_DATASPACE_STANDARD_BT709`,
 /// `HAL_DATASPACE_TRANSFER_SRGB` and `HAL_DATASPACE_RANGE_FULL`.
 const STANDARD_BT709: i32 = 1 << 16;
+/// `HAL_DATASPACE_STANDARD_DCI_P3`, Display P3's.
+const STANDARD_DCI_P3: i32 = 10 << 16;
 const TRANSFER_SRGB: i32 = 2 << 22;
 const RANGE_FULL: i32 = 1 << 27;
 /// The density `1.0` stands for, in dots per inch.
@@ -202,9 +210,12 @@ impl Display {
         p.i32(1).i32(1).parcelable(|p| self.write_mode(mode, p));
         p.i32(mode)
             .f32(f32::from(self.hertz))
-            // One color mode, the native one, active.
-            .i32(1)
+            // Its color modes, and the active one: the native one, which shows
+            // each layer as it says.
+            .i32(3)
             .i32(NATIVE)
+            .i32(SRGB)
+            .i32(DISPLAY_P3)
             .i32(NATIVE);
     }
 
@@ -250,11 +261,12 @@ fn write_overlay_properties(p: &mut Parcel) {
     p.i32(-1);
 }
 
-/// The `CompositionPreference`: 8-bit sRGB, by default and for wide colour
-/// gamuts, which the display does not show.
+/// The `CompositionPreference`: 8-bit sRGB by default, and 8-bit Display P3 for
+/// wide colour gamuts, as windows have no more bits.
 fn write_composition_preference(p: &mut Parcel) {
-    let srgb = STANDARD_BT709 | TRANSFER_SRGB | RANGE_FULL;
-    p.i32(srgb).i32(RGBA_8888).i32(srgb).i32(RGBA_8888);
+    for standard in [STANDARD_BT709, STANDARD_DCI_P3] {
+        p.i32(standard | TRANSFER_SRGB | RANGE_FULL).i32(RGBA_8888);
+    }
 }
 
 /// A reply with no exception, and then, present, the parcelable `write`
@@ -511,6 +523,9 @@ impl HostService for Compositor {
             | REMOVE_TUNNEL_MODE_ENABLED_LISTENER
             | ADD_HDR_LAYER_INFO_LISTENER
             | REMOVE_HDR_LAYER_INFO_LISTENER => Parcel::ok(|_| {}),
+            IS_WIDE_COLOR_DISPLAY => Parcel::ok(|r| {
+                r.bool(true);
+            }),
             GET_BOOT_DISPLAY_MODE_SUPPORT | GET_DISPLAY_BRIGHTNESS_SUPPORT => Parcel::ok(|r| {
                 r.bool(false);
             }),
@@ -547,9 +562,20 @@ pub(crate) struct NewLayer {
     pub(crate) hidden: bool,
     /// Whether it has a colour of its own to show.
     pub(crate) color: bool,
+    /// The layer it shows a copy of, if it was made for that. It is nowhere
+    /// until it is put in another.
+    pub(crate) copies: Option<i32>,
 }
 
 impl Made {
+    /// Adds `new`, and gives its handle.
+    fn keep(&mut self, new: NewLayer) -> Arc<dyn HostService> {
+        let handle: Arc<dyn HostService> = Arc::new(Token);
+        self.handles.insert(new.id, Arc::downgrade(&handle));
+        self.new.push(new);
+        handle
+    }
+
     fn id_of(&self, service: &Arc<dyn HostService>) -> Option<i32> {
         let is_its = |handle: &Weak<_>| std::ptr::addr_eq(handle.as_ptr(), Arc::as_ptr(service));
         let mut handles = self.handles.iter();
@@ -581,11 +607,26 @@ impl Layers {
             parent,
             hidden: flags & HIDDEN != 0,
             color: flags & FX_SURFACE_MASK == FX_SURFACE_EFFECT && flags & NO_COLOR_FILL == 0,
+            copies: None,
         };
-        let handle: Arc<dyn HostService> = Arc::new(Token);
-        layers.handles.insert(new.id, Arc::downgrade(&handle));
-        layers.new.push(new);
-        Some((new.id, handle))
+        Some((new.id, layers.keep(new)))
+    }
+
+    /// A new layer that shows what the one with handle `of` does, with those in
+    /// it, as that changes: its ID, and its handle. Of what is no layer it
+    /// shows nothing.
+    fn copy(&self, of: Option<&Arc<dyn HostService>>) -> (i32, Arc<dyn HostService>) {
+        let mut layers = self.lock();
+        layers.made = layers.made.checked_add(1).expect("fewer layers");
+        let new = NewLayer {
+            id: layers.made,
+            parent: None,
+            hidden: false,
+            color: false,
+            // There is no layer 0.
+            copies: Some(of.and_then(|of| layers.id_of(of)).unwrap_or(0)),
+        };
+        (new.id, layers.keep(new))
     }
 
     /// The layers made since this was last asked, in order.
@@ -683,9 +724,13 @@ impl HostService for Client {
                 let (id, handle) = self.layers.add(parent, flags).ok_or(BAD_VALUE)?;
                 created(id, handle, &name)
             }
-            // Android expects a layer, and crashes without.
+            // Android expects a layer, and crashes without. It copies a display
+            // as the layer all others on it are in, and never as a display.
             MIRROR_SURFACE | MIRROR_DISPLAY => {
-                let (id, handle) = self.layers.add(None, 0).ok_or(BAD_VALUE)?;
+                let mut args = Reader::new(data);
+                args.interface_token().ok_or(BAD_VALUE)?;
+                let of = objects.service(args.at());
+                let (id, handle) = self.layers.copy(of);
                 created(id, handle, "Mirror")
             }
             _ => unsupported(code, LAST_CLIENT_CALL),
@@ -917,21 +962,46 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_is_an_empty_layer() {
+    fn a_copy_is_a_layer_that_knows_what_it_is_of() {
         let layers = Arc::new(Layers::default());
         let client = Client {
             layers: Arc::clone(&layers),
         };
-        for (code, id) in [(4, 1), (5, 2)] {
-            let reply = client.call(code, &[], SENDER).unwrap();
+        let (of, handle) = layers.add(None, 0).unwrap();
+        layers.take_new();
+        let mut args = Parcel::new();
+        args.interface_token(client.descriptor());
+        let at = args.data().len();
+        args.binder(0, 0);
+        let mut objects = Objects::default();
+        objects.services.push((at, handle));
+        // Of a layer, of a display, and of what is no layer.
+        for (code, id, copied) in [(4, 2, of), (5, 3, 0), (4, 4, 0)] {
+            if copied == 0 {
+                objects.services[0].1 = Arc::new(Token);
+            }
+            let reply = client.call_with_objects(code, args.data(), &objects, SENDER);
+            let reply = reply.unwrap();
             assert_eq!(reply.data()[..4], [0; 4]);
+            let made = NewLayer {
+                id,
+                parent: None,
+                hidden: false,
+                color: false,
+                copies: Some(copied),
+            };
+            assert_eq!(layers.take_new(), [made]);
             assert!(layers.handle(id).is_some());
             assert_eq!(reply.into_parts().1, [12], "a handle");
             // Nobody has it any more.
             assert!(layers.handle(id).is_none());
-            assert_eq!(layers.take_dead(), [id]);
+            assert!(layers.take_dead().contains(&id));
             assert_eq!(layers.take_dead(), [0; 0], "it is said once");
         }
+        assert_eq!(
+            client.call(4, &[], SENDER).map(Parcel::into_data),
+            Err(BAD_VALUE)
+        );
     }
 
     #[test]
@@ -953,7 +1023,12 @@ mod tests {
             &[0],
         ]
         .concat();
-        let dynamic = [&[0, 1, 4 * 26, 1, 1][..], &mode, &[0, f(60.0), 1, 0, 0]].concat();
+        let dynamic = [
+            &[0, 1, 4 * 28, 1, 1][..],
+            &mode,
+            &[0, f(60.0), 3, 0, 7, 9, 0],
+        ]
+        .concat();
         for code in [13, 14] {
             assert_eq!(call(&compositor, code), Ok(words(&dynamic)), "{code}");
         }
@@ -1007,11 +1082,12 @@ mod tests {
     }
 
     #[test]
-    fn buffers_do_best_as_plain_srgb() {
+    fn buffers_do_best_as_srgb_or_display_p3() {
         let compositor = Compositor::new(HEADLESS);
-        // `HAL_DATASPACE_V0_SRGB`, `RGBA_8888`; the same for wide colours.
-        let preference = [0, 1, 4 * 5, 142_671_872, 1, 142_671_872, 1];
+        // `HAL_DATASPACE_V0_SRGB`, `RGBA_8888`; `HAL_DATASPACE_DISPLAY_P3`.
+        let preference = [0, 1, 4 * 5, 142_671_872, 1, 143_261_696, 1];
         assert_eq!(call(&compositor, 34), Ok(words(&preference)));
+        assert_eq!(call(&compositor, 39), Ok(words(&[0, 1])), "it shows both");
     }
 
     #[test]
@@ -1180,6 +1256,7 @@ mod tests {
             parent,
             hidden,
             color,
+            copies: None,
         };
         let made = [
             new(1, None, false, false),

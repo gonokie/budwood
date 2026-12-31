@@ -1,6 +1,8 @@
 //! The colours of a video's picture: decoders give how bright each pixel is,
 //! and for every two by two of them how blue and how red they are.
 
+use crate::gamut::Gamut;
+
 /// A `Dataspace`'s standard, and those of standard and extended definition
 /// that are not as `BT.709` is.
 const STANDARD: i32 = 0x3f << 16;
@@ -25,6 +27,8 @@ pub(crate) struct Colors {
     red: i32,
     green: (i32, i32),
     blue: i32,
+    /// What red, green and blue then are, as they are of what is no video.
+    pub(crate) gamut: Gamut,
 }
 
 impl Colors {
@@ -53,6 +57,7 @@ impl Colors {
             red: part(from_red),
             green: (part(from_blue * blue / green), part(from_red * red / green)),
             blue: part(from_blue),
+            gamut: Gamut::of(dataspace),
         }
     }
 

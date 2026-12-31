@@ -22,6 +22,7 @@ use lx::gralloc::format::IMPLEMENTATION_DEFINED;
 use lx::shared::HostMapping;
 
 use crate::displays::FIRST_STACK;
+use crate::gamut::{half, tens};
 use crate::priority;
 use crate::turn::Turn;
 use crate::video::{BLOCK, Colors};
@@ -67,9 +68,15 @@ const ROT_90: i32 = 4;
 pub(crate) const RGBA_8888: i32 = 1;
 const RGBX_8888: i32 = 2;
 const RGB_565: i32 = 4;
+/// `HAL_PIXEL_FORMAT_RGBA_FP16` and `HAL_PIXEL_FORMAT_RGBA_1010102`.
+const RGBA_FP16: i32 = 0x16;
+const RGBA_1010102: i32 = 0x2b;
 
 /// A layer deeper than this is not shown, nor one in a loop.
 const MAX_DEPTH: u32 = 50;
+/// The most layers that are visited in copies of others, for one picture: far
+/// more than there are, but copies of copies can be without end.
+const MAX_COPIED: u32 = 10_000;
 
 /// Something that shows what is on the display.
 pub trait Screen: std::fmt::Debug + Send + Sync {
@@ -156,6 +163,14 @@ impl Frame {
             matches!(&item.paint, Paint::Picture { picture, .. }
                 if matches!(picture.layout, Layout::Video(_)))
         })
+    }
+
+    /// Whether something that may have colours sRGB has not is seen on a display
+    /// of `size`.
+    pub(crate) fn is_wide(&self, size: (usize, usize)) -> bool {
+        self.seen(size).iter().any(
+            |item| matches!(&item.paint, Paint::Picture { colors, .. } if colors.gamut.is_wide()),
+        )
     }
 
     /// What is to be drawn of it on a display of `size`, from the back to the
@@ -452,6 +467,10 @@ enum Layout {
     Wide,
     /// Of 16 bits, `RGB_565`.
     Small,
+    /// Of 16 bits a channel, `RGBA_FP16`.
+    Halves,
+    /// Of 10 bits a channel, `RGBA_1010102`.
+    Tens,
     /// As a video decoder gives them: how bright, how blue and how red.
     Video([Samples; 3]),
 }
@@ -473,13 +492,18 @@ impl Picture {
         let layout = match buffer.descriptor.format {
             RGBA_8888 | RGBX_8888 => Layout::Wide,
             RGB_565 => Layout::Small,
+            RGBA_FP16 => Layout::Halves,
+            RGBA_1010102 => Layout::Tens,
             // As gralloc chose: `RGBA_8888` if not as a video's.
             IMPLEMENTATION_DEFINED => buffer.video().map_or(Layout::Wide, Layout::Video),
             _ => Layout::Video(buffer.video()?),
         };
         let format = buffer.descriptor.format;
-        let alpha =
-            format == RGBA_8888 || format == IMPLEMENTATION_DEFINED && layout == Layout::Wide;
+        let alpha = match layout {
+            Layout::Wide => format != RGBX_8888,
+            Layout::Halves | Layout::Tens => true,
+            Layout::Small | Layout::Video(_) => false,
+        };
         let side = |n: i32| usize::try_from(n).ok();
         let picture = Self {
             width: side(buffer.descriptor.width)?,
@@ -493,7 +517,8 @@ impl Picture {
         // Every row is in the mapping: `row` relies on it.
         let size = picture.stride.checked_mul(picture.height)?;
         let size = match layout {
-            Layout::Wide => size.checked_mul(4)?,
+            Layout::Wide | Layout::Tens => size.checked_mul(4)?,
+            Layout::Halves => size.checked_mul(8)?,
             Layout::Small => size.checked_mul(2)?,
             Layout::Video(parts) => {
                 let mut end = 0;
@@ -516,6 +541,8 @@ impl Picture {
         let (kind, parts) = match self.layout {
             Layout::Wide => (1, [0; 9]),
             Layout::Small => (2, [0; 9]),
+            Layout::Halves => (4, [0; 9]),
+            Layout::Tens => (5, [0; 9]),
             Layout::Video(parts) => {
                 let mut all = [0; 9];
                 for (to, part) in all.as_chunks_mut::<3>().0.iter_mut().zip(parts) {
@@ -533,6 +560,7 @@ impl Picture {
             stride: number(self.stride),
             parts,
             colors: colors.parts(),
+            gamut: colors.gamut.bits(),
         }
     }
 
@@ -589,9 +617,18 @@ impl Picture {
         }
     }
 
-    /// Reads row `y` into `row`, from its pixel `x` on: in `colors`, if it is a
-    /// video's. A program that draws meanwhile, which none should, may tear it.
+    /// Reads row `y` into `row`, from its pixel `x` on, as sRGB has what it is in
+    /// `colors`. A program that draws meanwhile, which none should, may tear it.
     fn row(&self, x: usize, y: usize, colors: Colors, row: &mut [u32]) {
+        self.own_row(x, y, colors, row);
+        // The others' pixels are made of more than 8 bits.
+        if !matches!(self.layout, Layout::Halves | Layout::Tens) {
+            colors.gamut.make_srgb(row);
+        }
+    }
+
+    /// Reads it, with the numbers of 8 bits as they are.
+    fn own_row(&self, x: usize, y: usize, colors: Colors, row: &mut [u32]) {
         assert!(y < self.height && x <= self.width && row.len() <= self.width - x);
         if let Layout::Video(parts) = self.layout {
             self.video_row(parts, colors, (x, y), row);
@@ -611,6 +648,19 @@ impl Picture {
             }
             return;
         }
+        if self.layout == Layout::Halves {
+            let base: NonNull<[u16; 4]> = self.pixels.base().cast();
+            // SAFETY: as above.
+            let from = unsafe { base.add(y * self.stride + x) };
+            for (at, pixel) in row.iter_mut().enumerate() {
+                // SAFETY: as above, for each pixel of the row.
+                let from = unsafe { from.add(at) };
+                // SAFETY: as above, and any bits are four `u16`s.
+                let color = unsafe { from.read_volatile() };
+                *pixel = colors.gamut.pixel(color.map(half));
+            }
+            return;
+        }
         let base: NonNull<u32> = self.pixels.base().cast();
         // SAFETY: the row is in the mapping, as `of` checked, and that is
         // aligned to a page.
@@ -618,6 +668,11 @@ impl Picture {
         // SAFETY: as above, `row` is memory of the host's alone, and any
         // bits are a `u32`.
         unsafe { from.copy_to_nonoverlapping(NonNull::from(&mut *row).cast(), row.len()) };
+        if self.layout == Layout::Tens {
+            for pixel in row {
+                *pixel = colors.gamut.pixel(tens(*pixel));
+            }
+        }
     }
 }
 
@@ -625,7 +680,7 @@ impl Picture {
     /// The pixel at `x`, `y`: for those that are not wanted by the row.
     fn pixel(&self, x: usize, y: usize, colors: Colors) -> u32 {
         assert!(y < self.height && x < self.width);
-        if self.layout != Layout::Wide {
+        if self.layout != Layout::Wide || colors.gamut.is_wide() {
             let mut one = [0];
             self.row(x, y, colors, &mut one);
             return one[0];
@@ -700,6 +755,8 @@ pub(crate) struct Layer {
     /// Whether it is on the display with no parent: only one that never had
     /// any.
     root: bool,
+    /// The layer it shows a copy of, if any.
+    copies: Option<i32>,
     picture: Option<Arc<Picture>>,
     /// How many times it was given one.
     showings: u64,
@@ -808,6 +865,7 @@ pub(crate) struct DrawnPicture<'a> {
     pub(crate) stride: u32,
     pub(crate) parts: [u32; 9],
     pub(crate) colors: [f32; 6],
+    pub(crate) gamut: u32,
 }
 
 /// Where a layer is on the display, worked out from its parents'.
@@ -861,6 +919,24 @@ impl Scene {
             ..Layer::default()
         };
         self.layers.insert(id, layer);
+    }
+
+    /// Adds layer `id`, which shows what layer `of` does, with those in it, once
+    /// it is put in another.
+    pub(crate) fn copy(&mut self, id: i32, of: i32) {
+        let layer = Layer {
+            copies: Some(of),
+            ..Layer::default()
+        };
+        self.layers.insert(id, layer);
+    }
+
+    /// Whether layer `id`, or one it is in, is secure.
+    fn is_secure(&self, id: i32) -> bool {
+        let up = |layer: &&Layer| self.layers.get(&layer.place.parent?);
+        std::iter::successors(self.layers.get(&id), up)
+            .take(MAX_DEPTH as usize)
+            .any(|layer| layer.place.flags & SECURE != 0)
     }
 
     /// Changes layer `id`: what of `new` the bits of `what` name.
@@ -1078,6 +1154,8 @@ impl Scene {
             display: Rect::new(0.0, 0.0, width, height),
             placed: BTreeMap::new(),
             items: Vec::new(),
+            copying: Vec::new(),
+            copied: 0,
             picture: None,
             secure: false,
         }
@@ -1093,6 +1171,10 @@ struct Flat<'a> {
     /// Where the layers worked out so far are.
     placed: BTreeMap<i32, Option<Placed>>,
     items: Vec<Item>,
+    /// The layers whose copies are being visited, each within the one before.
+    copying: Vec<i32>,
+    /// How many layers were visited in copies.
+    copied: u32,
     /// The picture it is for, if not the display.
     picture: Option<&'a View<'a>>,
     /// Whether any of the items is secure.
@@ -1103,7 +1185,8 @@ impl Flat<'_> {
     /// Visits layer `id` and those in it: the ones ordered below 0, itself,
     /// and the others.
     fn visit(&mut self, id: i32, hidden: bool, depth: u32) {
-        if depth > MAX_DEPTH {
+        self.copied += u32::from(!self.copying.is_empty());
+        if depth > MAX_DEPTH || self.copied > MAX_COPIED {
             return;
         }
         let Some(placed) = self.place(id, 0) else {
@@ -1127,9 +1210,44 @@ impl Flat<'_> {
             self.secure |= placed.secure && item.is_some();
             self.items.extend(item);
         }
+        if let Some(of) = self.scene.layers[&id].copies {
+            self.copy(of, placed, depth + 1);
+        }
         for &(_, child) in above {
             self.visit(child, hidden, depth + 1);
         }
+    }
+
+    /// Visits layer `of` and those in it as if it were in one at `within`. Where
+    /// it is itself does not count, and nor does what it is in, but that its
+    /// copy is as secure. Copies are seen and take no input.
+    fn copy(&mut self, of: i32, within: Placed, depth: u32) {
+        let Some(layer) = self.scene.layers.get(&of) else {
+            return;
+        };
+        // One in a copy of itself would have no end.
+        if self.copying.contains(&of) {
+            return;
+        }
+        let mut bounds = within.bounds;
+        if !layer.place.crop.is_empty() {
+            bounds = bounds.intersect(layer.place.crop);
+        }
+        if let Some(size) = layer.size() {
+            bounds = bounds.intersect(size);
+        }
+        let placed = Placed {
+            bounds,
+            alpha: within.alpha * layer.place.color[3],
+            hidden: layer.place.flags & HIDDEN != 0,
+            secure: within.secure || self.scene.is_secure(of),
+            ..within
+        };
+        let outside = std::mem::replace(&mut self.placed, BTreeMap::from([(of, Some(placed))]));
+        self.copying.push(of);
+        self.visit(of, false, depth);
+        self.copying.pop();
+        self.placed = outside;
     }
 
     /// Puts layer `id` and those in it in `order`, as [`Flat::visit`] visits
@@ -1224,7 +1342,8 @@ impl Flat<'_> {
         let layer = self.scene.layers.get(&id)?;
         let parent = match layer.place.parent {
             Some(parent) => self.place(parent, depth + 1),
-            None => layer.root.then_some(Placed {
+            // One that is only ordered in what is copied is not in the copy.
+            None => (layer.root && self.copying.is_empty()).then_some(Placed {
                 map: Map::IDENTITY,
                 bounds: self.display,
                 alpha: 1.0,
@@ -1771,12 +1890,12 @@ mod tests {
             assert!(frame.has_video((40, 30)));
             let mut wanted = vec![0; 1200];
             frame.draw(40, &mut wanted, 40, &Rows::all(30));
-            let Some(drawn) = gpu::drawn(&frame, (40, 30), &Rows::all(30), WHITE) else {
+            let Some(drawn) = gpu::drawn(&frame, (40, 30), &Rows::all(30), WHITE, false) else {
                 return;
             };
             assert!(is_alike(&drawn, &wanted), "{format:x}");
             // The other rows stay as they were.
-            let drawn = gpu::drawn(&frame, (40, 30), &rows(30, &[(5, 9)]), WHITE).unwrap();
+            let drawn = gpu::drawn(&frame, (40, 30), &rows(30, &[(5, 9)]), WHITE, false).unwrap();
             assert!(is_alike(&drawn[5 * 40..9 * 40], &wanted[5 * 40..9 * 40]));
             assert!(
                 drawn[..5 * 40]
@@ -1784,6 +1903,59 @@ mod tests {
                     .chain(&drawn[9 * 40..])
                     .all(|&p| p == WHITE)
             );
+        }
+    }
+
+    /// `HAL_DATASPACE_DISPLAY_P3`, and `HAL_DATASPACE_V0_SCRGB_LINEAR`.
+    const P3: i32 = 143_261_696;
+    const SCRGB_LINEAR: i32 = 406_913_024;
+
+    #[test]
+    fn a_picture_may_have_wide_colors() {
+        // Red of each kind of picture, and half as much of white.
+        let halves = file(
+            4,
+            2,
+            RGBA_FP16,
+            &[0x3c00, 0x3c00_0000, 0x3800_3800, 0x3800_3800],
+        );
+        let tens = file(4, 1, RGBA_1010102, &[0xc000_03ff, 0xaaaa_aaaa]);
+        let bytes = file(4, 1, RGBA_8888, &[RED, 0x8080_8080]);
+        for (buffer, linear) in [(bytes, false), (tens, false), (halves, true)] {
+            let mut scene = scene();
+            picture(&mut scene, 2, (1, 1), &[0]);
+            scene.show(2, Some(Arc::new(Picture::of(&buffer).unwrap())));
+            color(
+                &mut scene,
+                3,
+                1,
+                [1.0, 0.0, 0.0],
+                -1,
+                Rect::new(3.0, 0.0, 4.0, 1.0),
+            );
+            let frame = |scene: &Scene| Frame(scene.flatten(0, 4.0, 1.0));
+            assert!(!frame(&scene).is_wide((4, 1)), "nothing says so");
+            let space = Place {
+                dataspace: if linear { SCRGB_LINEAR } else { P3 },
+                ..Place::default()
+            };
+            set(&mut scene, 2, change::DATASPACE, space);
+            let frame = frame(&scene);
+            assert!(frame.is_wide((4, 1)) && !frame.has_video((4, 1)));
+            let mut srgb = vec![0; 4];
+            frame.draw(4, &mut srgb, 4, &Rows::all(1));
+            assert_eq!(srgb[0], RED, "the most there is");
+            let all = Rows::all(1);
+            let Some(narrow) = gpu::drawn(&frame, (4, 1), &all, 0, false) else {
+                return;
+            };
+            assert!(is_alike(&narrow, &srgb), "{narrow:x?} {srgb:x?}");
+            // In Display P3, its own red stays, and that of sRGB is weaker.
+            let wide = gpu::drawn(&frame, (4, 1), &all, 0, true).unwrap();
+            let weaker = 0xff23_33ea;
+            let first = if linear { weaker } else { RED };
+            assert!(is_alike(&[wide[0], wide[3]], &[first, weaker]), "{wide:x?}");
+            assert!(is_alike(&wide[1..2], &srgb[1..2]), "greys are the same");
         }
     }
 
@@ -1808,7 +1980,7 @@ mod tests {
             place,
         );
         let frame = Frame(scene.flatten(0, 32.0, 16.0));
-        let Some(drawn) = gpu::drawn(&frame, (32, 16), &Rows::all(16), 0) else {
+        let Some(drawn) = gpu::drawn(&frame, (32, 16), &Rows::all(16), 0, false) else {
             return;
         };
         let row: Vec<u8> = drawn[32 * 8..][..32]
@@ -2039,6 +2211,161 @@ mod tests {
             },
         );
         assert_eq!(draw(&scene, 1, 1), [GREEN]);
+    }
+
+    #[test]
+    fn a_copy_shows_what_a_layer_does_as_it_changes() {
+        let mut scene = scene();
+        // Red beyond the display, with green in its second pixel, and a blue
+        // one that is only ordered in it.
+        color(
+            &mut scene,
+            2,
+            1,
+            [1.0, 0.0, 0.0],
+            0,
+            Rect::new(0.0, 0.0, 2.0, 1.0),
+        );
+        color(
+            &mut scene,
+            3,
+            2,
+            [0.0, 1.0, 0.0],
+            0,
+            Rect::new(1.0, 0.0, 9.0, 1.0),
+        );
+        color(
+            &mut scene,
+            4,
+            1,
+            [0.0, 0.0, 1.0],
+            0,
+            Rect::new(4.0, 0.0, 5.0, 1.0),
+        );
+        let at = |x| Place {
+            x,
+            ..Place::default()
+        };
+        set(&mut scene, 2, change::POSITION, at(9.0));
+        let relative = Place {
+            z: 1,
+            relative: Some(2),
+            ..Place::default()
+        };
+        set(&mut scene, 4, change::RELATIVE_LAYER, relative);
+        assert_eq!(draw(&scene, 5, 1), [BLACK, BLACK, BLACK, BLACK, BLUE]);
+        // A copy is nowhere until it is put somewhere.
+        scene.copy(5, 2);
+        assert_eq!(draw(&scene, 5, 1), [BLACK, BLACK, BLACK, BLACK, BLUE]);
+        let parent = Place {
+            parent: Some(1),
+            ..Place::default()
+        };
+        set(&mut scene, 5, change::REPARENT, parent);
+        assert_eq!(draw(&scene, 5, 1), [RED, GREEN, BLACK, BLACK, BLUE]);
+        // Moved, and made larger; and both at once, with what it is of.
+        let twice = Place {
+            matrix: [2.0, 0.0, 0.0, 1.0],
+            ..at(1.0)
+        };
+        set(&mut scene, 5, change::POSITION | change::MATRIX, twice);
+        assert_eq!(draw(&scene, 5, 1), [BLACK, RED, RED, GREEN, GREEN]);
+        set(&mut scene, 2, change::POSITION, at(0.0));
+        set(&mut scene, 3, change::COLOR, Place::default());
+        assert_eq!(draw(&scene, 5, 1), [RED, RED, RED, RED, RED]);
+        // It is hidden as that is, and as see-through as both are.
+        let place = |flags| Place {
+            flags,
+            mask: HIDDEN | SECURE,
+            color: [1.0, 1.0, 1.0, 0.5],
+            ..Place::default()
+        };
+        for id in [2, 5] {
+            set(&mut scene, id, change::ALPHA, place(0));
+        }
+        let shown = scene.flatten(0, 5.0, 1.0);
+        assert_eq!(
+            shown.iter().map(|i| i.alpha).collect::<Vec<_>>(),
+            [128, 255, 64]
+        );
+        set(&mut scene, 2, change::FLAGS, place(HIDDEN));
+        assert!(scene.flatten(0, 5.0, 1.0).is_empty());
+        // One that is gone shows nothing, and nor does one of none.
+        scene.remove(2);
+        scene.copy(6, 0);
+        set(&mut scene, 6, change::REPARENT, parent);
+        assert!(scene.flatten(0, 5.0, 1.0).is_empty());
+    }
+
+    #[test]
+    fn a_copy_is_as_secure_and_as_cropped_as_what_it_is_of() {
+        let mut scene = scene();
+        let parent = |id| Place {
+            parent: Some(id),
+            ..Place::default()
+        };
+        // A picture in a secure layer, of which one pixel is to be seen.
+        scene.add(2, None, false, false);
+        picture(&mut scene, 3, (3, 1), &[RED, GREEN, BLUE]);
+        set(&mut scene, 3, change::REPARENT, parent(2));
+        let part = Place {
+            crop: Rect::new(1.0, 0.0, 2.0, 1.0),
+            ..Place::default()
+        };
+        set(&mut scene, 3, change::CROP, part);
+        scene.copy(4, 3);
+        set(&mut scene, 4, change::REPARENT, parent(1));
+        let view = View {
+            layer: Some((1, true)),
+            crop: Rect::new(0.0, 0.0, 4.0, 1.0),
+            scale: (1.0, 1.0),
+            without: &[],
+            secure: false,
+        };
+        let seen = |scene: &Scene| {
+            let (items, secure) = scene.view(&view);
+            let mut pixels = vec![0; 4];
+            Frame(items).draw(4, &mut pixels, 4, &Rows::all(1));
+            (pixels, secure)
+        };
+        assert_eq!(seen(&scene), (vec![BLACK, GREEN, BLACK, BLACK], false));
+        let secure = Place {
+            flags: SECURE,
+            mask: SECURE,
+            ..Place::default()
+        };
+        set(&mut scene, 2, change::FLAGS, secure);
+        assert_eq!(seen(&scene), (vec![BLACK; 4], true));
+        // Without what it is cropped to, all of the picture and no more.
+        set(&mut scene, 3, change::CROP, Place::default());
+        set(&mut scene, 2, change::FLAGS, Place { flags: 0, ..secure });
+        assert_eq!(seen(&scene), (vec![RED, GREEN, BLUE, BLACK], false));
+    }
+
+    #[test]
+    fn copies_of_copies_have_an_end() {
+        let mut scene = scene();
+        color(&mut scene, 2, 1, [1.0, 0.0, 0.0], 0, Rect::default());
+        let parent = |id| Place {
+            parent: Some(id),
+            ..Place::default()
+        };
+        // One of the layer it is in.
+        scene.copy(3, 1);
+        set(&mut scene, 3, change::REPARENT, parent(1));
+        assert_eq!(scene.flatten(0, 1.0, 1.0).len(), 2, "itself and its copy");
+        // Each has two of the one before, and the last would show 2^40.
+        scene.add(10, None, false, true);
+        for step in 1..=40 {
+            let id = 10 * (step + 1);
+            scene.add(id, None, false, false);
+            for copy in [id + 1, id + 2] {
+                scene.copy(copy, 10 * step);
+                set(&mut scene, copy, change::REPARENT, parent(id));
+            }
+        }
+        let shown = scene.flatten(0, 1.0, 1.0).len();
+        assert!((3..=MAX_COPIED as usize).contains(&shown), "{shown}");
     }
 
     #[test]

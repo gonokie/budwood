@@ -9,6 +9,13 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Changed
 
+- Apps that ask for wide colours get them: what they draw in Display P3, as
+  photos of phones are, is shown so on Macs whose screens can. Buffers of 10 and
+  16 bits a channel are shown too
+  ([#594](https://github.com/gonokie/budwood/issues/594)).
+- Android's copies of what is on the screen show it, and as it changes: the
+  magnifier window of its accessibility settings, which was empty, and previews
+  ([#594](https://github.com/gonokie/budwood/issues/594)).
 - Android's apps find 24 more Vulkan extensions, where MoltenVK has them: among
   them descriptors that go straight to a command buffer, how much of the GPU's
   memory is free, HDR textures (ASTC) and 16-bit colours, which games look for
@@ -80,6 +87,9 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Fixed
 
+- Colours are as strong as Android means them. macOS was not told that they are
+  sRGB's, and took them for the screen's own, so on most Macs all of them were
+  too strong ([#594](https://github.com/gonokie/budwood/issues/594)).
 - Android knows how late sound is also after it stopped and went on. It took it
   to be some 30 ms later each time, and video is kept in step by that
   ([#594](https://github.com/gonokie/budwood/issues/594)).

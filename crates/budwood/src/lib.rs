@@ -31,6 +31,7 @@ mod expected;
 mod gamut;
 pub mod gatekeeper;
 mod gestures;
+pub mod gnss;
 pub mod gralloc;
 pub mod health;
 pub mod init;

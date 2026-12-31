@@ -22,6 +22,7 @@ use budwood::connectivity::Connectivity;
 use budwood::data;
 use budwood::dnsresolver;
 use budwood::gatekeeper;
+use budwood::gnss::{self, Gnss, Position};
 use budwood::health;
 use budwood::init;
 use budwood::input::{self, Inputs};
@@ -67,6 +68,7 @@ fn main() -> ExitCode {
             app,
             serves,
             offline,
+            location,
             boots,
             program: _,
             args,
@@ -118,6 +120,7 @@ fn main() -> ExitCode {
                     sockets,
                     vulkan.as_deref(),
                     window,
+                    location,
                     &args,
                     boots.then_some(env.as_slice()),
                 )
@@ -251,12 +254,14 @@ fn open_many_files() {
 
 /// Runs the program that is first in `args`, with `env` or budwood's own
 /// environment, and gives budwood's exit status.
+#[expect(clippy::too_many_arguments, reason = "each is an option of the user's")]
 fn run(
     config: &machine::Config,
     root: Option<&Path>,
     sockets: Vec<machine::InitSocket>,
     vulkan: Option<&Path>,
     window: Option<(Arc<dyn Screen>, Arc<Inputs>)>,
+    location: Option<Position>,
     args: &[OsString],
     env: Option<&[(String, String)]>,
 ) -> u8 {
@@ -474,7 +479,15 @@ fn run(
             // And it is held as its display is shown.
             let moves = Arc::new(Sensors::default());
             binder_services.push((sensors::NAME.to_owned(), Arc::clone(&moves) as _));
+            // And it is where the Mac is.
+            let receiver = Arc::new(Gnss::new(location));
+            binder_services.push((gnss::NAME.to_owned(), receiver));
             let mut declared = vec![
+                DeclaredHal {
+                    package: gnss::PACKAGE,
+                    version: gnss::VERSION.number,
+                    instance: gnss::INSTANCE,
+                },
                 DeclaredHal {
                     package: gralloc::PACKAGE,
                     version: gralloc::VERSION.number,

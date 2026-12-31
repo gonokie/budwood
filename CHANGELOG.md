@@ -14,6 +14,11 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
   display, so apps and games that ask for one start and find down where it is
   seen. A Mac cannot be tilted, so games steered that way cannot be yet
   ([#595](https://github.com/gonokie/budwood/issues/595)).
+- Android's apps can know where the Mac is, if the user lets them: Android asks,
+  and macOS asks too. That needs an app that was made a Mac app, as macOS tells no
+  others, and lasts only while an app of Android's wants to know.
+  `--location 48.8584,2.2945` tells Android a place of your choice instead
+  ([#595](https://github.com/gonokie/budwood/issues/595)).
 
 ### Changed
 

@@ -51,6 +51,10 @@ Google's image once you accept its terms.
   HEVC, which the image's decoder does not take.
 - **Tilting.** Android's motion sensors tell of a phone held as the window shows
   its display, and there is no way to tilt that, nor a gyroscope or a compass.
+- **Satellites.** Android is told where the Mac is as macOS finds it, by the Wi-Fi
+  around, and has no satellites to list. Only apps
+  [made Mac apps](android.md#make-a-mac-app-of-it) can ask macOS; others need
+  `--location`.
 - **A camera and Wi-Fi.** Apps find a wired network rather than Wi-Fi
   ([#285](https://github.com/gonokie/budwood/issues/285)).
 - **Filling the screen.** Apps are shown as on a phone, in three sizes.

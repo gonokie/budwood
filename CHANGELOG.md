@@ -7,6 +7,14 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ## [Unreleased]
 
+### Added
+
+- Android has an accelerometer, and sensors of gravity, linear acceleration, game
+  rotation and orientation. They tell of a phone held as the window shows its
+  display, so apps and games that ask for one start and find down where it is
+  seen. A Mac cannot be tilted, so games steered that way cannot be yet
+  ([#595](https://github.com/gonokie/budwood/issues/595)).
+
 ### Changed
 
 - Apps that ask for wide colours get them: what they draw in Display P3, as

@@ -179,6 +179,8 @@ pub struct Launch<'a> {
     pub init_services: Option<Arc<Services>>,
     /// The speaker audioserver plays through, if it runs.
     pub audio: Option<Arc<crate::audio_hal::Module>>,
+    /// The sensors system_server listens to, if it may run.
+    pub sensors: Option<Arc<crate::sensors::Sensors>>,
     /// How important Android says its apps are, to end some when the Mac runs
     /// short of memory.
     pub apps: Arc<Apps>,
@@ -365,6 +367,9 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
     }
     if let Some(audio) = &launch.audio {
         audio.attach(&kernel);
+    }
+    if let Some(sensors) = &launch.sensors {
+        sensors.attach(&kernel);
     }
     if let Some(properties) = &launch.properties {
         properties

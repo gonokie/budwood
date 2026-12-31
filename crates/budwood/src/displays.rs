@@ -9,13 +9,15 @@
 //! which numbers the display for its windows too. Until then the display is
 //! to show a copy of the first; budwood shows nothing there.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use lx::binder::host::{HostService, Objects};
 use lx::clock;
 
 use crate::compositor::{DISPLAY_ID, Display, Token};
 use crate::scene::Screen;
+use crate::sensors::Sensors;
 use crate::turn::Turn;
 use crate::vsync::{Connection, plugged};
 
@@ -78,6 +80,10 @@ pub struct Displays {
     changes: Mutex<()>,
     /// Those to tell when one comes, goes or changes.
     watchers: Mutex<Vec<Weak<Connection>>>,
+    /// The ID of the one the user looks at, and the sensors of a phone that is
+    /// held as that one is turned.
+    front: AtomicI64,
+    sensors: OnceLock<Arc<Sensors>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -92,6 +98,8 @@ impl Default for Displays {
             others: Mutex::default(),
             changes: Mutex::default(),
             watchers: Mutex::default(),
+            front: AtomicI64::new(DISPLAY_ID),
+            sensors: OnceLock::new(),
         }
     }
 }
@@ -196,6 +204,34 @@ impl Displays {
         }
         // As if it were plugged in again: Android looks at it anew.
         self.tell(id, true);
+    }
+
+    /// Has `sensors` tell how the one the user looks at is turned.
+    pub(crate) fn move_with(&self, sensors: Arc<Sensors>) {
+        let _ = self.sensors.set(sensors);
+    }
+
+    /// The user looks at the display with `id`, if there is one.
+    pub(crate) fn look_at(&self, id: i64) {
+        if !matches!(self.with_id(id), Named::Gone) {
+            self.front.store(id, Ordering::Relaxed);
+        }
+    }
+
+    /// How the one the user looks at is turned, where the first is by `first`.
+    pub(crate) fn turned(&self, first: Turn) -> Turn {
+        match self.with_id(self.front.load(Ordering::Relaxed)) {
+            Named::Other(other) => lock(&other.shows).turn,
+            Named::First | Named::Gone => first,
+        }
+    }
+
+    /// Holds the phone as the one the user looks at is turned, where the first
+    /// is by `first`.
+    pub(crate) fn hold(&self, first: Turn) {
+        if let Some(sensors) = self.sensors.get() {
+            sensors.hold(self.turned(first));
+        }
     }
 
     /// Those there are now.
@@ -395,6 +431,13 @@ mod tests {
         assert_eq!((other.placed(), other.take_new()), (None, None));
         let turn = Turn::from_rotation(1).unwrap();
         other.have(|shows| shows.turn = turn);
+        // The phone is held as the one that is looked at.
+        let first = Turn::from_rotation(3).unwrap();
+        assert_eq!(displays.turned(first), first);
+        displays.look_at(other.id);
+        assert_eq!(displays.turned(first), turn);
+        displays.look_at(99);
+        assert_eq!(displays.turned(first), turn, "there is no such");
         assert_eq!(other.placed(), None);
         other.have(|shows| shows.stack = Some(5));
         let size = (1080, 2400);

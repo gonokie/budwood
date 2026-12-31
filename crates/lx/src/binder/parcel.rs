@@ -19,6 +19,10 @@ pub const STABILITY_SYSTEM: i32 = 0b00_1100;
 /// `EX_UNSUPPORTED_OPERATION`: the exception a call a service does not
 /// offer gives.
 pub const EX_UNSUPPORTED_OPERATION: i32 = -7;
+/// `EX_SECURITY`: the caller may not do that.
+pub const EX_SECURITY: i32 = -1;
+/// `EX_ILLEGAL_ARGUMENT`: what the call was given makes no sense.
+pub const EX_ILLEGAL_ARGUMENT: i32 = -3;
 /// `EX_SERVICE_SPECIFIC`: an error of the interface's own.
 pub const EX_SERVICE_SPECIFIC: i32 = -8;
 
@@ -667,5 +671,18 @@ mod tests {
         assert_eq!(Reader::new(&[0; 12]).interface_token(), None);
         let unpaired = [1, 0, 0, 0, 0x00, 0xd8, 0, 0];
         assert_eq!(Reader::new(&unpaired).string(), None, "not UTF-16");
+    }
+
+    #[test]
+    fn exceptions_have_androids_codes() {
+        // As `binder/Status.h` has them.
+        for (code, wire) in [
+            (EX_SECURITY, [0xff, 0xff, 0xff, 0xff]),
+            (EX_ILLEGAL_ARGUMENT, [0xfd, 0xff, 0xff, 0xff]),
+        ] {
+            let mut p = Parcel::new();
+            p.exception(code, "no");
+            assert_eq!(p.data()[..4], wire);
+        }
     }
 }

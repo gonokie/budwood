@@ -419,7 +419,7 @@ impl Driver {
         }
         let entry = self.entry(index)?;
         if template::updates(function.name) {
-            return self.update(memory, entry, &given);
+            return self.update(memory, entry, template::pushes(function.name), &given);
         }
         let host = self.host();
         let (types, pixels) = match function.name {
@@ -495,6 +495,18 @@ impl Driver {
             ("vkCreateImage", Some(pixels)) => memory::lay(&mut call, info, pixels).ok()?,
             ("vkCreateImage" | "vkCreateBuffer", None) => {
                 memory::prepare(&mut call, info).ok()?;
+            }
+            // What one would need that is not made, whose own information is
+            // what this has a pointer to.
+            (
+                "vkGetDeviceImageMemoryRequirements"
+                | "vkGetDeviceImageMemoryRequirementsKHR"
+                | "vkGetDeviceBufferMemoryRequirements"
+                | "vkGetDeviceBufferMemoryRequirementsKHR",
+                _,
+            ) => {
+                let made = call.number(info, 16, true).ok()?;
+                memory::prepare(&mut call, made).ok()?;
             }
             (
                 "vkGetPhysicalDeviceImageFormatProperties2"
@@ -623,21 +635,41 @@ impl Driver {
     }
 
     /// `vkUpdateDescriptorSetWithTemplate`, the host's `entry`, of a device,
-    /// a set, a template and where the descriptors are.
-    fn update(&mut self, memory: &mut dyn Memory, entry: Entry, given: &[u64]) -> Option<u64> {
-        let [device, set, template, at] = *given else {
-            return None;
+    /// a set, a template and where the descriptors are; or, if it `pushes`,
+    /// `vkCmdPushDescriptorSetWithTemplateKHR`, of a command buffer, a
+    /// template, a pipeline's layout, which of its sets, and where they are.
+    fn update(
+        &mut self,
+        memory: &mut dyn Memory,
+        entry: Entry,
+        pushes: bool,
+        given: &[u64],
+    ) -> Option<u64> {
+        let (&at, objects) = given.split_last()?;
+        let kinds = if pushes {
+            [
+                Object::CommandBuffer,
+                Object::DescriptorUpdateTemplate,
+                Object::PipelineLayout,
+            ]
+        } else {
+            [
+                Object::Device,
+                Object::DescriptorSet,
+                Object::DescriptorUpdateTemplate,
+            ]
         };
+        let template = if pushes { objects[1] } else { objects[2] };
         let entries = self.templates.get(&template)?;
         let mut arguments = Arguments::default();
-        arguments.whole[..3].copy_from_slice(&[
-            self.objects.host(Object::Device, device)?,
-            self.objects.host(Object::DescriptorSet, set)?,
-            self.objects
-                .host(Object::DescriptorUpdateTemplate, template)?,
-        ]);
+        for ((to, kind), &guest) in arguments.whole.iter_mut().zip(kinds).zip(objects) {
+            *to = self.objects.host(kind, guest)?;
+        }
+        if pushes {
+            arguments.whole[3] = objects[3] & 0xffff_ffff;
+        }
         let mut call = Call::new(memory, &mut self.objects);
-        arguments.whole[3] = call.descriptors(at, entries).ok()?;
+        arguments.whole[objects.len()] = call.descriptors(at, entries).ok()?;
         // SAFETY: the function is the host's, and its arguments are of its
         // own objects and of a copy that lives until `call` goes, with all
         // that the template says is there.
@@ -1464,6 +1496,29 @@ mod tests {
         ask(format!("{device:x} {set:x} {template:x} {words:x?}"));
     }
 
+    /// Tells the sets of the descriptors, and their first buffer's.
+    extern "C" fn push(commands: u64, point: u32, layout: u64, set: u32, count: u32, at: u64) {
+        let writes: Vec<[u64; 2]> = (0..u64::from(count))
+            .map(|i| at + 64 * i)
+            .map(|at| [peek(at + 16), peek(peek::<u64>(at + 48))])
+            .collect();
+        ask(format!("{commands:x} {point} {layout:x} {set} {writes:x?}"));
+    }
+
+    /// Tells the first word there is.
+    extern "C" fn push_with(commands: u64, template: u64, layout: u64, set: u64, data: u64) {
+        let word: u64 = peek(data);
+        ask(format!(
+            "{commands:x} {template:x} {layout:x} {set:x} {word:x}"
+        ));
+    }
+
+    extern "C" fn told_requirements(_: u64, info: u64, _: u64) {
+        let made: u64 = peek(info + 16);
+        let external: u32 = peek(peek::<u64>(made + 8) + 16);
+        ask(format!("needs of {} {external:x}", peek::<u32>(made + 52)));
+    }
+
     extern "C" fn destroy_module(_: u64, module: u64, _: u64) {
         let making = MAKING.load(Ordering::SeqCst);
         ask(format!("destroy module {module:x}, in use: {making}"));
@@ -1509,6 +1564,9 @@ mod tests {
             b"vkCreateDescriptorUpdateTemplate" => create_template as *const c_void,
             b"vkDestroyDescriptorUpdateTemplate" => destroy_template as *const c_void,
             b"vkUpdateDescriptorSetWithTemplate" => update_with as *const c_void,
+            b"vkCmdPushDescriptorSetKHR" => push as *const c_void,
+            b"vkCmdPushDescriptorSetWithTemplateKHR" => push_with as *const c_void,
+            b"vkGetDeviceImageMemoryRequirements" => told_requirements as *const c_void,
             b"vkCmdUpdateBuffer" => update as *const c_void,
             b"vkCreateInstance" => create_instance as *const c_void,
             b"vkEnumeratePhysicalDevices" => enumerate as *const c_void,
@@ -2274,16 +2332,17 @@ mod tests {
         }
 
         /// That, of `format`, with `next` in its chain.
-        fn image_of(
-            &mut self,
-            device: u64,
-            (format, next): (u64, u64),
-            width: u64,
-            levels: u64,
-        ) -> (u64, u64) {
+        fn image_of(&mut self, device: u64, of: (u64, u64), width: u64, levels: u64) -> (u64, u64) {
+            let (info, to) = (self.image_info(of, width, levels), self.words(&[0]));
+            let done = self.call("vkCreateImage", &[device, info, 0, to]);
+            (self.long(to), done)
+        }
+
+        /// What makes it.
+        fn image_info(&mut self, (format, next): (u64, u64), width: u64, levels: u64) -> u64 {
             let external = self.words(&[1_000_072_001, next, 0x400]);
             let (first, second) = (format | width << 32, 50 | 1 << 32);
-            let info = [
+            self.words(&[
                 14,
                 external,
                 1 << 32,
@@ -2295,10 +2354,7 @@ mod tests {
                 0,
                 0,
                 0,
-            ];
-            let (info, to) = (self.words(&info), self.words(&[0]));
-            let done = self.call("vkCreateImage", &[device, info, 0, to]);
-            (self.long(to), done)
+            ])
         }
 
         /// Memory of type `kind` that is the hardware buffer at `buffer`'s,
@@ -2877,12 +2933,23 @@ mod tests {
             let layout = Object::DescriptorSetLayout;
             let objects = &mut self.driver.objects;
             let layout = objects.guest(&mut self.memory, layout, 0x55, device);
+            // It is for sets: any pipeline's layout does.
+            self.template_for(device, entries, [0, layout.unwrap(), 0, 1])
+        }
+
+        /// One with `end` from its type on.
+        fn template_for(
+            &mut self,
+            device: u64,
+            entries: &[[u64; 4]],
+            end: [u64; 4],
+        ) -> Result<u64, u64> {
             let words: Vec<u64> = (entries.iter())
                 .flat_map(|[count, kind, offset, stride]| [0, kind << 32 | count, *offset, *stride])
                 .collect();
             let (list, to) = (self.words(&words), self.words(&[0]));
             let count = (entries.len() as u64) << 32;
-            let info = [1_000_085_000, 0, count, list, 0, layout.unwrap(), 0, 0, 0];
+            let info = [&[1_000_085_000, 0, count, list][..], &end, &[0]].concat();
             let info = self.words(&info);
             let made = self.call("vkCreateDescriptorUpdateTemplate", &[device, info, 0, to]);
             if made == 0 {
@@ -2972,6 +3039,58 @@ mod tests {
         assert_eq!(asked(), ["destroy template 7000"]);
         p.call("vkDestroyDevice", &[device, 0]);
         assert!(p.driver.templates.is_empty());
+    }
+
+    #[test]
+    fn descriptors_are_pushed_to_command_buffers() {
+        const PUSH: &str = "vkCmdPushDescriptorSetKHR";
+        const PUSH_WITH: &str = "vkCmdPushDescriptorSetWithTemplateKHR";
+        let mut p = Program::new();
+        let device = p.device();
+        assert!(p.offered(device, PUSH) && p.offered(device, PUSH_WITH));
+        let objects = &mut p.driver.objects;
+        let mut make = |object, host| objects.guest(&mut p.memory, object, host, device).unwrap();
+        let commands = make(Object::CommandBuffer, 0x60);
+        let layout = make(Object::PipelineLayout, 0x61);
+        let buffer = make(Object::Buffer, 0x62);
+        // The set of none may be anything.
+        let info = p.words(&[buffer, 0, 4]);
+        let writes = p.words(&[[35, 0, 0xbad, 0, 7 << 32 | 1, 1, info, 1]; 2].concat());
+        asked();
+        assert_eq!(p.call(PUSH, &[commands, 1, layout, 3, 2, writes]), 0);
+        assert_eq!(asked(), ["60 1 61 3 [[0, 62], [0, 62]]"]);
+        // But a set that is written to is to be there.
+        p.call("vkUpdateDescriptorSets", &[device, 1, writes, 0, 0]);
+        assert_eq!(asked(), [""; 0]);
+        // So may the layout of the set, in a template for none.
+        let entry = [1, 7, 0, 0];
+        let template = p.template_for(device, &[entry], [1, 0xbad, 1, layout]);
+        let template = template.unwrap();
+        assert_eq!(asked(), ["template of 1 for 0"]);
+        // Only 32 bits of a set's number are.
+        let given = [commands, template, layout, 7 << 32 | 3, info];
+        assert_eq!(p.call(PUSH_WITH, &given), 0);
+        assert_eq!(asked(), ["60 7000 61 3 62"]);
+        for i in [0, 1, 2, 4] {
+            let mut wrong = given;
+            wrong[i] = 8;
+            p.call(PUSH_WITH, &wrong);
+        }
+        assert_eq!(asked(), [""; 0]);
+        // One for command buffers is to have a pipeline's layout.
+        assert!(p.template_for(device, &[entry], [1, 0, 1, 0xbad]).is_err());
+    }
+
+    #[test]
+    fn what_an_image_of_a_hardware_buffer_would_need_is_told() {
+        let mut p = Program::new();
+        let device = p.device();
+        let made = p.image_info((37, 0), 100, 1);
+        let info = p.words(&[1_000_413_003, 0, made, 0]);
+        let to = p.words(&[1_000_146_003, 0, 0, 0, 0]);
+        asked();
+        p.call("vkGetDeviceImageMemoryRequirements", &[device, info, to]);
+        assert_eq!(asked(), ["needs of 1 80"]);
     }
 
     #[test]

@@ -10,9 +10,15 @@ const ENTRIES: usize = 24;
 /// The size of a `VkDescriptorUpdateTemplateEntry`.
 const ENTRY_SIZE: usize = 32;
 
-/// Whether function `name` updates descriptors by template.
+/// Whether function `name` updates descriptors by template: a set's, or
+/// those of a command buffer.
 pub(crate) fn updates(name: &str) -> bool {
-    name.starts_with("vkUpdateDescriptorSetWithTemplate")
+    name.starts_with("vkUpdateDescriptorSetWithTemplate") || pushes(name)
+}
+
+/// Whether function `name` updates those of a command buffer by template.
+pub(crate) fn pushes(name: &str) -> bool {
+    name.starts_with("vkCmdPushDescriptorSetWithTemplate")
 }
 
 /// Whether function `name` makes a template.

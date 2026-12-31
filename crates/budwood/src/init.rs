@@ -37,7 +37,7 @@ pub const ZYGOTE: &str = "zygote";
 
 /// The services started with Zygote, in order, if the image has them.
 /// They are named one by one, not by init's classes, which also hold the
-/// radio's, the sensors' and more that no app on a Mac has a use for.
+/// radio's and more that no app on a Mac has a use for.
 pub const BOOT: &[&str] = &[
     // Everything else is found through these two.
     "servicemanager",

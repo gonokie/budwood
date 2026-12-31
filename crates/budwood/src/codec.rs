@@ -614,7 +614,7 @@ impl Worker {
             updates,
         });
         let has_picture = work.flags & wire::CODEC_CONFIG == 0 && !sample.is_empty();
-        if !has_picture || !self.decode(tag, &sample) {
+        if !has_picture || !self.decode(tag, &sample, fresh) {
             self.order.decoded(tag, None);
         }
         // What comes after the end starts anew.
@@ -626,11 +626,11 @@ impl Worker {
     }
 
     /// Decodes frame `tag`, and gives whether its picture comes.
-    fn decode(&mut self, tag: u64, sample: &[u8]) -> bool {
+    fn decode(&mut self, tag: u64, sample: &[u8], fresh: bool) -> bool {
         let Some(decoder) = &self.decoder else {
             return false;
         };
-        match decoder.decode(tag, sample) {
+        match decoder.decode(tag, sample, fresh) {
             Ok(()) => true,
             Err(Refused::Frame) => false,
             // Such as after the Mac slept. The frames up to the next that
@@ -640,7 +640,7 @@ impl Worker {
                 let takes = toolbox::takes(self.jobs.clone(), Job::Decoded);
                 self.decoder = format.and_then(|format| Decoder::new(format, takes));
                 let again = self.decoder.as_ref();
-                again.is_some_and(|decoder| decoder.decode(tag, sample).is_ok())
+                again.is_some_and(|decoder| decoder.decode(tag, sample, fresh).is_ok())
             }
         }
     }
@@ -914,7 +914,7 @@ mod tests {
         let (to, from) = channel();
         let takes = toolbox::takes(to, |tag, picture| (tag, picture));
         let decoder = Decoder::new(format, takes).expect("a decoder");
-        assert_eq!(decoder.decode(7, &sample), Ok(()));
+        assert_eq!(decoder.decode(7, &sample, true), Ok(()));
         decoder.finish();
         let (tag, picture) = from.recv().unwrap();
         let picture = picture.expect("a picture");
@@ -943,9 +943,10 @@ mod tests {
             let (buffer, pixels) = pixels_to_write(&small.file).unwrap();
             assert_eq!(picture.copy(&buffer, &pixels), None);
         }
-        // The decoder goes on after what is no frame.
-        let _ = decoder.decode(8, &[0, 0, 0, 2, 0x65, 0xff]);
-        assert_eq!(decoder.decode(9, &sample), Ok(()));
+        // The decoder goes on after what is no frame, with one that comes while
+        // it still tries.
+        let _ = decoder.decode(8, &[0, 0, 0, 2, 0x65, 0xff], true);
+        assert_eq!(decoder.decode(9, &sample, true), Ok(()));
         decoder.finish();
         drop(decoder);
         let last = from.iter().last().unwrap();

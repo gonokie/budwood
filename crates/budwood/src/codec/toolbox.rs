@@ -433,9 +433,15 @@ impl Decoder {
     }
 
     /// Decodes frame `tag`, whose units are in `bytes`, each after its length.
-    /// Its picture, or that it has none, comes unless it is refused.
-    pub(super) fn decode(&self, tag: u64, bytes: &[u8]) -> Result<(), Refused> {
+    /// Its picture, or that it has none, comes unless it is refused. One that is
+    /// `fresh`, which needs no other, waits for those before it: a broken one
+    /// has VideoToolbox fail what it was given meanwhile, and all that follow
+    /// need this one.
+    pub(super) fn decode(&self, tag: u64, bytes: &[u8], fresh: bool) -> Result<(), Refused> {
         let sample = self.sample(bytes).ok_or(Refused::Frame)?;
+        if fresh {
+            self.finish();
+        }
         match self.start(tag, &sample) {
             0 => Ok(()),
             INVALID_SESSION | MALFUNCTION => Err(Refused::Session),

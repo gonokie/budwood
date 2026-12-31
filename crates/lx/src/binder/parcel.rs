@@ -672,4 +672,17 @@ mod tests {
         let unpaired = [1, 0, 0, 0, 0x00, 0xd8, 0, 0];
         assert_eq!(Reader::new(&unpaired).string(), None, "not UTF-16");
     }
+
+    #[test]
+    fn exceptions_have_androids_codes() {
+        // As `binder/Status.h` has them.
+        for (code, wire) in [
+            (EX_SECURITY, [0xff, 0xff, 0xff, 0xff]),
+            (EX_ILLEGAL_ARGUMENT, [0xfd, 0xff, 0xff, 0xff]),
+        ] {
+            let mut p = Parcel::new();
+            p.exception(code, "no");
+            assert_eq!(p.data()[..4], wire);
+        }
+    }
 }

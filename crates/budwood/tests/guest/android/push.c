@@ -116,8 +116,38 @@ static struct {
     u32 version;
 } offered[256];
 
-static int run(int argc, char **argv, char **envp) {
-    (void)argc, (void)argv, (void)envp;
+static void *instance, *device, *queue;
+static void (*push)(void *, u32, u64, u32, u32, const Write *);
+static void (*push_with)(void *, u64, u64, u32, const void *);
+
+// The GPU's memory, and how much of it is free.
+static struct {
+    u32 type;
+    void *next;
+    u64 budget[16], usage[16];
+} budget = {.type = 1000237000};
+static struct {
+    u32 type;
+    void *next;
+    u32 types;
+    struct {
+        u32 flags, heap;
+    } type_of[32];
+    u32 heaps;
+    struct {
+        u64 size;
+        u32 flags;
+    } heap[16];
+} memory = {.type = 1000059006, .next = &budget};
+
+// The buffers, and the number that each starts with.
+static BufferInfo buffers[3];
+static u32 *numbers[3];
+
+static u64 layout, pipeline, template;
+
+// Has a device of Vulkan 1.1 with the extensions, and their functions.
+static int open_device(void) {
     struct {
         u32 type;
         const void *next;
@@ -136,7 +166,7 @@ static int run(int argc, char **argv, char **envp) {
         u32 extensions;
         const void *names;
     } instance_info = {1, 0, 0, &app, 0, 0, 0, 0};
-    void *instance, *gpu, *device, *queue;
+    void *gpu;
     CHECK(1, vkCreateInstance(&instance_info, 0, &instance) == 0);
     u32 count = 1;
     CHECK(2, vkEnumeratePhysicalDevices(instance, &count, &gpu) >= 0 && count == 1);
@@ -168,14 +198,18 @@ static int run(int argc, char **argv, char **envp) {
     } device_info = {3, 0, 0, 1, &queue_info, 0, 0, 4, EXTENSIONS, 0};
     CHECK(5, vkCreateDevice(gpu, &device_info, 0, &device) == 0);
     vkGetDeviceQueue(device, 0, 0, &queue);
-    void (*push)(void *, u32, u64, u32, u32, const Write *) =
-        vkGetDeviceProcAddr(device, "vkCmdPushDescriptorSetKHR");
-    void (*push_with)(void *, u64, u64, u32, const void *) =
-        vkGetDeviceProcAddr(device, "vkCmdPushDescriptorSetWithTemplateKHR");
+    push = vkGetDeviceProcAddr(device, "vkCmdPushDescriptorSetKHR");
+    push_with = vkGetDeviceProcAddr(device, "vkCmdPushDescriptorSetWithTemplateKHR");
     CHECK(6, push && push_with);
     CHECK(7, vkGetDeviceProcAddr(device, "vkGetDeviceBufferMemoryRequirementsKHR"));
 
-    // Three buffers, in memory that the program sees too.
+    vkGetPhysicalDeviceMemoryProperties2(gpu, &memory);
+    CHECK(8, budget.budget[0] != 0);
+    return 0;
+}
+
+// Makes the buffers, in memory that the program sees too.
+static int make_buffers(void) {
     struct {
         u32 type;
         const void *next;
@@ -184,29 +218,6 @@ static int run(int argc, char **argv, char **envp) {
         u32 usage, sharing, families;
         const u32 *family;
     } buffer_info = {12, 0, 0, 256, 0x20, 0, 0, 0};
-    struct {
-        u32 type;
-        void *next;
-        u32 types;
-        struct {
-            u32 flags, heap;
-        } type_of[32];
-        u32 heaps;
-        struct {
-            u64 size;
-            u32 flags;
-        } heap[16];
-    } memory = {.type = 1000059006};
-    struct {
-        u32 type;
-        void *next;
-        u64 budget[16], usage[16];
-    } budget = {.type = 1000237000};
-    memory.next = &budget;
-    vkGetPhysicalDeviceMemoryProperties2(gpu, &memory);
-    CHECK(8, budget.budget[0] != 0);
-    BufferInfo buffers[3];
-    u32 *numbers[3];
     for (int i = 0; i < 3; i++) {
         CHECK(9, vkCreateBuffer(device, &buffer_info, 0, &buffers[i].buffer) == 0);
         buffers[i].offset = 0;
@@ -236,7 +247,12 @@ static int run(int argc, char **argv, char **envp) {
         *numbers[i] = 0;
     }
     *numbers[0] = 41;
+    return 0;
+}
 
+// Makes the shader's pipeline, whose one set of descriptors is pushed, and a
+// template for that.
+static int make_pipeline(void) {
     struct {
         u32 binding, kind, count, stages;
         const void *samplers;
@@ -247,7 +263,7 @@ static int run(int argc, char **argv, char **envp) {
         u32 flags, count;
         const void *bindings;
     } set_info = {32, 0, 1, 2, bindings};
-    u64 set, layout, shader, pipeline, template;
+    u64 set, shader;
     CHECK(14, vkCreateDescriptorSetLayout(device, &set_info, 0, &set) == 0);
     struct {
         u32 type;
@@ -299,7 +315,12 @@ static int run(int argc, char **argv, char **envp) {
         u32 number;
     } template_info = {1000085000, 0, 0, 1, &entry, 1, JUNK, 1, layout, 0};
     CHECK(18, vkCreateDescriptorUpdateTemplate(device, &template_info, 0, &template) == 0);
+    return 0;
+}
 
+// Runs the shader twice: from the first buffer to the second, whose
+// descriptors are written, and from that to the third, by the template.
+static int run_shader(void) {
     struct {
         u32 type;
         const void *next;
@@ -323,7 +344,6 @@ static int run(int argc, char **argv, char **envp) {
     } begin = {42, 0, 1, 0};
     CHECK(21, vkBeginCommandBuffer(commands, &begin) == 0);
     vkCmdBindPipeline(commands, 1, pipeline);
-    // From the first buffer to the second, and from that to the third.
     Write writes[2] = {
         {35, 0, JUNK, 0, 0, 1, 7, (void *)JUNK, &buffers[0], (void *)JUNK},
         {35, 0, JUNK, 1, 0, 1, 7, (void *)JUNK, &buffers[1], (void *)JUNK},
@@ -351,6 +371,17 @@ static int run(int argc, char **argv, char **envp) {
     } submit = {4, 0, 0, 0, 0, 1, &commands, 0, 0};
     CHECK(23, vkQueueSubmit(queue, 1, &submit, 0) == 0);
     CHECK(24, vkQueueWaitIdle(queue) == 0);
+    return 0;
+}
+
+static int run(int argc, char **argv, char **envp) {
+    (void)argc, (void)argv, (void)envp;
+    int (*const steps[])(void) = {open_device, make_buffers, make_pipeline, run_shader};
+    for (int i = 0; i < 4; i++) {
+        int failed = steps[i]();
+        if (failed)
+            return failed;
+    }
     printf("%u %u %u\n", *numbers[0], *numbers[1], *numbers[2]);
     vkDestroyDevice(device, 0);
     vkDestroyInstance(instance, 0);

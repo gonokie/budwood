@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::{LIT, Surface, app, notify};
+use super::{LIT, Surface, app, notify, signs};
 use crate::apps::{
     Launcher, Manage, OnDone, OnInstall, OnLauncher, OnPermissions, OnStart, OnTask, OnUse, Task,
 };
@@ -113,6 +113,12 @@ impl Far {
     /// The notification with `key` was clicked.
     pub(super) fn noticed(&self, key: &str) {
         self.say(Message::Clicked { key: key.into() });
+    }
+
+    /// The user signed in, which led back to `link`. Without one, macOS cannot
+    /// have them do so.
+    pub(super) fn signed(&self, link: Option<String>) {
+        self.say(Message::Signed { link });
     }
 
     fn answered(&self, asked: u32) -> Option<Waits> {
@@ -415,6 +421,7 @@ impl Shows {
                 quiet,
             } => notify::show(key, title, text, quiet),
             Message::Unnoticed { key } => notify::hide(&key),
+            Message::SignIn { link, scheme } => signs::begin(&link, &scheme),
             Message::Lent { number, first } => {
                 if first {
                     // The layer keeps the one it shows.

@@ -207,6 +207,9 @@ messages! {
     42 Looks(zone: Option<String>, dark: bool);
     /// A notification was clicked.
     43 Clicked(key: String);
+    /// The answer to `SignIn`: the link the page led back to, or nothing if
+    /// macOS cannot open it. One who does not sign in gives no answer.
+    46 Signed(link: Option<String>);
 
     // Android's.
 
@@ -247,6 +250,9 @@ messages! {
     44 Noticed(key: String, title: String, text: String, quiet: bool);
     /// It has it no longer.
     45 Unnoticed(key: String);
+    /// The app's user is to sign in at the page `link`, which leads back to a
+    /// link with `scheme`.
+    47 SignIn(link: String, scheme: String);
     /// The answer to `Remove`: why it was not, if it was not.
     33 Removed(asked: u32, why: Option<String>);
 }

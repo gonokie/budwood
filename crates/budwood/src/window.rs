@@ -160,12 +160,14 @@ macro_rules! send {
 }
 
 pub mod app;
+mod block;
 mod case;
 mod controls;
 pub(crate) mod far;
 mod frame;
 mod lender;
 mod notify;
+mod signs;
 mod spin;
 mod writing;
 

@@ -154,12 +154,39 @@ pub(crate) fn write_options(call: &mut Parcel, number: i32, others: &[(&str, i32
     call.i32(0);
 }
 
-/// The call that starts `launcher` on the display with `number`.
-fn start(launcher: &Launcher, number: i32) -> Parcel {
+/// Writes the `Intent` that opens `link` in the app `package`, as a browser
+/// does.
+fn write_view(call: &mut Parcel, package: &str, link: &str) {
+    call.string8(Some("android.intent.action.VIEW"))
+        // A `Uri` that is a string; no type or identifier.
+        .i32(1)
+        .string8(Some(link))
+        .string8(None)
+        .string8(None)
+        .i32(NEW_TASK)
+        .i32(0)
+        .string8(Some(package))
+        .string(None);
+    // No source's bounds; one category; no selector or clip.
+    call.i32(0)
+        .i32(1)
+        .string8(Some("android.intent.category.BROWSABLE"))
+        .i32(0)
+        .i32(0)
+        .i32(CURRENT_USER)
+        // No extras, original or creator.
+        .i32(-1)
+        .i32(0)
+        .i32(0);
+}
+
+/// The call that starts what `write` writes the `Intent` of, on the display
+/// with `number`.
+fn start(number: i32, write: impl FnOnce(&mut Parcel)) -> Parcel {
     let mut call = call(TASKS_INTERFACE, &[]);
     // From no app, but root, and no attribution.
     call.null_binder().string(Some("root")).string(None).i32(1);
-    write_intent(&mut call, &launcher.package, Some(launcher));
+    write(&mut call);
     // No type; nothing to give a result to; no flags or profiler.
     call.string(None).null_binder().string(None);
     call.i32(0).i32(0).i32(0);
@@ -418,6 +445,9 @@ pub trait Manage: std::fmt::Debug + Send + Sync {
     /// screen.
     fn start(&self, id: i64, launcher: &Launcher, on_start: OnStart);
 
+    /// Opens `link` in the app `package` on display `id`.
+    fn view(&self, _id: i64, _package: &str, _link: &str) {}
+
     /// Display `id` is of `size` now.
     fn resize(&self, id: i64, size: (i32, i32));
 
@@ -544,7 +574,18 @@ impl Manage for Apps {
             on_start(reply.and_then(|(data, _)| read_started(data)).is_some());
             Parcel::new()
         });
-        composer.ask_tasks(START_ACTIVITY, start(launcher, number), on_reply);
+        let call = start(number, |call| {
+            write_intent(call, &launcher.package, Some(launcher));
+        });
+        composer.ask_tasks(START_ACTIVITY, call, on_reply);
+    }
+
+    fn view(&self, id: i64, package: &str, link: &str) {
+        if let Some((composer, number)) = self.composer.upgrade().zip(self.number(id)) {
+            let call = start(number, |call| write_view(call, package, link));
+            // One that has nothing for it stays as it is.
+            composer.tell_tasks(START_ACTIVITY, call);
+        }
     }
 
     fn resize(&self, id: i64, size: (i32, i32)) {
@@ -770,7 +811,8 @@ mod tests {
             package: "a.b".into(),
             class: "a.b.Main".into(),
         };
-        let data = start(&launcher, 5).into_data();
+        let write = |call: &mut Parcel| write_intent(call, &launcher.package, Some(&launcher));
+        let data = start(5, write).into_data();
         let mut r = Reader::new(&data);
         assert_eq!(r.interface_token().as_deref(), Some(TASKS_INTERFACE));
         r.skip(28).unwrap();

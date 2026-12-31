@@ -67,8 +67,11 @@ starts, which is not seen itself. Closing the window quits the app.
   icon in the Dock. macOS asks at the first whether the app may show them. They
   make no sound. What goes on, such as music that plays, is not shown.
 - **Links** to web pages open in the Mac's browser, one for each click or key in
-  an app, within ten seconds of it. Others open in Android's, over the app, and
-  so do pages that look like ones to sign in at, which have to lead back to it.
+  an app, within ten seconds of it. Others open in Android's, over the app.
+- **Signing in** opens the page in the Mac's browser too, if its address says that
+  it leads back to a link of the app's own kind, such as `org.example.app:/done`.
+  macOS asks first, and brings you back to the app after. Pages that lead back to
+  a web address, or do not say, open in Android's browser.
 - **The network** is the Mac's. `--no-network` keeps Android offline.
 
 Apps opened so share one Android for each root. The first starts it, unseen, and

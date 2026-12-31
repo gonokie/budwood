@@ -5,9 +5,12 @@
 //! before each activity it starts ([`control`]). This one lets all start but
 //! that browser: the page opens on the Mac, and the app stays where it is.
 //!
-//! Some pages stay in Android ([`stays`]): those to sign in at lead back to
-//! the app, with a link that only Android knows. So does what no one asked
-//! for: apps may open pages only just after something was pressed ([`pressed`]).
+//! Pages to sign in at lead back to the app, with a link. If that has a scheme
+//! of the app's own ([`leads_to`]), macOS has the user sign in with the Mac's
+//! browser, and gives the link back ([`serving::sign_in`]). The others stay in
+//! Android ([`stays`]), which alone knows whose their links are. So does what no
+//! one asked for: apps may open pages only just after something was pressed
+//! ([`pressed`]).
 //!
 //! The calls and their layouts are Android 16's.
 
@@ -19,6 +22,8 @@ use lx::binder::Sender;
 use lx::binder::host::{HostService, UNKNOWN_TRANSACTION};
 use lx::binder::parcel::{Parcel, Reader};
 
+use crate::serving;
+
 const CONTROLLER_INTERFACE: &str = "android.app.IActivityController";
 const ACTIVITY_STARTING: u32 = 1;
 const ACTIVITY_RESUMING: u32 = 2;
@@ -28,12 +33,15 @@ const APP_NOT_RESPONDING: u32 = 5;
 const SYSTEM_NOT_RESPONDING: u32 = 6;
 
 /// The package of the browser in Android's image.
-const BROWSER: &str = "org.chromium.webview_shell";
+pub(crate) const BROWSER: &str = "org.chromium.webview_shell";
 const VIEW: &str = "android.intent.action.VIEW";
 
 /// How long after a press an app may open a page on the Mac: some ask their
 /// server first which it is.
 const LATELY: Duration = Duration::from_secs(10);
+
+/// How long the address of a page to sign in at on the Mac may be.
+const LONGEST: usize = 1 << 14;
 
 /// How long after a page the next may open.
 const APART: Duration = Duration::from_secs(1);
@@ -84,6 +92,7 @@ pub(crate) fn control(call: &mut Parcel) {
     let controller = Controller {
         may: take_press,
         open,
+        signs: |link, scheme| serving::is_on() && take_press() && serving::sign_in(link, scheme),
     };
     // It is not a monkey: apps can ask, and some behave otherwise then.
     call.service(Arc::new(controller)).bool(false);
@@ -142,6 +151,81 @@ fn stays(link: &str) -> bool {
     gives.any(|name| GIVES.contains(&name)) || parts.any(|part| PARTS.contains(&part))
 }
 
+/// `text` without its `%` and two digits in place of a byte.
+fn decode(text: &str) -> String {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [first, after @ ..] = rest {
+        let digits = after.get(..2).filter(|_| *first == b'%');
+        let digits = digits.and_then(|two| std::str::from_utf8(two).ok());
+        if let Some(byte) = digits.and_then(|two| u8::from_str_radix(two, 16).ok()) {
+            bytes.push(byte);
+            rest = &after[2..];
+        } else {
+            bytes.push(*first);
+            rest = after;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// The scheme of `link`, in small letters, if it is well formed.
+fn scheme(link: &str) -> Option<String> {
+    let scheme = link.split_once(':')?.0;
+    let is_part = |c: char| c.is_ascii_alphanumeric() || "+-.".contains(c);
+    let is_one =
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.chars().all(is_part);
+    is_one.then(|| scheme.to_ascii_lowercase())
+}
+
+/// Whether `link` has `scheme`.
+pub(crate) fn has_scheme(link: &str, wanted: &str) -> bool {
+    scheme(link).is_some_and(|scheme| scheme == wanted)
+}
+
+/// The scheme of the link that the page at `link` leads back to once the user
+/// has signed in, if it says so, and an app may have that scheme for its own.
+fn leads_to(link: &str) -> Option<String> {
+    /// What names that link.
+    const NAMES: [&str; 4] = ["redirect_uri", "redirect_url", "return_to", "return_url"];
+    /// Schemes that are no app's own.
+    const COMMON: [&str; 11] = [
+        "about",
+        "android-app",
+        "blob",
+        "content",
+        "data",
+        "file",
+        "http",
+        "https",
+        "intent",
+        "javascript",
+        "urn",
+    ];
+    if link.len() > LONGEST {
+        return None;
+    }
+    let query = link.split('#').next()?.split_once('?')?.1;
+    let mut pairs = query.split('&').filter_map(|pair| pair.split_once('='));
+    let is_named = |name: &str| NAMES.iter().any(|one| one.eq_ignore_ascii_case(name));
+    let (_, back) = pairs.find(|(name, _)| is_named(name))?;
+    scheme(&decode(back)).filter(|scheme| !COMMON.contains(&scheme.as_str()))
+}
+
+/// The page that Android's browser is to show although it leads to an app: the
+/// Mac could not.
+static STAYS: Mutex<Option<String>> = Mutex::new(None);
+
+/// Has the page at `link` open in Android the next time.
+pub(crate) fn let_stay(link: &str) {
+    *STAYS.lock().unwrap_or_else(PoisonError::into_inner) = Some(link.to_owned());
+}
+
+fn is_let_stay(link: &str) -> bool {
+    let mut stays = STAYS.lock().unwrap_or_else(PoisonError::into_inner);
+    stays.take_if(|page| page == link).is_some()
+}
+
 /// Reads an `Intent`: the web page it is to show, if it is to show one in the
 /// image's browser.
 fn page(r: &mut Reader<'_>) -> Option<String> {
@@ -173,6 +257,26 @@ struct Controller {
     /// each.
     may: fn() -> bool,
     open: fn(&str),
+    /// Has the user sign in at a page that leads back to a link with a scheme,
+    /// if they can on the Mac.
+    signs: fn(&str, &str) -> bool,
+}
+
+impl Controller {
+    /// Whether the page at `link` opens on the Mac, which it does then.
+    fn takes(&self, link: &str) -> bool {
+        if is_let_stay(link) {
+            return false;
+        }
+        if let Some(scheme) = leads_to(link) {
+            return (self.signs)(link, &scheme);
+        }
+        let goes = !stays(link) && (self.may)();
+        if goes {
+            (self.open)(link);
+        }
+        goes
+    }
 }
 
 impl HostService for Controller {
@@ -188,12 +292,9 @@ impl HostService for Controller {
         };
         match code {
             ACTIVITY_STARTING => {
-                let link = starts().filter(|link| !stays(link) && (self.may)());
-                if let Some(link) = &link {
-                    (self.open)(link);
-                }
+                let goes = starts().is_some_and(|link| self.takes(&link));
                 Parcel::ok(|p| {
-                    p.bool(link.is_none());
+                    p.bool(!goes);
                 })
             }
             // What Android would do without a controller, for these.
@@ -225,6 +326,10 @@ mod tests {
         Controller {
             may,
             open: |link| OPENED.with_borrow_mut(|opened| opened.push(link.to_owned())),
+            signs: |link, scheme| {
+                OPENED.with_borrow_mut(|opened| opened.push(format!("{scheme} {link}")));
+                true
+            },
         }
     }
 
@@ -318,6 +423,55 @@ mod tests {
         ] {
             assert!(!stays(link), "{link}");
         }
+    }
+
+    #[test]
+    fn one_signs_in_on_the_mac_if_that_leads_to_the_app() {
+        let at = |back: &str| format!("https://example.com/auth?a=b&redirect_uri={back}&c=%zz");
+        for (back, scheme) in [
+            ("org.app%3A%2Fdone", "org.app"),
+            ("App+1://x", "app+1"),
+            (
+                "com.googleusercontent.apps.12-a:/oauth2redirect",
+                "com.googleusercontent.apps.12-a",
+            ),
+        ] {
+            let link = at(back);
+            let data = starting(VIEW, Some(&link), BROWSER);
+            assert_eq!(
+                asked(|| true, &data),
+                (false, vec![format!("{scheme} {link}")])
+            );
+        }
+        for back in [
+            "https%3A%2F%2Fapp.example.com%2Fdone",
+            "HTTP://127.0.0.1",
+            "urn:ietf:wg:oauth:2.0:oob",
+            "javascript:x",
+            "intent://x",
+            "1a:x",
+            "a%20b:x",
+            ":x",
+            "done",
+            "",
+        ] {
+            let data = starting(VIEW, Some(&at(back)), BROWSER);
+            assert_eq!(asked(|| true, &data), (true, vec![]), "{back}");
+        }
+        let long = at(&format!("app:{}", "a".repeat(LONGEST)));
+        assert_eq!(leads_to(&long), None);
+        assert_eq!(leads_to("https://example.com/#?redirect_uri=app:x"), None);
+        assert!(has_scheme("App:/done?code=1", "app"));
+        assert!(!has_scheme("other:/done", "app") && !has_scheme("app", "app"));
+    }
+
+    #[test]
+    fn a_page_the_mac_cannot_open_is_androids_once() {
+        let link = "https://example.com/auth?redirect_uri=once:/done";
+        let data = starting(VIEW, Some(link), BROWSER);
+        let_stay(link);
+        assert_eq!(asked(|| true, &data), (true, vec![]));
+        assert!(!asked(|| true, &data).0, "only the next time");
     }
 
     #[test]

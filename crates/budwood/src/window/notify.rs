@@ -6,64 +6,27 @@
 //! front, and does in it what Android's app wants (`notices.rs`).
 
 use std::collections::BTreeSet;
-use std::ffi::{CStr, c_char, c_ulong, c_void};
+use std::ffi::{CStr, c_char, c_void};
 use std::ptr::null_mut;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::app::{class_addMethod, objc_allocateClassPair, objc_registerClassPair};
+use super::block::Block;
 use super::{Id, app, class, far, objc_msgSend, pooled, sel_registerName, selector, soon, string};
 use crate::bundle;
 
 #[link(name = "UserNotifications", kind = "framework")]
 unsafe extern "C" {}
 
-unsafe extern "C" {
-    static _NSConcreteGlobalBlock: [*const c_void; 32];
-}
-
 /// `UNAuthorizationOptions`: a count at the icon, and what is shown.
 const MAY: u64 = 1 | 4;
 /// `UNNotificationInterruptionLevelPassive`: it is only listed.
 const PASSIVE: u64 = 0;
 
-/// A block, as clang lays it out.
-#[repr(C)]
-struct Block<F> {
-    class: *const c_void,
-    flags: i32,
-    reserved: i32,
-    invoke: F,
-    size: *const Size,
-}
-
-/// What a block without anything of its own says of itself.
-#[repr(C)]
-struct Size {
-    reserved: c_ulong,
-    size: c_ulong,
-}
-
 /// What macOS calls once it knows whether the app may.
 type OnMay = unsafe extern "C" fn(*const c_void, bool, Id);
 
-// SAFETY: neither is ever changed.
-unsafe impl Sync for Block<OnMay> {}
-
-static SIZE: Size = Size {
-    reserved: 0,
-    size: size_of::<Block<OnMay>>() as c_ulong,
-};
-
-/// `BLOCK_IS_GLOBAL`: it is never copied or freed.
-const IS_GLOBAL: i32 = 1 << 28;
-
-static ON_MAY: Block<OnMay> = Block {
-    class: (&raw const _NSConcreteGlobalBlock).cast(),
-    flags: IS_GLOBAL,
-    reserved: 0,
-    invoke: may,
-    size: &raw const SIZE,
-};
+static ON_MAY: Block<OnMay> = Block::new(may);
 
 /// A notification to show.
 #[derive(Debug)]

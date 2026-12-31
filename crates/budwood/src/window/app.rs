@@ -161,6 +161,11 @@ pub(super) fn open_alone() -> bool {
     })
 }
 
+/// The window of the app that is alone, or null.
+pub(super) fn first_window() -> Id {
+    open_ones().first().map_or(null_mut(), |app| app.window)
+}
+
 /// Brings the window of the app that is alone to the front, wherever it is.
 pub(super) fn to_front() {
     if let Some(app) = open_ones().first() {

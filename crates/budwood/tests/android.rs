@@ -684,32 +684,34 @@ fn servicemanager_serves_the_service_tool() {
     // budwood's own services register as soon as servicemanager runs.
     assert_eq!(
         r.stdout,
-        "Found 20 services:\n\
+        "Found 21 services:\n\
          0\tSurfaceFlinger: [android.ui.ISurfaceComposer]\n\
          1\tSurfaceFlingerAIDL: [android.gui.ISurfaceComposer]\n\
-         2\tandroid.hardware.gnss.IGnss/default: [android.hardware.gnss.IGnss]\n\
-         3\tandroid.hardware.graphics.allocator.IAllocator/default: \
+         2\tandroid.hardware.camera.provider.ICameraProvider/internal/0: \
+         [android.hardware.camera.provider.ICameraProvider]\n\
+         3\tandroid.hardware.gnss.IGnss/default: [android.hardware.gnss.IGnss]\n\
+         4\tandroid.hardware.graphics.allocator.IAllocator/default: \
          [android.hardware.graphics.allocator.IAllocator]\n\
-         4\tandroid.hardware.health.IHealth/default: [android.hardware.health.IHealth]\n\
-         5\tandroid.hardware.media.c2.IComponentStore/default: \
+         5\tandroid.hardware.health.IHealth/default: [android.hardware.health.IHealth]\n\
+         6\tandroid.hardware.media.c2.IComponentStore/default: \
          [android.hardware.media.c2.IComponentStore]\n\
-         6\tandroid.hardware.power.IPower/default: [android.hardware.power.IPower]\n\
-         7\tandroid.hardware.sensors.ISensors/default: \
+         7\tandroid.hardware.power.IPower/default: [android.hardware.power.IPower]\n\
+         8\tandroid.hardware.sensors.ISensors/default: \
          [android.hardware.sensors.ISensors]\n\
-         8\tandroid.service.gatekeeper.IGateKeeperService: \
+         9\tandroid.service.gatekeeper.IGateKeeperService: \
          [android.service.gatekeeper.IGateKeeperService]\n\
-         9\tandroid.system.suspend.ISystemSuspend/default: [android.system.suspend.ISystemSuspend]\n\
-         10\tapexservice: [android.apex.IApexService]\n\
-         11\tdnsresolver: [android.net.IDnsResolver]\n\
-         12\tmanager: [android.os.IServiceManager]\n\
-         13\tmedia.audio_flinger: [android.media.IAudioFlingerService]\n\
-         14\tmedia.audio_policy: [android.media.IAudioPolicyService]\n\
-         15\tnetd: [android.net.INetd]\n\
-         16\tstoraged: [android.os.IStoraged]\n\
-         17\tsuspend_control: [android.system.suspend.ISuspendControlService]\n\
-         18\tsuspend_control_internal: \
+        10\tandroid.system.suspend.ISystemSuspend/default: [android.system.suspend.ISystemSuspend]\n\
+         11\tapexservice: [android.apex.IApexService]\n\
+         12\tdnsresolver: [android.net.IDnsResolver]\n\
+         13\tmanager: [android.os.IServiceManager]\n\
+         14\tmedia.audio_flinger: [android.media.IAudioFlingerService]\n\
+         15\tmedia.audio_policy: [android.media.IAudioPolicyService]\n\
+         16\tnetd: [android.net.INetd]\n\
+         17\tstoraged: [android.os.IStoraged]\n\
+         18\tsuspend_control: [android.system.suspend.ISuspendControlService]\n\
+         19\tsuspend_control_internal: \
          [android.system.suspend.internal.ISuspendControlServiceInternal]\n\
-         19\tvold: [android.os.IVold]\n\
+         20\tvold: [android.os.IVold]\n\
          Service manager: found\ntrue\n"
     );
 }

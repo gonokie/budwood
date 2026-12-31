@@ -6,45 +6,17 @@
 
 use std::ffi::{CStr, c_void};
 use std::path::{Path, PathBuf};
-use std::ptr::null;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::case::Size;
 use super::{
-    ASK, CGColorSpaceCreateWithName, Id, Pixels, Point, Rect, TITLE, Window, app, blink, class,
-    frame, kCGColorSpaceSRGB, listener, objc_msgSend, pooled, sel_registerName, selector, soon,
-    string, turned,
+    ASK, Id, Pixels, Point, Rect, TITLE, Window, app, blink, class, frame, listener, objc_msgSend,
+    photo, pooled, sel_registerName, selector, soon, string, turned,
 };
 use crate::bundle;
 use crate::input::{Button, Input};
 use crate::{mac, text};
-
-#[link(name = "CoreGraphics", kind = "framework")]
-unsafe extern "C" {
-    fn CGBitmapContextCreate(
-        data: *mut c_void,
-        width: usize,
-        height: usize,
-        bits: usize,
-        row: usize,
-        space: Id,
-        info: u32,
-    ) -> Id;
-    fn CGBitmapContextCreateImage(context: Id) -> Id;
-}
-
-#[link(name = "ImageIO", kind = "framework")]
-unsafe extern "C" {
-    fn CGImageDestinationCreateWithData(
-        data: Id,
-        kind: Id,
-        count: usize,
-        options: *const c_void,
-    ) -> Id;
-    fn CGImageDestinationAddImage(destination: Id, image: Id, properties: *const c_void);
-    fn CGImageDestinationFinalize(destination: Id) -> bool;
-}
 
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {
@@ -542,7 +514,7 @@ fn save((pixels, size): Pixels, name: &str) -> bool {
         return false;
     };
     let path = free_name(&directory, name, &time());
-    pooled(|| png(pixels, size)).is_some_and(|png| std::fs::write(path, png).is_ok())
+    photo::png(pixels, size).is_some_and(|png| std::fs::write(path, png).is_ok())
 }
 
 /// Copies a picture, for other Mac apps to paste. Whether it could.
@@ -560,10 +532,10 @@ fn copy((pixels, size): Pixels) -> bool {
             );
             let board = send!(class(c"NSPasteboard"), c"generalPasteboard"; Id);
             send!(board, c"clearContents"; i64);
-            send!(board, c"setData:forType:", data => Id, string(PNG) => Id; bool);
+            send!(board, c"setData:forType:", data => Id, string(photo::PNG) => Id; bool);
         });
     }
-    let png = pooled(|| png(pixels, size));
+    let png = photo::png(pixels, size);
     // The main thread has what is copied.
     png.map(|png| soon(put, Box::into_raw(Box::new(png)).cast()))
         .is_some()
@@ -610,45 +582,6 @@ fn time() -> String {
     )
 }
 
-/// The type of a PNG.
-const PNG: &CStr = c"public.png";
-
-/// The PNG of `pixels`, red lowest, of a picture of `width` by `height`.
-fn png(mut pixels: Vec<u32>, (width, height): (usize, usize)) -> Option<Vec<u8>> {
-    /// `kCGImageAlphaNoneSkipLast`: the fourth byte means nothing.
-    const NO_ALPHA: u32 = 5;
-    assert_eq!(pixels.len(), width * height);
-    // SAFETY: a constant of the framework's.
-    let space = unsafe { CGColorSpaceCreateWithName(kCGColorSpaceSRGB) };
-    let data = pixels.as_mut_ptr().cast();
-    // SAFETY: there are `height` rows of `width` pixels of 4 bytes, which
-    // outlive the context.
-    let context =
-        unsafe { CGBitmapContextCreate(data, width, height, 8, 4 * width, space, NO_ALPHA) };
-    // SAFETY: a context, or null, which makes no image.
-    let image = unsafe { CGBitmapContextCreateImage(context) };
-    // It is let go of with the pool.
-    let made = send!(class(c"NSMutableData"), c"data"; Id);
-    // SAFETY: data to write to, a type's name and no options.
-    let file = unsafe { CGImageDestinationCreateWithData(made, string(PNG), 1, null()) };
-    let written = !image.is_null() && !file.is_null() && {
-        // SAFETY: both are there.
-        unsafe { CGImageDestinationAddImage(file, image, null()) };
-        // SAFETY: as above.
-        unsafe { CGImageDestinationFinalize(file) }
-    };
-    for object in [file, image, context, space] {
-        if !object.is_null() {
-            // SAFETY: made above, and not used again.
-            unsafe { super::CFRelease(object) };
-        }
-    }
-    let from = send!(made, c"bytes"; *const u8);
-    let len = send!(made, c"length"; usize);
-    // SAFETY: the data has so many bytes there, until the pool is drained.
-    written.then(|| unsafe { std::slice::from_raw_parts(from, len) }.to_vec())
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -685,7 +618,7 @@ mod tests {
         assert_eq!(time.len(), "2026-12-25 at 11.36.01".len());
         let first = free_name(&directory, "Android", &time);
         assert!(first.ends_with(format!("Android {time}.png")));
-        let png = pooled(|| png(vec![0xff_00_00_ff; 6], (3, 2))).unwrap();
+        let png = photo::png(vec![0xff_00_00_ff; 6], (3, 2)).unwrap();
         std::fs::write(&first, &png).unwrap();
         assert!(png.starts_with(b"\x89PNG"));
         // Its size.

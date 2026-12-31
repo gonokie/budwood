@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use crate::apps::{Launcher, Manage};
 use crate::bundle::Setup;
+use crate::camera;
 use crate::compositor::{Display, HEADLESS};
 use crate::gnss::{self, Position};
 use crate::input::{self, Button, Input, Inputs};
@@ -37,6 +38,7 @@ use crate::text::Text;
 use crate::turn::Turn;
 use crate::web;
 use crate::window::Lender;
+use crate::window::film::Sheet;
 
 /// How long Android runs on with no app: another opens at once meanwhile.
 const IDLE: Duration = Duration::from_secs(30);
@@ -170,11 +172,15 @@ struct State {
     lit: bool,
     /// Whether a text field has the keyboard.
     writes: bool,
-    /// Whether Android wants to know where the Mac is, the app that asks macOS,
-    /// and the one that was used last.
+    /// The app that was used last.
+    used: Option<Arc<Client>>,
+    /// Whether Android wants to know where the Mac is, and the app that asks
+    /// macOS.
     wants_place: bool,
     finds: Option<Arc<Client>>,
-    used: Option<Arc<Client>>,
+    /// Whether Android wants pictures of the Mac's camera, and who films.
+    wants_film: bool,
+    films: Option<Films>,
     /// Whether it ends, and why if it could not go on.
     leaves: bool,
     failed: Option<String>,
@@ -323,6 +329,16 @@ pub(crate) fn notice(package: &str, message: &Message) {
     }
 }
 
+/// Has the app that is used film with the Mac's camera, or no longer. Its
+/// pictures go to `camera.rs`.
+pub(crate) fn film(wanted: bool) {
+    if let Some(serving) = SERVING.get() {
+        serving.film(wanted);
+    } else if wanted {
+        camera::cannot_film();
+    }
+}
+
 /// Has the app that is used ask macOS where the Mac is, or no longer. It says so
 /// by its messages.
 pub(crate) fn locate(wanted: bool) {
@@ -428,6 +444,35 @@ impl Serving {
             found.link.say(Message::Locate { wanted: false });
         }
         state.find();
+    }
+
+    fn film(&self, wanted: bool) {
+        let mut state = lock(&self.state);
+        state.wants_film = wanted;
+        if !wanted && let Some(films) = state.films.take() {
+            films.client.link.say(Message::Film { wanted: false });
+        }
+        state.find();
+    }
+
+    /// Whether `message` says that there is a picture of the Mac's camera. Only
+    /// the app that was asked is heard.
+    fn is_filmed(&self, client: &Arc<Client>, message: &Message) -> bool {
+        let &Message::Filmed { number, size } = message else {
+            return false;
+        };
+        let sheet = lock(&self.state).films.as_ref().and_then(|films| {
+            let sheet = films.sheets.iter().find(|sheet| sheet.0 == number)?;
+            Arc::ptr_eq(&films.client, client).then(|| Arc::clone(&sheet.1))
+        });
+        if let Some(sheet) = sheet {
+            let side = |side: u32| usize::try_from(side).unwrap_or(0);
+            if let Some(frame) = sheet.read((side(size.0), side(size.1))) {
+                camera::sees(frame);
+            }
+            client.link.say(Message::Seen { number });
+        }
+        true
     }
 
     /// `client` is used now, not another.
@@ -607,8 +652,8 @@ impl Serving {
                 }
             } else if self.is_elsewhere(&client, &message) {
                 // The other shows it.
-            } else if self.is_place(&client, &message) {
-                // Android's receiver has it.
+            } else if self.is_place(&client, &message) || self.is_filmed(&client, &message) {
+                // Android's receiver has it, or its camera.
             } else if let Some(apps) = self.apps.get() {
                 if message == (Message::Focus { here: true }) {
                     self.is_used(&client);
@@ -664,8 +709,42 @@ fn is_press(message: &Message, touched: &AtomicBool) -> bool {
     }
 }
 
+/// Who films with the Mac's camera, and the memory its pictures are in.
+#[derive(Debug)]
+struct Films {
+    client: Arc<Client>,
+    sheets: Vec<(u32, Arc<Sheet>)>,
+}
+
+impl Films {
+    /// Has `client` film.
+    fn new(client: &Arc<Client>) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        /// One that is filled, one that is seen, and one more.
+        const SHEETS: usize = 3;
+        let mut sheets = Vec::new();
+        for _ in 0..SHEETS {
+            let sheet = Sheet::new();
+            if let Some((sheet, right)) = sheet.and_then(|sheet| {
+                let right = sheet.right()?;
+                Some((sheet, right))
+            }) {
+                let number = NEXT.fetch_add(1, Ordering::Relaxed);
+                client.link.lend(right, Message::Sheet { number });
+                sheets.push((number, Arc::new(sheet)));
+            }
+        }
+        client.link.say(Message::Film { wanted: true });
+        Self {
+            client: Arc::clone(client),
+            sheets,
+        }
+    }
+}
+
 impl State {
-    /// Has the app that is used ask where the Mac is, if one is to and none does.
+    /// Has the app that is used ask where the Mac is, or film with its camera, if
+    /// one is to and none does.
     /// Another that is used meanwhile does not: macOS would ask the user for it.
     fn find(&mut self) {
         if self.wants_place
@@ -675,6 +754,12 @@ impl State {
             used.link.say(Message::Locate { wanted: true });
             self.finds = Some(Arc::clone(used));
         }
+        if self.wants_film
+            && self.films.is_none()
+            && let Some(used) = &self.used
+        {
+            self.films = Some(Films::new(used));
+        }
     }
 
     /// `client` has gone.
@@ -683,6 +768,7 @@ impl State {
         self.clients.retain(is_other);
         self.used = self.used.take().filter(is_other);
         self.finds = self.finds.take().filter(is_other);
+        self.films = self.films.take().filter(|films| is_other(&films.client));
         self.find();
     }
 }
@@ -1291,6 +1377,48 @@ mod tests {
         drop(hears_one);
         drop(one);
         wait_for_apps(&serving, 0);
+    }
+
+    #[test]
+    fn the_app_that_is_used_films() {
+        let _display = lock(&DISPLAY);
+        let (serving, _notes) = serving();
+        input::prepare(&Inputs::new(10, 10));
+        let (link, mut heard, port) = join(&serving, "film");
+        heard.next();
+        serving.film(true);
+        assert!(lock(&serving.state).films.is_none(), "none is used yet");
+        link.say(Message::Focus { here: true });
+        let mut numbers = Vec::new();
+        loop {
+            match heard.next() {
+                Some(Message::Sheet { number }) => {
+                    assert!(port.receive().is_some(), "with its memory");
+                    numbers.push(number);
+                }
+                other => {
+                    assert_eq!(other, Some(Message::Film { wanted: true }));
+                    break;
+                }
+            }
+        }
+        assert_eq!(numbers.len(), 3);
+        // Each is said to be seen once it is, and what is none is not.
+        let size = (64, 48);
+        let number = numbers[1];
+        link.say(Message::Filmed { number: 0, size });
+        link.say(Message::Filmed { number, size });
+        assert_eq!(heard.next(), Some(Message::Seen { number }));
+        serving.film(false);
+        assert_eq!(heard.next(), Some(Message::Film { wanted: false }));
+        assert!(lock(&serving.state).films.is_none());
+        // One that goes films no more.
+        serving.film(true);
+        assert!(lock(&serving.state).films.is_some());
+        drop(heard);
+        drop(link);
+        wait_for_apps(&serving, 0);
+        assert!(lock(&serving.state).films.is_none());
     }
 
     #[test]

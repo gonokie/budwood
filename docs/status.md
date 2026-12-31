@@ -55,7 +55,11 @@ Google's image once you accept its terms.
   around, and has no satellites to list. Only apps
   [made Mac apps](android.md#make-a-mac-app-of-it) can ask macOS; others need
   `--location`.
-- **A camera and Wi-Fi.** Apps find a wired network rather than Wi-Fi
+- **More of a camera.** Android's two cameras both see what the Mac's does, which
+  only apps [made Mac apps](android.md#make-a-mac-app-of-it) can use; others need
+  `--camera`. They have no zoom, flash or focus, and take pictures of 1920 by 1080
+  at most. There is no microphone, and so apps that film with sound cannot.
+- **Wi-Fi.** Apps find a wired network rather than Wi-Fi
   ([#285](https://github.com/gonokie/budwood/issues/285)).
 - **Filling the screen.** Apps are shown as on a phone, in three sizes.
 - **Most other apps and games** are untested. Expect many to stop at

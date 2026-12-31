@@ -15,6 +15,7 @@ use budwood::audio;
 use budwood::audio_hal;
 use budwood::bpfloader;
 use budwood::bundle::{self, Setup};
+use budwood::camera::{self, Cameras};
 use budwood::cli::{self, Command};
 use budwood::codec;
 use budwood::compositor::{self, Compositor, Display, HEADLESS};
@@ -69,10 +70,19 @@ fn main() -> ExitCode {
             serves,
             offline,
             location,
+            camera,
             boots,
             program: _,
             args,
         }) => {
+            if let Some(picture) = camera {
+                let read = std::fs::read(&picture).map_err(|e| e.to_string());
+                let shown = read.and_then(|file| camera::show(&file).map_err(str::to_owned));
+                if let Err(why) = shown {
+                    complain(&format!("cannot show {}: {why}", picture.display()));
+                    return ExitCode::from(EXIT_RUNTIME_ERROR);
+                }
+            }
             if boots && vulkan.is_none() {
                 vulkan = bundle::vulkan();
             }
@@ -482,7 +492,14 @@ fn run(
             // And it is where the Mac is.
             let receiver = Arc::new(Gnss::new(location));
             binder_services.push((gnss::NAME.to_owned(), receiver));
+            // And it sees what the Mac's camera does.
+            binder_services.push((camera::NAME.to_owned(), Arc::new(Cameras::default())));
             let mut declared = vec![
+                DeclaredHal {
+                    package: camera::PACKAGE,
+                    version: camera::VERSION.number,
+                    instance: camera::INSTANCE,
+                },
                 DeclaredHal {
                     package: gnss::PACKAGE,
                     version: gnss::VERSION.number,
@@ -526,6 +543,10 @@ fn run(
                 provided.push((
                     codec::CODECS_PATH.to_vec(),
                     Arc::from(codec::CODECS.as_bytes()),
+                ));
+                provided.push((
+                    camera::PROFILES_PATH.as_bytes().to_vec(),
+                    Arc::from(camera::profiles().into_bytes()),
                 ));
                 provided.push((
                     android::EXTRACTOR_POLICY_PATH.to_vec(),

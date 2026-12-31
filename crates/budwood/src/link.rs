@@ -219,6 +219,8 @@ messages! {
         speed: Option<u32>,
         course: Option<u32>
     );
+    /// A picture of the Mac's camera is in that sheet, and how large it is.
+    54 Filmed(number: u32, size: (u32, u32));
 
     // Android's.
 
@@ -266,6 +268,13 @@ messages! {
     48 Front();
     /// Whether Android wants to know where the Mac is, for this app.
     50 Locate(wanted: bool);
+    /// Whether this app is to film with the Mac's camera. No longer, it has no
+    /// sheets either.
+    52 Film(wanted: bool);
+    /// The memory of a sheet for its pictures was sent to the app's port.
+    53 Sheet(number: u32);
+    /// What was in that sheet was seen, and the next may be put there.
+    55 Seen(number: u32);
     /// The answer to `Start` if the app is open in another process, with this
     /// ID, which shows it. This one is to end.
     49 Elsewhere(pid: u32);

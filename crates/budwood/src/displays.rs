@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use lx::binder::host::{HostService, Objects};
 use lx::clock;
 
+use crate::camera;
 use crate::compositor::{DISPLAY_ID, Display, Token};
 use crate::scene::Screen;
 use crate::sensors::Sensors;
@@ -229,8 +230,10 @@ impl Displays {
     /// Holds the phone as the one the user looks at is turned, where the first
     /// is by `first`.
     pub(crate) fn hold(&self, first: Turn) {
+        let turn = self.turned(first);
+        camera::hold(turn);
         if let Some(sensors) = self.sensors.get() {
-            sensors.hold(self.turned(first));
+            sensors.hold(turn);
         }
     }
 

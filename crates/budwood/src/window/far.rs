@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::{LIT, Surface, app, notify, place, signs};
+use super::{LIT, Surface, app, film, notify, place, signs};
 use crate::apps::{
     Launcher, Manage, OnDone, OnInstall, OnLauncher, OnPermissions, OnStart, OnTask, OnUse, Task,
 };
@@ -97,7 +97,7 @@ pub(crate) fn far() -> &'static Arc<Far> {
 }
 
 impl Far {
-    fn say(&self, message: Message) {
+    pub(super) fn say(&self, message: Message) {
         // Nothing is to be done before it is there.
         if let Some(link) = self.link.get() {
             link.say(message);
@@ -443,6 +443,13 @@ impl Shows {
             } => notify::show(key, title, text, quiet),
             Message::Unnoticed { key } => notify::hide(&key),
             Message::Locate { wanted } => place::want(wanted),
+            Message::Film { wanted } => film::want(wanted),
+            Message::Seen { number } => film::again(number),
+            Message::Sheet { number } => {
+                let right = self.pictures.receive();
+                let sheet = right.and_then(|right| film::Sheet::from_right(&right));
+                film::take(number, sheet.ok_or("Android's memory does not arrive")?);
+            }
             Message::SignIn { link, scheme } => signs::begin(&link, &scheme),
             Message::Lent { number, first } => {
                 if first {

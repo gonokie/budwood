@@ -59,6 +59,8 @@ pub const BOOT: &[&str] = &[
     "media.swcodec",
     // Mixes sound, for the speaker budwood gives it.
     crate::audio::SERVER,
+    // Lets apps take pictures, with the cameras budwood gives it.
+    "cameraserver",
     "statsd",
 ];
 

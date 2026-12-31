@@ -15,6 +15,7 @@ pub mod audio_hal;
 mod awake;
 pub mod bpfloader;
 pub mod bundle;
+pub mod camera;
 mod capture;
 pub mod cli;
 pub mod codec;

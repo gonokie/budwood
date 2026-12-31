@@ -53,7 +53,7 @@ fn center() -> Id {
     send!(center, c"currentNotificationCenter"; Id)
 }
 
-fn text(text: &str) -> Id {
+pub(super) fn text(text: &str) -> Id {
     // One with a NUL in it is shown up to that.
     let text = text.split('\0').next().unwrap_or_default();
     string(&std::ffi::CString::new(text).unwrap_or_default())

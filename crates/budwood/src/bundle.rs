@@ -115,6 +115,10 @@ pub(crate) fn identifier(package: &str) -> String {
 const LOCATION: &str = "The Android app asks where you are. Android asks you too, and keeps \
                         your choice for each of its apps.";
 
+/// And whether it may film.
+const CAMERA: &str = "The Android app takes pictures. Android asks you too, and keeps your \
+                      choice for each of its apps.";
+
 fn info(name: &str, package: &str, has_icon: bool) -> String {
     let name = escape(name);
     let identifier = identifier(package);
@@ -149,6 +153,8 @@ fn info(name: &str, package: &str, has_icon: bool) -> String {
     <string>{number}</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSCameraUsageDescription</key>
+    <string>{CAMERA}</string>
     <key>NSLocationUsageDescription</key>
     <string>{LOCATION}</string>
     <key>NSLocationWhenInUseUsageDescription</key>

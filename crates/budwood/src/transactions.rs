@@ -35,6 +35,7 @@ use crate::capture::{self, Asked, May, Planned};
 use crate::compositor::Layers;
 use crate::displays::{Displays, FIRST_STACK, Named, Other, Placed};
 use crate::expected;
+use crate::mac;
 use crate::mouse;
 use crate::scene::{Frame, Picture, Place, Rect, Scene, Screen};
 use crate::turn::Turn;
@@ -1181,6 +1182,7 @@ impl Composer {
                 }
             };
             expected::expect(&callbacks, capture::PERMISSIONS, Box::new(on_permissions));
+            mac::expect(&callbacks);
         }
         self.ask_permissions(&callbacks);
         callbacks.send(news.calls, &news.done);

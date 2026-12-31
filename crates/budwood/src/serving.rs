@@ -26,6 +26,7 @@ use crate::compositor::{Display, HEADLESS};
 use crate::input::{self, Button, Input, Inputs};
 use crate::layout::Layout;
 use crate::link::{Link, Message, PROTOCOL, talk};
+use crate::mac::Looks;
 use crate::mouse::Mouse;
 use crate::permissions::Permission;
 use crate::port::Right;
@@ -644,6 +645,7 @@ impl Client {
             Message::MouseReleased {} => apps.mouse(id, Mouse::Released),
             Message::MouseGone {} => apps.mouse(id, Mouse::Gone),
             Message::Composing { text } => inputs.write(&Text::Composing(text)),
+            Message::Looks { zone, dark } => inputs.looks(Looks { zone, dark }),
             Message::Done { text } => inputs.write(&Text::Done(text)),
             Message::Returned { number } => screen.take_back(number),
             // What only Android says.

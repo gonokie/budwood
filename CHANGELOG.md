@@ -9,6 +9,10 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Changed
 
+- Android has the Mac's time zone and language as it starts, not UTC and
+  English. It follows the time zone while it runs, and gets light or dark when
+  the Mac does. A theme that is chosen in Android's own settings stays until then
+  ([#597](https://github.com/gonokie/budwood/issues/597)).
 - macOS's input methods, as for Chinese, Japanese and Korean, write into
   Android's text fields, with what is not finished shown there, and so do its
   emoji: Edit > Emoji & Symbols. Where Android has no text field, as in a game,

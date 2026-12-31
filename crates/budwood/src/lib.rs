@@ -39,6 +39,7 @@ pub mod layout;
 mod link;
 pub mod lmkd;
 pub mod logd;
+pub mod mac;
 pub mod machine;
 pub mod mapper;
 pub mod mouse;

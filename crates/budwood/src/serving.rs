@@ -146,6 +146,8 @@ struct Client {
     /// The package of its app, once that has started.
     package: OnceLock<String>,
     signs: Signs,
+    /// Its process.
+    pid: u32,
 }
 
 /// How the user of an app that joined signs in on the Mac.
@@ -375,6 +377,26 @@ impl Serving {
         }
     }
 
+    /// Whether `message` is to start an app for `client` that another has open.
+    /// Both are told then.
+    fn is_elsewhere(&self, client: &Client, message: &Message) -> bool {
+        let Message::Start { package, .. } = message else {
+            return false;
+        };
+        if client.package.get().is_some() {
+            // It starts its own again.
+            return false;
+        }
+        let has = |other: &&Arc<Client>| other.package.get() == Some(package);
+        let state = lock(&self.state);
+        let Some(other) = state.clients.iter().find(has) else {
+            return false;
+        };
+        other.link.say(Message::Front {});
+        client.link.say(Message::Elsewhere { pid: other.pid });
+        true
+    }
+
     fn notice(&self, package: &str, message: &Message) {
         for client in &lock(&self.state).clients {
             if client.package.get().is_some_and(|its| its == package) {
@@ -469,6 +491,7 @@ impl Serving {
     /// Does what an app at the other end of `stream` says, until it goes.
     fn hear(&self, stream: UnixStream) {
         crate::priority::user_waits();
+        let pid = peer(&stream);
         let Ok((link, mut heard)) = talk(stream) else {
             return;
         };
@@ -497,6 +520,7 @@ impl Serving {
                 link: link.clone(),
                 at: Arc::default(),
             },
+            pid,
         });
         {
             let mut state = lock(&self.state);
@@ -523,6 +547,8 @@ impl Serving {
                 if let Some(layout) = Layout::from_numbers(typed) {
                     input::types(layout);
                 }
+            } else if self.is_elsewhere(&client, &message) {
+                // The other shows it.
             } else if let Some(apps) = self.apps.get() {
                 client.take(message, apps.as_ref(), &self.opening);
             }
@@ -538,6 +564,23 @@ impl Serving {
         state.clients.retain(|other| !Arc::ptr_eq(other, &client));
         self.changed.notify_all();
     }
+}
+
+/// The process at the other end of `stream`, or 0 if macOS does not say.
+fn peer(stream: &UnixStream) -> u32 {
+    let mut pid: libc::pid_t = 0;
+    let mut len = libc::socklen_t::try_from(size_of_val(&pid)).expect("a few bytes");
+    // SAFETY: `pid` has room for as much as `len` says.
+    let failed = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast(),
+            &raw mut len,
+        )
+    } != 0;
+    if failed { 0 } else { pid.unsigned_abs() }
 }
 
 /// Whether `message` is of a finger, a key or a button that goes down, of a
@@ -1107,6 +1150,46 @@ mod tests {
         assert_eq!(heard.next(), Some(gone("its")));
         drop(heard);
         drop(link);
+        wait_for_apps(&serving, 0);
+    }
+
+    #[test]
+    fn an_app_that_is_open_comes_to_the_front_in_place_of_another() {
+        let _display = lock(&DISPLAY);
+        let (serving, notes) = serving();
+        input::prepare(&Inputs::new(10, 10));
+        let start = |package: &str| Message::Start {
+            asked: 1,
+            package: package.into(),
+            class: "Main".into(),
+        };
+        let open = || Message::Open {
+            width: 10,
+            height: 20,
+            dpi: 320,
+            hertz: 60,
+        };
+        let started = Some(Message::Started {
+            asked: 1,
+            has: true,
+        });
+        let (link, mut heard, _port) = join(&serving, "first");
+        heard.next();
+        link.say(open());
+        for _ in 0..2 {
+            // It may have to be started again.
+            link.say(start("a.b"));
+            assert_eq!(heard.next(), started);
+        }
+        let (other, mut others, _its) = join(&serving, "second");
+        others.next();
+        lock(&notes).clear();
+        other.say(start("a.b"));
+        let pid = std::process::id();
+        assert_eq!(others.next(), Some(Message::Elsewhere { pid }));
+        assert_eq!(heard.next(), Some(Message::Front {}));
+        assert_eq!(*lock(&notes), [""; 0], "it is not started");
+        drop((heard, link, others, other));
         wait_for_apps(&serving, 0);
     }
 

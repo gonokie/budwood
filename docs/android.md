@@ -129,6 +129,8 @@ have all of these:
 | Make Mac App, of the app whose window is in front | |
 | Save Screen, or an app's, on the desktop | Command-S |
 | Show Frame: the phone, or the screen alone | Command-B |
+| Minimize | Command-M |
+| Float on Top: the window stays over those of other Mac apps | |
 
 Android's display stays on until Power turns it off, and the windows dark. Press
 it again, click in a window or type to turn it on.

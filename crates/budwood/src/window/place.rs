@@ -199,13 +199,10 @@ mod tests {
             send!(place, c"release"; ());
             // It is asked by one that hears of positions, and of none.
             let delegate = send!(manager(), c"delegate"; Id);
-            for method in [
-                c"locationManager:didUpdateLocations:",
-                c"locationManager:didFailWithError:",
-            ] {
-                let hears = send!(delegate, c"respondsToSelector:", selector(method) => Id; bool);
-                assert!(hears);
-            }
+            let moved = selector(c"locationManager:didUpdateLocations:");
+            let failed = selector(c"locationManager:didFailWithError:");
+            assert!(send!(delegate, c"respondsToSelector:", moved => Id; bool));
+            assert!(send!(delegate, c"respondsToSelector:", failed => Id; bool));
         });
     }
 

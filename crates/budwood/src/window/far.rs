@@ -4,7 +4,7 @@
 //! What the window does is said to that one, and what it says is done to the
 //! window ([`crate::link`]). It is started if there is none yet.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs::File;
 use std::os::unix::net::UnixStream;
@@ -21,6 +21,7 @@ use crate::apps::{
 };
 use crate::bundle::Setup;
 use crate::compositor::Display;
+use crate::gamepad::Pad;
 use crate::gnss::Position;
 use crate::input::{Button, CAPS_LOCK, FIRST, Input};
 use crate::layout::Layout;
@@ -88,6 +89,8 @@ pub(crate) struct Far {
     keys: Mutex<BTreeSet<u16>>,
     /// What its keys type, if macOS has said.
     layout: Mutex<Option<Layout>>,
+    /// The game controllers there are, and how they are held.
+    pads: Mutex<BTreeMap<u8, Pad>>,
 }
 
 /// The one there is.
@@ -158,6 +161,10 @@ impl Manage for Arc<Far> {
             dpi: display.dpi,
             hertz: display.hertz,
         });
+        // Android heard nothing of them before.
+        for (&which, &pad) in lock(&self.pads).iter() {
+            self.say(held(which, pad));
+        }
         // It has one, whichever ID Android knows it by.
         FIRST
     }
@@ -237,7 +244,30 @@ impl Manage for Arc<Far> {
     }
 }
 
+/// Says that game controller `which` is held as `pad` says.
+fn held(which: u8, pad: Pad) -> Message {
+    Message::Pad {
+        which,
+        held: pad.held,
+        sticks: (pad.left, pad.right),
+        pulled: pad.pulled,
+    }
+}
+
 impl Input for Far {
+    fn pad(&self, which: usize, pad: Option<Pad>) {
+        let which = u8::try_from(which).expect("one of few");
+        let mut pads = lock(&self.pads);
+        let before = match pad {
+            Some(pad) => pads.insert(which, pad),
+            None => pads.remove(&which),
+        };
+        // Said in the order it happens, and what has not changed is not.
+        if before != pad {
+            self.say(pad.map_or(Message::NoPad { which }, |pad| held(which, pad)));
+        }
+    }
+
     fn button(&self, button: Button, down: bool) {
         let which = Button::ALL.iter().position(|&other| other == button);
         let which = which.and_then(|which| u8::try_from(which).ok());

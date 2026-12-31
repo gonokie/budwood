@@ -29,6 +29,7 @@ mod dns;
 pub mod dnsresolver;
 mod elf;
 mod expected;
+pub mod gamepad;
 mod gamut;
 pub mod gatekeeper;
 mod gestures;

@@ -73,6 +73,9 @@ starts, which is not seen itself. Closing the window quits the app.
   macOS both ask you, as for the place. A phone's cameras stand upright, so apps
   see the middle of the Mac's wide picture. For others, `--camera picture.png` has
   Android's cameras see that picture.
+- **Game controllers** that are connected to the Mac, up to four, are Android's
+  too: their sticks, triggers and buttons, but for the Home button, which is
+  macOS's. The app that is used has them. They do not rumble yet.
 - **The microphone** is the Mac's too, in the same way, and only while an app
   records. For others, `--microphone sound.wav` has Android hear that file, over
   and over.

@@ -572,6 +572,7 @@ fn run(
                 // Those of the windows apps may have.
                 let ids = input::ids;
                 input_devices.extend(input::touchscreens());
+                input_devices.extend(inputs.pads());
                 provided.push((
                     input::PORTS_PATH.as_bytes().to_vec(),
                     Arc::from(input::ports(ids()).into_bytes()),

@@ -35,7 +35,7 @@ compositing, audio, and Vulkan-on-Metal in Rust on macOS.
 |---|---|
 | 🪟 **Apps in native Mac windows**<br>Each app runs in its own portrait or landscape window, launches from Finder, Spotlight, or the Dock, and shares one hidden Android instance | ⚡ **No guest kernel, ~6 ms cold start**<br>Creating the VM, loading a static Linux binary, and running it to exit takes ~6 ms on an M3 Max (~0.82 µs syscall round trip) |
 | 🎨 **GPU acceleration via Metal**<br>Android draws through Vulkan (and OpenGL ES on top of it) via MoltenVK directly to Metal at 60 fps, with zero-copy `IOSurface` sharing | 💾 **Ordinary macOS process**<br>One host process per session, memory proportional to guest processes, and a host directory (`--root`) with no disk image to manage |
-| 🔊 **Sound, input, and network**<br>CoreAudio output, mouse and trackpad scrolling, keyboard (`Esc` is Back), and macOS networking with Android permissions enforced | 🐧 **Full Android 16 or Linux binaries**<br>Runs unmodified Android 16 (Zygote, `system_server`, ART) from Google's image, or standalone AArch64 Linux programs |
+| 🔊 **Sound, input, and network**<br>CoreAudio output, mouse and trackpad scrolling, keyboard (`Esc` is Back), game controllers, and macOS networking with Android permissions enforced | 🐧 **Full Android 16 or Linux binaries**<br>Runs unmodified Android 16 (Zygote, `system_server`, ART) from Google's image, or standalone AArch64 Linux programs |
 
 ## How it compares
 

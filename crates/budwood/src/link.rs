@@ -223,6 +223,11 @@ messages! {
     54 Filmed(number: u32, size: (u32, u32));
     /// The Mac's microphone hears these samples, of 16 bits each.
     57 Sound(samples: Vec<u8>);
+    /// That game controller is held so, as `Pad` has it: the buttons, the left
+    /// and the right stick, and the triggers.
+    58 Pad(which: u8, held: u32, sticks: ((i32, i32), (i32, i32)), pulled: (i32, i32));
+    /// It is no longer connected.
+    59 NoPad(which: u8);
 
     // Android's.
 

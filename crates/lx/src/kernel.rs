@@ -1244,10 +1244,17 @@ impl Kernel {
     /// `name` was removed there and made again, as when an input device is
     /// unplugged and plugged in: they open it anew.
     pub fn tell_replaced(&self, dir: &Path, name: &str) {
+        for is_there in [false, true] {
+            self.tell_entry(dir, name, is_there);
+        }
+    }
+
+    /// Tells the programs that watch the directory at the host path `dir` that
+    /// `name` was made there, or removed if it is no longer there.
+    pub fn tell_entry(&self, dir: &Path, name: &str, is_there: bool) {
+        let mask = if is_there { IN_CREATE } else { IN_DELETE };
         if let Ok(st) = crate::fs::host_stat(dir, true) {
-            for mask in [IN_DELETE, IN_CREATE] {
-                self.notify(crate::fs::file_id(&st), mask, 0, name.as_bytes());
-            }
+            self.notify(crate::fs::file_id(&st), mask, 0, name.as_bytes());
         }
     }
 

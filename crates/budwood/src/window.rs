@@ -165,6 +165,7 @@ mod controls;
 pub(crate) mod far;
 mod frame;
 mod lender;
+mod notify;
 mod spin;
 mod writing;
 
@@ -1011,6 +1012,7 @@ fn show(
     controls::act_on(Arc::clone(&window), Arc::clone(inputs));
     follow_layout(&**inputs);
     follow_looks();
+    notify::prepare();
     let shown = pooled(|| {
         app::prepare(stage.window);
         app::open_alone()

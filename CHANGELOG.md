@@ -9,6 +9,11 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Changed
 
+- An Android app that was made a Mac app shows its notifications in macOS's
+  Notification Center, and how many there are at its icon in the Dock. A click
+  opens what the notification is about, in the app's window. macOS asks at the
+  first whether the app may
+  ([#597](https://github.com/gonokie/budwood/issues/597)).
 - Android has the Mac's time zone and language as it starts, not UTC and
   English. It follows the time zone while it runs, and gets light or dark when
   the Mac does. A theme that is chosen in Android's own settings stays until then

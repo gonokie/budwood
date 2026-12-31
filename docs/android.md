@@ -62,6 +62,10 @@ starts, which is not seen itself. Closing the window quits the app.
 - **The time zone, the language** and whether it is **light or dark** are the
   Mac's. A change of the language shows once Android starts again. A theme that
   you choose in Android's settings stays until the Mac's changes.
+- **Notifications** of an app that you [made a Mac app](#make-a-mac-app-of-it)
+  are in macOS's Notification Center while it is open, and their number is at its
+  icon in the Dock. macOS asks at the first whether the app may show them. They
+  make no sound. What goes on, such as music that plays, is not shown.
 - **Links** to web pages open in the Mac's browser, one for each click or key in
   an app, within ten seconds of it. Others open in Android's, over the app, and
   so do pages that look like ones to sign in at, which have to lead back to it.

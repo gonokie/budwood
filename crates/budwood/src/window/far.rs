@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::{LIT, Surface, app};
+use super::{LIT, Surface, app, notify};
 use crate::apps::{
     Launcher, Manage, OnDone, OnInstall, OnLauncher, OnPermissions, OnStart, OnTask, OnUse, Task,
 };
@@ -108,6 +108,11 @@ impl Far {
         let asked = self.asked.fetch_add(1, Ordering::Relaxed);
         lock(&self.waits).insert(asked, waits);
         self.say(message(asked));
+    }
+
+    /// The notification with `key` was clicked.
+    pub(super) fn noticed(&self, key: &str) {
+        self.say(Message::Clicked { key: key.into() });
     }
 
     fn answered(&self, asked: u32) -> Option<Waits> {
@@ -403,6 +408,13 @@ impl Shows {
                 }
             }
             Message::Covered { is } => app::cover(is),
+            Message::Noticed {
+                key,
+                title,
+                text,
+                quiet,
+            } => notify::show(key, title, text, quiet),
+            Message::Unnoticed { key } => notify::hide(&key),
             Message::Lent { number, first } => {
                 if first {
                     // The layer keeps the one it shows.

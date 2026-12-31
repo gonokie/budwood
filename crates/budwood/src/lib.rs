@@ -45,6 +45,7 @@ pub mod mapper;
 pub mod mouse;
 pub mod names;
 pub mod netd;
+mod notices;
 mod permissions;
 mod port;
 pub mod power;

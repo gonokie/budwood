@@ -161,6 +161,16 @@ pub(super) fn open_alone() -> bool {
     })
 }
 
+/// Brings the window of the app that is alone to the front, wherever it is.
+pub(super) fn to_front() {
+    if let Some(app) = open_ones().first() {
+        send!(app.window, c"deminiaturize:", null_mut() => Id; ());
+        send!(app.window, c"makeKeyAndOrderFront:", null_mut() => Id; ());
+    }
+    let app = send!(class(c"NSApplication"), c"sharedApplication"; Id);
+    send!(app, c"activateIgnoringOtherApps:", true => bool; ());
+}
+
 /// Android has started: so may the app that is alone.
 pub fn android_is_up() {
     soon(begin, null_mut());

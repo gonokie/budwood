@@ -205,6 +205,8 @@ messages! {
     40 Done(text: String);
     /// The Mac's time zone, if it is known, and whether it is dark.
     42 Looks(zone: Option<String>, dark: bool);
+    /// A notification was clicked.
+    43 Clicked(key: String);
 
     // Android's.
 
@@ -240,6 +242,11 @@ messages! {
     32 Covered(is: bool);
     /// Whether a text field has the keyboard.
     41 Writes(is: bool);
+    /// The app has a notification, in place of one with the same key. A quiet
+    /// one is only listed.
+    44 Noticed(key: String, title: String, text: String, quiet: bool);
+    /// It has it no longer.
+    45 Unnoticed(key: String);
     /// The answer to `Remove`: why it was not, if it was not.
     33 Removed(asked: u32, why: Option<String>);
 }

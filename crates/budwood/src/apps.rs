@@ -133,22 +133,16 @@ fn write_intent(call: &mut Parcel, package: &str, launcher: Option<&Launcher>) {
         .i32(0);
 }
 
-/// The call that starts `launcher` on the display with `number`.
-fn start(launcher: &Launcher, number: i32) -> Parcel {
+/// Writes the options to start an activity on the display with `number`, and
+/// `others`.
+pub(crate) fn write_options(call: &mut Parcel, number: i32, others: &[(&str, i32)]) {
     let mut value = Parcel::new();
-    value
-        .i32(1)
-        .string(Some(LAUNCH_DISPLAY))
-        .i32(INTEGER)
-        .i32(number);
+    let options = [&[(LAUNCH_DISPLAY, number)], others].concat();
+    value.i32(i32::try_from(options.len()).expect("a few"));
+    for (name, option) in options {
+        value.string(Some(name)).i32(INTEGER).i32(option);
+    }
     let value = value.into_data();
-    let mut call = call(TASKS_INTERFACE, &[]);
-    // From no app, but root, and no attribution.
-    call.null_binder().string(Some("root")).string(None).i32(1);
-    write_intent(&mut call, &launcher.package, Some(launcher));
-    // No type; nothing to give a result to; no flags or profiler.
-    call.string(None).null_binder().string(None);
-    call.i32(0).i32(0).i32(0);
     // The options, a bundle: its size, its mark, what is in it, and that no
     // intent is.
     call.i32(1)
@@ -158,6 +152,18 @@ fn start(launcher: &Launcher, number: i32) -> Parcel {
         call.i32(i32::from_le_bytes(*word));
     }
     call.i32(0);
+}
+
+/// The call that starts `launcher` on the display with `number`.
+fn start(launcher: &Launcher, number: i32) -> Parcel {
+    let mut call = call(TASKS_INTERFACE, &[]);
+    // From no app, but root, and no attribution.
+    call.null_binder().string(Some("root")).string(None).i32(1);
+    write_intent(&mut call, &launcher.package, Some(launcher));
+    // No type; nothing to give a result to; no flags or profiler.
+    call.string(None).null_binder().string(None);
+    call.i32(0).i32(0).i32(0);
+    write_options(&mut call, number, &[]);
     call
 }
 

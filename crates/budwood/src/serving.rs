@@ -28,6 +28,7 @@ use crate::layout::Layout;
 use crate::link::{Link, Message, PROTOCOL, talk};
 use crate::mac::Looks;
 use crate::mouse::Mouse;
+use crate::notices;
 use crate::permissions::Permission;
 use crate::port::Right;
 use crate::scene::{Frame, Screen};
@@ -142,6 +143,8 @@ struct Client {
     covered: AtomicBool,
     /// Whether a finger is on its window.
     touched: AtomicBool,
+    /// The package of its app, once that has started.
+    package: OnceLock<String>,
 }
 
 #[derive(Debug, Default)]
@@ -293,6 +296,13 @@ pub(crate) fn writes(is: bool) {
     }
 }
 
+/// Tells the Mac app of `package`'s app, if it is open, of a notification.
+pub(crate) fn notice(package: &str, message: &Message) {
+    if let Some(serving) = SERVING.get() {
+        serving.notice(package, message);
+    }
+}
+
 /// The first display's screen: nobody sees it.
 #[derive(Debug)]
 struct Unseen {
@@ -336,6 +346,14 @@ impl Serving {
         change(&mut state);
         for client in &state.clients {
             client.link.say(message.clone());
+        }
+    }
+
+    fn notice(&self, package: &str, message: &Message) {
+        for client in &lock(&self.state).clients {
+            if client.package.get().is_some_and(|its| its == package) {
+                client.link.say(message.clone());
+            }
         }
     }
 
@@ -448,6 +466,7 @@ impl Serving {
             shown: OnceLock::new(),
             covered: AtomicBool::new(false),
             touched: AtomicBool::new(false),
+            package: OnceLock::new(),
         });
         {
             let mut state = lock(&self.state);
@@ -616,6 +635,7 @@ impl Client {
                 package,
                 class,
             } => {
+                let _ = self.package.set(package.clone());
                 let launcher = Launcher { package, class };
                 let on_start = move |has| link.say(Message::Started { asked, has });
                 apps.start(id, &launcher, Box::new(on_start));
@@ -628,6 +648,11 @@ impl Client {
             Message::IsUsed { asked } => {
                 let on_use = move |known| link.say(Message::Used { asked, known });
                 apps.is_used(id, Box::new(on_use));
+            }
+            Message::Clicked { key } => {
+                if let Ok(number) = i32::try_from(id) {
+                    notices::open(&key, number);
+                }
             }
             Message::Turns { does } => apps.turns(id, does),
             Message::Focus { here } => apps.focus(if here { id } else { input::FIRST - 1 }),
@@ -995,6 +1020,40 @@ mod tests {
             "close 4",
         ];
         assert_eq!(*lock(&notes), all);
+    }
+
+    #[test]
+    fn only_the_app_that_has_a_notification_hears_of_it() {
+        let _display = lock(&DISPLAY);
+        let (serving, _notes) = serving();
+        input::prepare(&Inputs::new(10, 10));
+        let (link, mut heard, _port) = join(&serving, "notices");
+        heard.next();
+        let gone = |key: &str| Message::Unnoticed { key: key.into() };
+        // It has not said whose it is.
+        serving.notice("a.b", &gone("early"));
+        link.say(Message::Open {
+            width: 10,
+            height: 20,
+            dpi: 320,
+            hertz: 60,
+        });
+        link.say(Message::Start {
+            asked: 1,
+            package: "a.b".into(),
+            class: "Main".into(),
+        });
+        let started = Message::Started {
+            asked: 1,
+            has: true,
+        };
+        assert_eq!(heard.next(), Some(started));
+        serving.notice("a.c", &gone("another's"));
+        serving.notice("a.b", &gone("its"));
+        assert_eq!(heard.next(), Some(gone("its")));
+        drop(heard);
+        drop(link);
+        wait_for_apps(&serving, 0);
     }
 
     #[test]

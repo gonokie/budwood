@@ -37,6 +37,7 @@ use crate::displays::{Displays, FIRST_STACK, Named, Other, Placed};
 use crate::expected;
 use crate::mac;
 use crate::mouse;
+use crate::notices;
 use crate::scene::{Frame, Picture, Place, Rect, Scene, Screen};
 use crate::turn::Turn;
 use crate::vsync::Vsync;
@@ -1183,6 +1184,7 @@ impl Composer {
             };
             expected::expect(&callbacks, capture::PERMISSIONS, Box::new(on_permissions));
             mac::expect(&callbacks);
+            notices::expect(&callbacks);
         }
         self.ask_permissions(&callbacks);
         callbacks.send(news.calls, &news.done);

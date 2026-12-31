@@ -810,6 +810,39 @@ fn opengl_es_draws_on_the_macs_gpu() {
 }
 
 #[test]
+fn vulkans_descriptors_go_to_command_buffers() {
+    let Some(root) = android_root() else { return };
+    let Some(library) = vulkan_library() else {
+        eprintln!("no MoltenVK; set BUDWOOD_VULKAN to its library; skipping");
+        return;
+    };
+    let dir = root.join("data/local/tmp/budwood-tests");
+    std::fs::create_dir_all(&dir).expect("create the test directory in the root");
+    let libraries = [
+        "system/lib64/libvulkan.so",
+        "apex/com.android.runtime/lib64/bionic/libc.so",
+    ];
+    support::android_guest(&root, "push", &libraries, &dir.join("push"));
+    let _held = ZYGOTE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let r = android_with(
+        &root,
+        &[
+            "--socket",
+            "zygote",
+            "--vulkan",
+            library.to_str().expect("a UTF-8 path"),
+        ],
+        environment(&root),
+        "/data/local/tmp/budwood-tests/push",
+        &[],
+    )
+    .success();
+    assert_eq!(r.stdout, "41 42 43\n", "{}", r.stderr);
+}
+
+#[test]
 fn sounds_and_videos_are_decoded() {
     let Some(root) = android_root() else { return };
     let dir = root.join("data/local/tmp/budwood-tests");

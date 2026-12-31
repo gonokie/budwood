@@ -32,11 +32,20 @@ const HARMLESS: &[u8] = b"VK_KHR_maintenance1\0";
 /// `VkWriteDescriptorSet`'s `sType`, and where its descriptors' type is.
 const WRITE_DESCRIPTOR_SET: u32 = 35;
 const DESCRIPTOR_TYPE: usize = 36;
+/// Where its set is.
+const DESCRIPTOR_SET: usize = 16;
 /// Its pointers to images, buffers and texel buffers.
 const DESCRIPTORS: [usize; 3] = [40, 48, 56];
 /// Where a `VkDescriptorImageInfo` has its sampler, and its view.
 const SAMPLER: usize = 0;
 const VIEW: usize = 8;
+
+/// `VkDescriptorUpdateTemplateCreateInfo`'s `sType`, where it says whether
+/// the template is for sets or for command buffers, and what it has for each
+/// alone: the layout of the set, and that of the pipeline.
+const TEMPLATE: u32 = 1_000_085_000;
+const TEMPLATE_TYPE: usize = 32;
+const TEMPLATE_LAYOUTS: [usize; 2] = [40, 56];
 
 /// The type of descriptors that are plain bytes.
 const INLINE_BYTES: u64 = 1_000_138_000;
@@ -202,6 +211,8 @@ pub struct Call<'a> {
     /// Where the images of the descriptors being copied have what Vulkan
     /// does not look at.
     unused: Option<usize>,
+    /// Whether the descriptors go to a command buffer, and to no set.
+    pushes: bool,
     /// The program's names of the objects it passed itself, in order.
     pub passed: Vec<(Object, u64)>,
     /// And of those it was given.
@@ -261,6 +272,7 @@ impl<'a> Call<'a> {
             results: Vec::new(),
             left: MOST,
             unused: None,
+            pushes: false,
             passed: Vec::new(),
             made: Vec::new(),
         }
@@ -339,6 +351,7 @@ impl<'a> Call<'a> {
     /// The host's arguments for `function`, whose parameters the program
     /// gave as `given`: `float`s as their bits.
     pub fn arguments(&mut self, function: &Function, given: &[u64]) -> Result<Arguments, Refused> {
+        self.pushes = function.name.starts_with("vkCmdPushDescriptorSet");
         let mut copied = vec![None; given.len()];
         for i in 0..given.len() {
             self.parameter(function.params, given, i, &mut copied)?;
@@ -577,13 +590,22 @@ impl<'a> Call<'a> {
         written: bool,
         depth: usize,
     ) -> Result<(), Refused> {
-        // What a descriptor of another type would have may be anything.
+        // What the other kind of template would have may be anything.
+        if structure.kind == Some(TEMPLATE) {
+            let sets = number(bytes, TEMPLATE_TYPE, false) == 0;
+            put(bytes, TEMPLATE_LAYOUTS[usize::from(sets)], 0);
+        }
+        // So may what a descriptor of another type would, and the set of one
+        // that goes to none.
         let active_descriptor = if structure.kind == Some(WRITE_DESCRIPTOR_SET) {
             let (used, unused) = descriptor(number(bytes, DESCRIPTOR_TYPE, false));
             for at in DESCRIPTORS {
                 if used != Some(at) {
                     put(bytes, at, 0);
                 }
+            }
+            if self.pushes {
+                put(bytes, DESCRIPTOR_SET, 0);
             }
             self.unused = unused;
             used

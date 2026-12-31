@@ -9,6 +9,10 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Changed
 
+- Android's apps find 24 more Vulkan extensions, where MoltenVK has them: among
+  them descriptors that go straight to a command buffer, how much of the GPU's
+  memory is free, HDR textures (ASTC) and 16-bit colours, which games look for
+  ([#594](https://github.com/gonokie/budwood/issues/594)).
 - Sound that must not be late is heard sooner. An app that asks Android for low
   latency, as many games do, gets it: 51 ms on a MacBook Pro's speakers, which add
   16 ms of it, where it was 120 ms. Music and videos go to an output of their own

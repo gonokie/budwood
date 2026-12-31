@@ -9,6 +9,10 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Changed
 
+- The Mac's GPU draws what is on the display while a video is, from the
+  decoder's own memory. Videos are scaled smoothly, and one of 1080p at 60 frames
+  a second takes half the CPU time it did
+  ([#593](https://github.com/gonokie/budwood/issues/593)).
 - Copy Screen, in the Edit menu, copies a picture of the app or the phone. Save
   Screen saves one where macOS saves its own screenshots, and both blink only
   once that worked ([#597](https://github.com/gonokie/budwood/issues/597)).

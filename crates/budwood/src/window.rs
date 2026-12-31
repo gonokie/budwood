@@ -165,6 +165,7 @@ mod case;
 mod controls;
 pub(crate) mod far;
 mod frame;
+pub(crate) mod gpu;
 mod lender;
 mod notify;
 mod signs;
@@ -285,6 +286,9 @@ impl Surface {
     /// Draws the rows `which` of `frame` in it, `width` by `height`. Whether
     /// it could.
     fn draw(&self, frame: &Frame, (width, height): (usize, usize), which: &Rows) -> bool {
+        if gpu::draw(self.0, frame, (width, height), which) {
+            return true;
+        }
         // SAFETY: a surface; the CPU has it until it is unlocked.
         if unsafe { IOSurfaceLock(self.0, 0, null_mut()) } != 0 {
             return false;

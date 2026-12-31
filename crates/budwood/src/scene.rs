@@ -9,12 +9,12 @@
 //! What it leaves out: shadows, blur and round corners, colour spaces but
 //! sRGB and those of video, whose brightness is taken as it is (one of a high
 //! range looks pale), and displays but the one. A picture that is scaled is sampled at the
-//! nearest pixel.
+//! nearest pixel, unless the GPU draws it, as it does a video's.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use lx::fs::Description;
 use lx::gralloc::Samples;
@@ -25,6 +25,7 @@ use crate::displays::FIRST_STACK;
 use crate::priority;
 use crate::turn::Turn;
 use crate::video::{BLOCK, Colors};
+use crate::window::gpu::Memory;
 use crate::windows::{Site, WindowInfo};
 
 /// `layer_state_t`'s changes to a layer's place, as bits of `what`.
@@ -139,6 +140,42 @@ impl Frame {
         turned.max_by(|a, b| a.abs().total_cmp(&b.abs()))
     }
 
+    /// What of it is seen on a display of `size`: from the last item on that
+    /// covers it all.
+    fn seen(&self, (width, height): (usize, usize)) -> &[Item] {
+        let covers = |item: &Item| {
+            let rows = item.covered(width);
+            rows.is_some_and(|rows| rows.start == 0 && rows.end >= height)
+        };
+        &self.0[self.0.iter().rposition(covers).unwrap_or(0)..]
+    }
+
+    /// Whether a video is seen on a display of `size`.
+    pub(crate) fn has_video(&self, size: (usize, usize)) -> bool {
+        self.seen(size).iter().any(|item| {
+            matches!(&item.paint, Paint::Picture { picture, .. }
+                if matches!(picture.layout, Layout::Video(_)))
+        })
+    }
+
+    /// What is to be drawn of it on a display of `size`, from the back to the
+    /// front, for the GPU.
+    pub(crate) fn drawn(&self, size: (usize, usize)) -> Vec<Drawn<'_>> {
+        #[expect(clippy::cast_precision_loss, reason = "sides are small")]
+        let area = [0.0, 0.0, size.0 as f32, size.1 as f32];
+        let ground = Drawn {
+            area,
+            bounds: EVERYWHERE,
+            layer: Map::IDENTITY,
+            alpha: 1.0,
+            opaque: true,
+            color: [0.0; 4],
+            picture: None,
+        };
+        let items = self.seen(size).iter().map(|item| item.drawn(size));
+        std::iter::once(ground).chain(items).collect()
+    }
+
     /// Draws the rows of it in `which` into `pixels`, whose rows are `stride`
     /// pixels apart and `width` long: red in the lowest byte, then green, blue
     /// and an alpha of 255. Many rows are drawn on several cores.
@@ -211,6 +248,16 @@ impl Rows {
     /// Whether row `y` is in it.
     fn has(&self, y: usize) -> bool {
         self.bands >> (y / self.band) & 1 == 1
+    }
+
+    /// The fewest rows next to each other, of all `height`, that has all of it.
+    pub(crate) fn around(&self, height: usize) -> Range<usize> {
+        if self.is_empty() {
+            return 0..0;
+        }
+        let first = self.bands.trailing_zeros() as usize * self.band;
+        let end = (BANDS - self.bands.leading_zeros() as usize) * self.band;
+        first.min(height)..end.min(height)
     }
 
     fn add(&mut self, rows: Range<usize>) {
@@ -392,6 +439,9 @@ pub(crate) struct Picture {
     /// Whether its fourth channel is its alpha.
     alpha: bool,
     layout: Layout,
+    /// Its memory as the GPU has it, or none if that cannot, once it was asked.
+    /// It goes before the memory does.
+    on_gpu: OnceLock<Option<Memory>>,
     pixels: HostMapping,
 }
 
@@ -437,6 +487,7 @@ impl Picture {
             stride: usize::try_from(buffer.stride()).ok()?,
             alpha,
             layout,
+            on_gpu: OnceLock::new(),
             pixels,
         };
         // Every row is in the mapping: `row` relies on it.
@@ -456,6 +507,33 @@ impl Picture {
             }
         };
         (picture.width <= picture.stride && size <= picture.pixels.len()).then_some(picture)
+    }
+
+    /// It, for the GPU to draw what is `within`, where `map` has it.
+    fn drawn(&self, map: Map, within: [f32; 4], colors: Colors) -> DrawnPicture<'_> {
+        // All of it is in a buffer, whose size is far below that.
+        let number = |n: usize| u32::try_from(n).expect("a buffer is small");
+        let (kind, parts) = match self.layout {
+            Layout::Wide => (1, [0; 9]),
+            Layout::Small => (2, [0; 9]),
+            Layout::Video(parts) => {
+                let mut all = [0; 9];
+                for (to, part) in all.as_chunks_mut::<3>().0.iter_mut().zip(parts) {
+                    *to = [part.offset, part.stride, part.step].map(number);
+                }
+                (3, all)
+            }
+        };
+        DrawnPicture {
+            pixels: &self.pixels,
+            on_gpu: &self.on_gpu,
+            within,
+            map,
+            kind,
+            stride: number(self.stride),
+            parts,
+            colors: colors.parts(),
+        }
     }
 
     /// Reads as many of `part`, one of a video's, as `into` has room for: in
@@ -702,6 +780,34 @@ pub(crate) struct Item {
     /// How opaque it is as a whole, of 255.
     alpha: u32,
     paint: Paint,
+}
+
+/// Edges around everything.
+const EVERYWHERE: [f32; 4] = [f32::MIN, f32::MIN, f32::MAX, f32::MAX];
+
+/// An item as the GPU draws it: `window/gpu.metal` says more of each.
+#[derive(Debug)]
+pub(crate) struct Drawn<'a> {
+    pub(crate) area: [f32; 4],
+    pub(crate) bounds: [f32; 4],
+    pub(crate) layer: Map,
+    pub(crate) alpha: f32,
+    pub(crate) opaque: bool,
+    pub(crate) color: [f32; 4],
+    pub(crate) picture: Option<DrawnPicture<'a>>,
+}
+
+/// An item's picture as the GPU draws it.
+#[derive(Debug)]
+pub(crate) struct DrawnPicture<'a> {
+    pub(crate) pixels: &'a HostMapping,
+    pub(crate) on_gpu: &'a OnceLock<Option<Memory>>,
+    pub(crate) within: [f32; 4],
+    pub(crate) map: Map,
+    pub(crate) kind: u32,
+    pub(crate) stride: u32,
+    pub(crate) parts: [u32; 9],
+    pub(crate) colors: [f32; 6],
 }
 
 /// Where a layer is on the display, worked out from its parents'.
@@ -1320,6 +1426,63 @@ impl Item {
         whole.then(|| span(on.top, on.bottom, usize::MAX))
     }
 
+    /// It, for the GPU to draw on a display of `size`.
+    #[expect(clippy::cast_precision_loss, reason = "sides are small")]
+    fn drawn(&self, (width, height): (usize, usize)) -> Drawn<'_> {
+        let on = self.on_display;
+        let (across, down) = (
+            span(on.left, on.right, width),
+            span(on.top, on.bottom, height),
+        );
+        let edges = |rect: Rect| [rect.left, rect.top, rect.right, rect.bottom];
+        let (opaque, color, picture) = match &self.paint {
+            Paint::Color(color) => (
+                true,
+                color.to_le_bytes().map(|c| f32::from(c) / 255.0),
+                None,
+            ),
+            Paint::Picture {
+                picture,
+                map,
+                alpha,
+                colors,
+                ..
+            } => {
+                // Not what is next to the part that is asked for: a decoder
+                // may leave anything there.
+                let whole = Rect::new(0.0, 0.0, picture.width as f32, picture.height as f32);
+                let within = map.bounds(self.bounds).intersect(whole);
+                let left = within.left.floor().min(whole.right - 1.0);
+                let top = within.top.floor().min(whole.bottom - 1.0);
+                let within = Rect {
+                    left,
+                    top,
+                    right: within.right.ceil().max(left + 1.0),
+                    bottom: within.bottom.ceil().max(top + 1.0),
+                };
+                (
+                    !alpha,
+                    [0.0; 4],
+                    Some(picture.drawn(map.after(self.map), edges(within), *colors)),
+                )
+            }
+        };
+        Drawn {
+            area: [across.start, down.start, across.end, down.end].map(|edge| edge as f32),
+            // Straight on, all of that shows.
+            bounds: if self.is_straight() {
+                EVERYWHERE
+            } else {
+                edges(self.bounds)
+            },
+            layer: self.map,
+            alpha: self.alpha as f32 / 255.0,
+            opaque,
+            color,
+            picture,
+        }
+    }
+
     /// Whether its sides are along the display's, so that all of the part of
     /// the display it may be in is its.
     fn is_straight(&self) -> bool {
@@ -1424,6 +1587,7 @@ mod tests {
     use lx::syscall::gralloc::buffer_file;
 
     use super::*;
+    use crate::window::gpu;
 
     #[test]
     fn pictures_in_16_bits_have_their_colours() {
@@ -1539,6 +1703,145 @@ mod tests {
         // Not said, it stays.
         assert_eq!(say(&mut scene, change::ALPHA, 2 << 16), high);
         assert_ne!(say(&mut scene, change::DATASPACE, 2 << 16), high);
+    }
+
+    /// A video's picture of one colour, a light red.
+    fn plain_video(size: (usize, usize), format: i32) -> Arc<Picture> {
+        Arc::new(video(size, format, |_, _| 120, |_, _| [110, 180]))
+    }
+
+    fn placed(map: [f32; 4], x: f32, y: f32) -> Place {
+        Place {
+            matrix: map,
+            x,
+            y,
+            ..Place::default()
+        }
+    }
+
+    /// Whether no channel of any pixel differs by more than 2.
+    fn is_alike(one: &[u32], other: &[u32]) -> bool {
+        let channels = |pixels: &[u32]| -> Vec<u8> {
+            pixels
+                .iter()
+                .flat_map(|pixel| pixel.to_le_bytes())
+                .collect()
+        };
+        let pairs = channels(one).into_iter().zip(channels(other));
+        one.len() == other.len() && pairs.into_iter().all(|(a, b)| a.abs_diff(b) <= 2)
+    }
+
+    #[test]
+    fn the_gpu_draws_what_the_cpu_does() {
+        // With each kind of layer: seen through, turned, and larger than it is.
+        for format in [0x23, 0x11, 0x3231_5659, 0x36] {
+            let mut scene = scene();
+            color(
+                &mut scene,
+                2,
+                1,
+                [0.2, 0.4, 0.6],
+                0,
+                Rect::new(0.0, 0.0, 40.0, 30.0),
+            );
+            picture(&mut scene, 3, (8, 6), &[0; 48]);
+            scene.show(3, Some(plain_video((8, 6), format)));
+            set(
+                &mut scene,
+                3,
+                change::POSITION | change::MATRIX,
+                placed([2.0, 0.0, 0.0, 3.0], 3.0, 4.0),
+            );
+            let mixed: Vec<u32> = (0..64).map(|i| 0x8000_0000 + i * 0x01_0201).collect();
+            picture(&mut scene, 4, (8, 8), &mixed);
+            set(
+                &mut scene,
+                4,
+                change::POSITION,
+                placed([1.0, 0.0, 0.0, 1.0], 6.0, 7.0),
+            );
+            picture(&mut scene, 5, (4, 4), &[GREEN; 16]);
+            set(
+                &mut scene,
+                5,
+                change::POSITION | change::MATRIX,
+                placed([0.8, 0.6, -0.6, 0.8], 30.0, 9.0),
+            );
+            let frame = Frame(scene.flatten(0, 40.0, 30.0));
+            assert!(frame.has_video((40, 30)));
+            let mut wanted = vec![0; 1200];
+            frame.draw(40, &mut wanted, 40, &Rows::all(30));
+            let Some(drawn) = gpu::drawn(&frame, (40, 30), &Rows::all(30), WHITE) else {
+                return;
+            };
+            assert!(is_alike(&drawn, &wanted), "{format:x}");
+            // The other rows stay as they were.
+            let drawn = gpu::drawn(&frame, (40, 30), &rows(30, &[(5, 9)]), WHITE).unwrap();
+            assert!(is_alike(&drawn[5 * 40..9 * 40], &wanted[5 * 40..9 * 40]));
+            assert!(
+                drawn[..5 * 40]
+                    .iter()
+                    .chain(&drawn[9 * 40..])
+                    .all(|&p| p == WHITE)
+            );
+        }
+    }
+
+    #[test]
+    fn the_gpu_scales_a_video_smoothly_and_reads_no_more_than_its_crop() {
+        // Black, white, and then what a decoder left there.
+        let bright = |x: usize, _| [16, 235, 126][x / 4];
+        let color = |x: usize, _| [[128, 128], [255, 0]][x / 4];
+        let picture_ = video((12, 4), 0x23, bright, color);
+        let mut scene = scene();
+        picture(&mut scene, 2, (12, 4), &[0; 48]);
+        scene.show(2, Some(Arc::new(picture_)));
+        let place = Place {
+            buffer_crop: Rect::new(0.0, 0.0, 8.0, 4.0),
+            frame: Rect::new(0.0, 0.0, 32.0, 16.0),
+            ..Place::default()
+        };
+        set(
+            &mut scene,
+            2,
+            change::BUFFER_CROP | change::DESTINATION_FRAME,
+            place,
+        );
+        let frame = Frame(scene.flatten(0, 32.0, 16.0));
+        let Some(drawn) = gpu::drawn(&frame, (32, 16), &Rows::all(16), 0) else {
+            return;
+        };
+        let row: Vec<u8> = drawn[32 * 8..][..32]
+            .iter()
+            .map(|p| p.to_le_bytes()[1])
+            .collect();
+        assert!(row.is_sorted(), "{row:?}");
+        assert_eq!((row[0], row[31]), (0, 255), "{row:?}");
+        let between = row.iter().filter(|&&p| p > 5 && p < 250).count();
+        assert_eq!(between, 4, "{row:?}");
+        assert!(is_alike(&drawn[31..32], &[WHITE]), "{:x}", drawn[31]);
+    }
+
+    #[test]
+    fn a_video_behind_an_app_is_not_seen() {
+        let mut scene = scene();
+        picture(&mut scene, 2, (4, 4), &[0; 16]);
+        scene.show(2, Some(plain_video((4, 4), 0x23)));
+        let has = |scene: &Scene| Frame(scene.flatten(0, 4.0, 4.0)).has_video((4, 4));
+        assert!(has(&scene));
+        color(&mut scene, 3, 1, [0.0; 3], 1, Rect::new(0.0, 0.0, 4.0, 3.0));
+        assert!(has(&scene));
+        color(&mut scene, 4, 1, [0.0; 3], 2, Rect::new(0.0, 0.0, 4.0, 4.0));
+        assert!(!has(&scene));
+    }
+
+    #[test]
+    fn rows_have_others_around_them() {
+        let around = |ranges| rows(300, ranges).around(300);
+        assert_eq!(around(&[]), 0..0);
+        assert_eq!(around(&[(6, 7), (30, 33)]), 6..33);
+        assert_eq!(around(&[(299, 300)]), 297..300);
+        assert_eq!(Rows::all(300).around(300), 0..300);
     }
 
     /// A graphics buffer's file, with `pixels` in it.

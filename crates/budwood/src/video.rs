@@ -56,6 +56,21 @@ impl Colors {
         }
     }
 
+    /// The brightness of black, and how much of brightness, redness and blueness
+    /// goes into red, green and blue: as `gpu.metal` takes them.
+    #[expect(clippy::cast_precision_loss, reason = "they are small")]
+    pub(crate) fn parts(self) -> [f32; 6] {
+        let part = |of: i32| of as f32 / 65536.0;
+        [
+            self.black as f32,
+            part(self.bright),
+            part(self.red),
+            part(self.green.0),
+            part(self.green.1),
+            part(self.blue),
+        ]
+    }
+
     /// The `RGBX_8888` pixels of a block: of each its brightness, and of each
     /// two next to each other their blueness and redness.
     pub(crate) fn pixels(

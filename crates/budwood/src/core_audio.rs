@@ -13,10 +13,11 @@
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
+use std::thread::Thread;
 use std::time::Duration;
 
-use crate::speaker::{FRAME_SIZE, RATE, duration_of, frames_in};
+use crate::speaker::{FRAME_SIZE, RATE, frames_in};
 
 /// A `ComponentInstance`.
 type Unit = *mut c_void;
@@ -147,6 +148,16 @@ const CURRENT_DEVICE: u32 = 2000;
 const GLOBAL: u32 = 0;
 const INPUT: u32 = 1;
 
+/// `kAudioDevicePropertyBufferFrameSize`.
+const STEP: u32 = code(*b"fsiz");
+/// How many frames Core Audio takes at a time if nothing wants fewer, as is
+/// its own way.
+const USUAL_STEP: u32 = 512;
+
+/// How many frames each output that plays wants Core Audio to take at a time,
+/// at most. It takes as many for all outputs of a program.
+static STEPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
 /// `kAudioObjectSystemObject`.
 const SYSTEM: u32 = 1;
 
@@ -176,6 +187,11 @@ pub fn changes() -> u64 {
     CHANGES.load(Ordering::Acquire)
 }
 
+/// [`STEPS`].
+fn steps() -> MutexGuard<'static, Vec<u32>> {
+    STEPS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// `size_of`, as Core Audio takes it.
 fn size_of<T>() -> u32 {
     u32::try_from(core::mem::size_of::<T>()).expect("a small structure")
@@ -194,6 +210,10 @@ struct Ring {
     plays: AtomicBool,
     /// Whether it is taking some now.
     taking: AtomicBool,
+    /// Whether it wanted more than there was, since it was last asked.
+    short: AtomicBool,
+    /// The thread that fills it, which may wait for room.
+    fills: Thread,
     /// How long after Core Audio's time a frame is heard, in nanoseconds.
     delay: AtomicU64,
     /// Odd while the two below change.
@@ -204,6 +224,7 @@ struct Ring {
 }
 
 impl Ring {
+    /// A ring that this thread fills.
     fn new(capacity: u64) -> Self {
         Self {
             frames: (0..capacity).map(|_| AtomicU64::new(0)).collect(),
@@ -211,6 +232,8 @@ impl Ring {
             taken: AtomicU64::new(0),
             plays: AtomicBool::new(false),
             taking: AtomicBool::new(false),
+            short: AtomicBool::new(false),
+            fills: std::thread::current(),
             delay: AtomicU64::new(0),
             version: AtomicU64::new(0),
             first: AtomicU64::new(0),
@@ -226,10 +249,6 @@ impl Ring {
     /// How many frames wait to be taken.
     fn waiting(&self) -> u64 {
         self.written.load(Ordering::Acquire) - self.taken.load(Ordering::Acquire)
-    }
-
-    fn room(&self) -> u64 {
-        self.frames.len() as u64 - self.waiting()
     }
 
     /// Adds `frames`, for which there is room.
@@ -248,7 +267,11 @@ impl Ring {
         // Whoever stops it from playing then waits for this to end.
         self.taking.store(true, Ordering::SeqCst);
         let count = if self.plays.load(Ordering::SeqCst) {
-            self.waiting().min(frames.len() as u64)
+            let waiting = self.waiting();
+            if waiting < frames.len() as u64 {
+                self.short.store(true, Ordering::Relaxed);
+            }
+            waiting.min(frames.len() as u64)
         } else {
             0
         };
@@ -261,6 +284,8 @@ impl Ring {
         if count > 0 {
             self.set_heard(first, at);
             self.taken.store(first + count, Ordering::Release);
+            // It takes no lock, and is cheap if that thread does not wait.
+            self.fills.unpark();
         }
         self.taking.store(false, Ordering::SeqCst);
     }
@@ -302,13 +327,11 @@ impl Ring {
         }
     }
 
-    /// Drops what was not taken, while paused, and returns how many frames.
-    fn drop_waiting(&self) -> u64 {
-        let dropped = self.waiting();
+    /// Drops what was not taken, while paused.
+    fn drop_waiting(&self) {
         let written = self.written.load(Ordering::Relaxed);
         self.taken.store(written, Ordering::Release);
         self.set_heard(written, 0);
-        dropped
     }
 }
 
@@ -347,11 +370,19 @@ unsafe extern "C" fn render(
 pub struct Output {
     unit: Unit,
     ring: Arc<Ring>,
+    /// How many frames it is given at a time.
+    burst: u32,
+    /// How many are to wait at most: two bursts at first, and one more each
+    /// time that was too few, as far as the ring goes. How many are enough
+    /// depends on the device, and on how busy the Mac is.
+    depth: u64,
+    /// Whether it was given some since it began to play, so that too few are
+    /// too few.
+    given: bool,
     /// Whether macOS plays what it takes.
     runs: bool,
-    /// How many frames were played before it was opened, less those dropped
-    /// since.
-    base: i64,
+    /// How many frames were played before it was opened.
+    base: u64,
     /// How many had been heard when last asked: it never goes back.
     heard: u64,
 }
@@ -362,8 +393,9 @@ unsafe impl Send for Output {}
 
 impl Output {
     /// The user's output, with room for `capacity` frames, after `played`
-    /// were played otherwise. `None` if macOS has none to give.
-    pub fn open(capacity: u64, played: u64) -> Option<Self> {
+    /// were played otherwise. This thread gives it `burst` at a time. `None`
+    /// if macOS has none to give.
+    pub fn open(capacity: u64, played: u64, burst: u32) -> Option<Self> {
         let description = Description {
             kind: code(*b"auou"),
             subtype: code(*b"def "),
@@ -385,8 +417,11 @@ impl Output {
         let output = Self {
             unit,
             ring: Arc::new(Ring::new(capacity)),
+            burst,
+            depth: least_depth(capacity, burst),
+            given: false,
             runs: false,
-            base: played.cast_signed(),
+            base: played,
             heard: 0,
         };
         let format = Format {
@@ -405,19 +440,19 @@ impl Output {
             render,
             context: Arc::as_ptr(&output.ring).cast(),
         };
-        let ready = output.set(STREAM_FORMAT, &format)
-            && output.set(RENDER_CALLBACK, &callback)
+        let ready = output.set(STREAM_FORMAT, INPUT, &format)
+            && output.set(RENDER_CALLBACK, INPUT, &callback)
             // SAFETY: the unit is new, and has all it needs.
             && unsafe { AudioUnitInitialize(unit) } == 0;
         ready.then_some(output)
     }
 
-    /// Sets a property of what goes into the unit.
-    fn set<T>(&self, property: u32, value: &T) -> bool {
+    /// Sets a property of the unit, or in `scope` INPUT of what goes into it.
+    fn set<T>(&self, property: u32, scope: u32, value: &T) -> bool {
         let value: *const T = value;
         // SAFETY: the value is the one the property has, of its size.
         unsafe {
-            AudioUnitSetProperty(self.unit, property, INPUT, 0, value.cast(), size_of::<T>()) == 0
+            AudioUnitSetProperty(self.unit, property, scope, 0, value.cast(), size_of::<T>()) == 0
         }
     }
 
@@ -446,21 +481,51 @@ impl Output {
         Duration::try_from_secs_f64(f64::from(frames) / rate).ok()
     }
 
+    /// Goes on with an output that has become another, for which fewer frames
+    /// may have to wait.
+    pub fn change(&mut self) {
+        self.depth = least_depth(self.ring.frames.len() as u64, self.burst);
+        self.given = false;
+        self.follow();
+    }
+
     /// Learns how late sound is heard on the output it plays on now.
-    pub fn follow(&mut self) {
+    fn follow(&mut self) {
         let delay = self.delay().unwrap_or_default().as_nanos();
         let delay = u64::try_from(delay).unwrap_or(0);
         self.ring.delay.store(delay, Ordering::Relaxed);
+        self.set_step(&steps());
+    }
+
+    /// Has Core Audio take as many frames at a time as the output among
+    /// `steps` that wants the fewest. If it will not, sound may stop and start.
+    fn set_step(&self, steps: &[u32]) {
+        let wanted = steps.iter().copied().fold(USUAL_STEP, u32::min);
+        // Of the device's own frames, of which it may play fewer.
+        let rate = self.device().and_then(|device| {
+            let rate: Option<f64> = property(device, code(*b"nsrt"), code(*b"outp"));
+            rate
+        });
+        let share = (rate.unwrap_or(RATE.into()) / f64::from(RATE)).min(1.0);
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let step = (f64::from(wanted) * share) as u32;
+        self.set(STEP, GLOBAL, &step);
     }
 
     /// Begins to play, or goes on. False if macOS will not.
     pub fn play(&mut self) -> bool {
         if !self.runs {
+            steps().push(self.burst);
             self.follow();
             // SAFETY: the unit is initialised.
             self.runs = unsafe { AudioOutputUnitStart(self.unit) } == 0;
+            if !self.runs {
+                self.wants_no_step();
+            }
         }
-        self.ring.plays.store(true, Ordering::SeqCst);
+        if !self.ring.plays.swap(true, Ordering::SeqCst) {
+            self.given = false;
+        }
         self.runs
     }
 
@@ -476,46 +541,61 @@ impl Output {
             // SAFETY: the unit runs. No callback comes once this returns.
             unsafe { AudioOutputUnitStop(self.unit) };
             self.runs = false;
+            self.wants_no_step();
         }
     }
 
-    /// Drops what waits.
+    /// Core Audio may take more at a time again, as far as this one goes.
+    fn wants_no_step(&self) {
+        let mut steps = steps();
+        if let Some(own) = steps.iter().position(|&step| step == self.burst) {
+            steps.swap_remove(own);
+        }
+        self.set_step(&steps);
+    }
+
+    /// Drops what waits, which counts as heard: Android counts all it wrote.
     pub fn flush(&mut self) {
         self.pause();
-        self.base -= self.ring.drop_waiting().cast_signed();
+        self.ring.drop_waiting();
     }
 
-    /// How many frames have been heard, but for those dropped.
+    /// How many frames have been heard, or dropped.
     pub fn played(&mut self, now: Duration) -> u64 {
         self.heard = self.heard.max(self.ring.heard(now));
-        self.heard.saturating_add_signed(self.base)
+        self.heard + self.base
     }
 
-    /// How many frames it was given, but for those dropped.
+    /// How many frames it was given.
     pub fn written(&self) -> u64 {
-        let written = self.ring.written.load(Ordering::Relaxed);
-        written.saturating_add_signed(self.base)
+        self.ring.written.load(Ordering::Relaxed) + self.base
     }
 
     /// How many frames it has room for.
     pub fn room(&self) -> u64 {
-        self.ring.room()
+        self.depth.saturating_sub(self.ring.waiting())
     }
 
-    /// How long until there may be room for `frames`: not before that. It
-    /// may be longer, as Core Audio takes many at a time.
-    pub fn until_room(&self, frames: u64) -> Duration {
-        /// Core Audio takes some every few of these.
-        const LEAST: Duration = Duration::from_millis(1);
-        match frames.saturating_sub(self.room()) {
-            0 => Duration::ZERO,
-            short => duration_of(short).max(LEAST),
-        }
+    /// How many frames wait at most.
+    pub fn depth(&self) -> u64 {
+        self.depth
+    }
+
+    /// Waits until Core Audio takes some, or for `longest`. It may return
+    /// early. The thread that opened it does.
+    pub fn wait(&self, longest: Duration) {
+        std::thread::park_timeout(longest);
     }
 
     /// Gives it `frames`, for which it has room.
     pub fn write(&mut self, frames: &[u64]) {
         self.ring.fill(frames);
+        let short = self.ring.short.swap(false, Ordering::Relaxed);
+        if short && self.given {
+            let most = self.ring.frames.len() as u64;
+            self.depth = most.min(self.depth + u64::from(self.burst));
+        }
+        self.given = true;
     }
 }
 
@@ -528,6 +608,12 @@ impl Drop for Output {
         // SAFETY: as above, and it is not used again.
         unsafe { AudioComponentInstanceDispose(self.unit) };
     }
+}
+
+/// How many frames are to wait at first, of `capacity`, if they come `burst`
+/// at a time: one burst that is taken, and one that is ready.
+fn least_depth(capacity: u64, burst: u32) -> u64 {
+    capacity.min(2 * u64::from(burst))
 }
 
 /// A property of `object`, or the first of several.
@@ -569,18 +655,21 @@ mod tests {
     fn frames_come_out_in_order_with_silence_after_the_last() {
         let ring = Ring::new(4);
         ring.fill(&[1, 2, 3]);
-        assert_eq!((ring.room(), ring.waiting()), (1, 3));
+        assert_eq!(ring.waiting(), 3);
         assert_eq!(take(&ring, 2, SECOND), [0, 0], "it does not play yet");
         ring.plays.store(true, Ordering::SeqCst);
         assert_eq!(take(&ring, 2, SECOND), [1, 2]);
         ring.fill(&[4, 5, 6]);
-        assert_eq!(ring.room(), 0);
+        assert_eq!(ring.waiting(), 4);
+        assert!(!ring.short.load(Ordering::Relaxed));
         assert_eq!(take(&ring, 6, SECOND), [3, 4, 5, 6, 0, 0]);
+        assert!(ring.short.load(Ordering::Relaxed));
         ring.fill(&[7, 8]);
         ring.pause();
         assert_eq!(take(&ring, 1, SECOND), [0]);
-        assert_eq!(ring.drop_waiting(), 2);
-        assert_eq!((ring.room(), ring.waiting()), (4, 0));
+        ring.drop_waiting();
+        assert_eq!(ring.heard(SECOND), 8, "as if they had been heard");
+        assert_eq!(ring.waiting(), 0);
     }
 
     #[test]
@@ -603,8 +692,23 @@ mod tests {
     }
 
     #[test]
+    fn who_fills_it_is_woken_as_core_audio_takes_some() {
+        let ring = Ring::new(4);
+        ring.fill(&[1, 2]);
+        ring.plays.store(true, Ordering::SeqCst);
+        let start = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| take(&ring, 2, SECOND));
+            while ring.waiting() > 0 {
+                std::thread::park_timeout(SECOND * 9);
+            }
+        });
+        assert!(start.elapsed() < SECOND * 5, "it waited no longer");
+    }
+
+    #[test]
     fn macos_takes_and_plays_what_it_is_given() {
-        let Some(mut output) = Output::open(4800, 0) else {
+        let Some(mut output) = Output::open(4800, 0, 2400) else {
             return;
         };
         // Silence, so that no one hears the tests.
@@ -623,7 +727,7 @@ mod tests {
 
     #[test]
     fn an_output_learns_the_delay_of_another() {
-        let Some(mut output) = Output::open(960, 0) else {
+        let Some(mut output) = Output::open(960, 0, 480) else {
             return;
         };
         output.follow();
@@ -634,20 +738,41 @@ mod tests {
     }
 
     #[test]
+    fn more_waits_for_an_output_that_finds_too_little() {
+        // The Mac may have no output, as in CI.
+        let Some(mut output) = Output::open(1100, 0, 240) else {
+            return;
+        };
+        let ring = Arc::clone(&output.ring);
+        let mut depths = Vec::new();
+        ring.plays.store(true, Ordering::SeqCst);
+        for _ in 0..5 {
+            // Nothing is there the first time, as it has only begun.
+            take(&ring, 300, SECOND);
+            output.write(&[0; 240]);
+            depths.push(output.depth());
+        }
+        assert_eq!(depths, [480, 720, 960, 1100, 1100]);
+        assert_eq!(output.room(), 860);
+        take(&ring, 200, SECOND);
+        output.write(&[0; 240]);
+        assert_eq!(output.room(), 820, "enough was there");
+        output.change();
+        assert_eq!((output.depth(), output.room()), (480, 200));
+    }
+
+    #[test]
     fn an_output_counts_on_from_what_was_played_before() {
         // The Mac may have no output, as in CI.
-        let Some(mut output) = Output::open(960, 1000) else {
+        let Some(mut output) = Output::open(960, 1000, 480) else {
             return;
         };
         assert_eq!((output.written(), output.played(SECOND)), (1000, 1000));
         output.write(&[0; 900]);
         assert_eq!(output.written(), 1900);
-        assert_eq!(output.until_room(60), Duration::ZERO);
-        assert_eq!(output.until_room(540), Duration::from_millis(10));
-        assert_eq!(output.until_room(61), Duration::from_millis(1));
-        // Nothing plays, so all of it is dropped, and none was heard.
+        // Nothing plays, so all of it is dropped, as if it had been heard.
         output.flush();
-        assert_eq!((output.written(), output.played(SECOND)), (1000, 1000));
+        assert_eq!((output.written(), output.played(SECOND)), (1900, 1900));
         assert_eq!(output.room(), 960);
     }
 }

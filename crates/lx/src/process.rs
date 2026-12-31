@@ -92,8 +92,8 @@ pub(crate) struct Thread {
     pub(crate) tracee: Option<Box<crate::syscall::Tracee>>,
 }
 
-/// How a thread asked to be scheduled. It is only kept: macOS schedules the
-/// host's threads.
+/// How a thread asked to be scheduled. Of it, only whether it is of real time
+/// is heeded ([`Process::is_real_time`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Scheduling {
     /// `SCHED_*`.
@@ -297,6 +297,12 @@ impl Process {
     /// The kernel the process belongs to.
     pub fn kernel(&self) -> &Arc<Kernel> {
         &self.kernel
+    }
+
+    /// Whether the current thread is to run as soon as it can, before any that
+    /// did not ask for it, as `SCHED_FIFO` and `SCHED_RR` have it.
+    pub fn is_real_time(&self) -> bool {
+        self.thread().scheduling.priority > 0
     }
 
     /// The CPU time of the current thread, for what runs it to count.

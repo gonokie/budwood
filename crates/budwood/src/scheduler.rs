@@ -6,6 +6,11 @@
 //! its context inside its [`Waiter`]'s completion callback rather than
 //! occupying a vCPU or host thread; when woken or timed out, the callback
 //! returns it to the runnable queue.
+//!
+//! A thread of real time (`SCHED_FIFO`), as Android's mixer for sound that must
+//! not be late, goes before all others, and has a vCPU taken from one of them
+//! if none is free. It is trusted no further than its turn: one that uses all
+//! of it waits like any other.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -31,6 +36,8 @@ pub(crate) struct ThreadContext {
     pub(crate) process: Arc<Mutex<Process>>,
     pub(crate) regs: Box<UserRegs>,
     pub(crate) tpidr_el0: u64,
+    /// Whether it goes before those that are not.
+    pub(crate) urgent: bool,
 }
 
 /// Work a worker thread pops from the runnable queue.
@@ -51,20 +58,22 @@ pub(crate) enum Ready {
 }
 
 impl Ready {
-    fn pid(&self) -> u32 {
+    fn context(&self) -> &ThreadContext {
         match self {
-            Self::Run(ctx) | Self::FinishSyscall { ctx, .. } | Self::FinishPageWait { ctx } => {
-                ctx.pid
-            }
+            Self::Run(ctx) | Self::FinishSyscall { ctx, .. } | Self::FinishPageWait { ctx } => ctx,
         }
     }
 
+    fn pid(&self) -> u32 {
+        self.context().pid
+    }
+
     fn tid(&self) -> Tid {
-        match self {
-            Self::Run(ctx) | Self::FinishSyscall { ctx, .. } | Self::FinishPageWait { ctx } => {
-                ctx.tid
-            }
-        }
+        self.context().tid
+    }
+
+    fn is_urgent(&self) -> bool {
+        self.context().urgent
     }
 }
 
@@ -74,13 +83,17 @@ struct RunningSlot {
     handle: VcpuHandle,
     started_at: Instant,
     preempted: bool,
+    urgent: bool,
     /// Incremented whenever the worker exits `vcpu.run()` while a `membarrier`
     /// caller is waiting for peers to pass through EL2.
     sync_seq: u64,
 }
 
 struct SchedState {
+    /// The urgent ones first.
     runnable: VecDeque<Ready>,
+    /// How many workers wait for one.
+    idle: usize,
     running: HashMap<Tid, RunningSlot>,
     /// Processes whose exit has been initiated: queued/woken threads drop cleanly.
     dead_processes: HashSet<u32>,
@@ -101,6 +114,49 @@ struct SchedState {
     deadlines: BTreeMap<(Instant, u64), Arc<Waiter>>,
     next_seq: u64,
     stopping: bool,
+}
+
+impl SchedState {
+    /// Puts `ready` in the queue: at its end, or after the last urgent one if
+    /// it is urgent.
+    fn queue(&mut self, ready: Ready) {
+        if ready.is_urgent() {
+            let after = self.urgent();
+            self.runnable.insert(after, ready);
+        } else {
+            self.runnable.push_back(ready);
+        }
+    }
+
+    /// How many urgent threads wait.
+    fn urgent(&self) -> usize {
+        let urgent = |ready: &&Ready| ready.is_urgent();
+        self.runnable.iter().take_while(urgent).count()
+    }
+
+    /// The running threads that are to give up their vCPU by `now`, which are
+    /// then marked: those that used their turn, and as many more, the longest
+    /// running first, as urgent ones wait with no worker free.
+    fn preempt(&mut self, now: Instant) -> Vec<VcpuHandle> {
+        if self.runnable.is_empty() {
+            return Vec::new();
+        }
+        let mut urgent = self.urgent().saturating_sub(self.idle);
+        let mut slots: Vec<_> = self.running.values_mut().collect();
+        slots.sort_by_key(|slot| slot.started_at);
+        // Those on their way out make room already.
+        urgent = urgent.saturating_sub(slots.iter().filter(|slot| slot.preempted).count());
+        let mut handles = Vec::new();
+        for slot in slots.into_iter().filter(|slot| !slot.preempted) {
+            let used = now.saturating_duration_since(slot.started_at) >= PREEMPT_QUANTUM;
+            if used || urgent > 0 && !slot.urgent {
+                urgent = urgent.saturating_sub(1);
+                slot.preempted = true;
+                handles.push(slot.handle);
+            }
+        }
+        handles
+    }
 }
 
 /// Decrements `barrier_waiters` on drop so `ack_exit` / `end_running` return
@@ -131,6 +187,7 @@ impl Scheduler {
         Arc::new(Self {
             state: Mutex::new(SchedState {
                 runnable: VecDeque::new(),
+                idle: 0,
                 running: HashMap::new(),
                 dead_processes: HashSet::new(),
                 stopped_processes: HashMap::new(),
@@ -193,7 +250,7 @@ impl Scheduler {
             return;
         }
         state.live_threads += 1;
-        state.runnable.push_back(ready);
+        state.queue(ready);
         self.wake_worker.notify_one();
         if !state.running.is_empty() {
             self.wake_timer.notify_one();
@@ -220,7 +277,7 @@ impl Scheduler {
             parked.push(ready);
             return;
         }
-        state.runnable.push_back(ready);
+        state.queue(ready);
         self.wake_worker.notify_one();
         if !state.running.is_empty() {
             self.wake_timer.notify_one();
@@ -282,7 +339,9 @@ impl Scheduler {
         if parked.is_empty() {
             return;
         }
-        state.runnable.extend(parked);
+        for ready in parked {
+            state.queue(ready);
+        }
         self.wake_worker.notify_all();
         if !state.running.is_empty() {
             self.wake_timer.notify_one();
@@ -405,16 +464,18 @@ impl Scheduler {
             if state.live_threads == 0 {
                 return None;
             }
+            state.idle += 1;
             state = self
                 .wake_worker
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
+            state.idle -= 1;
         }
     }
 
     /// Marks `tid` (belonging to process `pid`) as currently executing on
     /// `handle` (called before checking pending signals so no kick is missed).
-    pub(crate) fn begin_running(&self, pid: u32, tid: Tid, handle: VcpuHandle) {
+    pub(crate) fn begin_running(&self, pid: u32, tid: Tid, urgent: bool, handle: VcpuHandle) {
         let mut state = self.lock();
         state.running.insert(
             tid,
@@ -423,6 +484,7 @@ impl Scheduler {
                 handle,
                 started_at: Instant::now(),
                 preempted: false,
+                urgent,
                 sync_seq: 0,
             },
         );
@@ -599,20 +661,10 @@ impl Scheduler {
                         break;
                     }
                 }
-                if !state.runnable.is_empty() {
-                    let mut preempt_handles = Vec::new();
-                    for slot in state.running.values_mut() {
-                        if !slot.preempted
-                            && now.saturating_duration_since(slot.started_at) >= PREEMPT_QUANTUM
-                        {
-                            slot.preempted = true;
-                            preempt_handles.push(slot.handle);
-                        }
-                    }
-                    if !preempt_handles.is_empty() {
-                        // Best effort: the vCPU may exit on its own first.
-                        let _ = vm.exit_vcpus(&preempt_handles);
-                    }
+                let preempted = state.preempt(now);
+                if !preempted.is_empty() {
+                    // Best effort: the vCPU may exit on its own first.
+                    let _ = vm.exit_vcpus(&preempted);
                 }
                 if !due.is_empty() {
                     due
@@ -692,7 +744,28 @@ mod tests {
             process: Arc::new(Mutex::new(proc)),
             regs: Box::new(UserRegs::default()),
             tpidr_el0: 0,
+            urgent: false,
         }
+    }
+
+    #[test]
+    fn urgent_threads_go_first_in_their_own_order() {
+        let sched = Scheduler::new(2);
+        let thread = |tid, urgent| {
+            Ready::Run(ThreadContext {
+                urgent,
+                ..dummy_ctx(tid)
+            })
+        };
+        for (tid, urgent) in [(1, false), (2, true), (3, false), (4, true)] {
+            sched.add_thread(thread(tid, urgent));
+        }
+        assert_eq!(sched.lock().urgent(), 2);
+        let next = || sched.next_ready().unwrap().tid();
+        assert_eq!([next(), next()], [2, 4]);
+        // One that used its turn is queued as others are.
+        sched.enqueue(thread(2, false));
+        assert_eq!([next(), next(), next()], [1, 3, 2]);
     }
 
     #[test]

@@ -933,6 +933,7 @@ mod tests {
         for (policy, priority) in [(3, 0), (5, 0), (1, 1), (2, 99), (0, 0)] {
             assert_eq!(set(&mut p, 0, policy, priority), ret(0), "{policy}");
             assert_eq!(get(&mut p, main), (ret(policy), priority));
+            assert_eq!(p.is_real_time(), priority > 0);
         }
         // Another thread's is its own.
         let worker = u64::from(p.add_thread(0));

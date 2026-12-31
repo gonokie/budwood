@@ -3721,7 +3721,8 @@ mod tests {
         assert!(state.ref_node(state.host.unwrap(), handle).is_none());
     }
 
-    /// A service that asks the binder it is given before it answers.
+    /// A service that asks the binder it is given before it answers. Its answer
+    /// to code 8 has a file.
     #[derive(Debug)]
     struct AsksFirst;
 
@@ -3746,6 +3747,10 @@ mod tests {
                 let (data, _) = reply.ok_or(-1)?;
                 let mut answer = parcel::Parcel::new();
                 answer.i32(i32::from(data[0]) + code.cast_signed());
+                if code == 8 {
+                    let file = OpenFile::memory_object(b"late", 1).unwrap();
+                    answer.file(Arc::new(file.into()));
+                }
                 answer
                     .keep(asked)
                     .then_call(asked, 9, parcel::Parcel::new());
@@ -3801,6 +3806,19 @@ mod tests {
         let answer = (0, 0, 43i32.to_le_bytes().to_vec());
         assert_eq!(reads(), [answer, (9, TF_ONE_WAY, Vec::new())]);
         assert_eq!(format!("{:?}", context.lock().asked), "{}");
+    }
+
+    #[test]
+    fn a_late_answer_carries_files_to_callers_that_take_them() {
+        for (flags, wanted) in [(TF_ACCEPT_FDS, [true, false]), (0, [false, true])] {
+            let (_, manager, _) = asked_first(8, flags);
+            manager.send(11, &call(0, 0), true, &[40]);
+            let returns: Vec<_> = std::iter::from_fn(|| manager.read(10)).flatten().collect();
+            let replied = |ret: &Ret| matches!(ret, Ret::Transaction(BR_REPLY, _));
+            let failed = |ret: &Ret| matches!(ret, Ret::Plain(BR_FAILED_REPLY));
+            let told = [returns.iter().any(replied), returns.iter().any(failed)];
+            assert_eq!(told, wanted, "{returns:?}");
+        }
     }
 
     #[test]

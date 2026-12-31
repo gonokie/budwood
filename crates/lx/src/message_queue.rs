@@ -6,9 +6,9 @@
 //! one side waits for the other. Binder carries only the file and where in
 //! it each part is, once.
 //!
-//! The runtime makes the queues, so their layout is its own to choose: the
-//! read counter, the write counter, the ring, then the word. The counters
-//! count bytes and never go back. The program at the other end can write
+//! Where the runtime makes the queue, its layout is the runtime's to choose: the
+//! read counter, the write counter, the ring, then the word. A program that
+//! makes one says where it has each. The counters count bytes and never go back. The program at the other end can write
 //! anything to any of it, so nothing read from it is trusted: a counter
 //! only ever picks a place in the ring.
 
@@ -54,6 +54,11 @@ pub struct MessageQueue {
     map: HostMapping,
     /// Which file it is, as a shared futex names it.
     identity: (u64, u64),
+    /// Where the counters, the ring and the word are.
+    read_at: u64,
+    write_at: u64,
+    ring_at: u64,
+    event_at: u64,
     /// The ring's size in bytes.
     capacity: u64,
     /// Whether it has a word to wait on.
@@ -81,8 +86,51 @@ impl MessageQueue {
             file: Arc::new(file.into()),
             map,
             identity,
+            read_at: READ_AT,
+            write_at: WRITE_AT,
+            ring_at: RING_AT,
+            event_at: event_at(capacity),
             capacity,
             waits,
+        })
+    }
+
+    /// The queue a program made in `file`, with its `parts` where a descriptor
+    /// says they are: in the order of [`Self::parts`]. The program must not make
+    /// the file smaller, as only one that the runtime trusts does not.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be mapped (that `map_host` gives), or a part is not in it,
+    /// not aligned, or not as large as it must be (`EINVAL`).
+    pub fn open(file: &Arc<Description>, parts: &[Part]) -> Result<Self, Errno> {
+        let (&[read, write, ring], word) = parts.split_first_chunk().ok_or(Errno::EINVAL)?;
+        let word = word.first();
+        let host = file.host_or(Errno::EINVAL)?;
+        let size = host.size()?;
+        let fits = |part: Part, least: u64, aligned: u64| {
+            let end = part.offset.checked_add(part.len);
+            part.len >= least
+                && part.offset.is_multiple_of(aligned)
+                && end.is_some_and(|end| end <= size)
+        };
+        let all = fits(read, WORD, WORD)
+            && fits(write, WORD, WORD)
+            && fits(ring, 1, 1)
+            && word.is_none_or(|&word| fits(word, EVENT_SIZE, EVENT_SIZE));
+        if !all {
+            return Err(Errno::EINVAL);
+        }
+        Ok(Self {
+            file: Arc::clone(file),
+            map: host.map_host(0, size, true)?,
+            identity: host.identity(),
+            read_at: read.offset,
+            write_at: write.offset,
+            ring_at: ring.offset,
+            event_at: word.map_or(0, |word| word.offset),
+            capacity: ring.len,
+            waits: word.is_some(),
         })
     }
 
@@ -96,12 +144,12 @@ impl MessageQueue {
     pub fn parts(&self) -> Vec<Part> {
         let part = |offset, len| Part { offset, len };
         let mut parts = vec![
-            part(READ_AT, WORD),
-            part(WRITE_AT, WORD),
-            part(RING_AT, self.capacity),
+            part(self.read_at, WORD),
+            part(self.write_at, WORD),
+            part(self.ring_at, self.capacity),
         ];
         if self.waits {
-            parts.push(part(event_at(self.capacity), EVENT_SIZE));
+            parts.push(part(self.event_at, EVENT_SIZE));
         }
         parts
     }
@@ -115,21 +163,22 @@ impl MessageQueue {
     }
 
     fn counter(&self, offset: u64) -> &AtomicU64 {
-        // SAFETY: both counters are in the mapping and aligned, as the
-        // mapping's base is to a page, and everyone uses them atomically.
+        // SAFETY: both counters are in the mapping and aligned, as `new` and
+        // `open` have them and the mapping's base is to a page, and everyone
+        // uses them atomically.
         unsafe { self.at(offset).cast().as_ref() }
     }
 
     fn event(&self) -> &AtomicU32 {
-        // SAFETY: as for the counters; `event_at` aligns it.
-        unsafe { self.at(event_at(self.capacity)).cast().as_ref() }
+        // SAFETY: as for the counters. A queue with no word never uses it.
+        unsafe { self.at(self.event_at).cast().as_ref() }
     }
 
     /// How many bytes there are to read: none if the counters make no
     /// sense, as only a program that breaks the queue leaves them.
     pub fn readable(&self) -> u64 {
-        let read = self.counter(READ_AT).load(Ordering::Acquire);
-        let written = self.counter(WRITE_AT).load(Ordering::Acquire);
+        let read = self.counter(self.read_at).load(Ordering::Acquire);
+        let written = self.counter(self.write_at).load(Ordering::Acquire);
         let held = written.wrapping_sub(read);
         if held > self.capacity { 0 } else { held }
     }
@@ -139,7 +188,7 @@ impl MessageQueue {
     fn pieces(&self, from: u64, len: u64) -> [(u64, u64); 2] {
         let start = from % self.capacity;
         let first = len.min(self.capacity - start);
-        [(RING_AT + start, first), (RING_AT, len - first)]
+        [(self.ring_at + start, first), (self.ring_at, len - first)]
     }
 
     /// Fills `message` from the queue, or does nothing and returns false if
@@ -149,7 +198,7 @@ impl MessageQueue {
         if self.readable() < len {
             return false;
         }
-        let from = self.counter(READ_AT).load(Ordering::Relaxed);
+        let from = self.counter(self.read_at).load(Ordering::Relaxed);
         let mut rest = message;
         for (offset, len) in self.pieces(from, len) {
             let (piece, after) = rest.split_at_mut(usize::try_from(len).expect("in memory"));
@@ -163,7 +212,7 @@ impl MessageQueue {
             rest = after;
         }
         let read = from.wrapping_add(len);
-        self.counter(READ_AT).store(read, Ordering::Release);
+        self.counter(self.read_at).store(read, Ordering::Release);
         true
     }
 
@@ -174,7 +223,7 @@ impl MessageQueue {
         if self.capacity - self.readable() < len {
             return false;
         }
-        let from = self.counter(WRITE_AT).load(Ordering::Relaxed);
+        let from = self.counter(self.write_at).load(Ordering::Relaxed);
         let mut rest = message;
         for (offset, len) in self.pieces(from, len) {
             let (piece, after) = rest.split_at(usize::try_from(len).expect("in memory"));
@@ -186,7 +235,8 @@ impl MessageQueue {
             rest = after;
         }
         let written = from.wrapping_add(len);
-        self.counter(WRITE_AT).store(written, Ordering::Release);
+        self.counter(self.write_at)
+            .store(written, Ordering::Release);
         true
     }
 
@@ -194,7 +244,7 @@ impl MessageQueue {
     fn futex(&self) -> SharedFutex {
         SharedFutex {
             file: self.identity,
-            offset: event_at(self.capacity),
+            offset: self.event_at,
         }
     }
 
@@ -236,9 +286,15 @@ impl MessageQueue {
 
     /// Writes as [`Self::write`] does, and tells the program that reads.
     pub fn write_waking(&self, kernel: &Kernel, message: &[u8]) -> bool {
+        self.write_signaling(kernel, message, NOT_EMPTY)
+    }
+
+    /// Writes as [`Self::write_waking`] does, for a program that waits for `bit`
+    /// in the word, as an interface may have it.
+    pub fn write_signaling(&self, kernel: &Kernel, message: &[u8], bit: u32) -> bool {
         let written = self.write(message);
         if written {
-            self.signal(kernel, NOT_EMPTY);
+            self.signal(kernel, bit);
         }
         written
     }
@@ -403,6 +459,47 @@ mod tests {
         assert_eq!(queue.pieces(0, 8), [(RING_AT, 8), (RING_AT, 0)]);
         assert_eq!(queue.pieces(13, 5), [(RING_AT + 5, 3), (RING_AT, 2)]);
         assert_eq!(queue.pieces(13, 2), [(RING_AT + 5, 2), (RING_AT, 0)]);
+    }
+
+    #[test]
+    fn a_queue_that_a_program_made_is_used_where_it_says() {
+        let kernel = Kernel::new();
+        let file: Arc<Description> = Arc::new(OpenFile::memory_object(b"its", 256).unwrap().into());
+        let part = |offset, len| Part { offset, len };
+        let parts = [part(8, 8), part(0, 8), part(24, 8), part(20, 4)];
+        let (one, other) = (
+            MessageQueue::open(&file, &parts).unwrap(),
+            MessageQueue::open(&file, &parts).unwrap(),
+        );
+        assert_eq!(one.parts(), parts);
+        for turn in 0..5 {
+            assert!(one.write_signaling(&kernel, &[turn; 5], 4));
+            let mut read = [0; 5];
+            assert!(other.read(&mut read));
+            assert_eq!(read, [turn; 5]);
+        }
+        assert_eq!(other.event().load(Ordering::Relaxed), 4);
+        assert_eq!(other.futex().offset, 20);
+        // One with no word tells no one.
+        let silent = MessageQueue::open(&file, &parts[..3]).unwrap();
+        assert!(!silent.waits);
+        // Too few, not aligned, too small, or past the end.
+        let refused = |parts: &[Part]| MessageQueue::open(&file, parts).unwrap_err();
+        assert_eq!(refused(&parts[..2]), Errno::EINVAL);
+        for (i, bad) in [
+            (0, part(4, 8)),
+            (0, part(8, 7)),
+            (1, part(256, 8)),
+            (1, part(u64::MAX - 7, 8)),
+            (2, part(24, 0)),
+            (2, part(24, 233)),
+            (3, part(22, 4)),
+            (3, part(20, 3)),
+        ] {
+            let mut parts = parts;
+            parts[i] = bad;
+            assert_eq!(refused(&parts), Errno::EINVAL, "{i} {bad:?}");
+        }
     }
 
     #[test]

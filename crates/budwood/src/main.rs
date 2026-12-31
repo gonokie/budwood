@@ -34,6 +34,7 @@ use budwood::power;
 use budwood::prepare::{self, Step};
 use budwood::properties::PropertyService;
 use budwood::scene::Screen;
+use budwood::sensors::{self, Sensors};
 use budwood::serving;
 use budwood::settle;
 use budwood::suspend;
@@ -332,6 +333,7 @@ fn run(
     let mut bpf = Vec::new();
     let mut init_services = None;
     let mut audio_module = None;
+    let mut motion = None;
     let mut input_devices = Vec::new();
     let mut keyboard = None;
     let mut binder_services: Vec<(String, Arc<dyn HostService>)> = Vec::new();
@@ -469,6 +471,9 @@ fn run(
             binder_services.push(gralloc::service());
             // And its videos are the Mac's to decode.
             binder_services.push(codec::service());
+            // And it is held as its display is shown.
+            let moves = Arc::new(Sensors::default());
+            binder_services.push((sensors::NAME.to_owned(), Arc::clone(&moves) as _));
             let mut declared = vec![
                 DeclaredHal {
                     package: gralloc::PACKAGE,
@@ -479,6 +484,11 @@ fn run(
                     package: codec::PACKAGE,
                     version: codec::VERSION.number,
                     instance: codec::INSTANCE,
+                },
+                DeclaredHal {
+                    package: sensors::PACKAGE,
+                    version: sensors::VERSION.number,
+                    instance: sensors::INSTANCE,
                 },
                 DeclaredHal {
                     package: health::PACKAGE,
@@ -542,6 +552,8 @@ fn run(
                 ..HEADLESS
             };
             let compositor = Compositor::new(display);
+            compositor.move_with(Arc::clone(&moves));
+            motion = Some(moves);
             binder_services.push((
                 compositor::TRANSACTIONS_NAME.to_owned(),
                 Arc::new(compositor.transactions(screen)),
@@ -590,6 +602,7 @@ fn run(
         random,
         init_services,
         audio: audio_module,
+        sensors: motion,
     };
     match machine::run(config, &launch) {
         Ok(Outcome::Exited(status)) => status,

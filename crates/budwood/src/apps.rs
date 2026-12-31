@@ -614,6 +614,7 @@ impl Manage for Apps {
 
     fn focus(&self, id: i64) {
         if let Some((composer, number)) = self.composer.upgrade().zip(self.number(id)) {
+            composer.look_at(id);
             composer.tell_tasks(FOCUS_TOP_TASK, call(TASKS_INTERFACE, &[number]));
         }
     }

@@ -19,6 +19,10 @@ pub const STABILITY_SYSTEM: i32 = 0b00_1100;
 /// `EX_UNSUPPORTED_OPERATION`: the exception a call a service does not
 /// offer gives.
 pub const EX_UNSUPPORTED_OPERATION: i32 = -7;
+/// `EX_SECURITY`: the caller may not do that.
+pub const EX_SECURITY: i32 = -1;
+/// `EX_ILLEGAL_ARGUMENT`: what the call was given makes no sense.
+pub const EX_ILLEGAL_ARGUMENT: i32 = -3;
 /// `EX_SERVICE_SPECIFIC`: an error of the interface's own.
 pub const EX_SERVICE_SPECIFIC: i32 = -8;
 

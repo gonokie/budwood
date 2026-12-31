@@ -56,6 +56,7 @@ mod priority;
 pub mod properties;
 pub mod scene;
 mod scheduler;
+pub mod sensors;
 pub mod serving;
 pub mod settle;
 pub mod shim;

@@ -1120,6 +1120,7 @@ impl Composer {
             });
             let frames: Vec<_> = first.chain(others).collect();
             let pictures = state.pictures_due(self.size);
+            self.displays.hold(state.turn);
             (news, frames, pictures)
         };
         for (listener, planned) in pictures {
@@ -1211,6 +1212,12 @@ impl Composer {
             let side = |side: i32| usize::try_from(side).unwrap_or(0);
             screen.show(frame, (side(size.0), side(size.1)), turn);
         }
+    }
+
+    /// The user looks at display `id`.
+    pub(crate) fn look_at(&self, id: i64) {
+        self.displays.look_at(id);
+        self.displays.hold(lock(&self.state).turn);
     }
 
     /// Asks WindowManager for the display turned by `turn`, if it is there.

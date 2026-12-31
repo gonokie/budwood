@@ -53,6 +53,7 @@ use crate::apps::Apps;
 use crate::capture;
 use crate::displays::{Displays, Named, Other};
 use crate::scene::Screen;
+use crate::sensors::Sensors;
 use crate::transactions::{Composer, Transactions};
 use crate::vsync::{Connection, Vsync};
 
@@ -340,6 +341,11 @@ impl Compositor {
             composer: OnceLock::new(),
             vsync: Vsync::new(DISPLAY_ID, display.period().unsigned_abs()),
         }
+    }
+
+    /// Has `sensors` tell how the display the user looks at is turned.
+    pub fn move_with(&self, sensors: Arc<Sensors>) {
+        self.displays.move_with(sensors);
     }
 
     /// The displays besides the first.

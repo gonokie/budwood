@@ -203,6 +203,8 @@ messages! {
     39 Composing(text: String);
     /// It has.
     40 Done(text: String);
+    /// The Mac's time zone, if it is known, and whether it is dark.
+    42 Looks(zone: Option<String>, dark: bool);
 
     // Android's.
 

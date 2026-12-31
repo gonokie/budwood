@@ -24,6 +24,7 @@ use crate::compositor::Display;
 use crate::input::{Button, CAPS_LOCK, FIRST, Input};
 use crate::layout::Layout;
 use crate::link::{Link, Message, PROTOCOL, talk};
+use crate::mac::Looks;
 use crate::mouse::Mouse;
 use crate::permissions::Permission;
 use crate::port::Named;
@@ -259,6 +260,10 @@ impl Input for Far {
         let typed = layout.to_numbers();
         *lock(&self.layout) = Some(layout);
         self.say(Message::Types { typed });
+    }
+
+    fn looks(&self, Looks { zone, dark }: Looks) {
+        self.say(Message::Looks { zone, dark });
     }
 
     fn write(&self, text: &Text) {

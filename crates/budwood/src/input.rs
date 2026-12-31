@@ -26,6 +26,7 @@ use lx::input::{ABS_MT_SLOT, Axis, Description, Device, Event, kind};
 use lx::kernel::Kernel;
 
 use crate::layout::{self, Layout};
+use crate::mac::{self, Looks};
 use crate::text::{self, Text};
 
 /// Where Android looks for input devices.
@@ -252,6 +253,9 @@ pub trait Input: std::fmt::Debug + Send + Sync {
 
     /// The Mac's keys type what `layout` has from now on.
     fn types(&self, layout: Layout);
+
+    /// The Mac has another time zone, or is light or dark now.
+    fn looks(&self, looks: Looks);
 
     /// macOS writes `text` into the text field that has the keyboard, if one
     /// has.
@@ -624,6 +628,10 @@ impl Input for Inputs {
         let keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         KEYS.iter()
             .any(|&(mac, key)| mac == code && keys.down.contains_key(&key))
+    }
+
+    fn looks(&self, looks: Looks) {
+        mac::is(looks);
     }
 
     fn write(&self, text: &Text) {

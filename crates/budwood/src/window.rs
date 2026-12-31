@@ -24,6 +24,7 @@ use crate::compositor::HEADLESS;
 use crate::gestures::{Act, Gestures, Phase};
 use crate::input::{self, Button, CAPS_LOCK, Input, Inputs};
 use crate::layout::Layout;
+use crate::mac::Looks;
 use crate::mouse::Mouse;
 use crate::port::Right;
 use crate::priority;
@@ -897,6 +898,26 @@ fn follow_layout(inputs: &dyn Input) {
     );
 }
 
+/// Has the controls' inputs be told when the Mac's time zone changes, or it gets
+/// light or dark. What starts Android knows how it is then.
+fn follow_looks() {
+    unsafe extern "C" fn changes(_: Id, _: Id, _: Id) {
+        if let Some(inputs) = controls::inputs() {
+            inputs.looks(Looks::now());
+        }
+    }
+    let to = listener(c"BudwoodLooks", &[(c"changes:", changes)]);
+    let theme = c"AppleInterfaceThemeChangedNotification";
+    let zone = c"NSSystemTimeZoneDidChangeNotification";
+    for (center, what) in [
+        (c"NSDistributedNotificationCenter", theme),
+        (c"NSNotificationCenter", zone),
+    ] {
+        let center = send!(class(center), c"defaultCenter"; Id);
+        observe_at(center, to, null_mut(), c"changes:", what);
+    }
+}
+
 /// The refresh rate of the Mac's screen, once a window knows.
 static HERTZ: AtomicU16 = AtomicU16::new(HEADLESS.hertz);
 
@@ -989,6 +1010,7 @@ fn show(
     let window = Arc::new(window);
     controls::act_on(Arc::clone(&window), Arc::clone(inputs));
     follow_layout(&**inputs);
+    follow_looks();
     let shown = pooled(|| {
         app::prepare(stage.window);
         app::open_alone()

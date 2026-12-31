@@ -59,6 +59,9 @@ starts, which is not seen itself. Closing the window quits the app.
 - **The keys** type what the Mac's keyboard layout says. Input methods, as for
   Chinese, Japanese and Korean, write into Android's text fields, and so do
   macOS's emoji, in Edit > Emoji & Symbols.
+- **The time zone, the language** and whether it is **light or dark** are the
+  Mac's. A change of the language shows once Android starts again. A theme that
+  you choose in Android's settings stays until the Mac's changes.
 - **Links** to web pages open in the Mac's browser, one for each click or key in
   an app, within ten seconds of it. Others open in Android's, over the app, and
   so do pages that look like ones to sign in at, which have to lead back to it.

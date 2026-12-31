@@ -355,6 +355,9 @@ fn run(
                     Arc::from(budwood::vulkan::library()),
                 ));
             }
+            for (name, value) in budwood::mac::start(&root) {
+                properties.insert(name.to_owned(), value);
+            }
             let area = PropertyArea::from_properties(
                 properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             );

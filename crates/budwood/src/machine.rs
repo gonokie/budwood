@@ -478,6 +478,7 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
         process: Arc::clone(&process),
         regs: main_regs,
         tpidr_el0: 0,
+        urgent: false,
     }));
     let shared = Shared {
         config,
@@ -510,14 +511,13 @@ pub fn run(config: &Config, launch: &Launch<'_>) -> Result<Outcome, RunError> {
         let timer_shared = &shared;
         let timer = std::thread::Builder::new()
             .name("budwood-timer".into())
-            .spawn_scoped(
-                scope,
-                priority::kept(move || {
-                    let _guard = PanicGuard(timer_shared);
-                    timer_shared.scheduler.run_timer(timer_shared.vm);
-                    timer_shared.kernel.alarms().close();
-                }),
-            );
+            .spawn_scoped(scope, move || {
+                // It gives threads their turns, and mostly sleeps.
+                priority::in_time();
+                let _guard = PanicGuard(timer_shared);
+                timer_shared.scheduler.run_timer(timer_shared.vm);
+                timer_shared.kernel.alarms().close();
+            });
         if let Err(error) = timer {
             shared.finish(Err(RunError::Internal(format!(
                 "cannot start scheduler timer: {error}"
@@ -1031,6 +1031,7 @@ fn drive_worker<'scope, 'env>(
         shared,
         scope,
         vcpu: &mut vcpu,
+        urgency: priority::Urgency::new(),
         space: LoadedSpace {
             slot_id,
             ttbr0: shared.boot_ttbr,
@@ -1145,6 +1146,7 @@ struct Worker<'a, 'scope, 'env, 'vm> {
     shared: &'env Shared<'env>,
     scope: &'scope Scope<'scope, 'env>,
     vcpu: &'a mut Vcpu<'vm>,
+    urgency: priority::Urgency,
     space: LoadedSpace,
     /// Host view of this worker's exclusive [`shim::TrapSlot`] in `shim_memory`.
     slot: &'env shim::TrapSlot,
@@ -1202,12 +1204,15 @@ impl<'scope, 'env> Worker<'_, 'scope, 'env, '_> {
         // a concurrent `execve` cannot free the page tables or collide on `tid`.
         self.load_context(ctx, &mut process)?;
         let cpu_time = Arc::clone(process.cpu_time());
+        let urgent = process.is_real_time();
+        self.urgency.set(urgent);
         let mut exit_loop = ExitLoop::new(
             self.shared,
             self.scope,
             ctx.pid,
             ctx.tid,
             ctx.exec_gen,
+            urgent,
             process_arc,
             self.vcpu,
             &mut self.space,
@@ -1334,6 +1339,8 @@ struct ExitLoop<'a, 'scope, 'env, 'vm> {
     pid: u32,
     tid: Tid,
     exec_gen: u64,
+    /// Whether it is a thread of real time, that has not used up its turn.
+    urgent: bool,
     process: &'a Arc<Mutex<Process>>,
     vcpu: &'a mut Vcpu<'vm>,
     space: &'a mut LoadedSpace,
@@ -1382,6 +1389,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
         pid: u32,
         tid: Tid,
         exec_gen: u64,
+        urgent: bool,
         process: &'a Arc<Mutex<Process>>,
         vcpu: &'a mut Vcpu<'vm>,
         space: &'a mut LoadedSpace,
@@ -1393,6 +1401,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             pid,
             tid,
             exec_gen,
+            urgent,
             process,
             vcpu,
             space,
@@ -1460,9 +1469,12 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
 
     fn mark_running(&mut self) {
         if !self.registered_running {
-            self.shared
-                .scheduler
-                .begin_running(self.pid, self.tid, self.vcpu.handle());
+            self.shared.scheduler.begin_running(
+                self.pid,
+                self.tid,
+                self.urgent,
+                self.vcpu.handle(),
+            );
             self.registered_running = true;
         }
     }
@@ -1489,6 +1501,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             process: Arc::clone(self.process),
             regs: Box::new(self.read_user_regs()?),
             tpidr_el0: self.vcpu.sys_reg(SysReg::TPIDR_EL0)?,
+            urgent: self.urgent,
         })
     }
 
@@ -1900,6 +1913,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             }
         }
         if yield_vcpu {
+            self.urgent = false;
             return self.park_for_job_stop(process, None);
         }
         self.resume_unless_traced(process)
@@ -2288,6 +2302,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             process: Arc::clone(self.process),
             regs,
             tpidr_el0,
+            urgent: false,
         }));
         self.maybe_spawn_worker();
         Ok(tid.into())
@@ -2356,6 +2371,7 @@ impl<'a, 'scope, 'env, 'vm> ExitLoop<'a, 'scope, 'env, 'vm> {
             process: child_arc,
             regs: child_regs,
             tpidr_el0: child_tls,
+            urgent: false,
         }));
         self.maybe_spawn_worker();
         Ok(())
@@ -2588,6 +2604,7 @@ impl<'env> Shared<'env> {
                 ..UserRegs::default()
             }),
             tpidr_el0: 0,
+            urgent: false,
         }));
         spawn_worker(self, scope);
         Ok(None)

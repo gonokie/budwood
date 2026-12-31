@@ -6,6 +6,8 @@
 //! waits for what is in a window, so the threads behind it say so. A thread
 //! does not take the class of the one that starts it: [`kept`] has it do so.
 
+/// `QOS_CLASS_USER_INTERACTIVE`: what is late is noticed.
+const IN_TIME: u32 = 0x21;
 /// `QOS_CLASS_USER_INITIATED`: the user asked for it, and waits.
 const USER_WAITS: u32 = 0x19;
 
@@ -32,6 +34,36 @@ pub(crate) fn user_waits() {
     set(USER_WAITS);
 }
 
+/// What this thread does is little, and noticed if it is late, as sound is.
+pub(crate) fn in_time() {
+    set(IN_TIME);
+}
+
+/// Has this thread run in time while it does what is `urgent`, and as it did
+/// at first otherwise.
+#[derive(Debug)]
+pub(crate) struct Urgency {
+    usual: u32,
+    urgent: bool,
+}
+
+impl Urgency {
+    pub(crate) fn new() -> Self {
+        Self {
+            usual: class(),
+            urgent: false,
+        }
+    }
+
+    pub(crate) fn set(&mut self, urgent: bool) {
+        // It asks macOS each time, so not if nothing changes.
+        if urgent != self.urgent {
+            set(if urgent { IN_TIME } else { self.usual });
+            self.urgent = urgent;
+        }
+    }
+}
+
 /// `work`, for another thread, which does it with this thread's class.
 pub(crate) fn kept<T>(work: impl FnOnce() -> T + Send) -> impl FnOnce() -> T + Send {
     let class = class();
@@ -55,6 +87,11 @@ mod tests {
             });
             user_waits();
             assert_eq!(class(), USER_WAITS);
+            let mut urgency = Urgency::new();
+            for (urgent, wanted) in [(false, USER_WAITS), (true, IN_TIME), (false, USER_WAITS)] {
+                urgency.set(urgent);
+                assert_eq!(class(), wanted);
+            }
             std::thread::scope(|scope| {
                 assert_eq!(scope.spawn(kept(class)).join().unwrap(), USER_WAITS);
                 assert_eq!(scope.spawn(class).join().unwrap(), before, "macOS's way");

@@ -9,6 +9,15 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Changed
 
+- Sound that must not be late is heard sooner. An app that asks Android for low
+  latency, as many games do, gets it: 51 ms on a MacBook Pro's speakers, which add
+  16 ms of it, where it was 120 ms. Music and videos go to an output of their own
+  that costs less. Where the Mac's output needs more in hand, as wireless
+  headphones may, budwood learns how much
+  ([#594](https://github.com/gonokie/budwood/issues/594)).
+- Android's threads of real time (`SCHED_FIFO`) run before all others, and macOS
+  hears of it, so sound does not stutter while apps use every core
+  ([#594](https://github.com/gonokie/budwood/issues/594)).
 - The Mac's own video decoder decodes H.264 and HEVC for Android's apps, which
   Android did on the CPU. A video of 4K at 60 frames a second no longer drops
   any, and takes about a fifth of the CPU time it did. What the Mac cannot decode,
@@ -67,6 +76,9 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Fixed
 
+- Android knows how late sound is also after it stopped and went on. It took it
+  to be some 30 ms later each time, and video is kept in step by that
+  ([#594](https://github.com/gonokie/budwood/issues/594)).
 - A program that reads another's files in `/proc` as that one ends no longer
   finds none now and then: it is there until its parent collects it, as on
   Linux ([#621](https://github.com/gonokie/budwood/issues/621)).

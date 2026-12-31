@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use super::objects::{self, BINDER_TYPE_BINDER, BINDER_TYPE_HANDLE, u32_at, u64_at};
-use super::parcel::Parcel;
+use super::parcel::{Parcel, Then};
 use super::{
     BR_FAILED_REPLY, BR_TRANSACTION_COMPLETE, Context, Failure, Item, Payload, RefChange, Sender,
     State, TF_ACCEPT_FDS, TF_ONE_WAY, Transaction, TransactionData, Work,
@@ -167,7 +167,25 @@ pub type OnReply = Box<dyn FnOnce(Option<(&[u8], &Objects)>) -> Parcel + Send>;
 /// The calls the runtime waits for replies to, by the thread of its own
 /// process each is from: a thread waits for one at a time.
 #[derive(Default)]
-pub(super) struct Asked(BTreeMap<Tid, OnReply>);
+pub(super) struct Asked(BTreeMap<Tid, Asks>);
+
+/// What waits for a reply to the runtime.
+enum Asks {
+    Service(OnReply),
+    /// A call to a service, which is answered after.
+    First(Waits),
+}
+
+/// A call to a service that asks something before it answers
+/// ([`Parcel::ask_first`]): from thread `sender` of process `me`.
+struct Waits {
+    me: u64,
+    sender: Sender,
+    flags: u32,
+    then: Then,
+    /// What the call sent, which is held until it is answered.
+    holds: Vec<objects::Hold>,
+}
 
 impl std::fmt::Debug for Asked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -494,13 +512,63 @@ impl State {
         let taken = self.take_for_host((me, sender.tid), payload)?;
         let answered = answer(service, tr.code, &taken.data, &taken.objects, sender);
         self.bury(taken.objects);
+        let mut answered = answered;
+        let first = answered.as_mut().ok().and_then(Parcel::take_first);
+        let result = match first {
+            Some(first) if tr.flags & TF_ONE_WAY == 0 => {
+                let waits = Waits {
+                    me,
+                    sender,
+                    flags: tr.flags,
+                    then: first.then,
+                    holds: taken.holds,
+                };
+                self.ask_as(first.handle, first.code, first.parcel, Asks::First(waits));
+                return Ok(());
+            }
+            _ => self.answer_with(me, sender, tr, answered),
+        };
+        self.release_holds(host, taken.holds);
+        result
+    }
+
+    /// Sends the reply `answered`, and the calls it asks to send after.
+    fn answer_with(
+        &mut self,
+        me: u64,
+        sender: Sender,
+        tr: &TransactionData,
+        answered: Result<Parcel, i32>,
+    ) -> Result<(), Failure> {
         let mut calls = Vec::new();
         let result = self.reply_hosted(me, sender, tr, answered, &mut calls);
         for (handle, code, parcel) in calls {
             self.send_from_host(handle, code, parcel);
         }
-        self.release_holds(host, taken.holds);
         result
+    }
+
+    /// Answers the call that `waits` for `reply`, unless its caller has gone.
+    fn answer_waiting(&mut self, waits: Waits, reply: Option<(&[u8], &Objects)>) {
+        let Waits {
+            me,
+            sender,
+            flags,
+            then,
+            holds,
+        } = waits;
+        let answered = then(reply);
+        if self.live_thread((me, sender.tid)).is_some() {
+            let tr = TransactionData {
+                flags,
+                ..TransactionData::default()
+            };
+            if let Err((command, errno)) = self.answer_with(me, sender, &tr, answered) {
+                self.thread(me, sender.tid).fail(command, errno);
+            }
+        }
+        let host = self.host.expect("the runtime's own process");
+        self.release_holds(host, holds);
     }
 
     /// Lets go of the files among `objects` once the lock is released.
@@ -565,12 +633,16 @@ impl State {
 
     /// Makes a call that is replied to; see [`Callbacks::ask`].
     fn ask_from_host(&mut self, handle: u32, code: u32, parcel: Parcel, on_reply: OnReply) {
+        self.ask_as(handle, code, parcel, Asks::Service(on_reply));
+    }
+
+    fn ask_as(&mut self, handle: u32, code: u32, parcel: Parcel, asks: Asks) {
         let host = self.host.expect("the runtime's own process");
         let mut free = HOST_TID + 1;
         while self.asked.0.contains_key(&free) {
             free += 1;
         }
-        self.asked.0.insert(free, on_reply);
+        self.asked.0.insert(free, asks);
         let sender = Sender {
             tid: free,
             ..HOST_SENDER
@@ -611,13 +683,20 @@ impl State {
         };
         if failed {
             self.host_reply_failed(tid);
-        } else if let Some(on_reply) = self.asked_by(tid) {
-            let mut then = on_reply(Some((&taken.data, &taken.objects)));
-            for handle in then.take_kept() {
-                self.update_ref(host, handle, RefChange::IncStrong);
-            }
-            for (handle, code, parcel) in then.take_calls() {
-                self.send_from_host(handle, code, parcel);
+        } else {
+            let reply = Some((&taken.data[..], &taken.objects));
+            match self.asked_by(tid) {
+                Some(Asks::Service(on_reply)) => {
+                    let mut then = on_reply(reply);
+                    for handle in then.take_kept() {
+                        self.update_ref(host, handle, RefChange::IncStrong);
+                    }
+                    for (handle, code, parcel) in then.take_calls() {
+                        self.send_from_host(handle, code, parcel);
+                    }
+                }
+                Some(Asks::First(waits)) => self.answer_waiting(waits, reply),
+                None => {}
             }
         }
         self.bury(taken.objects);
@@ -626,7 +705,7 @@ impl State {
 
     /// Who takes the reply to the call of the runtime's thread `tid`, which
     /// is then done.
-    fn asked_by(&mut self, tid: Tid) -> Option<OnReply> {
+    fn asked_by(&mut self, tid: Tid) -> Option<Asks> {
         let host = self.host.expect("the runtime's own process");
         self.proc(host).threads.remove(&tid);
         self.asked.0.remove(&tid)
@@ -635,8 +714,12 @@ impl State {
     /// Tells who waits for the reply to the call of the runtime's thread
     /// `tid` that none comes.
     pub(super) fn host_reply_failed(&mut self, tid: Tid) {
-        if let Some(on_reply) = self.asked_by(tid) {
-            on_reply(None);
+        match self.asked_by(tid) {
+            Some(Asks::Service(on_reply)) => {
+                on_reply(None);
+            }
+            Some(Asks::First(waits)) => self.answer_waiting(waits, None),
+            None => {}
         }
     }
 

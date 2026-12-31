@@ -366,10 +366,19 @@ fn buffer_in(file: &OpenFile) -> Option<Buffer> {
 /// The graphics buffer `file` holds, if budwood made it, and the host's own
 /// mapping of it from its first pixel on.
 pub fn pixels(file: &Description) -> Option<(Buffer, HostMapping)> {
+    mapped(file, false)
+}
+
+/// The same, to write the pixels too.
+pub fn pixels_to_write(file: &Description) -> Option<(Buffer, HostMapping)> {
+    mapped(file, true)
+}
+
+fn mapped(file: &Description, writable: bool) -> Option<(Buffer, HostMapping)> {
     let file = file.host()?;
     let buffer = buffer_in(file)?;
     let size = buffer.reserved_offset() - HEADER_SIZE;
-    let host = file.map_host(HEADER_SIZE, size, false).ok()?;
+    let host = file.map_host(HEADER_SIZE, size, writable).ok()?;
     Some((buffer, host))
 }
 
@@ -416,17 +425,25 @@ mod tests {
     }
 
     #[test]
-    fn a_files_pixels_are_the_hosts_to_read() {
+    fn a_files_pixels_are_the_hosts_to_read_and_write() {
         let made = buffer(10);
         let file = buffer_file(&made).unwrap();
         file.pwrite(b"pixel", HEADER_SIZE).unwrap();
-        let (found, host) = pixels(&Description::Host(Arc::new(file))).unwrap();
+        let file = Description::Host(Arc::new(file));
+        let (found, host) = pixels(&file).unwrap();
         assert_eq!(found, made);
         // Its rows, in whole pages, but not what the client reserved.
         assert_eq!(host.len() as u64, 2 * HOST_PAGE_SIZE);
         // SAFETY: the mapping is that long, and nobody writes to it.
         let read = unsafe { std::slice::from_raw_parts(host.base().as_ptr(), 5) };
         assert_eq!(read, b"pixel");
+        // And to write, if asked.
+        let (_, host) = pixels_to_write(&file).unwrap();
+        // SAFETY: the mapping is longer than that, and may be written to.
+        unsafe { host.base().write(b'P') };
+        let mut now = [0; 5];
+        file.host().unwrap().pread(&mut now, HEADER_SIZE).unwrap();
+        assert_eq!(&now, b"Pixel");
         // A program's own file is none, even with a buffer's header.
         let forged = OpenFile::memfd(b"x", 0o600, 0).unwrap();
         forged.truncate(made.file_size()).unwrap();

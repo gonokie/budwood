@@ -16,6 +16,7 @@ use budwood::audio_hal;
 use budwood::bpfloader;
 use budwood::bundle::{self, Setup};
 use budwood::cli::{self, Command};
+use budwood::codec;
 use budwood::compositor::{self, Compositor, Display, HEADLESS};
 use budwood::connectivity::Connectivity;
 use budwood::data;
@@ -463,11 +464,18 @@ fn run(
             }
             // And what it draws is in the Mac's memory.
             binder_services.push(gralloc::service());
+            // And its videos are the Mac's to decode.
+            binder_services.push(codec::service());
             let mut declared = vec![
                 DeclaredHal {
                     package: gralloc::PACKAGE,
                     version: gralloc::VERSION.number,
                     instance: gralloc::INSTANCE,
+                },
+                DeclaredHal {
+                    package: codec::PACKAGE,
+                    version: codec::VERSION.number,
+                    instance: codec::INSTANCE,
                 },
                 DeclaredHal {
                     package: health::PACKAGE,
@@ -488,6 +496,10 @@ fn run(
                 provided.push((
                     android::VENDOR_MANIFEST_PATH.to_vec(),
                     Arc::from(manifest.into_bytes()),
+                ));
+                provided.push((
+                    codec::CODECS_PATH.to_vec(),
+                    Arc::from(codec::CODECS.as_bytes()),
                 ));
                 provided.push((
                     android::EXTRACTOR_POLICY_PATH.to_vec(),

@@ -3721,6 +3721,129 @@ mod tests {
         assert!(state.ref_node(state.host.unwrap(), handle).is_none());
     }
 
+    /// A service that asks the binder it is given before it answers.
+    #[derive(Debug)]
+    struct AsksFirst;
+
+    impl host::HostService for AsksFirst {
+        fn descriptor(&self) -> &str {
+            "test.IAsksFirst"
+        }
+        fn call(&self, _: u32, _: &[u8], _: Sender) -> Result<parcel::Parcel, i32> {
+            unreachable!("it takes binders");
+        }
+        fn call_with_binders(
+            &self,
+            code: u32,
+            _: &[u8],
+            binders: &[u32],
+            _: Sender,
+        ) -> Result<parcel::Parcel, i32> {
+            let asked = binders[0];
+            let mut ask = parcel::Parcel::new();
+            ask.i32(5);
+            let then = move |reply: Option<(&[u8], &host::Objects)>| {
+                let (data, _) = reply.ok_or(-1)?;
+                let mut answer = parcel::Parcel::new();
+                answer.i32(i32::from(data[0]) + code.cast_signed());
+                answer
+                    .keep(asked)
+                    .then_call(asked, 9, parcel::Parcel::new());
+                Ok(answer)
+            };
+            let ask = parcel::Parcel::ask_first(asked, 6, ask, Arc::new(then));
+            assert!(format!("{ask:?}").contains("code: 6"));
+            Ok(ask)
+        }
+    }
+
+    /// Has the manager's thread 10 call an [`AsksFirst`] with `code` and a
+    /// binder of its own, and gives what its thread 11 is asked.
+    fn asked_first(code: u32, flags: u32) -> (Arc<Context>, Side, TransactionData) {
+        let (context, manager, _) = manager_with_echo(true);
+        manager.looper(11);
+        context.serve("first", Arc::new(AsksFirst));
+        let tr = received(manager.read(10), &[]);
+        let [_, service, _] = manager.object(&tr, 0);
+        let service32 = u32::try_from(service).unwrap();
+        manager.binder.update_ref(service32, RefChange::IncStrong);
+        manager.binder.free_buffer(10, tr.buffer);
+        let to = TransactionData {
+            target: service,
+            ..call(code, flags)
+        };
+        let binder = [[kind(BINDER_TYPE_BINDER, 0), 0x77, 0x88]];
+        manager.send_objects(10, &to, false, &binder, &no_files);
+        let asked = if flags & TF_ONE_WAY == 0 {
+            next_call(&manager, 11)
+        } else {
+            TransactionData::default()
+        };
+        (context, manager, asked)
+    }
+
+    #[test]
+    fn a_service_asks_before_it_answers() {
+        let (context, manager, asked) = asked_first(3, 0);
+        assert_eq!((asked.target, asked.code, asked.flags), (0x77, 6, 0));
+        assert_eq!(manager.data(&asked), 5i32.to_le_bytes());
+        let reads = || {
+            let returns = std::iter::from_fn(|| manager.read(10)).flatten();
+            let calls = returns.filter_map(|ret| match ret {
+                Ret::Transaction(_, tr) => Some((tr.code, tr.flags, manager.data(&tr))),
+                _ => None,
+            });
+            calls.collect::<Vec<_>>()
+        };
+        assert_eq!(reads(), [], "the caller waits");
+        manager.send(11, &call(0, 0), true, &[40]);
+        // The answer, and then the call it asks for.
+        let answer = (0, 0, 43i32.to_le_bytes().to_vec());
+        assert_eq!(reads(), [answer, (9, TF_ONE_WAY, Vec::new())]);
+        assert_eq!(format!("{:?}", context.lock().asked), "{}");
+    }
+
+    #[test]
+    fn a_service_answers_when_what_it_asked_fails() {
+        let (context, manager, _) = asked_first(3, 0);
+        let status = TransactionData {
+            flags: host::TF_STATUS_CODE,
+            ..call(0, 0)
+        };
+        manager.send(11, &status, true, &(-5i32).to_le_bytes());
+        let returns = std::iter::from_fn(|| manager.read(10)).flatten();
+        let reply = returns.into_iter().find_map(|ret| match ret {
+            Ret::Transaction(BR_REPLY, tr) => Some((tr.flags, manager.data(&tr))),
+            _ => None,
+        });
+        assert_eq!(
+            reply,
+            Some((host::TF_STATUS_CODE, (-1i32).to_le_bytes().to_vec()))
+        );
+        nothing_is_asked(&context);
+    }
+
+    #[test]
+    fn a_caller_that_ended_gets_no_late_answer() {
+        let (context, manager, _) = asked_first(3, 0);
+        manager.binder.thread_exit(10);
+        manager.send(11, &call(0, 0), true, &[40]);
+        let state = context.lock();
+        assert_eq!(format!("{:?}", state.asked), "{}");
+        let replies = state.transactions.values().filter(|tr| tr.reply);
+        assert_eq!(replies.count(), 0);
+    }
+
+    #[test]
+    fn a_one_way_call_has_nothing_asked_first() {
+        let (context, manager, _) = asked_first(3, TF_ONE_WAY);
+        while let Some(returns) = manager.read(10) {
+            let called = |ret: &Ret| matches!(ret, Ret::Transaction(..));
+            assert!(!returns.iter().any(called), "{returns:?}");
+        }
+        nothing_is_asked(&context);
+    }
+
     #[test]
     fn the_runtime_hears_of_calls_that_fail() {
         let (context, manager, _) = manager_with_echo(true);

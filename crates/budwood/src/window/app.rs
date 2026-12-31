@@ -67,6 +67,9 @@ const AGAIN: f64 = 0.2;
 const RETRY: f64 = 0.5;
 const TRIES: u32 = 60;
 
+/// How long a window waits before it says for what, in seconds.
+const SAYS: f64 = 0.7;
+
 /// An app's window.
 #[derive(Debug)]
 struct App {
@@ -76,6 +79,8 @@ struct App {
     window: Id,
     /// What turns until the app shows something.
     spinner: Id,
+    /// What says under it what it waits for.
+    says: Id,
     view: Id,
     layer: Id,
     case: Case,
@@ -176,6 +181,42 @@ pub(super) fn to_front() {
     send!(app, c"activateIgnoringOtherApps:", true => bool; ());
 }
 
+/// Does [`to_front`], from any thread.
+pub(super) fn come_to_front() {
+    unsafe extern "C" fn come(_: *mut c_void) {
+        pooled(to_front);
+    }
+    soon(come, null_mut());
+}
+
+/// Ends this process, as the one with `pid` shows the app that is alone, and
+/// is used in its place.
+pub(super) fn give_way(pid: u32) {
+    unsafe extern "C" fn give(pid: *mut c_void) {
+        let pid = i32::try_from(pid.addr()).unwrap_or(0);
+        pooled(|| {
+            for app in open_ones() {
+                send!(app.window, c"orderOut:", null_mut() => Id; ());
+            }
+            let other = send!(
+                class(c"NSRunningApplication"),
+                c"runningApplicationWithProcessIdentifier:",
+                pid => i32;
+                Id
+            );
+            // Only the Mac app that is used may say which is next.
+            send!(other, c"activateWithOptions:", 0 => u64; bool);
+        });
+        after(GIVES, end, null_mut());
+    }
+    unsafe extern "C" fn end(_: *mut c_void) {
+        std::process::exit(0);
+    }
+    /// How long macOS has to change to the other, in seconds.
+    const GIVES: f64 = 0.3;
+    soon(give, without_provenance_mut(pid as usize));
+}
+
 /// Android has started: so may the app that is alone.
 pub fn android_is_up() {
     soon(begin, null_mut());
@@ -185,6 +226,7 @@ unsafe extern "C" fn begin(_: *mut c_void) {
     if is_alone()
         && let Some(app) = open_ones().first()
     {
+        pooled(|| app.say_opening());
         app.ask(0);
     }
 }
@@ -434,6 +476,8 @@ unsafe extern "C" fn appear(id: *mut c_void) {
     if let Some(app) = on(id) {
         pooled(|| {
             send!(app.spinner, c"removeFromSuperview"; ());
+            let strip = send!(app.says, c"superview"; Id);
+            send!(strip, c"removeFromSuperview"; ());
             app.has_new_shape();
             // It is there already if it is alone, and may be behind others.
             if !is_alone() {
@@ -560,10 +604,32 @@ unsafe extern "C" fn open(task: *mut c_void) {
     }
 }
 
+/// The app whose window is used, or the one that is alone: none is used while
+/// another Mac app is in front.
+fn in_use() -> Option<Arc<App>> {
+    let mac = send!(class(c"NSApplication"), c"sharedApplication"; Id);
+    let used = of(send!(mac, c"keyWindow"; Id));
+    used.or_else(|| open_ones().first().filter(|_| is_alone()).cloned())
+}
+
+/// Whether an app's window is used, and if so whether it shows the app.
+pub(super) fn is_shown() -> Option<bool> {
+    in_use().map(|app| app.filled.load(Ordering::Relaxed))
+}
+
+/// Whether an app's window is used, and if so whether it can be rotated.
+pub(super) fn can_rotate() -> Option<bool> {
+    in_use().map(|app| app.can_rotate())
+}
+
+/// Whether Android runs.
+pub(super) fn is_served() -> bool {
+    APPS.get().is_some()
+}
+
 /// Makes a Mac app of the app whose window is used, and shows it in Finder.
 pub(super) fn make_mac_app() {
-    let mac = send!(class(c"NSApplication"), c"sharedApplication"; Id);
-    match of(send!(mac, c"keyWindow"; Id)) {
+    match in_use() {
         Some(app) => app.make_mac_app(),
         None => beep(),
     }
@@ -572,10 +638,7 @@ pub(super) fn make_mac_app() {
 /// Makes the window that is used wide if it is tall, and tall if it is wide.
 /// Whether it is an app's.
 pub(super) fn rotate() -> bool {
-    let mac = send!(class(c"NSApplication"), c"sharedApplication"; Id);
-    let used = of(send!(mac, c"keyWindow"; Id));
-    // None is while another Mac app is in front.
-    let app = used.or_else(|| open_ones().first().filter(|_| is_alone()).cloned());
+    let app = in_use();
     if let Some(app) = &app {
         app.rotate();
     }
@@ -586,9 +649,7 @@ pub(super) fn rotate() -> bool {
 /// unless it shows nothing. None if no app's is used. The copy is not for the
 /// main thread, which the one that shows frames may wait for.
 pub(super) fn picture() -> Option<(String, impl FnOnce() -> Option<Pixels> + Send)> {
-    let mac = send!(class(c"NSApplication"), c"sharedApplication"; Id);
-    let used = of(send!(mac, c"keyWindow"; Id));
-    let app = used.or_else(|| open_ones().first().filter(|_| is_alone()).cloned())?;
+    let app = in_use()?;
     let name = lock(&app.label).name.clone();
     Some((name, move || app.picture()))
 }
@@ -693,6 +754,7 @@ impl App {
             label: Mutex::new(label.clone()),
             window,
             spinner: add_spinner(view),
+            says: add_text(view),
             view,
             layer,
             case,
@@ -720,7 +782,25 @@ impl App {
         app.open(package);
         lock(&OPEN).push(Arc::clone(&app));
         app.describe(&label);
+        if APPS.get().is_some() {
+            app.say_opening();
+        } else {
+            app.say("Starting Android…");
+        }
+        after(SAYS, say_now, without_provenance_mut(window.addr()));
         Some(app)
+    }
+
+    /// Says `what` it waits for.
+    fn say(&self, what: &str) {
+        let what = CString::new(what).unwrap_or_default();
+        send!(self.says, c"setStringValue:", string(&what) => Id; ());
+    }
+
+    /// Says that Android opens it.
+    fn say_opening(&self) {
+        let name = lock(&self.label).name.clone();
+        self.say(&format!("Opening {name}…"));
     }
 
     /// Gives its window a size, where the one of `package` was left.
@@ -921,11 +1001,16 @@ impl App {
         }
     }
 
+    /// Whether the window may be the other of wide and tall: not if the app has
+    /// it turned already, as it would again.
+    fn can_rotate(&self) -> bool {
+        let turn = Turn::from_rotation(self.turn.load(Ordering::Relaxed)).unwrap_or_default();
+        !turn.is_sideways() && self.filled.load(Ordering::Relaxed)
+    }
+
     /// Has the window be the other of wide and tall, if the app takes that.
     fn rotate(&self) {
-        let turn = Turn::from_rotation(self.turn.load(Ordering::Relaxed)).unwrap_or_default();
-        // The app has it turned already, and would again.
-        if turn.is_sideways() || !self.filled.load(Ordering::Relaxed) {
+        if !self.can_rotate() {
             return beep();
         }
         self.rotated.store(true, Ordering::Relaxed);
@@ -1020,6 +1105,7 @@ impl Drop for App {
     fn drop(&mut self) {
         // The compositor's thread may be the last to let go of it.
         soon(let_go, self.spinner);
+        soon(let_go, self.says);
         soon(let_go, self.layer);
         soon(let_go, self.window);
     }
@@ -1056,6 +1142,58 @@ fn add_spinner(view: Id) -> Id {
     send!(spinner, c"startAnimation:", null_mut() => Id; ());
     send!(view, c"addSubview:", spinner => Id; ());
     spinner
+}
+
+/// Has `view` say what is waited for, under what turns there: not yet, as it is
+/// soon over most times. The text is in a strip over the middle, as the view has
+/// no size before the window has.
+fn add_text(view: Id) -> Id {
+    /// The text's height, and how far its top is under the middle, in points.
+    const HEIGHT: f64 = 18.0;
+    const UNDER: f64 = 28.0;
+    let width = send!(view, c"bounds"; Rect).width;
+    let half = UNDER + HEIGHT;
+    let area = |y, height| Rect {
+        x: 0.0,
+        y,
+        width,
+        height,
+    };
+    let middle = send!(view, c"bounds"; Rect).height / 2.0;
+    let strip = send!(class(c"NSView"), c"alloc"; Id);
+    let strip = send!(strip, c"initWithFrame:", area(middle - half, 2.0 * half) => Rect; Id);
+    // As wide as the view, and as far from both ends: `NSViewWidthSizable`,
+    // `MinYMargin` and `MaxY`.
+    send!(strip, c"setAutoresizingMask:", 2 | 8 | 32 => u64; ());
+    let text = send!(class(c"NSTextField"), c"labelWithString:", string(c"") => Id; Id);
+    send!(text, c"retain"; Id);
+    send!(text, c"setFrame:", area(0.0, HEIGHT) => Rect; ());
+    // `NSTextAlignmentCenter`, and dots for what has no room.
+    send!(text, c"setAlignment:", 1 => i64; ());
+    send!(text, c"setLineBreakMode:", 4 => u64; ());
+    send!(text, c"setAutoresizingMask:", 2 => u64; ());
+    let dark = string(c"NSAppearanceNameDarkAqua");
+    let dark = send!(class(c"NSAppearance"), c"appearanceNamed:", dark => Id; Id);
+    send!(text, c"setAppearance:", dark => Id; ());
+    let quiet = send!(class(c"NSColor"), c"secondaryLabelColor"; Id);
+    send!(text, c"setTextColor:", quiet => Id; ());
+    send!(text, c"setHidden:", true => bool; ());
+    send!(strip, c"addSubview:", text => Id; ());
+    send!(view, c"addSubview:", strip => Id; ());
+    // The view has it now.
+    send!(strip, c"release"; ());
+    text
+}
+
+/// The app in the window at `address` was waited for long enough to say so.
+unsafe extern "C" fn say_now(address: *mut c_void) {
+    let app = open_ones().into_iter();
+    let app = app
+        .into_iter()
+        .find(|app| app.window.addr() == address.addr());
+    if let Some(app) = app {
+        pooled(|| send!(app.says, c"setHidden:", false => bool; ()));
+    }
 }
 
 unsafe extern "C" fn let_go(object: *mut c_void) {

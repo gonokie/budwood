@@ -253,6 +253,11 @@ messages! {
     /// The app's user is to sign in at the page `link`, which leads back to a
     /// link with `scheme`.
     47 SignIn(link: String, scheme: String);
+    /// The app's window is to come to the front: it was opened again.
+    48 Front();
+    /// The answer to `Start` if the app is open in another process, with this
+    /// ID, which shows it. This one is to end.
+    49 Elsewhere(pid: u32);
     /// The answer to `Remove`: why it was not, if it was not.
     33 Removed(asked: u32, why: Option<String>);
 }

@@ -17,6 +17,7 @@ use super::{
 };
 use crate::bundle;
 use crate::input::{Button, Input};
+use crate::text;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -70,6 +71,9 @@ enum Command {
     MakeMacApp,
     /// Has macOS show its emoji.
     Emoji,
+    Minimize,
+    /// Keeps the window over those of other Mac apps, or no longer.
+    Float,
 }
 
 /// The keys that go with Command: `NSEventModifierFlagShift` and
@@ -97,7 +101,7 @@ const fn control(does: Command, name: &'static CStr, key: &'static CStr, with: u
 
 /// The menus' controls. The arrow keys are `NSUpArrowFunctionKey` and those
 /// after it. Those the Simulator has too have its keys.
-const CONTROLS: [Control; 18] = [
+const CONTROLS: [Control; 20] = [
     control(Command::Quit, c"Quit", c"q", 0),
     control(Command::OpenFront, c"Open App in New Window", c"n", 0),
     control(Command::MakeMacApp, c"Make Mac App", c"", 0),
@@ -131,8 +135,27 @@ const CONTROLS: [Control; 18] = [
     control(Command::Size(Size::Small), c"Small", c"1", 0),
     control(Command::Size(Size::Medium), c"Medium", c"2", 0),
     control(Command::Size(Size::Large), c"Large", c"3", 0),
+    control(Command::Minimize, c"Minimize", c"m", 0),
+    control(Command::Float, c"Float on Top", c"", 0),
 ];
+
 impl Command {
+    /// Whether it would do something now.
+    fn is_of_use(self) -> bool {
+        match self {
+            Self::OpenFront => app::is_served(),
+            Self::MakeMacApp => app::is_shown().is_some(),
+            Self::SaveScreen => app::is_shown().unwrap_or(true),
+            // Without a text field there is nothing to write them in.
+            Self::Emoji => text::is_wanted(),
+            Self::TurnLeft | Self::TurnRight => {
+                app::can_rotate().unwrap_or_else(|| ASK.get().is_some())
+            }
+            Self::Minimize | Self::Float => !key_window().is_null(),
+            _ => true,
+        }
+    }
+
     /// Whether it is for an app too, and not only for the phone.
     fn is_for_apps(self) -> bool {
         use Button::{Back, Mute, VolumeDown, VolumeUp};
@@ -141,6 +164,8 @@ impl Command {
             Self::Quit
                 | Self::MakeMacApp
                 | Self::Emoji
+                | Self::Minimize
+                | Self::Float
                 | Self::TurnRight
                 | Self::SaveScreen
                 | Self::Size(_)
@@ -153,13 +178,16 @@ const SIZE_ORDER: [Size; 3] = [Size::Small, Size::Medium, Size::Large];
 
 /// The menus: their titles, and where in [`CONTROLS`] each ends. macOS gives
 /// the first the app's name.
-const MENUS: [(&CStr, usize); 5] = [
+const MENUS: [(&CStr, usize); 6] = [
     (TITLE, 1),
     (c"File", 4),
     (c"Edit", 5),
-    (c"Device", CONTROLS.len() - 4),
-    (c"View", CONTROLS.len()),
+    (c"Device", CONTROLS.len() - 6),
+    (c"View", CONTROLS.len() - 2),
+    (WINDOW, CONTROLS.len()),
 ];
+/// The menu to which macOS adds the windows there are.
+const WINDOW: &CStr = c"Window";
 
 /// The buttons in the title bar: what each does, its picture's name, and what
 /// it says of itself.
@@ -213,6 +241,34 @@ unsafe extern "C" fn acts(_: Id, _: Id, sender: Id) {
     }
 }
 
+/// Whether the menus offer `item` now, which they ask as they open, and before
+/// its key does anything.
+unsafe extern "C" fn offers(_: Id, _: Id, item: Id) -> bool {
+    let tag = usize::try_from(send!(item, c"tag"; i64)).ok();
+    let Some(control) = tag.and_then(|tag| CONTROLS.get(tag)) else {
+        return true;
+    };
+    if control.does == Command::Float {
+        tick(item, floats(key_window()));
+    }
+    control.does.is_of_use()
+}
+
+/// The window that has the keyboard, or null.
+fn key_window() -> Id {
+    let app = send!(class(c"NSApplication"), c"sharedApplication"; Id);
+    send!(app, c"keyWindow"; Id)
+}
+
+/// `NSNormalWindowLevel` and `NSFloatingWindowLevel`.
+const NORMAL: i64 = 0;
+const FLOATING: i64 = 3;
+
+/// Whether `window` is over those of other Mac apps.
+fn floats(window: Id) -> bool {
+    send!(window, c"level"; i64) == FLOATING
+}
+
 fn act(command: Command, sender: Id) {
     let Some((window, inputs)) = ACTS_ON.get() else {
         return;
@@ -246,6 +302,14 @@ fn act(command: Command, sender: Id) {
         Command::Emoji => {
             let app = send!(class(c"NSApplication"), c"sharedApplication"; Id);
             send!(app, c"orderFrontCharacterPalette:", sender => Id; ());
+        }
+        Command::Minimize => {
+            send!(key_window(), c"performMiniaturize:", sender => Id; ());
+        }
+        Command::Float => {
+            let window = key_window();
+            let level = if floats(window) { NORMAL } else { FLOATING };
+            send!(window, c"setLevel:", level => i64; ());
         }
         Command::TurnLeft => turn(true),
         Command::TurnRight => turn(false),
@@ -322,6 +386,10 @@ fn tag_of(command: Command) -> i64 {
 /// Gives the app its menus, and `window` its buttons.
 pub(super) fn add(app: Id, window: Id) {
     let target = listener(c"BudwoodControls", &[(c"acts:", acts)]);
+    let asks = selector(c"validateMenuItem:");
+    let offers = offers as *const c_void;
+    // SAFETY: the method takes an object and returns whether, as its type says.
+    unsafe { app::class_addMethod(class(c"BudwoodControls"), asks, offers, c"B@:@".as_ptr()) };
     let acts_on = selector(c"acts:");
     TARGET.store(target.expose_provenance(), Ordering::Relaxed);
     add_menus(app, target, acts_on);
@@ -386,6 +454,9 @@ fn add_menus(app: Id, target: Id, action: Id) {
         let item = send!(class(c"NSMenuItem"), c"new"; Id);
         send!(item, c"setSubmenu:", menu => Id; ());
         send!(bar, c"addItem:", item => Id; ());
+        if title == WINDOW {
+            send!(app, c"setWindowsMenu:", menu => Id; ());
+        }
     }
     send!(app, c"setMainMenu:", bar => Id; ());
 }

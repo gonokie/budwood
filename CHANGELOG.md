@@ -9,6 +9,11 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Changed
 
+- There is a Window menu, with Minimize and Float on Top, and the menus offer
+  only what does something now. An app that is opened twice comes to the front,
+  where a second window took it from the first. A window that waits says for
+  what: for Android to start, or for the app
+  ([#597](https://github.com/gonokie/budwood/issues/597)).
 - Signing in to an Android app opens the page in the Mac's own browser, with its
   passwords, if the page leads back to a link of the app's own kind. macOS asks
   first, and gives that link to nobody else. Other pages to sign in at open in

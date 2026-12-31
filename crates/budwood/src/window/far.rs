@@ -414,6 +414,8 @@ impl Shows {
                 }
             }
             Message::Covered { is } => app::cover(is),
+            Message::Front {} => app::come_to_front(),
+            Message::Elsewhere { pid } => app::give_way(pid),
             Message::Noticed {
                 key,
                 title,

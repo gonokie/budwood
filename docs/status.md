@@ -46,6 +46,8 @@ Google's image once you accept its terms.
   which is what the budwood app is for; the command has no option for it.
 - **Google Play services**, which the image does not have, so apps that need
   them do not work ([#340](https://github.com/gonokie/budwood/issues/340)).
+- **More of game controllers.** They do not rumble, and Android does not get their
+  motion, touchpads, lights or batteries.
 - **More of a microphone.** It has one channel. Echo and noise are not taken out
   of what it hears, so headphones are best for calls. Only apps
   [made Mac apps](android.md#make-a-mac-app-of-it) can listen; others need

@@ -24,6 +24,9 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
   was made a Mac app, once Android and macOS have asked you.
   `--camera picture.png` has them see a picture instead
   ([#595](https://github.com/gonokie/budwood/issues/595)).
+- Android has the game controllers that are connected to the Mac, up to four, for
+  as long as they are: games get their sticks, triggers and buttons
+  ([#565](https://github.com/gonokie/budwood/issues/565)).
 - Android has a microphone, so apps can record sound, and videos with it. It hears
   what the Mac's does, in an app that was made a Mac app, once Android and macOS
   have asked you, and only while an app records. `--microphone sound.wav` has it

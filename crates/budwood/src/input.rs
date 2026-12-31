@@ -7,7 +7,8 @@
 //! (`gestures.rs`), and a keyboard with a PC's keys. What the window hears
 //! ([`crate::window`]) is sent to them.
 //!
-//! A phone's buttons are a third device ([`Button`]).
+//! A phone's buttons are a third device ([`Button`]). Game controllers are more,
+//! while they are connected ([`crate::gamepad`]).
 //!
 //! A display besides the first has a touchscreen of its own
 //! ([`Inputs::beside`]), and shares the rest. Android knows that they belong
@@ -25,6 +26,7 @@ use lx::fs::Tmpfs;
 use lx::input::{ABS_MT_SLOT, Axis, Description, Device, Event, kind};
 use lx::kernel::Kernel;
 
+use crate::gamepad::{Pad, Pads};
 use crate::layout::{self, Layout};
 use crate::mac::{self, Looks};
 use crate::text::{self, Text};
@@ -248,6 +250,9 @@ pub trait Input: std::fmt::Debug + Send + Sync {
     /// Whether the Mac's key `code` is down.
     fn is_down(&self, code: u16) -> bool;
 
+    /// Game controller `which` is held as `pad` says, or is not there.
+    fn pad(&self, which: usize, pad: Option<Pad>);
+
     /// Lets go of everything, as when the window is no longer the one used.
     fn release(&self);
 
@@ -371,6 +376,7 @@ pub struct Inputs {
     touch: Mutex<Touch>,
     next_id: AtomicI32,
     keys: Arc<Mutex<Keys>>,
+    pads: Arc<Pads>,
     /// The number of the touchscreen, which tells these from those of the other
     /// displays.
     number: u16,
@@ -449,6 +455,7 @@ impl Inputs {
             touch: Mutex::default(),
             next_id: AtomicI32::new(0),
             keys: Arc::default(),
+            pads: Arc::default(),
             number: 0,
             size: None,
         }
@@ -468,6 +475,7 @@ impl Inputs {
             touch: Mutex::default(),
             next_id: AtomicI32::new(0),
             keys: Arc::clone(&self.keys),
+            pads: Arc::clone(&self.pads),
             number,
             size: Some(Mutex::new(size)),
         }
@@ -496,8 +504,10 @@ impl Inputs {
     }
 
     /// Tells the Android at `root` that runs on `kernel` what the keys type,
-    /// from now on. `directory` is its [`DIRECTORY`] on the Mac.
+    /// and which game controllers there are, from now on. `directory` is its
+    /// [`DIRECTORY`] on the Mac.
     pub fn attach(&self, kernel: &Arc<Kernel>, root: &Path, directory: &Path) {
+        self.pads.attach(kernel, directory.to_path_buf());
         // Without it there is none of budwood's either.
         let Ok(generic) = std::fs::read_to_string(root.join(layout::GENERIC)) else {
             return;
@@ -522,6 +532,18 @@ impl Inputs {
     /// The devices.
     pub fn devices(&self) -> [Arc<Device>; 3] {
         [&self.touchscreen, &self.keyboard, &self.buttons].map(Arc::clone)
+    }
+
+    /// The game controllers' devices. They are in no directory until they are
+    /// connected.
+    pub fn pads(&self) -> Vec<Arc<Device>> {
+        self.pads.devices()
+    }
+
+    /// The app that these are for is gone, and what it knew of controllers.
+    pub fn leave(&self) {
+        self.release();
+        self.pads.leave(self.number);
     }
 
     /// A file system for [`DIRECTORY`], with the devices' names in it for
@@ -628,6 +650,10 @@ impl Input for Inputs {
         let keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         KEYS.iter()
             .any(|&(mac, key)| mac == code && keys.down.contains_key(&key))
+    }
+
+    fn pad(&self, which: usize, pad: Option<Pad>) {
+        self.pads.hold(self.number, which, pad);
     }
 
     fn looks(&self, looks: Looks) {

@@ -180,6 +180,7 @@ pub(crate) mod gpu;
 mod lender;
 mod listen;
 mod notify;
+mod pads;
 pub(crate) mod photo;
 mod place;
 mod signs;
@@ -1087,6 +1088,7 @@ fn show(
     follow_layout(&**inputs);
     follow_looks();
     notify::prepare();
+    pads::follow();
     let shown = pooled(|| {
         app::prepare(stage.window);
         app::open_alone()

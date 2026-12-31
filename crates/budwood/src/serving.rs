@@ -24,6 +24,7 @@ use crate::apps::{Launcher, Manage};
 use crate::bundle::Setup;
 use crate::camera;
 use crate::compositor::{Display, HEADLESS};
+use crate::gamepad::Pad;
 use crate::gnss::{self, Position};
 use crate::input::{self, Button, Input, Inputs};
 use crate::layout::Layout;
@@ -703,7 +704,7 @@ impl Serving {
         // It has gone, and so does what is on its display.
         if let Some((apps, (id, _))) = self.apps.get().zip(client.shown.get()) {
             if let Some(inputs) = input::beside(*id) {
-                inputs.release();
+                inputs.leave();
             }
             apps.close(*id);
         }
@@ -976,6 +977,21 @@ impl Client {
                     inputs.button(button, down);
                 }
             }
+            Message::Pad {
+                which,
+                held,
+                sticks: (left, right),
+                pulled,
+            } => {
+                let pad = Pad {
+                    held,
+                    left,
+                    right,
+                    pulled,
+                };
+                inputs.pad(usize::from(which), Some(pad));
+            }
+            Message::NoPad { which } => inputs.pad(usize::from(which), None),
             Message::Release {} => inputs.release(),
             Message::MouseAt { x, y } => apps.mouse(id, Mouse::At(x, y)),
             Message::MousePressed { x, y } => apps.mouse(id, Mouse::Pressed(x, y)),
@@ -1424,6 +1440,44 @@ mod tests {
         drop(hears_one);
         drop(one);
         wait_for_apps(&serving, 0);
+    }
+
+    #[test]
+    fn an_app_says_how_controllers_are_held() {
+        let _display = lock(&DISPLAY);
+        let (serving, _notes) = serving();
+        input::prepare(&Inputs::new(10, 10));
+        let (link, mut heard, _port) = join(&serving, "controllers");
+        heard.next();
+        let (width, height) = (10, 10);
+        link.say(Message::Open {
+            width,
+            height,
+            dpi: 160,
+            hertz: 60,
+        });
+        link.say(Message::Pad {
+            which: 1,
+            held: 1,
+            sticks: ((5, 0), (0, 0)),
+            pulled: (0, 7),
+        });
+        link.say(Message::IsUsed { asked: 1 });
+        while heard.next().unwrap()
+            != (Message::Used {
+                asked: 1,
+                known: None,
+            })
+        {}
+        let inputs = input::beside(input::FIRST).unwrap();
+        let says = format!("{:?}", inputs.pads()[1]);
+        assert!(says.contains("down: {304}"), "{says}");
+        // It is let go as the app ends.
+        drop(heard);
+        drop(link);
+        wait_for_apps(&serving, 0);
+        let says = format!("{:?}", inputs.pads()[1]);
+        assert!(says.contains("down: {}"), "{says}");
     }
 
     #[test]

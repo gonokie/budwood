@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::app::{class_addMethod, objc_allocateClassPair, objc_registerClassPair};
 use super::{Id, class, far, objc_msgSend, pooled, sel_registerName, selector, soon};
 use crate::bundle;
-use crate::gnss::Position;
+use crate::gnss::{self, Position};
 
 #[link(name = "CoreLocation", kind = "framework")]
 unsafe extern "C" {
@@ -36,6 +36,8 @@ pub(super) fn want(wanted: bool) {
     if bundle::is_own() {
         WANTED.store(wanted, Ordering::Relaxed);
         soon(follow, null_mut());
+    } else if wanted {
+        gnss::cannot_ask();
     }
 }
 

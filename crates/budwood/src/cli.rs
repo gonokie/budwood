@@ -72,7 +72,7 @@ Options:
       --location <LATITUDE,LONGITUDE>
                        Tell Android that it is there, such as 48.8584,2.2945,
                        and not ask macOS where the Mac is. Only an app that
-                       --app opens can ask macOS
+                       was made a Mac app can ask macOS
       --prepare <DIR>  Make an Android root at DIR, for --root. Android's
                        image, of 811 MB, is downloaded from Google, whose
                        terms have to be accepted with --accept-terms, unless

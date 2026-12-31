@@ -66,6 +66,9 @@ starts, which is not seen itself. Closing the window quits the app.
   are in macOS's Notification Center while it is open, and their number is at its
   icon in the Dock. macOS asks at the first whether the app may show them. They
   make no sound. What goes on, such as music that plays, is not shown.
+- **Where the Mac is**, an app that you [made a Mac app](#make-a-mac-app-of-it) can
+  know. Android asks you first, and then macOS does, once for each Mac app. For
+  others, `--location 48.8584,2.2945` tells Android a place as it starts.
 - **Links** to web pages open in the Mac's browser, one for each click or key in
   an app, within ten seconds of it. Others open in Android's, over the app.
 - **Signing in** opens the page in the Mac's browser too, if its address says that

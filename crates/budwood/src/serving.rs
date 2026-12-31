@@ -328,6 +328,8 @@ pub(crate) fn notice(package: &str, message: &Message) {
 pub(crate) fn locate(wanted: bool) {
     if let Some(serving) = SERVING.get() {
         serving.locate(wanted);
+    } else if wanted {
+        gnss::cannot_ask();
     }
 }
 

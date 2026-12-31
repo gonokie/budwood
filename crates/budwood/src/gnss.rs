@@ -14,7 +14,7 @@
 //! order of each parcelable's fields, as the image's
 //! `android.hardware.gnss-V6-cpp.so` has them.
 
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use lx::binder::Sender;
@@ -293,6 +293,17 @@ fn now() -> (Duration, Duration) {
     let clock = lx::clock::host_clock(CLOCK_BOOTTIME).expect("the host has it");
     let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     (since.unwrap_or_default(), lx::clock::now(clock))
+}
+
+/// Says, once, that macOS cannot be asked from here, and what can be done.
+pub(crate) fn cannot_ask() {
+    static SAID: Once = Once::new();
+    SAID.call_once(|| {
+        eprintln!(
+            "budwood: an app asks where it is, and macOS tells only Mac apps: \
+             make it one with File > Make Mac App, or start Android with --location"
+        );
+    });
 }
 
 /// The one that macOS tells of positions.

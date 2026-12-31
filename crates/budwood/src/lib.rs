@@ -28,6 +28,7 @@ pub mod desk;
 pub mod displays;
 mod dns;
 pub mod dnsresolver;
+mod dropped;
 mod elf;
 mod expected;
 pub mod gamepad;

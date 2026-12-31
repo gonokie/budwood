@@ -230,6 +230,8 @@ messages! {
     59 NoPad(which: u8);
     /// The user chose this in the Edit menu, by its place in `Edit::ALL`.
     60 Edit(which: u8);
+    /// These files were put in Android's `Download`.
+    62 Added(names: Vec<String>);
 
     // Android's.
 

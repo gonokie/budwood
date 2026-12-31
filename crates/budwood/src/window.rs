@@ -174,6 +174,7 @@ mod block;
 mod board;
 mod case;
 mod controls;
+mod drops;
 pub(crate) mod far;
 pub(crate) mod film;
 mod frame;

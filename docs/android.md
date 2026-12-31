@@ -77,6 +77,9 @@ starts, which is not seen itself. Closing the window quits the app.
   is on the Mac's clipboard, if it is text. Paste writes the Mac's text into the
   text field, and Android's own clipboard, which apps can read, never has it. So
   use Command-V: Paste in an app's own menu has only what apps copied.
+- **Files** that you drop on a window are copied to Android's Downloads, where its
+  apps find them, and pictures are in its gallery. The window blinks when they are
+  there. Apps and folders are not taken.
 - **Game controllers** that are connected to the Mac, up to four, are Android's
   too: their sticks, triggers and buttons, but for the Home button, which is
   macOS's. The app that is used has them. They do not rumble yet.

@@ -10,6 +10,7 @@
 //! Another budwood runs Android then (`far.rs`).
 
 use std::ffi::{CString, c_char, c_void};
+use std::path::PathBuf;
 use std::ptr::{null_mut, without_provenance_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -25,6 +26,7 @@ use super::{
 use crate::apps::{Launcher, Manage, Task};
 use crate::bundle::{self, Setup};
 use crate::compositor::Display;
+use crate::dropped;
 use crate::gestures::Gestures;
 use crate::input::{self, FIRST, Input, MOST};
 use crate::labels::{self, Label};
@@ -133,6 +135,19 @@ static OBSERVER: AtomicUsize = AtomicUsize::new(0);
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     // Every update leaves the state consistent.
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Copies `files` to Android, and has its apps find them. Why some are not
+/// there.
+pub(super) fn add_files(files: &[PathBuf]) -> Vec<String> {
+    let Some(setup) = SETUP.get() else {
+        return Vec::new();
+    };
+    let (names, whys) = dropped::copy(&setup.root, files);
+    if let Some(apps) = APPS.get().filter(|_| !names.is_empty()) {
+        apps.added(names);
+    }
+    whys
 }
 
 /// Has the windows be `apps`'s.

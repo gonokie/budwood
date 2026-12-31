@@ -355,6 +355,18 @@ pub fn make(root: &Path, owners: IdMap, mkdirs: &[Mkdir]) -> io::Result<Vec<Stri
     Ok(made)
 }
 
+/// The user and the group what is at `host` is of.
+///
+/// # Errors
+///
+/// It cannot be looked at.
+pub(crate) fn owner(owners: IdMap, host: &Path) -> io::Result<[u32; 2]> {
+    let stat = lx::fs::stat_path(host, false, owners)
+        .map_err(|errno| io::Error::from_raw_os_error(errno.get()))?;
+    let word = |at: usize| u32::from_le_bytes(stat[at..at + 4].try_into().expect("four"));
+    Ok([word(24), word(28)])
+}
+
 /// Gives what is at `host` to `want`, a user and a group, unless it is
 /// theirs.
 ///
@@ -363,9 +375,7 @@ pub fn make(root: &Path, owners: IdMap, mkdirs: &[Mkdir]) -> io::Result<Vec<Stri
 /// It cannot be looked at, or its owner cannot be set.
 pub(crate) fn own(owners: IdMap, host: &Path, want: [u32; 2]) -> io::Result<()> {
     let from_errno = |errno: lx::errno::Errno| io::Error::from_raw_os_error(errno.get());
-    let stat = lx::fs::stat_path(host, false, owners).map_err(from_errno)?;
-    let word = |at: usize| u32::from_le_bytes(stat[at..at + 4].try_into().expect("four"));
-    if [word(24), word(28)] != want {
+    if owner(owners, host)? != want {
         lx::fs::chown_path(owners, host, want[0], want[1]).map_err(from_errno)?;
     }
     Ok(())

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use super::app::{class_addMethod, objc_allocateClassPair, objc_registerClassPair};
-use super::{Id, Point, Rect, class, controls, objc_msgSend, sel_registerName, selector};
+use super::{Id, Point, Rect, class, controls, drops, objc_msgSend, sel_registerName, selector};
 use crate::layout;
 use crate::text::{self, Text};
 
@@ -164,7 +164,7 @@ pub(super) fn view_class() -> Id {
         let parent = class(c"NSView");
         // SAFETY: a new class of a name of budwood's own, made once.
         let made = unsafe { objc_allocateClassPair(parent, c"BudwoodScreen".as_ptr(), 0) };
-        let methods: [(&CStr, *const c_void, &CStr); 12] = [
+        let methods: [(&CStr, *const c_void, &CStr); 14] = [
             (
                 c"insertText:replacementRange:",
                 insert as *const c_void,
@@ -205,6 +205,16 @@ pub(super) fn view_class() -> Id {
             ),
             (c"doCommandBySelector:", command as *const c_void, c"v@::"),
             (c"acceptsFirstResponder", yes as *const c_void, c"B@:"),
+            (
+                c"draggingEntered:",
+                drops::entered as *const c_void,
+                c"Q@:@",
+            ),
+            (
+                c"performDragOperation:",
+                drops::dropped as *const c_void,
+                c"B@:@",
+            ),
         ];
         for (name, method, types) in methods {
             // SAFETY: the class is not registered yet, and the method takes and

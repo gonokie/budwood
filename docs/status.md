@@ -46,6 +46,9 @@ Google's image once you accept its terms.
   which is what the budwood app is for; the command has no option for it.
 - **Google Play services**, which the image does not have, so apps that need
   them do not work ([#340](https://github.com/gonokie/budwood/issues/340)).
+- **More of dropping.** APKs that are dropped are not installed, and folders and
+  what other Mac apps only promise, such as mail, are not taken. Nothing can be
+  dragged out of Android.
 - **More of the clipboard.** Pictures and files are not copied or pasted, and text
   loses its style.
 - **More of game controllers.** They do not rumble, and Android does not get their

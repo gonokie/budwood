@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::{LIT, Surface, app, film, notify, place, signs};
+use super::{LIT, Surface, app, film, listen, notify, place, signs};
 use crate::apps::{
     Launcher, Manage, OnDone, OnInstall, OnLauncher, OnPermissions, OnStart, OnTask, OnUse, Task,
 };
@@ -444,6 +444,7 @@ impl Shows {
             Message::Unnoticed { key } => notify::hide(&key),
             Message::Locate { wanted } => place::want(wanted),
             Message::Film { wanted } => film::want(wanted),
+            Message::Listen { wanted } => listen::want(wanted),
             Message::Seen { number } => film::again(number),
             Message::Sheet { number } => {
                 let right = self.pictures.receive();

@@ -22,9 +22,12 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 - Android has a camera on its back and one that faces you, for photos and for
   apps that look through it. Both see what the Mac's camera does, in an app that
   was made a Mac app, once Android and macOS have asked you.
-  `--camera picture.png` has them see a picture instead. Videos with sound need a
-  microphone, which Android does not have yet
+  `--camera picture.png` has them see a picture instead
   ([#595](https://github.com/gonokie/budwood/issues/595)).
+- Android has a microphone, so apps can record sound, and videos with it. It hears
+  what the Mac's does, in an app that was made a Mac app, once Android and macOS
+  have asked you, and only while an app records. `--microphone sound.wav` has it
+  hear a file instead ([#564](https://github.com/gonokie/budwood/issues/564)).
 
 ### Changed
 

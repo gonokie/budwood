@@ -1,5 +1,6 @@
 //! The sound outputs Android has: streams of samples from audioserver, each
-//! taken at the pace a speaker plays them.
+//! taken at the pace a speaker plays them. Its microphone ([`crate::microphone`])
+//! is reached by a stream too, with samples that go the other way.
 //!
 //! audioserver mixes what apps play and writes it, a buffer at a time, into
 //! a ring it shares with budwood ([`lx::message_queue`]). For each it sends
@@ -24,7 +25,10 @@ use lx::kernel::Kernel;
 use lx::message_queue::MessageQueue;
 
 use crate::core_audio::{self, Output};
+use crate::microphone::{self, Recorder};
 use crate::priority;
+
+use self::status::{BAD_VALUE, INVALID_OPERATION, OK};
 
 /// Samples a second, of each channel.
 pub const RATE: u32 = 48_000;
@@ -50,24 +54,26 @@ pub const COMMAND_SIZE: usize = 8;
 pub const REPLY_SIZE: usize = 56;
 
 /// `Command`'s tags.
-mod command {
-    pub(super) const GET_STATUS: u8 = 1;
-    pub(super) const START: u8 = 2;
-    pub(super) const BURST: u8 = 3;
-    pub(super) const DRAIN: u8 = 4;
-    pub(super) const STANDBY: u8 = 5;
-    pub(super) const PAUSE: u8 = 6;
-    pub(super) const FLUSH: u8 = 7;
+pub(crate) mod command {
+    pub(crate) const GET_STATUS: u8 = 1;
+    pub(crate) const START: u8 = 2;
+    pub(crate) const BURST: u8 = 3;
+    pub(crate) const DRAIN: u8 = 4;
+    pub(crate) const STANDBY: u8 = 5;
+    pub(crate) const PAUSE: u8 = 6;
+    pub(crate) const FLUSH: u8 = 7;
 }
 
 /// The statuses a reply gives.
-const OK: i32 = 0;
-const BAD_VALUE: i32 = -22;
-const INVALID_OPERATION: i32 = -38;
+pub(crate) mod status {
+    pub(crate) const OK: i32 = 0;
+    pub(crate) const BAD_VALUE: i32 = -22;
+    pub(crate) const INVALID_OPERATION: i32 = -38;
+}
 
 /// A stream's state, as a reply gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
+pub(crate) enum State {
     Standby = 1,
     Idle = 2,
     Active = 3,
@@ -174,14 +180,14 @@ impl Pace {
 
 /// What a stream tells of itself, but for what a command answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Reply {
-    status: i32,
+pub(crate) struct Reply {
+    pub(crate) status: i32,
     /// How many bytes it took.
-    taken: u64,
-    played: u64,
-    at: Duration,
-    latency_ms: i32,
-    state: State,
+    pub(crate) taken: u64,
+    pub(crate) played: u64,
+    pub(crate) at: Duration,
+    pub(crate) latency_ms: i32,
+    pub(crate) state: State,
 }
 
 impl Reply {
@@ -447,6 +453,31 @@ impl Player {
     }
 }
 
+/// What is at a stream's other end.
+#[derive(Debug)]
+pub enum End {
+    /// The speaker.
+    Speaker {
+        /// Whether the Mac is to play the sound.
+        heard: bool,
+    },
+    /// The microphone.
+    Microphone {
+        /// Whether Android has muted it.
+        muted: Arc<AtomicBool>,
+    },
+}
+
+impl End {
+    /// How many bytes a frame has.
+    pub fn frame_size(&self) -> u32 {
+        match self {
+            Self::Speaker { .. } => FRAME_SIZE,
+            Self::Microphone { .. } => microphone::FRAME_SIZE,
+        }
+    }
+}
+
 /// An open stream: the queues audioserver shares, and whether it is closed.
 #[derive(Debug)]
 pub struct Stream {
@@ -458,26 +489,29 @@ pub struct Stream {
     pub replies: MessageQueue,
     /// The samples.
     pub data: MessageQueue,
-    /// Whether the Mac is to play it.
-    heard: bool,
+    /// Whose they are.
+    pub end: End,
     closed: AtomicBool,
 }
 
 impl Stream {
-    /// A stream whose buffer holds `frames`, which nothing serves yet, for
-    /// the Mac to play if it is to be `heard`.
+    /// A stream whose buffer holds `frames`, which nothing serves yet.
     ///
     /// # Errors
     ///
     /// The memory for its queues cannot be had.
-    pub fn new(frames: u32, heard: bool) -> Result<Self, Errno> {
+    pub fn new(frames: u32, end: End) -> Result<Self, Errno> {
         let queue = |name: &[u8], size, waits| MessageQueue::new(name, size, waits);
         Ok(Self {
             frames,
             commands: queue(b"audio commands", COMMAND_SIZE as u64, true)?,
             replies: queue(b"audio replies", REPLY_SIZE as u64, true)?,
-            data: queue(b"audio", u64::from(frames) * u64::from(FRAME_SIZE), false)?,
-            heard,
+            data: queue(
+                b"audio",
+                u64::from(frames) * u64::from(end.frame_size()),
+                false,
+            )?,
+            end,
             closed: AtomicBool::new(false),
         })
     }
@@ -489,7 +523,7 @@ impl Stream {
     /// The thread cannot be made.
     pub fn serve(self: Arc<Self>, kernel: Arc<Kernel>) -> std::io::Result<()> {
         std::thread::Builder::new()
-            .name("speaker".into())
+            .name("sound".into())
             .spawn(move || self.run(&kernel))
             .map(drop)
     }
@@ -501,24 +535,56 @@ impl Stream {
     }
 
     fn run(&self, kernel: &Kernel) {
-        if self.heard {
-            // Late, it would be heard.
-            priority::in_time();
+        match &self.end {
+            &End::Speaker { heard } => {
+                if heard {
+                    // Late, it would be heard.
+                    priority::in_time();
+                }
+                let mut player = Player::new(self.frames, heard);
+                self.answer(kernel, |tag, value| match tag {
+                    command::BURST => self.burst(&mut player, value),
+                    _ => player.command(tag, value, now()),
+                });
+            }
+            End::Microphone { muted } => {
+                let mut recorder = Recorder::new();
+                self.answer(kernel, |tag, value| match tag {
+                    command::BURST => self.record(&mut recorder, muted, value),
+                    _ => recorder.command(tag, value, now()),
+                });
+            }
         }
-        let mut player = Player::new(self.frames, self.heard);
+    }
+
+    /// Replies to each command what `does` says, until it is closed.
+    fn answer(&self, kernel: &Kernel, mut does: impl FnMut(u8, i32) -> Reply) {
         let mut message = [0; COMMAND_SIZE];
-        let closed = || self.closed.load(Ordering::Acquire);
-        while self.commands.read_waiting(kernel, &mut message, closed) {
-            let tag = message[0];
+        while (self.commands).read_waiting(kernel, &mut message, || self.is_closed()) {
             let value = i32::from_le_bytes(*message.last_chunk().expect("its value"));
-            let reply = if tag == command::BURST {
-                self.burst(&mut player, value)
-            } else {
-                player.command(tag, value, now())
-            };
+            let reply = does(message[0], value);
             // Full only if audioserver does not read what it asked for.
             self.replies.write_waking(kernel, &reply.encode());
         }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Puts as many `bytes` in the ring as audioserver asked for, once the
+    /// microphone has heard them.
+    fn record(&self, recorder: &mut Recorder, muted: &AtomicBool, bytes: i32) -> Reply {
+        let Ok(bytes) = u64::try_from(bytes) else {
+            return recorder.reply(BAD_VALUE, 0, now());
+        };
+        let room = u64::from(self.frames * self.end.frame_size()) - self.data.readable();
+        let frames = bytes.min(room) / u64::from(self.end.frame_size());
+        let count = usize::try_from(frames).expect("in memory");
+        let samples = recorder.record(count, muted, || self.is_closed());
+        let samples: Vec<u8> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
+        self.data.write(&samples);
+        recorder.reply(OK, samples.len() as u64, now())
     }
 
     /// Takes the `bytes` audioserver put in the ring, once they fit.
@@ -528,12 +594,11 @@ impl Stream {
         };
         let frame = u64::from(FRAME_SIZE);
         let frames = bytes.min(self.data.readable()) / frame;
-        if self.heard {
+        if player.heard {
             player.follow(core_audio::changes());
         }
         let frames = player.begin_burst(frames, now());
-        let closed = || self.closed.load(Ordering::Acquire);
-        if !wait_for_room(player, frames, closed) {
+        if !wait_for_room(player, frames, || self.is_closed()) {
             return player.reply(INVALID_OPERATION, 0, now());
         }
         let mut samples = vec![0; usize::try_from(frames * frame).expect("in memory")];
@@ -772,7 +837,7 @@ mod tests {
     #[test]
     fn a_stream_for_the_mac_keeps_time_and_ends_whether_or_not_it_can_play() {
         let kernel = Kernel::new();
-        let stream = Arc::new(Stream::new(DEEP_FRAMES, true).unwrap());
+        let stream = Arc::new(Stream::new(DEEP_FRAMES, End::Speaker { heard: true }).unwrap());
         Arc::clone(&stream).serve(Arc::clone(&kernel)).unwrap();
         ask(&kernel, &stream, command::START, 0);
         // Silence, so that no one hears the tests.
@@ -836,7 +901,7 @@ mod tests {
     #[test]
     fn an_open_stream_takes_sound_at_the_pace_of_a_speaker() {
         let kernel = Kernel::new();
-        let stream = Arc::new(Stream::new(DEEP_FRAMES, false).unwrap());
+        let stream = Arc::new(Stream::new(DEEP_FRAMES, End::Speaker { heard: false }).unwrap());
         Arc::clone(&stream).serve(Arc::clone(&kernel)).unwrap();
         assert_eq!(ask(&kernel, &stream, command::START, 0)[12], 2);
         let buffer = vec![0; (DEEP_FRAMES * FRAME_SIZE) as usize];
@@ -857,5 +922,29 @@ mod tests {
         while Arc::strong_count(&stream) > 1 {
             std::thread::sleep(MS);
         }
+    }
+
+    #[test]
+    fn a_microphone_gives_as_much_as_is_asked_for() {
+        let kernel = Kernel::new();
+        let muted = Arc::new(AtomicBool::new(true));
+        let stream = Stream::new(microphone::FRAMES, End::Microphone { muted });
+        let stream = Arc::new(stream.unwrap());
+        Arc::clone(&stream).serve(Arc::clone(&kernel)).unwrap();
+        assert_eq!(ask(&kernel, &stream, command::START, 0)[12], 2);
+        let bytes = i32::try_from(microphone::FRAMES * microphone::FRAME_SIZE).unwrap();
+        let mut buffer = vec![1; bytes.unsigned_abs() as usize];
+        for burst in 1..=3 {
+            let reply = ask(&kernel, &stream, command::BURST, bytes);
+            assert_eq!((reply[0], reply[1], reply[12]), (0, bytes, 3));
+            assert_eq!(reply[2], burst * microphone::FRAMES.cast_signed());
+            assert!(stream.data.read(&mut buffer));
+            assert!(buffer.iter().all(|&byte| byte == 0), "it is muted");
+        }
+        // No more than there is room for.
+        ask(&kernel, &stream, command::BURST, bytes);
+        assert_eq!(ask(&kernel, &stream, command::BURST, bytes)[..2], [0, 0]);
+        assert_eq!(ask(&kernel, &stream, command::BURST, -1)[0], BAD_VALUE);
+        stream.close(&kernel);
     }
 }

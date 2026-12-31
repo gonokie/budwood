@@ -10,6 +10,8 @@
 //! output's own format. How late the sound is heard is each output's own, so
 //! [`changes`] tells when to ask again.
 
+pub(crate) mod input;
+
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};

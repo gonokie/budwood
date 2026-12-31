@@ -46,6 +46,7 @@ pub mod logd;
 pub mod mac;
 pub mod machine;
 pub mod mapper;
+pub mod microphone;
 pub mod mouse;
 pub mod names;
 pub mod netd;

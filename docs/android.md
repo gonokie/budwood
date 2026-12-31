@@ -73,6 +73,9 @@ starts, which is not seen itself. Closing the window quits the app.
   macOS both ask you, as for the place. A phone's cameras stand upright, so apps
   see the middle of the Mac's wide picture. For others, `--camera picture.png` has
   Android's cameras see that picture.
+- **The microphone** is the Mac's too, in the same way, and only while an app
+  records. For others, `--microphone sound.wav` has Android hear that file, over
+  and over.
 - **Links** to web pages open in the Mac's browser, one for each click or key in
   an app, within ten seconds of it. Others open in Android's, over the app.
 - **Signing in** opens the page in the Mac's browser too, if its address says that

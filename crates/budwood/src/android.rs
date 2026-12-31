@@ -192,12 +192,13 @@ pub const FEATURES_PATH: &[u8] = b"/vendor/etc/permissions";
 /// (`handheld_core_hardware.xml`). Android starts the services of these alone:
 /// the launcher crashes with no widgets, and games made with SDL with no USB
 /// service, though there are no devices.
-const FEATURES: [&str; 15] = [
+const FEATURES: [&str; 16] = [
     "android.hardware.camera",
     "android.hardware.camera.any",
     "android.hardware.camera.front",
     "android.hardware.location",
     "android.hardware.location.gps",
+    "android.hardware.microphone",
     "android.hardware.screen.landscape",
     "android.hardware.screen.portrait",
     "android.hardware.sensor.accelerometer",
@@ -1078,7 +1079,7 @@ mod tests {
         let xml = std::fs::read_to_string(features.host().join("budwood.xml")).unwrap();
         let lines: Vec<&str> = xml.lines().collect();
         assert_eq!(lines.len(), 2 + FEATURES.len());
-        assert_eq!((lines[0], lines[16]), ("<permissions>", "</permissions>"));
+        assert_eq!((lines[0], lines[17]), ("<permissions>", "</permissions>"));
         let widgets = "    <feature name=\"android.software.app_widgets\" />";
         assert!(lines.contains(&widgets));
         std::fs::create_dir_all(root.host().join("vendor/etc/permissions")).unwrap();

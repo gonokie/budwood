@@ -13,11 +13,11 @@ use std::sync::{Arc, OnceLock};
 use super::case::Size;
 use super::{
     ASK, Id, Pixels, Point, Rect, TITLE, Window, app, blink, class, frame, listener, objc_msgSend,
-    pooled, sel_registerName, selector, string, turned,
+    pooled, sel_registerName, selector, soon, string, turned,
 };
 use crate::bundle;
 use crate::input::{Button, Input};
-use crate::text;
+use crate::{mac, text};
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -37,8 +37,8 @@ unsafe extern "C" {
 
 #[link(name = "ImageIO", kind = "framework")]
 unsafe extern "C" {
-    fn CGImageDestinationCreateWithURL(
-        url: Id,
+    fn CGImageDestinationCreateWithData(
+        data: Id,
         kind: Id,
         count: usize,
         options: *const c_void,
@@ -63,6 +63,8 @@ enum Command {
     TurnLeft,
     TurnRight,
     SaveScreen,
+    /// Copies a picture of the screen, for other Mac apps.
+    CopyScreen,
     ShowFrame,
     Size(Size),
     /// Has a menu of the sizes at the button.
@@ -101,11 +103,12 @@ const fn control(does: Command, name: &'static CStr, key: &'static CStr, with: u
 
 /// The menus' controls. The arrow keys are `NSUpArrowFunctionKey` and those
 /// after it. Those the Simulator has too have its keys.
-const CONTROLS: [Control; 20] = [
+const CONTROLS: [Control; 21] = [
     control(Command::Quit, c"Quit", c"q", 0),
     control(Command::OpenFront, c"Open App in New Window", c"n", 0),
     control(Command::MakeMacApp, c"Make Mac App", c"", 0),
     control(Command::SaveScreen, c"Save Screen", c"s", 0),
+    control(Command::CopyScreen, c"Copy Screen", c"c", SHIFT),
     control(Command::Emoji, c"Emoji & Symbols", c" ", CONTROL),
     control(Command::TurnLeft, c"Rotate Left", c"\u{f702}", 0),
     control(Command::TurnRight, c"Rotate Right", c"\u{f703}", 0),
@@ -145,7 +148,7 @@ impl Command {
         match self {
             Self::OpenFront => app::is_served(),
             Self::MakeMacApp => app::is_shown().is_some(),
-            Self::SaveScreen => app::is_shown().unwrap_or(true),
+            Self::SaveScreen | Self::CopyScreen => app::is_shown().unwrap_or(true),
             // Without a text field there is nothing to write them in.
             Self::Emoji => text::is_wanted(),
             Self::TurnLeft | Self::TurnRight => {
@@ -168,6 +171,7 @@ impl Command {
                 | Self::Float
                 | Self::TurnRight
                 | Self::SaveScreen
+                | Self::CopyScreen
                 | Self::Size(_)
                 | Self::Press(Back | VolumeUp | VolumeDown | Mute)
         )
@@ -181,7 +185,7 @@ const SIZE_ORDER: [Size; 3] = [Size::Small, Size::Medium, Size::Large];
 const MENUS: [(&CStr, usize); 6] = [
     (TITLE, 1),
     (c"File", 4),
-    (c"Edit", 5),
+    (c"Edit", 6),
     (c"Device", CONTROLS.len() - 6),
     (c"View", CONTROLS.len() - 2),
     (WINDOW, CONTROLS.len()),
@@ -313,16 +317,8 @@ fn act(command: Command, sender: Id) {
         }
         Command::TurnLeft => turn(true),
         Command::TurnRight => turn(false),
-        Command::SaveScreen => {
-            if let Some((name, picture)) = app::picture() {
-                // It writes a file, for which macOS may ask the user.
-                std::thread::spawn(move || save(picture(), &name));
-                return;
-            }
-            let window = Arc::clone(window);
-            // The thread that shows frames may wait for this one.
-            std::thread::spawn(move || save_screen(&window));
-        }
+        Command::SaveScreen => take(window, save),
+        Command::CopyScreen => take(window, |pixels, _| copy(pixels)),
     }
 }
 
@@ -514,26 +510,64 @@ fn add_buttons(window: Id, all: &[(Command, &CStr, &CStr)]) -> Vec<Id> {
     buttons
 }
 
-/// Saves what `window` shows on the desktop, and blinks as a camera does.
-fn save_screen(window: &Window) {
-    if save(window.picture(), "Android") {
-        blink(window.stage.layer);
+/// Has `uses` do something with a picture of what is shown in the window that is
+/// used, and with what that is called. It blinks then as a camera does, or beeps
+/// if that cannot be done.
+fn take(window: &Arc<Window>, uses: fn(Pixels, &str) -> bool) {
+    let done = move |pixels: Option<Pixels>, name: &str, layer| {
+        if pixels.is_some_and(|pixels| uses(pixels, name)) {
+            blink(layer);
+        } else {
+            eprintln!("budwood: warning: cannot take a picture of the screen");
+            beep();
+        }
+    };
+    // The thread that shows frames may wait for this one. And for a file macOS
+    // may ask the user.
+    if let Some((name, picture)) = app::picture() {
+        std::thread::spawn(move || {
+            let (pixels, layer) = picture();
+            done(pixels, &name, layer);
+        });
+    } else {
+        let window = Arc::clone(window);
+        std::thread::spawn(move || done(window.picture(), "Android", window.stage.layer));
     }
 }
 
-/// Saves a picture of what `name` shows on the desktop. It beeps if it cannot.
-/// Whether it could.
-fn save(pixels: Option<Pixels>, name: &str) -> bool {
-    let saved = pixels.zip(std::env::home_dir());
-    let saved = saved.is_some_and(|((pixels, size), home)| {
-        let path = free_name(&home.join("Desktop"), name, &time());
-        pooled(|| write_png(pixels, size, &path))
-    });
-    if !saved {
-        eprintln!("budwood: warning: cannot save the screen on the desktop");
-        beep();
+/// Saves a picture of what `name` shows where macOS saves its own, which is on
+/// the desktop unless the user chose another place. Whether it could.
+fn save((pixels, size): Pixels, name: &str) -> bool {
+    let desktop = || Some(std::env::home_dir()?.join("Desktop"));
+    let Some(directory) = mac::screenshots().or_else(desktop) else {
+        return false;
+    };
+    let path = free_name(&directory, name, &time());
+    pooled(|| png(pixels, size)).is_some_and(|png| std::fs::write(path, png).is_ok())
+}
+
+/// Copies a picture, for other Mac apps to paste. Whether it could.
+fn copy((pixels, size): Pixels) -> bool {
+    unsafe extern "C" fn put(png: *mut c_void) {
+        // SAFETY: `copy` made it for this alone.
+        let png = unsafe { Box::from_raw(png.cast::<Vec<u8>>()) };
+        pooled(|| {
+            let data = send!(
+                class(c"NSData"),
+                c"dataWithBytes:length:",
+                png.as_ptr() => *const u8,
+                png.len() => usize;
+                Id
+            );
+            let board = send!(class(c"NSPasteboard"), c"generalPasteboard"; Id);
+            send!(board, c"clearContents"; i64);
+            send!(board, c"setData:forType:", data => Id, string(PNG) => Id; bool);
+        });
     }
-    saved
+    let png = pooled(|| png(pixels, size));
+    // The main thread has what is copied.
+    png.map(|png| soon(put, Box::into_raw(Box::new(png)).cast()))
+        .is_some()
 }
 
 /// Says that something cannot be done.
@@ -577,16 +611,14 @@ fn time() -> String {
     )
 }
 
-/// Writes `pixels`, red lowest, of a picture of `width` by `height` to a PNG
-/// at `path`. Whether it could.
-fn write_png(mut pixels: Vec<u32>, (width, height): (usize, usize), path: &Path) -> bool {
+/// The type of a PNG.
+const PNG: &CStr = c"public.png";
+
+/// The PNG of `pixels`, red lowest, of a picture of `width` by `height`.
+fn png(mut pixels: Vec<u32>, (width, height): (usize, usize)) -> Option<Vec<u8>> {
     /// `kCGImageAlphaNoneSkipLast`: the fourth byte means nothing.
     const NO_ALPHA: u32 = 5;
-    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
-        return false;
-    };
     assert_eq!(pixels.len(), width * height);
-    let url = send!(class(c"NSURL"), c"fileURLWithPath:", string(&path) => Id; Id);
     // SAFETY: a constant of the framework's.
     let space = unsafe { CGColorSpaceCreateWithName(kCGColorSpaceSRGB) };
     let data = pixels.as_mut_ptr().cast();
@@ -596,8 +628,10 @@ fn write_png(mut pixels: Vec<u32>, (width, height): (usize, usize), path: &Path)
         unsafe { CGBitmapContextCreate(data, width, height, 8, 4 * width, space, NO_ALPHA) };
     // SAFETY: a context, or null, which makes no image.
     let image = unsafe { CGBitmapContextCreateImage(context) };
-    // SAFETY: a URL, a type's name and no options.
-    let file = unsafe { CGImageDestinationCreateWithURL(url, string(c"public.png"), 1, null()) };
+    // It is let go of with the pool.
+    let made = send!(class(c"NSMutableData"), c"data"; Id);
+    // SAFETY: data to write to, a type's name and no options.
+    let file = unsafe { CGImageDestinationCreateWithData(made, string(PNG), 1, null()) };
     let written = !image.is_null() && !file.is_null() && {
         // SAFETY: both are there.
         unsafe { CGImageDestinationAddImage(file, image, null()) };
@@ -610,7 +644,10 @@ fn write_png(mut pixels: Vec<u32>, (width, height): (usize, usize), path: &Path)
             unsafe { super::CFRelease(object) };
         }
     }
-    written
+    let from = send!(made, c"bytes"; *const u8);
+    let len = send!(made, c"length"; usize);
+    // SAFETY: the data has so many bytes there, until the pool is drained.
+    written.then(|| unsafe { std::slice::from_raw_parts(from, len) }.to_vec())
 }
 
 #[cfg(test)]
@@ -649,15 +686,13 @@ mod tests {
         assert_eq!(time.len(), "2026-12-25 at 11.36.01".len());
         let first = free_name(&directory, "Android", &time);
         assert!(first.ends_with(format!("Android {time}.png")));
-        assert!(pooled(|| write_png(vec![0xff_00_00_ff; 6], (3, 2), &first)));
-        let png = std::fs::read(&first).unwrap();
+        let png = pooled(|| png(vec![0xff_00_00_ff; 6], (3, 2))).unwrap();
+        std::fs::write(&first, &png).unwrap();
         assert!(png.starts_with(b"\x89PNG"));
         // Its size.
         assert_eq!(png[16..24], [0, 0, 0, 3, 0, 0, 0, 2]);
         let second = free_name(&directory, "Android", &time);
         assert!(second.ends_with(format!("Android {time} (2).png")));
-        let nowhere = directory.join("none/a.png");
-        assert!(!pooled(|| write_png(vec![0], (1, 1), &nowhere)));
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

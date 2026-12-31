@@ -18,9 +18,9 @@ use super::case::{self, Case, Size};
 use super::controls::beep;
 use super::frame;
 use super::{
-    Ask, FULL_SIZE, Face, Frames, Id, Pixels, Rect, STYLE, Surface, after, blink, class, copy,
-    event, hear, image, is_deactivated, kCAGravityResizeAspect, listener, new_window, now,
-    objc_msgSend, observe, pooled, rate, sel_registerName, soon, string,
+    Ask, FULL_SIZE, Face, Frames, Id, Pixels, Rect, STYLE, Surface, after, class, copy, event,
+    hear, image, is_deactivated, kCAGravityResizeAspect, listener, new_window, now, objc_msgSend,
+    observe, pooled, rate, sel_registerName, soon, string,
 };
 use crate::apps::{Launcher, Manage, Task};
 use crate::bundle::{self, Setup};
@@ -646,12 +646,12 @@ pub(super) fn rotate() -> bool {
 }
 
 /// The name of the app whose window is used, and what copies what it shows,
-/// unless it shows nothing. None if no app's is used. The copy is not for the
-/// main thread, which the one that shows frames may wait for.
-pub(super) fn picture() -> Option<(String, impl FnOnce() -> Option<Pixels> + Send)> {
+/// unless it shows nothing, and its layer. None if no app's is used. The copy is
+/// not for the main thread, which the one that shows frames may wait for.
+pub(super) fn picture() -> Option<(String, impl FnOnce() -> (Option<Pixels>, Id) + Send)> {
     let app = in_use()?;
     let name = lock(&app.label).name.clone();
-    Some((name, move || app.picture()))
+    Some((name, move || (app.picture(), app.layer)))
 }
 
 /// Has all windows be of `size`, now and from now on.
@@ -1220,16 +1220,14 @@ impl App {
     /// The pixels and the size of what it shows, if that is anything. It blinks
     /// as a camera does.
     fn picture(&self) -> Option<Pixels> {
-        let pixels = pooled(|| {
+        pooled(|| {
             // The layer keeps what it shows, and nothing draws in that, until
             // it gets another.
             let _frames = lock(&self.frames);
             let shown = send!(self.layer, c"contents"; Id);
             let shows = !shown.is_null() && self.filled.load(Ordering::Relaxed);
             shows.then(|| copy(shown)).flatten()
-        })?;
-        blink(self.layer);
-        Some(pixels)
+        })
     }
 
     /// It shows something else, turned by `turn`: anything, if it `fills`.

@@ -15,6 +15,7 @@ use lx::binder::parcel::{Parcel, Reader};
 
 use crate::compositor::Display;
 use crate::displays::{Displays, FIRST_STACK, Named};
+use crate::dropped;
 use crate::installs;
 use crate::mouse::{Mouse, Pointer};
 use crate::permissions::{self, Permission};
@@ -41,6 +42,8 @@ const ON_TASK_STACK_CHANGED: u32 = 1;
 
 /// Android's service for the apps there are, its name, and its call.
 pub(crate) const PACKAGES: &str = "package";
+/// Android's service for what its apps do, which also sends broadcasts.
+pub(crate) const ACTIVITIES: &str = "activity";
 const PACKAGES_INTERFACE: &str = "android.content.pm.IPackageManager";
 const QUERY_INTENT_ACTIVITIES: u32 = 30;
 /// `MATCH_DIRECT_BOOT_AWARE` and `MATCH_DIRECT_BOOT_UNAWARE`: all there are,
@@ -485,6 +488,9 @@ pub trait Manage: std::fmt::Debug + Send + Sync {
     /// Asks what the app `package` asks to be let do.
     fn permissions(&self, package: String, on_permissions: OnPermissions);
 
+    /// Has apps find the files `names`, which were put in `Download`.
+    fn added(&self, _names: Vec<String>) {}
+
     /// Lets the app `package` do what the permissions `names` say, or no
     /// longer.
     fn permit(&self, package: String, names: Vec<String>, gives: bool, on_done: OnDone);
@@ -650,6 +656,13 @@ impl Manage for Apps {
             let composer = composer.ok_or_else(|| "Android has ended".to_owned());
             on_permissions(composer.and_then(|composer| permissions::of(composer, &package)));
         });
+    }
+
+    fn added(&self, names: Vec<String>) {
+        if let Some(composer) = self.composer.upgrade() {
+            // It waits for Android.
+            std::thread::spawn(move || dropped::tell(&composer, &names));
+        }
     }
 
     fn permit(&self, package: String, names: Vec<String>, gives: bool, on_done: OnDone) {

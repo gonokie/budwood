@@ -1022,6 +1022,7 @@ impl Client {
                     inputs.edit(edit);
                 }
             }
+            Message::Added { names } => apps.added(names),
             Message::Returned { number } => screen.take_back(number),
             // What only Android says.
             _ => {}
@@ -1132,6 +1133,10 @@ mod tests {
             } else {
                 Err("not there".into())
             });
+        }
+
+        fn added(&self, names: Vec<String>) {
+            self.note(format!("added {names:?}"));
         }
 
         fn permit(&self, package: String, names: Vec<String>, gives: bool, on_done: OnDone) {
@@ -1336,6 +1341,8 @@ mod tests {
             height: 30,
         });
         link.say(Message::Turns { does: false });
+        let names = vec!["a b.png".into()];
+        link.say(Message::Added { names });
         link.say(Message::MouseAt { x: 5, y: 6 });
         link.say(Message::MousePressed { x: 5, y: 6 });
         link.say(Message::MouseReleased {});
@@ -1366,6 +1373,7 @@ mod tests {
             "start 4 Main",
             "resize 4 (1, 30)",
             "turns 4 false",
+            r#"added ["a b.png"]"#,
             "mouse 4 At(5, 6)",
             "mouse 4 Pressed(5, 6)",
             "mouse 4 Released",

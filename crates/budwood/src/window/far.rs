@@ -235,6 +235,10 @@ impl Manage for Arc<Far> {
         });
     }
 
+    fn added(&self, names: Vec<String>) {
+        self.say(Message::Added { names });
+    }
+
     fn permit(&self, package: String, names: Vec<String>, gives: bool, on_done: OnDone) {
         self.ask(Waits::Permitted(on_done), |asked| Message::Permit {
             asked,

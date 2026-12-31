@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::channel;
 
+use lx::binder::host::OnReply;
 use lx::binder::parcel::Parcel;
 use lx::errno::Errno;
 use lx::fs::{Description, OpenFile};
@@ -65,6 +66,48 @@ fn command(arguments: &[&str], input: OpenFile, output: &Arc<Description>) -> Pa
     call
 }
 
+/// Has a service do what `arguments` say, with `input`, by a call that `ask`
+/// makes, and waits for what it says.
+fn say(
+    arguments: &[&str],
+    input: &Path,
+    ask: impl FnOnce(u32, Parcel, OnReply),
+) -> Result<String, String> {
+    let failed = |e: Errno| format!("budwood cannot ask Android: {e:?}");
+    let input = OpenFile::from_host_path(b"", input).map_err(failed)?;
+    let output = OpenFile::memfd(b"budwood", 0o600, 0).map_err(failed)?;
+    let output = Arc::new(Description::from(output));
+    let call = command(arguments, input, &output);
+    answer(&output, |on_reply| ask(SHELL_COMMAND, call, on_reply))
+}
+
+/// Has `ask` make a call, waits until it is done, and reads what the service
+/// wrote to `output`.
+fn answer(output: &Arc<Description>, ask: impl FnOnce(OnReply)) -> Result<String, String> {
+    let failed = |e: Errno| format!("budwood cannot ask Android: {e:?}");
+    let (tell, told) = channel();
+    ask(Box::new(move |reply: Option<(&[u8], &_)>| {
+        let _ = tell.send(reply.is_some());
+        Parcel::new()
+    }));
+    if told.recv() != Ok(true) {
+        return Err("Android does not answer".into());
+    }
+    let mut said = vec![0; LONGEST];
+    let output = output.host_or(Errno::EBADF).map_err(failed)?;
+    let len = output.pread(&mut said, 0).map_err(failed)?;
+    said.truncate(len);
+    Ok(String::from_utf8_lossy(&said).trim().to_owned())
+}
+
+/// Has Android's service for what apps do run a command, as `cmd activity`
+/// would, and waits for that.
+pub(crate) fn activity(composer: &Arc<Composer>, arguments: &[&str]) -> Result<String, String> {
+    say(arguments, NOTHING.as_ref(), |code, call, on_reply| {
+        composer.ask_activities(code, call, on_reply);
+    })
+}
+
 impl Packages {
     /// Runs a command, and waits for what it says of its success.
     fn run(&self, arguments: &[&str], input: &Path) -> Result<String, String> {
@@ -78,12 +121,9 @@ impl Packages {
 
     /// Runs a command, and waits for what it says.
     pub(crate) fn say(&self, arguments: &[&str], input: &Path) -> Result<String, String> {
-        let failed = |e: Errno| format!("budwood cannot ask Android: {e:?}");
-        let input = OpenFile::from_host_path(b"", input).map_err(failed)?;
-        let output = OpenFile::memfd(b"budwood", 0o600, 0).map_err(failed)?;
-        let output = Arc::new(Description::from(output));
-        let call = command(arguments, input, &output);
-        self.answer(SHELL_COMMAND, call, &output)
+        say(arguments, input, |code, call, on_reply| {
+            self.0.ask_packages(code, call, on_reply);
+        })
     }
 
     /// What the service tells of `package`, for people to read.
@@ -93,27 +133,9 @@ impl Packages {
         let output = Arc::new(Description::from(output));
         let mut call = Parcel::new();
         call.file(Arc::clone(&output)).i32(1).string(Some(package));
-        self.answer(DUMP, call, &output)
-    }
-
-    /// Makes the call, waits until it is done, and reads what it wrote to
-    /// `output`.
-    fn answer(&self, code: u32, call: Parcel, output: &Arc<Description>) -> Result<String, String> {
-        let failed = |e: Errno| format!("budwood cannot ask Android: {e:?}");
-        let (tell, told) = channel();
-        let on_reply = Box::new(move |reply: Option<(&[u8], &_)>| {
-            let _ = tell.send(reply.is_some());
-            Parcel::new()
-        });
-        self.0.ask_packages(code, call, on_reply);
-        if told.recv() != Ok(true) {
-            return Err("Android does not answer".into());
-        }
-        let mut said = vec![0; LONGEST];
-        let output = output.host_or(Errno::EBADF).map_err(failed)?;
-        let len = output.pread(&mut said, 0).map_err(failed)?;
-        said.truncate(len);
-        Ok(String::from_utf8_lossy(&said).trim().to_owned())
+        answer(&output, |on_reply| {
+            self.0.ask_packages(DUMP, call, on_reply);
+        })
     }
 
     fn write(&self, session: &str, place: usize, path: &str) -> Result<(), String> {

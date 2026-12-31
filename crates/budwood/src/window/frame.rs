@@ -8,6 +8,7 @@ use std::ffi::CStr;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::drops;
 use super::{
     DEACTIVATED, Id, Point, Rect, STYLE, TURNED, around, at_once, class, event, fit, objc_msgSend,
     sel_registerName, spin, string, turned, writing,
@@ -176,6 +177,7 @@ pub(super) fn screen(content: Id) -> Id {
     let screen = send!(writing::view_class(), c"new"; Id);
     send!(content, c"addSubview:", screen => Id; ());
     follow_mouse(screen);
+    drops::are_taken(screen);
     screen
 }
 

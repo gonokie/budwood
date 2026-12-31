@@ -632,6 +632,8 @@ struct State {
     heard: Option<u32>,
     /// And that for the apps there are.
     packages: Option<u32>,
+    /// And that for what they do.
+    activities: Option<u32>,
     /// And that which takes input.
     pointed: Option<u32>,
     /// Its service for power, until that is told to keep the screen on.
@@ -1163,6 +1165,13 @@ impl Composer {
             };
             expected::expect(&callbacks, apps::PACKAGES, Box::new(on_packages));
             let composer = Arc::downgrade(self);
+            let on_activities = move |service| {
+                if let Some(composer) = composer.upgrade() {
+                    lock(&composer.state).activities = Some(service);
+                }
+            };
+            expected::expect(&callbacks, apps::ACTIVITIES, Box::new(on_activities));
+            let composer = Arc::downgrade(self);
             let on_pointed = move |service| {
                 if let Some(composer) = composer.upgrade() {
                     lock(&composer.state).pointed = Some(service);
@@ -1242,6 +1251,12 @@ impl Composer {
     pub(crate) fn ask_packages(&self, code: u32, call: Parcel, on_reply: OnReply) {
         let packages = lock(&self.state).packages;
         self.ask(packages, code, call, on_reply);
+    }
+
+    /// As [`Composer::ask_tasks`], of the service for what apps do.
+    pub(crate) fn ask_activities(&self, code: u32, call: Parcel, on_reply: OnReply) {
+        let activities = lock(&self.state).activities;
+        self.ask(activities, code, call, on_reply);
     }
 
     fn ask(&self, service: Option<u32>, code: u32, call: Parcel, on_reply: OnReply) {

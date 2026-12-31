@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::host::HostService;
+use super::host::{HostService, Objects};
 use super::objects::{BINDER_TYPE_BINDER, BINDER_TYPE_FD, BINDER_TYPE_HANDLE};
 use crate::fs::Description;
 
@@ -38,7 +38,34 @@ pub struct Parcel {
     /// The one-way calls a reply asks the runtime to send after it: to
     /// which handle, with which code and parcel.
     calls: Vec<(u32, u32, Parcel)>,
+    /// What the runtime is to ask before this call is answered.
+    first: Option<Box<First>>,
 }
+
+/// A call to make before another is answered: to which handle, with which code
+/// and parcel, and what makes the answer of the reply.
+#[derive(Clone)]
+pub(super) struct First {
+    pub(super) handle: u32,
+    pub(super) code: u32,
+    pub(super) parcel: Parcel,
+    pub(super) then: Then,
+}
+
+impl std::fmt::Debug for First {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("First")
+            .field("handle", &self.handle)
+            .field("code", &self.code)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What makes a service's answer of the reply to what it asked first, or of
+/// none if that failed. It runs as [`HostService::call`] does.
+///
+/// [`HostService::call`]: super::host::HostService::call
+pub type Then = Arc<dyn Fn(Option<(&[u8], &Objects)>) -> Result<Parcel, i32> + Send + Sync>;
 
 impl Parcel {
     /// An empty parcel.
@@ -79,6 +106,27 @@ impl Parcel {
     pub fn then_call(&mut self, handle: u32, code: u32, data: Self) -> &mut Self {
         self.calls.push((handle, code, data));
         self
+    }
+
+    /// Has the runtime make call `code` with `parcel` to its handle `handle`,
+    /// one the call sent it, and answer with what `then` makes of the reply: in
+    /// place of this answer, which is dropped. The caller waits.
+    pub fn ask_first(handle: u32, code: u32, parcel: Self, then: Then) -> Self {
+        let first = First {
+            handle,
+            code,
+            parcel,
+            then,
+        };
+        Self {
+            first: Some(Box::new(first)),
+            ..Self::default()
+        }
+    }
+
+    /// What is to be asked before this is answered.
+    pub(super) fn take_first(&mut self) -> Option<Box<First>> {
+        self.first.take()
     }
 
     /// The handles a reply asks the runtime to keep.

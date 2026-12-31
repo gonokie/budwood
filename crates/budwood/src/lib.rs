@@ -17,6 +17,7 @@ pub mod bpfloader;
 pub mod bundle;
 mod capture;
 pub mod cli;
+pub mod codec;
 pub mod compositor;
 pub mod connectivity;
 pub mod core_audio;

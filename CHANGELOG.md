@@ -9,6 +9,11 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
 
 ### Changed
 
+- The Mac's own video decoder decodes H.264 and HEVC for Android's apps, which
+  Android did on the CPU. A video of 4K at 60 frames a second no longer drops
+  any, and takes about a fifth of the CPU time it did. What the Mac cannot decode,
+  and VP9 and AV1, Android still does
+  ([#593](https://github.com/gonokie/budwood/issues/593)).
 - The Mac's GPU draws what is on the display while a video is, from the
   decoder's own memory. Videos are scaled smoothly, and one of 1080p at 60 frames
   a second takes half the CPU time it did

@@ -41,7 +41,7 @@ const MAX_COUNT: i32 = 64;
 
 /// An `AllocationError`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Error {
+pub(crate) enum Error {
     BadDescriptor = 0,
     NoResources = 1,
     Unsupported = 2,
@@ -61,7 +61,7 @@ impl From<Refusal> for Error {
 pub struct Allocator;
 
 /// A new buffer as `asked`, with a number no other has, and its file.
-fn buffer(asked: Descriptor) -> Result<(Buffer, OpenFile), Error> {
+pub(crate) fn buffer(asked: Descriptor) -> Result<(Buffer, OpenFile), Error> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let buffer = Buffer::new(NEXT.fetch_add(1, Ordering::Relaxed), asked)?;
     let file = buffer_file(&buffer).map_err(|_| Error::NoResources)?;

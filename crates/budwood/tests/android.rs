@@ -684,27 +684,29 @@ fn servicemanager_serves_the_service_tool() {
     // budwood's own services register as soon as servicemanager runs.
     assert_eq!(
         r.stdout,
-        "Found 17 services:\n\
+        "Found 18 services:\n\
          0\tSurfaceFlinger: [android.ui.ISurfaceComposer]\n\
          1\tSurfaceFlingerAIDL: [android.gui.ISurfaceComposer]\n\
          2\tandroid.hardware.graphics.allocator.IAllocator/default: \
          [android.hardware.graphics.allocator.IAllocator]\n\
          3\tandroid.hardware.health.IHealth/default: [android.hardware.health.IHealth]\n\
-         4\tandroid.hardware.power.IPower/default: [android.hardware.power.IPower]\n\
-         5\tandroid.service.gatekeeper.IGateKeeperService: \
+         4\tandroid.hardware.media.c2.IComponentStore/default: \
+         [android.hardware.media.c2.IComponentStore]\n\
+         5\tandroid.hardware.power.IPower/default: [android.hardware.power.IPower]\n\
+         6\tandroid.service.gatekeeper.IGateKeeperService: \
          [android.service.gatekeeper.IGateKeeperService]\n\
-         6\tandroid.system.suspend.ISystemSuspend/default: [android.system.suspend.ISystemSuspend]\n\
-         7\tapexservice: [android.apex.IApexService]\n\
-         8\tdnsresolver: [android.net.IDnsResolver]\n\
-         9\tmanager: [android.os.IServiceManager]\n\
-         10\tmedia.audio_flinger: [android.media.IAudioFlingerService]\n\
-         11\tmedia.audio_policy: [android.media.IAudioPolicyService]\n\
-         12\tnetd: [android.net.INetd]\n\
-         13\tstoraged: [android.os.IStoraged]\n\
-         14\tsuspend_control: [android.system.suspend.ISuspendControlService]\n\
-         15\tsuspend_control_internal: \
+         7\tandroid.system.suspend.ISystemSuspend/default: [android.system.suspend.ISystemSuspend]\n\
+         8\tapexservice: [android.apex.IApexService]\n\
+         9\tdnsresolver: [android.net.IDnsResolver]\n\
+         10\tmanager: [android.os.IServiceManager]\n\
+         11\tmedia.audio_flinger: [android.media.IAudioFlingerService]\n\
+         12\tmedia.audio_policy: [android.media.IAudioPolicyService]\n\
+         13\tnetd: [android.net.INetd]\n\
+         14\tstoraged: [android.os.IStoraged]\n\
+         15\tsuspend_control: [android.system.suspend.ISuspendControlService]\n\
+         16\tsuspend_control_internal: \
          [android.system.suspend.internal.ISuspendControlServiceInternal]\n\
-         16\tvold: [android.os.IVold]\n\
+         17\tvold: [android.os.IVold]\n\
          Service manager: found\ntrue\n"
     );
 }

@@ -24,6 +24,14 @@ pub(crate) fn words(words: &[i32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
+/// The bytes that `hex` has.
+pub(crate) fn bytes(hex: &str) -> Vec<u8> {
+    let digit = |c: u8| (c as char).to_digit(16).expect("hex");
+    let two = hex.as_bytes().as_chunks::<2>().0.iter();
+    two.map(|&[high, low]| u8::try_from(digit(high) << 4 | digit(low)).expect("a byte"))
+        .collect()
+}
+
 /// A directory of a test's own, which is removed after.
 pub(crate) struct TempDir(PathBuf);
 

@@ -145,7 +145,19 @@ struct Client {
     touched: AtomicBool,
     /// The package of its app, once that has started.
     package: OnceLock<String>,
+    signs: Signs,
 }
+
+/// How the user of an app that joined signs in on the Mac.
+#[derive(Debug, Clone)]
+struct Signs {
+    link: Link,
+    /// The page where they do now, and the scheme of the link it leads back to.
+    at: Arc<Mutex<Option<(String, String)>>>,
+}
+
+/// The one of the app that was pressed last.
+static PRESSED: Mutex<Option<Signs>> = Mutex::new(None);
 
 #[derive(Debug, Default)]
 struct State {
@@ -301,6 +313,20 @@ pub(crate) fn notice(package: &str, message: &Message) {
     if let Some(serving) = SERVING.get() {
         serving.notice(package, message);
     }
+}
+
+/// Has the user of the app that was pressed last sign in at the page `link` on
+/// the Mac, which leads back to a link with `scheme`. Whether one may.
+pub(crate) fn sign_in(link: &str, scheme: &str) -> bool {
+    let Some(signs) = lock(&PRESSED).clone() else {
+        return false;
+    };
+    *lock(&signs.at) = Some((link.to_owned(), scheme.to_owned()));
+    signs.link.say(Message::SignIn {
+        link: link.into(),
+        scheme: scheme.into(),
+    });
+    true
 }
 
 /// The first display's screen: nobody sees it.
@@ -467,6 +493,10 @@ impl Serving {
             covered: AtomicBool::new(false),
             touched: AtomicBool::new(false),
             package: OnceLock::new(),
+            signs: Signs {
+                link: link.clone(),
+                at: Arc::default(),
+            },
         });
         {
             let mut state = lock(&self.state);
@@ -620,6 +650,24 @@ impl Client {
         let _ = self.shown.set((id, screen));
     }
 
+    /// Its user signed in, which led back to `link`, or could not on the Mac.
+    fn signed(&self, link: Option<String>, id: i64, apps: &dyn Manage) {
+        // What it did not ask for is not the app's to get.
+        let Some((page, scheme)) = lock(&self.signs.at).take() else {
+            return;
+        };
+        match (link, self.package.get()) {
+            (Some(link), Some(package)) if web::has_scheme(&link, &scheme) => {
+                apps.view(id, package, &link);
+            }
+            (Some(_), _) => {}
+            (None, _) => {
+                web::let_stay(&page);
+                apps.view(id, web::BROWSER, &page);
+            }
+        }
+    }
+
     /// Does what `message` says to display `id`, its own.
     fn act(&self, message: Message, id: i64, screen: &Lender, apps: &dyn Manage) {
         let Some(inputs) = input::beside(id) else {
@@ -628,6 +676,7 @@ impl Client {
         let link = self.link.clone();
         if is_press(&message, &self.touched) {
             web::pressed();
+            *lock(&PRESSED) = Some(self.signs.clone());
         }
         match message {
             Message::Start {
@@ -649,6 +698,7 @@ impl Client {
                 let on_use = move |known| link.say(Message::Used { asked, known });
                 apps.is_used(id, Box::new(on_use));
             }
+            Message::Signed { link } => self.signed(link, id, apps),
             Message::Clicked { key } => {
                 if let Ok(number) = i32::try_from(id) {
                     notices::open(&key, number);
@@ -737,6 +787,10 @@ mod tests {
         fn start(&self, id: i64, launcher: &Launcher, on_start: OnStart) {
             self.note(format!("start {id} {}", launcher.class));
             on_start(true);
+        }
+
+        fn view(&self, id: i64, package: &str, link: &str) {
+            self.note(format!("view {id} {package} {link}"));
         }
 
         fn turns(&self, id: i64, does: bool) {
@@ -1051,6 +1105,58 @@ mod tests {
         serving.notice("a.c", &gone("another's"));
         serving.notice("a.b", &gone("its"));
         assert_eq!(heard.next(), Some(gone("its")));
+        drop(heard);
+        drop(link);
+        wait_for_apps(&serving, 0);
+    }
+
+    #[test]
+    fn who_signs_in_on_the_mac_gets_back_to_the_app() {
+        let _display = lock(&DISPLAY);
+        let (serving, notes) = serving();
+        input::prepare(&Inputs::new(10, 10));
+        let (link, mut heard, _port) = join(&serving, "signs");
+        heard.next();
+        link.say(Message::Open {
+            width: 10,
+            height: 20,
+            dpi: 320,
+            hertz: 60,
+        });
+        link.say(Message::Start {
+            asked: 1,
+            package: "a.b".into(),
+            class: "Main".into(),
+        });
+        heard.next();
+        link.say(Message::MousePressed { x: 1, y: 1 });
+        let mut signs = |back: Option<&str>| {
+            // So that what was said before was heard.
+            link.say(Message::IsUsed { asked: 2 });
+            heard.next();
+            lock(&notes).clear();
+            assert!(sign_in("https://page", "app"));
+            let asks = Message::SignIn {
+                link: "https://page".into(),
+                scheme: "app".into(),
+            };
+            assert_eq!(heard.next(), Some(asks));
+            let signed = Message::Signed {
+                link: back.map(Into::into),
+            };
+            // The second is one that nothing asked for.
+            link.say(signed.clone());
+            link.say(signed);
+            link.say(Message::IsUsed { asked: 3 });
+            heard.next();
+            lock(&notes).clone()
+        };
+        assert_eq!(signs(Some("app:/done")), ["view 4 a.b app:/done"]);
+        assert_eq!(signs(Some("other:/done")), [""; 0]);
+        let stays = format!("view 4 {} https://page", web::BROWSER);
+        assert_eq!(signs(None), [stays]);
+        *lock(&PRESSED) = None;
+        assert!(!sign_in("https://page", "app"), "nobody pressed");
         drop(heard);
         drop(link);
         wait_for_apps(&serving, 0);

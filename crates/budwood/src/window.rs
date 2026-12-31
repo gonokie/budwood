@@ -178,6 +178,7 @@ mod frame;
 pub(crate) mod gpu;
 mod lender;
 mod notify;
+mod place;
 mod signs;
 mod spin;
 mod writing;

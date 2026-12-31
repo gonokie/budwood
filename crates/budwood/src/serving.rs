@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use crate::apps::{Launcher, Manage};
 use crate::bundle::Setup;
 use crate::compositor::{Display, HEADLESS};
+use crate::gnss::{self, Position};
 use crate::input::{self, Button, Input, Inputs};
 use crate::layout::Layout;
 use crate::link::{Link, Message, PROTOCOL, talk};
@@ -169,6 +170,11 @@ struct State {
     lit: bool,
     /// Whether a text field has the keyboard.
     writes: bool,
+    /// Whether Android wants to know where the Mac is, the app that asks macOS,
+    /// and the one that was used last.
+    wants_place: bool,
+    finds: Option<Arc<Client>>,
+    used: Option<Arc<Client>>,
     /// Whether it ends, and why if it could not go on.
     leaves: bool,
     failed: Option<String>,
@@ -317,6 +323,14 @@ pub(crate) fn notice(package: &str, message: &Message) {
     }
 }
 
+/// Has the app that is used ask macOS where the Mac is, or no longer. It says so
+/// by its messages.
+pub(crate) fn locate(wanted: bool) {
+    if let Some(serving) = SERVING.get() {
+        serving.locate(wanted);
+    }
+}
+
 /// Has the user of the app that was pressed last sign in at the page `link` on
 /// the Mac, which leads back to a link with `scheme`. Whether one may.
 pub(crate) fn sign_in(link: &str, scheme: &str) -> bool {
@@ -403,6 +417,48 @@ impl Serving {
                 client.link.say(message.clone());
             }
         }
+    }
+
+    fn locate(&self, wanted: bool) {
+        let mut state = lock(&self.state);
+        state.wants_place = wanted;
+        if !wanted && let Some(found) = state.finds.take() {
+            found.link.say(Message::Locate { wanted: false });
+        }
+        state.find();
+    }
+
+    /// `client` is used now, not another.
+    fn is_used(&self, client: &Arc<Client>) {
+        let mut state = lock(&self.state);
+        state.used = Some(Arc::clone(client));
+        state.find();
+    }
+
+    /// Whether `message` says where the Mac is. Only the app that was asked is
+    /// heard.
+    fn is_place(&self, client: &Arc<Client>, message: &Message) -> bool {
+        let &Message::Located {
+            at,
+            within,
+            height,
+            speed,
+            course,
+        } = message
+        else {
+            return false;
+        };
+        let asked = lock(&self.state).finds.clone();
+        if asked.is_some_and(|asked| Arc::ptr_eq(&asked, client)) {
+            gnss::found(Position {
+                at,
+                within,
+                height,
+                speed,
+                course,
+            });
+        }
+        true
     }
 
     fn fail(&self, why: &str) {
@@ -549,7 +605,12 @@ impl Serving {
                 }
             } else if self.is_elsewhere(&client, &message) {
                 // The other shows it.
+            } else if self.is_place(&client, &message) {
+                // Android's receiver has it.
             } else if let Some(apps) = self.apps.get() {
+                if message == (Message::Focus { here: true }) {
+                    self.is_used(&client);
+                }
                 client.take(message, apps.as_ref(), &self.opening);
             }
         }
@@ -561,7 +622,7 @@ impl Serving {
             apps.close(*id);
         }
         let mut state = lock(&self.state);
-        state.clients.retain(|other| !Arc::ptr_eq(other, &client));
+        state.leave(&client);
         self.changed.notify_all();
     }
 }
@@ -598,6 +659,29 @@ fn is_press(message: &Message, touched: &AtomicBool) -> bool {
         Message::Key { down, .. } | Message::Button { down, .. } => down,
         Message::MousePressed { .. } => true,
         _ => false,
+    }
+}
+
+impl State {
+    /// Has the app that is used ask where the Mac is, if one is to and none does.
+    /// Another that is used meanwhile does not: macOS would ask the user for it.
+    fn find(&mut self) {
+        if self.wants_place
+            && self.finds.is_none()
+            && let Some(used) = &self.used
+        {
+            used.link.say(Message::Locate { wanted: true });
+            self.finds = Some(Arc::clone(used));
+        }
+    }
+
+    /// `client` has gone.
+    fn leave(&mut self, client: &Arc<Client>) {
+        let is_other = |other: &Arc<Client>| !Arc::ptr_eq(other, client);
+        self.clients.retain(is_other);
+        self.used = self.used.take().filter(is_other);
+        self.finds = self.finds.take().filter(is_other);
+        self.find();
     }
 }
 
@@ -1150,6 +1234,60 @@ mod tests {
         assert_eq!(heard.next(), Some(gone("its")));
         drop(heard);
         drop(link);
+        wait_for_apps(&serving, 0);
+    }
+
+    #[test]
+    fn the_app_that_is_used_asks_where_the_mac_is() {
+        let _display = lock(&DISPLAY);
+        let (serving, _notes) = serving();
+        input::prepare(&Inputs::new(10, 10));
+        let (one, mut hears_one, _port) = join(&serving, "place-one");
+        let (other, mut hears_other, _other_port) = join(&serving, "place-other");
+        hears_one.next();
+        hears_other.next();
+        let used = |link: &Link, count| {
+            link.say(Message::Focus { here: true });
+            let limit = Instant::now() + Duration::from_secs(5);
+            let is = || {
+                let state = lock(&serving.state);
+                let used = state.used.as_ref();
+                used.is_some_and(|used| Arc::ptr_eq(used, &state.clients[count]))
+            };
+            while !is() {
+                assert!(Instant::now() < limit, "it takes too long");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        // None is used yet.
+        serving.locate(true);
+        assert!(lock(&serving.state).finds.is_none());
+        used(&one, 0);
+        assert_eq!(hears_one.next(), Some(Message::Locate { wanted: true }));
+        // The other hears nothing of it until it is asked anew.
+        used(&other, 1);
+        serving.locate(false);
+        assert_eq!(hears_one.next(), Some(Message::Locate { wanted: false }));
+        serving.locate(true);
+        assert_eq!(hears_other.next(), Some(Message::Locate { wanted: true }));
+        let clients = lock(&serving.state).clients.clone();
+        let place = Message::Located {
+            at: (1, 2),
+            within: 3,
+            height: None,
+            speed: None,
+            course: None,
+        };
+        assert!(serving.is_place(&clients[0], &place) && serving.is_place(&clients[1], &place));
+        assert!(!serving.is_place(&clients[1], &Message::Front {}));
+        drop(clients);
+        // One that goes asks no more.
+        drop(hears_other);
+        drop(other);
+        wait_for_apps(&serving, 1);
+        assert!(lock(&serving.state).finds.is_none());
+        drop(hears_one);
+        drop(one);
         wait_for_apps(&serving, 0);
     }
 

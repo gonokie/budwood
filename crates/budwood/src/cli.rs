@@ -8,6 +8,7 @@ use lx::layout::{HOST_PAGE_SIZE, RAM_MAX_SIZE};
 
 use lx::fs::SocketType;
 
+use crate::gnss::Position;
 use crate::machine::{Config, InitSocket};
 
 /// The most guest RAM without asking for more. Guest RAM and windows on
@@ -68,6 +69,10 @@ Options:
                        As --network, and let programs reach this address of
                        the Mac itself, such as 127.0.0.1:8080. May be given
                        again for others
+      --location <LATITUDE,LONGITUDE>
+                       Tell Android that it is there, such as 48.8584,2.2945,
+                       and not ask macOS where the Mac is. Only an app that
+                       --app opens can ask macOS
       --prepare <DIR>  Make an Android root at DIR, for --root. Android's
                        image, of 811 MB, is downloaded from Google, whose
                        terms have to be accepted with --accept-terms, unless
@@ -98,6 +103,8 @@ pub enum Command {
         /// The rate of the Mac's screen, if this is to run Android for the apps
         /// that join it.
         serves: Option<u16>,
+        /// Where Android is told that it is, if not where macOS says.
+        location: Option<Position>,
         /// Whether the network was turned off, and so stays off for Android.
         offline: bool,
         /// Whether no program was given, and so Android starts.
@@ -151,6 +158,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
     let mut app = None;
     let mut offline = false;
     let mut serves = None;
+    let mut location = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(Command::Help),
@@ -205,19 +213,30 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
                 config.network = None;
                 offline = true;
             }
+            Some("--location") => {
+                let value = args.next().ok_or("--location needs a value")?;
+                let position = value.to_str().and_then(Position::parse);
+                location = Some(position.ok_or_else(|| {
+                    format!("invalid --location value {}", value.to_string_lossy())
+                })?);
+            }
             Some("--vulkan") => {
                 vulkan = Some(PathBuf::from(args.next().ok_or("--vulkan needs a value")?));
             }
             Some("--") => {
                 let program = args.next().ok_or("missing program")?;
-                let options = (root, sockets, vulkan, window, app, offline, serves);
+                let options = (
+                    root, sockets, vulkan, window, app, offline, serves, location,
+                );
                 return Ok(run(config, options, program, args));
             }
             Some(option) if option.starts_with('-') => {
                 return Err(format!("unknown option {option}"));
             }
             _ => {
-                let options = (root, sockets, vulkan, window, app, offline, serves);
+                let options = (
+                    root, sockets, vulkan, window, app, offline, serves, location,
+                );
                 return Ok(run(config, options, arg, args));
             }
         }
@@ -234,7 +253,9 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
             sockets.push(socket);
         }
     }
-    let options = (root, sockets, vulkan, window, app, offline, serves);
+    let options = (
+        root, sockets, vulkan, window, app, offline, serves, location,
+    );
     let zygote = ZYGOTE.iter().map(OsString::from);
     let mut command = run(config, options, "/system/bin/app_process64".into(), zygote);
     if let Command::Run { boots, .. } = &mut command {
@@ -286,11 +307,12 @@ type Options = (
     Option<String>,
     bool,
     Option<u16>,
+    Option<Position>,
 );
 
 fn run(
     config: Config,
-    (root, sockets, vulkan, window, app, offline, serves): Options,
+    (root, sockets, vulkan, window, app, offline, serves, location): Options,
     program: OsString,
     rest: impl Iterator<Item = OsString>,
 ) -> Command {
@@ -304,6 +326,7 @@ fn run(
         app,
         offline,
         serves,
+        location,
         boots: false,
         program,
         args,
@@ -497,6 +520,7 @@ mod tests {
             app,
             offline,
             serves: None,
+            location: None,
             boots,
             program,
             args,
@@ -561,6 +585,24 @@ mod tests {
         }
         let error = Err("--network-allow needs a value".into());
         assert_eq!(parse_strs(&[allow]), error);
+    }
+
+    #[test]
+    fn a_location_may_be_given() {
+        let parsed = parse_strs(&["--location", "1.5,-2", "p"]);
+        let Ok(Command::Run { location, .. }) = parsed else {
+            panic!("expected Run");
+        };
+        assert_eq!(location, Position::parse("1.5,-2"));
+        for (args, why) in [
+            (&["--location"][..], "--location needs a value"),
+            (
+                &["--location", "here", "p"],
+                "invalid --location value here",
+            ),
+        ] {
+            assert_eq!(parse_strs(args), Err(why.into()));
+        }
     }
 
     #[test]

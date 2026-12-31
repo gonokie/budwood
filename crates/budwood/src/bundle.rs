@@ -110,6 +110,11 @@ pub(crate) fn identifier(package: &str) -> String {
     format!("{IDENTIFIER}{}", package.replace('_', "-"))
 }
 
+/// What macOS shows as it asks the user whether the app may know where the Mac
+/// is.
+const LOCATION: &str = "The Android app asks where you are. Android asks you too, and keeps \
+                        your choice for each of its apps.";
+
 fn info(name: &str, package: &str, has_icon: bool) -> String {
     let name = escape(name);
     let identifier = identifier(package);
@@ -143,7 +148,11 @@ fn info(name: &str, package: &str, has_icon: bool) -> String {
     <key>CFBundleVersion</key>
     <string>{number}</string>
     <key>NSHighResolutionCapable</key>
-    <true/>{icon}
+    <true/>
+    <key>NSLocationUsageDescription</key>
+    <string>{LOCATION}</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>{LOCATION}</string>{icon}
 </dict>
 </plist>
 "#

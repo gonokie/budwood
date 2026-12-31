@@ -210,6 +210,15 @@ messages! {
     /// The answer to `SignIn`: the link the page led back to, or nothing if
     /// macOS cannot open it. One who does not sign in gives no answer.
     46 Signed(link: Option<String>);
+    /// The Mac is there, as `Position` has it: where, how far off that may be,
+    /// how high, and how fast it moves and where to.
+    51 Located(
+        at: (i32, i32),
+        within: u32,
+        height: Option<(i32, u32)>,
+        speed: Option<u32>,
+        course: Option<u32>
+    );
 
     // Android's.
 
@@ -255,6 +264,8 @@ messages! {
     47 SignIn(link: String, scheme: String);
     /// The app's window is to come to the front: it was opened again.
     48 Front();
+    /// Whether Android wants to know where the Mac is, for this app.
+    50 Locate(wanted: bool);
     /// The answer to `Start` if the app is open in another process, with this
     /// ID, which shows it. This one is to end.
     49 Elsewhere(pid: u32);

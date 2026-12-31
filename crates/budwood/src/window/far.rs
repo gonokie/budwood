@@ -15,12 +15,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::{LIT, Surface, app, notify, signs};
+use super::{LIT, Surface, app, notify, place, signs};
 use crate::apps::{
     Launcher, Manage, OnDone, OnInstall, OnLauncher, OnPermissions, OnStart, OnTask, OnUse, Task,
 };
 use crate::bundle::Setup;
 use crate::compositor::Display;
+use crate::gnss::Position;
 use crate::input::{Button, CAPS_LOCK, FIRST, Input};
 use crate::layout::Layout;
 use crate::link::{Link, Message, PROTOCOL, talk};
@@ -119,6 +120,24 @@ impl Far {
     /// have them do so.
     pub(super) fn signed(&self, link: Option<String>) {
         self.say(Message::Signed { link });
+    }
+
+    /// The Mac is at `position`.
+    pub(super) fn located(&self, position: Position) {
+        let Position {
+            at,
+            within,
+            height,
+            speed,
+            course,
+        } = position;
+        self.say(Message::Located {
+            at,
+            within,
+            height,
+            speed,
+            course,
+        });
     }
 
     fn answered(&self, asked: u32) -> Option<Waits> {
@@ -423,6 +442,7 @@ impl Shows {
                 quiet,
             } => notify::show(key, title, text, quiet),
             Message::Unnoticed { key } => notify::hide(&key),
+            Message::Locate { wanted } => place::want(wanted),
             Message::SignIn { link, scheme } => signs::begin(&link, &scheme),
             Message::Lent { number, first } => {
                 if first {

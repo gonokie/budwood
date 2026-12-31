@@ -55,7 +55,7 @@ fn write(text: &Text) {
 }
 
 /// The text of `written`, an `NSString` or an `NSAttributedString`.
-fn read(written: Id) -> String {
+pub(super) fn read(written: Id) -> String {
     let styled = class(c"NSAttributedString");
     let written = if send!(written, c"isKindOfClass:", styled => Id; bool) {
         send!(written, c"string"; Id)
@@ -245,6 +245,14 @@ pub(super) fn end(view: Id) {
     send!(send!(view, c"inputContext"; Id), c"discardMarkedText"; ());
     // SAFETY: it uses neither.
     unsafe { finish(null_mut(), null_mut()) };
+}
+
+/// Pastes `text` in the view that has the keyboard, after what is begun there.
+pub(super) fn paste(view: Id, text: String) {
+    if !lock(&BEGUN).is_empty() {
+        end(view);
+    }
+    write(&Text::Done(text));
 }
 
 /// Whether an input method takes `event`, a key that is pressed in `view`.

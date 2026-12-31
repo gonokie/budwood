@@ -73,6 +73,10 @@ starts, which is not seen itself. Closing the window quits the app.
   macOS both ask you, as for the place. A phone's cameras stand upright, so apps
   see the middle of the Mac's wide picture. For others, `--camera picture.png` has
   Android's cameras see that picture.
+- **Copy and paste** are in the Edit menu, with the Mac's usual keys. What apps copy
+  is on the Mac's clipboard, if it is text. Paste writes the Mac's text into the
+  text field, and Android's own clipboard, which apps can read, never has it. So
+  use Command-V: Paste in an app's own menu has only what apps copied.
 - **Game controllers** that are connected to the Mac, up to four, are Android's
   too: their sticks, triggers and buttons, but for the Home button, which is
   macOS's. The app that is used has them. They do not rumble yet.
@@ -141,6 +145,7 @@ have all of these:
 | Open App in New Window: the app in front, by itself | Command-N |
 | Make Mac App, of the app whose window is in front | |
 | Save Screen, or an app's, where macOS saves its screenshots | Command-S |
+| Cut, Copy, Paste, Select All | Command-X, Command-C, Command-V, Command-A |
 | Copy Screen, or an app's, to paste in a Mac app | Shift-Command-C |
 | Show Frame: the phone, or the screen alone | Command-B |
 | Minimize | Command-M |

@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use crate::apps::{Launcher, Manage};
 use crate::bundle::Setup;
 use crate::camera;
+use crate::clipboard::Copied;
 use crate::compositor::{Display, HEADLESS};
 use crate::gamepad::Pad;
 use crate::gnss::{self, Position};
@@ -36,11 +37,11 @@ use crate::notices;
 use crate::permissions::Permission;
 use crate::port::Right;
 use crate::scene::{Frame, Screen};
-use crate::text::Text;
+use crate::text::{Edit, Text};
 use crate::turn::Turn;
 use crate::web;
-use crate::window::Lender;
 use crate::window::film::Sheet;
+use crate::window::{self, Lender};
 
 /// How long Android runs on with no app: another opens at once meanwhile.
 const IDLE: Duration = Duration::from_secs(30);
@@ -334,6 +335,16 @@ pub(crate) fn notice(package: &str, message: &Message) {
     }
 }
 
+/// Has the Mac's clipboard get what an app `copied`: by the app that is used, if
+/// this runs Android for others.
+pub(crate) fn copied(copied: Copied) {
+    let Some(serving) = SERVING.get() else {
+        window::put(copied);
+        return;
+    };
+    serving.copied(copied);
+}
+
 /// Has the app that is used film with the Mac's camera, or no longer. Its
 /// pictures go to `camera.rs`.
 pub(crate) fn film(wanted: bool) {
@@ -459,6 +470,12 @@ impl Serving {
             found.link.say(Message::Locate { wanted: false });
         }
         state.find();
+    }
+
+    fn copied(&self, Copied { text, hidden }: Copied) {
+        if let Some(used) = &lock(&self.state).used {
+            used.link.say(Message::Copied { text, hidden });
+        }
     }
 
     fn film(&self, wanted: bool) {
@@ -1000,6 +1017,11 @@ impl Client {
             Message::Composing { text } => inputs.write(&Text::Composing(text)),
             Message::Looks { zone, dark } => inputs.looks(Looks { zone, dark }),
             Message::Done { text } => inputs.write(&Text::Done(text)),
+            Message::Edit { which } => {
+                if let Some(&edit) = Edit::ALL.get(usize::from(which)) {
+                    inputs.edit(edit);
+                }
+            }
             Message::Returned { number } => screen.take_back(number),
             // What only Android says.
             _ => {}
@@ -1478,6 +1500,35 @@ mod tests {
         wait_for_apps(&serving, 0);
         let says = format!("{:?}", inputs.pads()[1]);
         assert!(says.contains("down: {}"), "{says}");
+    }
+
+    #[test]
+    fn the_app_that_is_used_gets_what_is_copied() {
+        let _display = lock(&DISPLAY);
+        let (serving, _notes) = serving();
+        input::prepare(&Inputs::new(10, 10));
+        let copied = || Copied {
+            text: "a".into(),
+            hidden: true,
+        };
+        let (link, mut heard, _port) = join(&serving, "copied");
+        heard.next();
+        serving.copied(copied());
+        link.say(Message::Focus { here: true });
+        while lock(&serving.state).used.is_none() {
+            std::thread::yield_now();
+        }
+        serving.copied(copied());
+        serving.record(true);
+        let text = "a".into();
+        let hidden = true;
+        assert_eq!(heard.next(), Some(Message::Copied { text, hidden }));
+        // Not what was copied before it was used.
+        assert_eq!(heard.next(), Some(Message::Listen { wanted: true }));
+        drop(heard);
+        drop(link);
+        wait_for_apps(&serving, 0);
+        serving.copied(copied());
     }
 
     #[test]

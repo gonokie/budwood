@@ -29,7 +29,7 @@ use lx::kernel::Kernel;
 use crate::gamepad::{Pad, Pads};
 use crate::layout::{self, Layout};
 use crate::mac::{self, Looks};
-use crate::text::{self, Text};
+use crate::text::{self, Edit, Text};
 
 /// Where Android looks for input devices.
 pub const DIRECTORY: &str = "/dev/input";
@@ -266,6 +266,9 @@ pub trait Input: std::fmt::Debug + Send + Sync {
     /// has.
     fn write(&self, text: &Text);
 
+    /// The user chose this in the Edit menu.
+    fn edit(&self, edit: Edit);
+
     /// The finger touches `x`, `y`, or moves there, and no other does.
     fn touch(&self, x: i32, y: i32) {
         self.fingers([Some((x, y)), None]);
@@ -330,6 +333,8 @@ struct Touch {
 
 /// The Mac's code of Caps Lock.
 pub(crate) const CAPS_LOCK: u16 = 57;
+/// `KEY_LEFTCTRL`.
+const CONTROL: u16 = 29;
 /// `KEY_CAPSLOCK`.
 const KEY_CAPSLOCK: u16 = 58;
 
@@ -665,6 +670,28 @@ impl Input for Inputs {
         text::write(text);
     }
 
+    fn edit(&self, edit: Edit) {
+        // A field has no use for keys that would do more, as in a terminal.
+        if text::edit(edit) {
+            return;
+        }
+        // Text that is only read, as on a web page.
+        let name = match edit {
+            Edit::Cut => return,
+            Edit::Copy => "C",
+            Edit::SelectAll => "A",
+        };
+        let keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        let layout = keys.layout.as_ref();
+        let code = layout.and_then(|layout| layout::key(layout, name));
+        let key = KEYS.iter().find(|&&(mac, _)| Some(mac) == code);
+        if let Some(&(_, key)) = key {
+            for (key, down) in [(CONTROL, 1), (key, 1), (key, 0), (CONTROL, 0)] {
+                self.keyboard.send(&[(kind::KEY, key, down)]);
+            }
+        }
+    }
+
     fn types(&self, layout: Layout) {
         let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         if keys.layout.as_ref() == Some(&layout) {
@@ -740,6 +767,24 @@ mod tests {
         let touchscreen = events(&kernel, "/dev/input/event0");
         let keyboard = events(&kernel, "/dev/input/event1");
         (inputs, touchscreen, keyboard)
+    }
+
+    #[test]
+    fn text_that_is_no_fields_is_copied_with_keys() {
+        let (inputs, _, keyboard) = inputs();
+        inputs.edit(Edit::Copy);
+        assert_eq!(read(&keyboard), [], "it is not known which");
+        let typed = Layout::all('a');
+        let code = layout::key(&typed, "C").unwrap();
+        let key = KEYS.iter().find(|key| key.0 == code).unwrap().1;
+        inputs.types(typed);
+        inputs.edit(Edit::Copy);
+        let copies = [(1, 29, 1), (1, key, 1), (1, key, 0), (1, 29, 0)];
+        assert_eq!(read(&keyboard), copies);
+        inputs.edit(Edit::Cut);
+        assert_eq!(read(&keyboard), [], "nor is it deleted");
+        inputs.edit(Edit::SelectAll);
+        assert_eq!(read(&keyboard).len(), 4);
     }
 
     #[test]

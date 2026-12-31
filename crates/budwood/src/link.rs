@@ -228,6 +228,8 @@ messages! {
     58 Pad(which: u8, held: u32, sticks: ((i32, i32), (i32, i32)), pulled: (i32, i32));
     /// It is no longer connected.
     59 NoPad(which: u8);
+    /// The user chose this in the Edit menu, by its place in `Edit::ALL`.
+    60 Edit(which: u8);
 
     // Android's.
 
@@ -284,6 +286,8 @@ messages! {
     55 Seen(number: u32);
     /// Whether this app is to listen with the Mac's microphone.
     56 Listen(wanted: bool);
+    /// The app copied this text, which is not to be shown if it is hidden.
+    61 Copied(text: String, hidden: bool);
     /// The answer to `Start` if the app is open in another process, with this
     /// ID, which shows it. This one is to end.
     49 Elsewhere(pid: u32);

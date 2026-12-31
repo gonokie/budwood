@@ -337,6 +337,13 @@ fn names(layout: &Layout) -> BTreeMap<u16, &'static str> {
     names
 }
 
+/// The Mac's key that Android takes for its key `name`.
+pub(crate) fn key(layout: &Layout, name: &str) -> Option<u16> {
+    let names = names(layout);
+    let mut found = names.iter().filter(|&(_, its)| *its == name);
+    found.next().map(|(&code, _)| code)
+}
+
 /// `c` as a map has it.
 fn literal(c: char) -> String {
     format!("'\\u{:04x}'", u32::from(c))
@@ -552,6 +559,13 @@ mod tests {
             circumflex[..3],
             [r"label: '\u005e'", r"base: '\u0302'", r"shift: '\u0308'"]
         );
+
+        // Copying is Control and the key that types C, wherever it is.
+        for (layout, copies, selects) in [("French", 8, 12), ("Russian", 8, 0), ("Dvorak", 34, 0)] {
+            let layout = of(layout);
+            let found = ["C", "A", "no key"].map(|name| super::key(&layout, name));
+            assert_eq!(found, [Some(copies), Some(selects), None]);
+        }
 
         let german = map(&of("German"), GENERIC);
         assert!(german.contains("\nmap key 21 Z\n") && german.contains("\nmap key 44 Y\n"));

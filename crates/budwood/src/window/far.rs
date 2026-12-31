@@ -15,11 +15,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::{LIT, Surface, app, film, listen, notify, place, signs};
+use super::{LIT, Surface, app, board, film, listen, notify, place, signs};
 use crate::apps::{
     Launcher, Manage, OnDone, OnInstall, OnLauncher, OnPermissions, OnStart, OnTask, OnUse, Task,
 };
 use crate::bundle::Setup;
+use crate::clipboard::Copied;
 use crate::compositor::Display;
 use crate::gamepad::Pad;
 use crate::gnss::Position;
@@ -32,7 +33,7 @@ use crate::permissions::Permission;
 use crate::port::Named;
 use crate::scene::Screen;
 use crate::serving;
-use crate::text::{self, Text};
+use crate::text::{self, Edit, Text};
 use crate::turn::Turn;
 
 /// How long a budwood that was started may take to listen, and how long to
@@ -333,6 +334,14 @@ impl Input for Far {
         });
     }
 
+    fn edit(&self, edit: Edit) {
+        let which = Edit::ALL.iter().position(|&other| other == edit);
+        let which = which.and_then(|which| u8::try_from(which).ok());
+        self.say(Message::Edit {
+            which: which.expect("one of few"),
+        });
+    }
+
     fn release(&self) {
         let touched = self.touched.swap(false, Ordering::Relaxed);
         let keys = std::mem::take(&mut *lock(&self.keys));
@@ -475,6 +484,7 @@ impl Shows {
             Message::Locate { wanted } => place::want(wanted),
             Message::Film { wanted } => film::want(wanted),
             Message::Listen { wanted } => listen::want(wanted),
+            Message::Copied { text, hidden } => board::put(Copied { text, hidden }),
             Message::Seen { number } => film::again(number),
             Message::Sheet { number } => {
                 let right = self.pictures.receive();

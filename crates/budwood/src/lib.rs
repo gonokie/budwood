@@ -18,6 +18,7 @@ pub mod bundle;
 pub mod camera;
 mod capture;
 pub mod cli;
+mod clipboard;
 pub mod codec;
 pub mod compositor;
 pub mod connectivity;

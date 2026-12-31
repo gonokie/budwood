@@ -24,6 +24,10 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
   was made a Mac app, once Android and macOS have asked you.
   `--camera picture.png` has them see a picture instead
   ([#595](https://github.com/gonokie/budwood/issues/595)).
+- The Edit menu has Cut, Copy, Paste and Select All. Text that apps copy is on the
+  Mac's clipboard, and passwords are marked there as such. Paste writes the Mac's
+  text into Android's text fields, and nothing else gives it to Android
+  ([#562](https://github.com/gonokie/budwood/issues/562)).
 - Android has the game controllers that are connected to the Mac, up to four, for
   as long as they are: games get their sticks, triggers and buttons
   ([#565](https://github.com/gonokie/budwood/issues/565)).

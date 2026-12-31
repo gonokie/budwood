@@ -171,6 +171,7 @@ macro_rules! send {
 
 pub mod app;
 mod block;
+mod board;
 mod case;
 mod controls;
 pub(crate) mod far;
@@ -187,6 +188,7 @@ mod signs;
 mod spin;
 mod writing;
 
+pub(crate) use board::put;
 use frame::Stage;
 pub(crate) use lender::Lender;
 

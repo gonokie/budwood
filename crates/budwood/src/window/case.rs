@@ -148,6 +148,19 @@ impl Case {
         }
     }
 
+    /// Whether its window has the size for a phone drawn at `scale`, `wide` or
+    /// not.
+    pub(super) fn is_shaped(&self, scale: f64, wide: bool) -> bool {
+        let (width, height) = content(scale, wide, bar_height());
+        let all = Rect {
+            width,
+            height,
+            ..Rect::default()
+        };
+        let all = send!(self.window, c"frameRectForContentRect:", all => Rect; Rect);
+        super::is_as_large(all, send!(self.window, c"frame"; Rect))
+    }
+
     /// Gives its window the size for a phone drawn at `scale`, `wide` or not,
     /// and puts everything in its place. The window's middle stays, if that
     /// fits `visible`.

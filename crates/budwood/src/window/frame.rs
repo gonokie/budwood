@@ -416,6 +416,16 @@ impl Stage {
         });
     }
 
+    /// Gives the window its size again if it is on a screen where that is
+    /// another.
+    pub(super) fn refit(&self) {
+        let old = send!(self.window, c"frame"; Rect);
+        // What turns gets its size at the end.
+        if !spin::goes_on() && !super::is_as_large(self.place(turned()), old) {
+            self.shape(turned(), None);
+        }
+    }
+
     /// Shows the phone, or no longer, now and the next time. Whether it is
     /// shown now.
     pub(super) fn toggle(&self) -> bool {

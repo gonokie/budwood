@@ -568,6 +568,11 @@ fn after(seconds: f64, work: Work, context: *mut c_void) {
     unsafe { dispatch_after_f(when, &raw const _dispatch_main_q, context, work) };
 }
 
+/// Whether two windows are of one size, but for what macOS rounds.
+fn is_as_large(one: Rect, other: Rect) -> bool {
+    (one.width - other.width).abs() <= 1.0 && (one.height - other.height).abs() <= 1.0
+}
+
 /// A view that shows a display, as it is touched.
 #[derive(Debug, Clone, Copy)]
 struct Face {
@@ -1582,6 +1587,18 @@ fn open(app: Id, width: u16, height: u16) -> Option<Window> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_macos_rounds_is_as_large() {
+        let size = |width, height| Rect {
+            width,
+            height,
+            ..Rect::default()
+        };
+        assert!(is_as_large(size(333.0, 746.0), size(333.5, 745.0)));
+        assert!(!is_as_large(size(333.0, 746.0), size(330.0, 746.0)));
+        assert!(!is_as_large(size(333.0, 746.0), size(333.0, 740.0)));
+    }
 
     #[test]
     fn an_icon_is_drawn_in_the_macs_shape() {

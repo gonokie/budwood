@@ -28,6 +28,14 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
   Mac's clipboard, and passwords are marked there as such. Paste writes the Mac's
   text into Android's text fields, and nothing else gives it to Android
   ([#562](https://github.com/gonokie/budwood/issues/562)).
+- The menus have Close Window, Hide, Hide Others and Show All, with the Mac's usual
+  keys. Close Window does what the window's red button does: in the phone's window
+  it ends Android ([#563](https://github.com/gonokie/budwood/issues/563)).
+- Windows fit the screen they are moved to, and a screen that changes
+  ([#563](https://github.com/gonokie/budwood/issues/563)).
+- Apps in windows beside the phone's have the button to go back, and open links in
+  the Mac's browser, as those that are open by themselves do already
+  ([#563](https://github.com/gonokie/budwood/issues/563)).
 - Files that are dropped on a window are copied to Android's Downloads, and apps
   find them at once ([#566](https://github.com/gonokie/budwood/issues/566)).
 - Android has the game controllers that are connected to the Mac, up to four, for

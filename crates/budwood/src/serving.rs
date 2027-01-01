@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::apps::{Launcher, Manage};
+use crate::apps::{Launcher, Manage, Watch};
 use crate::bundle::Setup;
 use crate::camera;
 use crate::clipboard::Copied;
@@ -49,11 +49,6 @@ const IDLE: Duration = Duration::from_secs(30);
 const ENDS: Duration = Duration::from_secs(2);
 /// How long those who join are told why Android ended.
 const TELLS: Duration = Duration::from_secs(1);
-/// How often Android's tasks are looked at after they change, and how long
-/// apart. One that ends is still among them for a while, and Android does not
-/// say when it is not.
-const LOOKS: u32 = 10;
-const APART: Duration = Duration::from_millis(200);
 /// The longest side a display may have, and its fastest rate.
 const LONGEST: i32 = 1 << 14;
 const FASTEST: u16 = 240;
@@ -203,7 +198,7 @@ struct Serving {
     /// Held while an app is given a display.
     opening: Mutex<()>,
     /// How often the displays' tasks are still to be looked at.
-    looks: AtomicU32,
+    looks: Watch,
 }
 
 /// The one of this process, if it runs Android for others.
@@ -285,19 +280,8 @@ pub fn serve(apps: impl Manage + 'static) {
 
 /// Android's tasks are not as they were. This does not wait.
 pub(crate) fn tasks_changed() {
-    if let Some(serving) = SERVING.get()
-        && serving.looks.swap(LOOKS, Ordering::Relaxed) == 0
-    {
-        std::thread::spawn(|| {
-            loop {
-                std::thread::sleep(APART);
-                serving.look_for_covers();
-                // This was the last, unless they changed again.
-                if serving.looks.fetch_sub(1, Ordering::Relaxed) == 1 {
-                    break;
-                }
-            }
-        });
+    if let Some(serving) = SERVING.get() {
+        serving.looks.start(|| serving.look_for_covers());
     }
 }
 
@@ -422,7 +406,7 @@ impl Serving {
             changed: Condvar::new(),
             apps: OnceLock::new(),
             opening: Mutex::default(),
-            looks: AtomicU32::new(0),
+            looks: Watch::new(),
         }
     }
 

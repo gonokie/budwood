@@ -1642,34 +1642,46 @@ static int polls_input(void) {
     return 0;
 }
 
-/* More threads than there are CPUs take turns, each spinning with
- * sched_yield until its own: a thread that yields lets the next one run. */
+/* Many more threads than there are CPUs yield over and over, and count how
+ * often all of them do in between: each that waits goes before one that yields
+ * goes again. If that one keeps its CPU, only those on the others get to. How
+ * long any of it takes, as on a busy host, does not matter. */
 
-#define TURN_THREADS 64
-#define TURN_ROUNDS 20
+#define YIELD_THREADS 128
+#define YIELDS 200
 
-static volatile u32 turn;
+static volatile u32 yields, begun, finished, too_soon;
 
-static int take_turns(void *arg) {
-    u32 own = (u32)(u64)arg;
-    for (u32 round = 0; round < TURN_ROUNDS; round++) {
-        while (__atomic_load_n(&turn, __ATOMIC_ACQUIRE) != round * TURN_THREADS + own)
-            syscall0(NR_sched_yield);
-        __atomic_fetch_add(&turn, 1, __ATOMIC_RELEASE);
+static u32 yield_once(void) {
+    u32 before = __atomic_fetch_add(&yields, 1, __ATOMIC_RELAXED);
+    syscall0(NR_sched_yield);
+    return before;
+}
+
+static int yields_often(void *arg) {
+    (void)arg;
+    u32 soon = 0;
+    __atomic_fetch_add(&begun, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&begun, __ATOMIC_ACQUIRE) < YIELD_THREADS) yield_once();
+    u32 last = yield_once();
+    for (u32 i = 0; i < YIELDS; i++) {
+        u32 now = yield_once();
+        soon += now - last < YIELD_THREADS / 2;
+        last = now;
     }
+    __atomic_fetch_add(&too_soon, soon, __ATOMIC_RELAXED);
+    /* The others count on it until they are done too. */
+    __atomic_fetch_add(&finished, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&finished, __ATOMIC_ACQUIRE) < YIELD_THREADS) yield_once();
     return 0;
 }
 
 static int yielding(void) {
-    static struct thread threads[TURN_THREADS];
-    i64 start[2], end[2];
-    CHECK(syscall2(NR_clock_gettime, 1, start) == 0);
-    for (u64 i = 0; i < TURN_THREADS; i++) spawn(&threads[i], take_turns, (void *)i);
-    for (u64 i = 0; i < TURN_THREADS; i++) join(&threads[i]);
-    CHECK(syscall2(NR_clock_gettime, 1, end) == 0);
-    CHECK(turn == TURN_THREADS * TURN_ROUNDS);
-    put_dec((end[0] - start[0]) * 1000 + (end[1] - start[1]) / 1000000);
-    put(" ms\n");
+    static struct thread threads[YIELD_THREADS];
+    for (u64 i = 0; i < YIELD_THREADS; i++) spawn(&threads[i], yields_often, 0);
+    for (u64 i = 0; i < YIELD_THREADS; i++) join(&threads[i]);
+    put_dec(too_soon * 100 / (YIELD_THREADS * YIELDS));
+    put("% too soon\n");
     return 0;
 }
 

@@ -7,7 +7,9 @@
 //!
 //! The calls and their layouts are Android 16's.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use lx::binder::Sender;
 use lx::binder::host::HostService;
@@ -23,6 +25,7 @@ use crate::scene::Screen;
 use crate::serving;
 use crate::transactions::Composer;
 use crate::web;
+use crate::window::app;
 use crate::windows::WINDOW_MANAGER_INTERFACE;
 
 /// Android's service for tasks, its name, and its calls.
@@ -346,6 +349,39 @@ fn read_covered(data: &[u8]) -> Option<bool> {
     Some(r.i32()? > 1)
 }
 
+/// Looks at Android's tasks for a while after they have changed. One that ends is
+/// still among them for some time, and Android does not say when it is not.
+#[derive(Debug, Default)]
+pub(crate) struct Watch(AtomicU32);
+
+impl Watch {
+    /// How often, and how far apart.
+    const MANY: u32 = 10;
+    const APART: Duration = Duration::from_millis(200);
+
+    pub(crate) const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    /// Has `look` be done so, from now on. This does not wait.
+    pub(crate) fn start(&'static self, look: impl Fn() + Send + 'static) {
+        if self.0.swap(Self::MANY, Ordering::Relaxed) != 0 {
+            // The one that looks goes on for longer.
+            return;
+        }
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Self::APART);
+                look();
+                // This was the last, unless they changed again.
+                if self.0.fetch_sub(1, Ordering::Relaxed) == 1 {
+                    break;
+                }
+            }
+        });
+    }
+}
+
 /// Hears of tasks.
 #[derive(Debug)]
 struct Changes {
@@ -367,12 +403,12 @@ impl HostService for Changes {
 }
 
 /// The calls that have `tasks`, Android's service for them, ask before an
-/// activity starts ([`web`]) and tell of changes, if this runs Android for
-/// others. They are for each display that gets a stack. The last controller
+/// activity starts ([`web`]) and tell of changes, if apps may have windows of
+/// their own. They are for each display that gets a stack. The last controller
 /// counts, and `monkey` leaves none; but every listener is told, so there is
 /// one for each service, the last of which is `heard`.
 pub(crate) fn listen(tasks: u32, heard: &mut Option<u32>) -> Vec<(u32, u32, Parcel)> {
-    if serving::is_on() {
+    if serving::is_on() || app::is_served() {
         listening(tasks, heard)
     } else {
         Vec::new()
@@ -386,7 +422,11 @@ fn listening(tasks: u32, heard: &mut Option<u32>) -> Vec<(u32, u32, Parcel)> {
     if heard.replace(tasks) != Some(tasks) {
         let mut listen = call(TASKS_INTERFACE, &[]);
         listen.service(Arc::new(Changes {
-            on_change: serving::tasks_changed,
+            on_change: if serving::is_on() {
+                serving::tasks_changed
+            } else {
+                app::tasks_changed
+            },
         }));
         calls.push((tasks, REGISTER_TASK_STACK_LISTENER, listen));
     }
@@ -679,7 +719,7 @@ impl Manage for Apps {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use super::*;
 

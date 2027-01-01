@@ -81,6 +81,12 @@ pub(crate) fn pressed() {
     presses.pressed = Some(Instant::now());
 }
 
+/// Something is pressed elsewhere: what opens now is not for that window.
+pub(crate) fn pressed_elsewhere() {
+    let mut presses = PRESSES.lock().unwrap_or_else(PoisonError::into_inner);
+    presses.pressed = None;
+}
+
 fn take_press() -> bool {
     let mut presses = PRESSES.lock().unwrap_or_else(PoisonError::into_inner);
     presses.take(Instant::now())

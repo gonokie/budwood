@@ -46,7 +46,7 @@ starts, which is not seen itself. Closing the window quits the app.
 - **The window** is a phone. A game made for a wide screen opens on its side, and
   Rotate turns other apps, if they take it. The View menu has three sizes, which
   leave the app's layout as it is; Large is smaller where the screen has no room
-  for it. The title bar has buttons for a screenshot, the size and Rotate. Drag
+  for it, also once you move the window to another. The title bar has buttons for a screenshot, the size and Rotate. Drag
   it or the phone's edge to move the window. Each app opens again in the place it
   had.
 - **The mouse** is a finger. On a trackpad, two fingers scroll, a pinch zooms,
@@ -148,6 +148,7 @@ have all of these:
 | Open App in New Window: the app in front, by itself | Command-N |
 | Make Mac App, of the app whose window is in front | |
 | Save Screen, or an app's, where macOS saves its screenshots | Command-S |
+| Close Window, Minimize, Hide, Hide Others | Command-W, Command-M, Command-H, Option-Command-H |
 | Cut, Copy, Paste, Select All | Command-X, Command-C, Command-V, Command-A |
 | Copy Screen, or an app's, to paste in a Mac app | Shift-Command-C |
 | Show Frame: the phone, or the screen alone | Command-B |

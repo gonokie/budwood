@@ -23,7 +23,7 @@ use super::{
     hear, image, is_deactivated, kCAGravityResizeAspect, listener, new_window, now, objc_msgSend,
     observe, pooled, rate, sel_registerName, soon, string,
 };
-use crate::apps::{Launcher, Manage, Task};
+use crate::apps::{Launcher, Manage, Task, Watch};
 use crate::bundle::{self, Setup};
 use crate::compositor::Display;
 use crate::dropped;
@@ -33,6 +33,7 @@ use crate::labels::{self, Label};
 use crate::mouse::Mouse;
 use crate::scene::{Frame, Screen};
 use crate::turn::Turn;
+use crate::web;
 
 #[link(name = "objc")]
 unsafe extern "C" {
@@ -111,6 +112,8 @@ struct App {
     /// Whether it shows anything, and how often that changed.
     filled: AtomicBool,
     changes: AtomicU32,
+    /// Whether something covers what it opened with.
+    covered: AtomicBool,
     /// The gestures on the trackpad there.
     gestures: Mutex<Gestures>,
 }
@@ -367,12 +370,53 @@ pub(super) fn present(picture: Option<&Surface>, turn: Turn, filled: bool) {
 
 /// Something covers the app that is all there is to see, or no longer.
 pub(super) fn cover(is: bool) {
-    unsafe extern "C" fn show(is: *mut c_void) {
-        if let Some(app) = open_ones().first() {
-            pooled(|| send!(app.back, c"setHidden:", is.is_null() => bool; ()));
-        }
+    if let Some(app) = open_ones().first() {
+        app.cover(is);
     }
-    soon(show, without_provenance_mut(usize::from(is)));
+}
+
+/// Android's tasks are not as they were, for windows beside the phone's. This
+/// does not wait.
+pub(crate) fn tasks_changed() {
+    static WATCH: Watch = Watch::new();
+    WATCH.start(|| {
+        for app in open_ones() {
+            if let Some((apps, &id)) = APPS.get().zip(app.id.get()) {
+                let on_use = move |known| {
+                    if let Some(is) = known {
+                        app.cover(is);
+                    }
+                };
+                apps.is_covered(id, Box::new(on_use));
+            }
+        }
+    });
+}
+
+/// Has each window fit the screen it is on by now, once it is no longer
+/// dragged.
+pub(super) fn refit() {
+    /// How long it waits, in seconds, as macOS tells of one change more than
+    /// once.
+    const WAITS: f64 = 0.2;
+    static IS_TO: AtomicBool = AtomicBool::new(false);
+    unsafe extern "C" fn fit(_: *mut c_void) {
+        IS_TO.store(false, Ordering::Relaxed);
+        pooled(|| {
+            if send!(class(c"NSEvent"), c"pressedMouseButtons"; u64) != 0 {
+                return refit();
+            }
+            for app in open_ones() {
+                app.refit();
+            }
+            if !is_alone() {
+                super::controls::refit();
+            }
+        });
+    }
+    if !IS_TO.swap(true, Ordering::Relaxed) {
+        after(WAITS, fit, null_mut());
+    }
 }
 
 /// Ends budwood, as the app that is all there is to see cannot be shown.
@@ -406,13 +450,31 @@ fn of(window: Id) -> Option<Arc<App>> {
     open_ones().into_iter().find(|app| app.window == window)
 }
 
+/// The app whose window is at `address`, if it is still open.
+fn at(address: *mut c_void) -> Option<Arc<App>> {
+    let mut all = open_ones().into_iter();
+    all.find(|app| app.window.addr() == address.addr())
+}
+
 /// Prepares for windows beside `phone`.
 pub(super) fn prepare(phone: Id) {
     let observer = listener(
         c"BudwoodApps",
-        &[(c"rests:", rests), (c"used:", used), (c"closes:", closes)],
+        &[
+            (c"rests:", rests),
+            (c"used:", used),
+            (c"closes:", closes),
+            (c"refits:", refits),
+        ],
     );
     OBSERVER.store(observer.expose_provenance(), Ordering::Relaxed);
+    // Any window is on another screen, or the screens are not as they were.
+    for what in [
+        c"NSWindowDidChangeScreenNotification",
+        c"NSApplicationDidChangeScreenParametersNotification",
+    ] {
+        observe(observer, null_mut(), c"refits:", what);
+    }
     observe(
         observer,
         phone,
@@ -428,6 +490,10 @@ fn observer() -> Id {
 /// The app whose window `notification` is of.
 fn said_by(notification: Id) -> Option<Arc<App>> {
     of(send!(notification, c"object"; Id))
+}
+
+unsafe extern "C" fn refits(_: Id, _: Id, _: Id) {
+    refit();
 }
 
 /// A window has moved.
@@ -638,7 +704,7 @@ pub(super) fn can_rotate() -> Option<bool> {
 }
 
 /// Whether Android runs.
-pub(super) fn is_served() -> bool {
+pub(crate) fn is_served() -> bool {
     APPS.get().is_some()
 }
 
@@ -684,8 +750,18 @@ pub(super) fn heard(event: Id) -> Option<bool> {
         // That is of all windows, wherever AppKit says it is.
         return None;
     }
-    let app = of(send!(event, c"window"; Id))?;
-    if send!(event, c"type"; u64) == event::MOUSE_DOWN {
+    let kind = send!(event, c"type"; u64);
+    let is_press = matches!(kind, event::MOUSE_DOWN | event::KEY_DOWN);
+    let Some(app) = of(send!(event, c"window"; Id)) else {
+        if is_press {
+            web::pressed_elsewhere();
+        }
+        return None;
+    };
+    if is_press {
+        web::pressed();
+    }
+    if kind == event::MOUSE_DOWN {
         frame::carry(app.window, app.view, 0.0, event);
     }
     let Some(inputs) = app.id.get().and_then(|&id| inputs(id)) else {
@@ -785,6 +861,7 @@ impl App {
             settling: AtomicU32::new(0),
             filled: AtomicBool::new(false),
             changes: AtomicU32::new(0),
+            covered: AtomicBool::new(false),
             gestures: Mutex::default(),
         });
         for (method, what) in [
@@ -841,6 +918,31 @@ impl App {
             screen
         };
         send!(screen, c"visibleFrame"; Rect)
+    }
+
+    /// Something covers what it opened with, or no longer: there is a button to
+    /// go back then.
+    fn cover(&self, is: bool) {
+        if self.covered.swap(is, Ordering::Relaxed) == is {
+            return;
+        }
+        unsafe extern "C" fn show(address: *mut c_void) {
+            if let Some(app) = at(address) {
+                let is = app.covered.load(Ordering::Relaxed);
+                pooled(|| send!(app.back, c"setHidden:", !is => bool; ()));
+            }
+        }
+        soon(show, without_provenance_mut(self.window.addr()));
+    }
+
+    /// Gives the window its size again if it is on a screen where that is
+    /// another. It stays where it is otherwise, even in part outside.
+    fn refit(&self) {
+        let visible = self.visible();
+        let wide = self.wide.load(Ordering::Relaxed);
+        if !self.case.is_shaped(case::scale(visible), wide) {
+            self.shape();
+        }
     }
 
     /// Gives the window the size and shape it is to have, and the display.
@@ -1202,11 +1304,7 @@ fn add_text(view: Id) -> Id {
 
 /// The app in the window at `address` was waited for long enough to say so.
 unsafe extern "C" fn say_now(address: *mut c_void) {
-    let app = open_ones().into_iter();
-    let app = app
-        .into_iter()
-        .find(|app| app.window.addr() == address.addr());
-    if let Some(app) = app {
+    if let Some(app) = at(address) {
         pooled(|| send!(app.says, c"setHidden:", false => bool; ()));
     }
 }

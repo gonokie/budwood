@@ -31,6 +31,11 @@ unsafe extern "C" {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
     Quit,
+    Hide,
+    HideOthers,
+    ShowAll,
+    /// Closes the window that is used.
+    Close,
     Press(Button),
     TurnLeft,
     TurnRight,
@@ -58,6 +63,8 @@ enum Command {
 /// `NSEventModifierFlagControl`.
 const SHIFT: u64 = 1 << 17;
 const CONTROL: u64 = 1 << 18;
+/// `NSEventModifierFlagOption`.
+const OPTION: u64 = 1 << 19;
 
 /// A control: what it does, its name in the menu, and its key there, with
 /// Command and others.
@@ -79,11 +86,15 @@ const fn control(does: Command, name: &'static CStr, key: &'static CStr, with: u
 
 /// The menus' controls. The arrow keys are `NSUpArrowFunctionKey` and those
 /// after it. Those the Simulator has too have its keys.
-const CONTROLS: [Control; 25] = [
+const CONTROLS: [Control; 29] = [
+    control(Command::Hide, c"Hide", c"h", 0),
+    control(Command::HideOthers, c"Hide Others", c"h", OPTION),
+    control(Command::ShowAll, c"Show All", c"", 0),
     control(Command::Quit, c"Quit", c"q", 0),
     control(Command::OpenFront, c"Open App in New Window", c"n", 0),
     control(Command::MakeMacApp, c"Make Mac App", c"", 0),
     control(Command::SaveScreen, c"Save Screen", c"s", 0),
+    control(Command::Close, c"Close Window", c"w", 0),
     control(Command::Edit(Edit::Cut), c"Cut", c"x", 0),
     control(Command::Edit(Edit::Copy), c"Copy", c"c", 0),
     control(Command::Paste, c"Paste", c"v", 0),
@@ -126,7 +137,8 @@ impl Command {
     /// Whether it would do something now.
     fn is_of_use(self) -> bool {
         match self {
-            Self::OpenFront => app::is_served(),
+            // It is of the phone's screen.
+            Self::OpenFront => app::is_served() && app::is_shown().is_none(),
             Self::MakeMacApp => app::is_shown().is_some(),
             Self::SaveScreen | Self::CopyScreen => app::is_shown().unwrap_or(true),
             // Without a text field there is nothing to write them in.
@@ -134,7 +146,7 @@ impl Command {
             Self::TurnLeft | Self::TurnRight => {
                 app::can_rotate().unwrap_or_else(|| ASK.get().is_some())
             }
-            Self::Minimize | Self::Float => !key_window().is_null(),
+            Self::Minimize | Self::Float | Self::Close => !key_window().is_null(),
             _ => true,
         }
     }
@@ -145,6 +157,10 @@ impl Command {
         matches!(
             self,
             Self::Quit
+                | Self::Hide
+                | Self::HideOthers
+                | Self::ShowAll
+                | Self::Close
                 | Self::MakeMacApp
                 | Self::Edit(_)
                 | Self::Paste
@@ -165,9 +181,9 @@ const SIZE_ORDER: [Size; 3] = [Size::Small, Size::Medium, Size::Large];
 /// The menus: their titles, and where in [`CONTROLS`] each ends. macOS gives
 /// the first the app's name.
 const MENUS: [(&CStr, usize); 6] = [
-    (TITLE, 1),
-    (c"File", 4),
-    (c"Edit", 10),
+    (TITLE, 4),
+    (c"File", 8),
+    (c"Edit", 14),
     (c"Device", CONTROLS.len() - 6),
     (c"View", CONTROLS.len() - 2),
     (WINDOW, CONTROLS.len()),
@@ -208,6 +224,13 @@ static ACTS_ON: OnceLock<(Arc<Window>, Arc<dyn Input>)> = OnceLock::new();
 pub(super) fn act_on(window: Arc<Window>, inputs: Arc<dyn Input>) {
     // Once: `window::run` does not return if there is a window.
     let _ = ACTS_ON.set((window, inputs));
+}
+
+/// Has the phone's window fit the screen it is on.
+pub(super) fn refit() {
+    if let Some((window, _)) = ACTS_ON.get() {
+        window.stage.refit();
+    }
 }
 
 /// What the controls' keys and buttons go to, once there is a window.
@@ -268,10 +291,20 @@ fn act(command: Command, sender: Id) {
             ask(turned().next(left));
         }
     };
+    let tell = |what: &CStr| {
+        let app = send!(class(c"NSApplication"), c"sharedApplication"; Id);
+        let none: Id = std::ptr::null_mut();
+        send!(app, c"performSelector:withObject:", selector(what) => Id, none => Id; Id);
+    };
     match command {
-        Command::Quit => {
-            let app = send!(class(c"NSApplication"), c"sharedApplication"; Id);
-            send!(app, c"terminate:", std::ptr::null_mut() => Id; ());
+        Command::Quit => tell(c"terminate:"),
+        Command::Hide => tell(c"hide:"),
+        Command::HideOthers => tell(c"hideOtherApplications:"),
+        Command::ShowAll => tell(c"unhideAllApplications:"),
+        Command::Close => {
+            // As if its button was clicked: that of the phone's quits.
+            let close = send!(key_window(), c"standardWindowButton:", 0 => u64; Id);
+            send!(close, c"performClick:", std::ptr::null_mut() => Id; ());
         }
         Command::Press(button) => {
             inputs.button(button, true);

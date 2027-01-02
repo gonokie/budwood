@@ -27,6 +27,8 @@ Usage: budwood [OPTIONS] <PROGRAM> [ARGS...]
        budwood --root <DIR> --app <PACKAGE> [OPTIONS]
        budwood --root <DIR> --window [OPTIONS]
        budwood --prepare <DIR> [--accept-terms | --image <ZIP>]
+       budwood --root <DIR> [OPTIONS] --install [--yes] <APK>...
+       budwood --root <DIR> [OPTIONS] --make-app <PACKAGE>
 
 PROGRAM is a path in the guest's file system: under --root if given. Without
 one, --app and --window start Android, as its init would start Zygote.
@@ -85,6 +87,15 @@ Options:
                        image, of 811 MB, is downloaded from Google, whose
                        terms have to be accepted with --accept-terms, unless
                        --image names one that is there
+      --install [--yes] <APK>...
+                       Install an app in Android: its APK, or all APKs that are
+                       its parts. Android starts for that if no app is open.
+                       budwood does not know whether the app is safe, and asks
+                       you first, unless there is --yes
+      --make-app <PACKAGE>
+                       Make a Mac app of the installed app PACKAGE in
+                       ~/Applications, which opens it with this --root, and
+                       the --vulkan and network options given before this one
   -h, --help           Print help
   -V, --version        Print version
 
@@ -93,10 +104,6 @@ if budwood itself fails.";
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "there is one, and mostly the largest"
-)]
 pub enum Command {
     /// Run a program.
     Run {
@@ -139,10 +146,36 @@ pub enum Command {
         /// Whether the user accepts Google's terms for the image.
         accepts: bool,
     },
+    /// Do something with Android's apps, and end.
+    Manage {
+        /// Android's root.
+        root: PathBuf,
+        /// The host's Vulkan library to draw with.
+        vulkan: Option<PathBuf>,
+        /// What of the Mac's network apps reach besides the internet. Nothing
+        /// if they have no network.
+        network: Option<Vec<SocketAddr>>,
+        /// What to do.
+        does: Manage,
+    },
     /// Print usage.
     Help,
     /// Print the version.
     Version,
+}
+
+/// What there is to do with Android's apps.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Manage {
+    /// Install an app.
+    Install {
+        /// Its parts.
+        apks: Vec<PathBuf>,
+        /// Whether the user need not be asked.
+        agrees: bool,
+    },
+    /// Make a Mac app of this package's.
+    MakeApp(String),
 }
 
 /// The guest RAM to have on a Mac with `memory` bytes: half of it, in whole
@@ -188,8 +221,27 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String
             Some("--trace") => config.trace = true,
             Some("--window") => window = true,
             Some("--app") => {
-                app = Some(parse_app(&args.next().ok_or("--app needs a value")?)?);
+                app = Some(parse_app("--app", args.next())?);
                 window = true;
+            }
+            Some(option @ ("--install" | "--make-app")) => {
+                let does = if option == "--install" {
+                    parse_install(args)?
+                } else {
+                    let package = parse_app(option, args.next())?;
+                    if let Some(other) = args.next() {
+                        let other = other.to_string_lossy();
+                        return Err(format!("{option} takes one package, and not {other}"));
+                    }
+                    Manage::MakeApp(package)
+                };
+                return Ok(Command::Manage {
+                    root: root.ok_or_else(|| format!("{option} needs --root before it"))?,
+                    vulkan,
+                    // Android has one unless it was turned off.
+                    network: (!offline).then(|| config.network.unwrap_or_default()),
+                    does,
+                });
             }
             // For budwood's own use, before the arguments of an app.
             Some("--serve") => {
@@ -316,6 +368,26 @@ fn parse_prepare(
     })
 }
 
+/// What is after `--install`.
+fn parse_install(args: impl Iterator<Item = OsString>) -> Result<Manage, String> {
+    let (mut apks, mut agrees) = (Vec::new(), false);
+    for arg in args {
+        match arg.to_str() {
+            Some("--yes") => agrees = true,
+            Some(option) if option.starts_with('-') => {
+                return Err(format!(
+                    "--install does not take {option}. Other options go before it"
+                ));
+            }
+            _ => apks.push(PathBuf::from(arg)),
+        }
+    }
+    if apks.is_empty() {
+        return Err("--install needs an APK".into());
+    }
+    Ok(Manage::Install { apks, agrees })
+}
+
 /// Zygote's arguments, as its `.rc` file has them.
 const ZYGOTE: [&str; 5] = [
     "-Xzygote",
@@ -364,14 +436,15 @@ fn run(
     }
 }
 
-/// An `--app` value: a package's name.
-fn parse_app(value: &OsString) -> Result<String, String> {
+/// The value of `option`: a package's name.
+fn parse_app(option: &str, value: Option<OsString>) -> Result<String, String> {
+    let value = value.ok_or_else(|| format!("{option} needs a value"))?;
     let legal = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
     value
         .to_str()
         .filter(|name| !name.is_empty() && name.chars().all(legal))
         .map(str::to_owned)
-        .ok_or_else(|| format!("invalid --app value {}", value.to_string_lossy()))
+        .ok_or_else(|| format!("invalid {option} value {}", value.to_string_lossy()))
 }
 
 /// A `--network-allow` value: `ADDRESS:PORT`.
@@ -446,6 +519,50 @@ mod tests {
         assert_eq!((args.len(), &args[0]), (6, &program));
         for few in [&["--root", "/r"][..], &["--app", "a.b"], &["--window"]] {
             assert_eq!(parse_strs(few), Err("missing program".into()), "{few:?}");
+        }
+    }
+
+    #[test]
+    fn apps_are_installed_and_made_mac_apps() {
+        let manage = |vulkan: Option<&str>, network, does| {
+            Ok(Command::Manage {
+                root: "/r".into(),
+                vulkan: vulkan.map(PathBuf::from),
+                network,
+                does,
+            })
+        };
+        let install = |agrees| Manage::Install {
+            apks: vec!["a.apk".into(), "b.apk".into()],
+            agrees,
+        };
+        let on = || Some(Vec::new());
+        let args = ["--root", "/r", "--install", "a.apk", "b.apk"];
+        assert_eq!(parse_strs(&args), manage(None, on(), install(false)));
+        let args = [
+            "--root",
+            "/r",
+            "--no-network",
+            "--install",
+            "a.apk",
+            "b.apk",
+            "--yes",
+        ];
+        assert_eq!(parse_strs(&args), manage(None, None, install(true)));
+        let args = ["--root", "/r", "--vulkan", "/v", "--make-app", "a.b"];
+        let made = Manage::MakeApp("a.b".into());
+        assert_eq!(parse_strs(&args), manage(Some("/v"), on(), made));
+        for wrong in [
+            &["--install", "a.apk"][..],
+            &["--make-app", "a.b"],
+            &["--root", "/r", "--install"],
+            &["--root", "/r", "--install", "--yes"],
+            &["--root", "/r", "--install", "a.apk", "--trace"],
+            &["--root", "/r", "--make-app"],
+            &["--root", "/r", "--make-app", "a/b"],
+            &["--root", "/r", "--make-app", "a.b", "c.d"],
+        ] {
+            assert!(parse_strs(wrong).is_err(), "{wrong:?}");
         }
     }
 

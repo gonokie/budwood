@@ -90,9 +90,10 @@ budwood --prepare ~/android-root --accept-terms
 budwood --root ~/android-root --app com.android.settings
 ```
 
-You can also install any APK, turn an Android app into a clickable `.app`
-bundle for Spotlight and the Dock, boot the full phone launcher, or run
-standalone AArch64 Linux binaries (`budwood ./hello`). See
+You can also install an APK (`--install app.apk`), turn an Android app into a
+clickable `.app` bundle for Spotlight and the Dock (`--make-app PACKAGE`), boot
+the full phone launcher, or run standalone AArch64 Linux binaries
+(`budwood ./hello`). See
 [Run Android](docs/android.md) and [Install](docs/install.md) for details.
 
 ### Optional Mac launcher app

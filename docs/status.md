@@ -42,8 +42,6 @@ Google's image once you accept its terms.
 
 ## Not yet
 
-- **Installing an APK with the command.** The engine can (`budwood::desk`),
-  which is what the budwood app is for; the command has no option for it.
 - **Google Play services**, which the image does not have, so apps that need
   them do not work ([#340](https://github.com/gonokie/budwood/issues/340)).
 - **More of dropping.** APKs that are dropped are not installed, and folders and

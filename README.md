@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/budwood.svg" width="112" height="112" alt="budwood logo: a line-drawn B with a green bud growing from the top of its stem">
+<img src="docs/assets/budwood.svg" width="112" height="112" alt="budwood logo: a pale rootstock diagonally grafted to a sprouting green budwood scion on a dark rounded tile">
 
 # budwood
 

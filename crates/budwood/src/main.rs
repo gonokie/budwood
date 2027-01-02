@@ -3,6 +3,8 @@
 #![allow(clippy::print_stdout, reason = "--help and --version print to stdout")]
 
 use std::ffi::OsString;
+use std::io::IsTerminal as _;
+use std::net::SocketAddr;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -16,11 +18,12 @@ use budwood::audio_hal;
 use budwood::bpfloader;
 use budwood::bundle::{self, Setup};
 use budwood::camera::{self, Cameras};
-use budwood::cli::{self, Command};
+use budwood::cli::{self, Command, Manage};
 use budwood::codec;
 use budwood::compositor::{self, Compositor, Display, HEADLESS};
 use budwood::connectivity::Connectivity;
 use budwood::data;
+use budwood::desk::Desk;
 use budwood::dnsresolver;
 use budwood::gatekeeper;
 use budwood::gnss::{self, Gnss, Position};
@@ -109,18 +112,9 @@ fn main() -> ExitCode {
                 Some(root) if boots => android::environment(root),
                 _ => Vec::new(),
             };
-            let network = match &config.network {
-                None => vec!["--no-network".into()],
-                Some(allowed) => allowed
-                    .iter()
-                    .flat_map(|to| ["--network-allow".into(), to.to_string().into()])
-                    .collect(),
-            };
-            let setup = root.as_ref().map(|root| Setup {
-                root: root.canonicalize().unwrap_or_else(|_| root.clone()),
-                vulkan: vulkan.clone(),
-                network,
-            });
+            let setup = root
+                .as_ref()
+                .map(|root| set_up(root, vulkan.clone(), config.network.as_deref()));
             // The budwood that runs Android for this app does the rest.
             if let (Some(package), None) = (&app, serves) {
                 let Some(setup) = setup.filter(|setup| android::is_android_root(&setup.root))
@@ -186,6 +180,21 @@ fn main() -> ExitCode {
                 ExitCode::from(EXIT_RUNTIME_ERROR)
             }
         },
+        Ok(Command::Manage {
+            root,
+            vulkan,
+            network,
+            does,
+        }) => {
+            let setup = set_up(&root, vulkan.or_else(bundle::vulkan), network.as_deref());
+            match manage(setup, does) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(why) => {
+                    complain(&why);
+                    ExitCode::from(EXIT_RUNTIME_ERROR)
+                }
+            }
+        }
         Ok(Command::Help) => {
             println!("{}", cli::USAGE);
             ExitCode::SUCCESS
@@ -206,6 +215,78 @@ fn serves_others() -> bool {
     std::env::args_os()
         .nth(1)
         .is_some_and(|first| first == "--serve")
+}
+
+/// What apps of the Android at `root` are opened with.
+fn set_up(root: &Path, vulkan: Option<PathBuf>, network: Option<&[SocketAddr]>) -> Setup {
+    let network = match network {
+        None => vec!["--no-network".into()],
+        Some(allowed) => allowed
+            .iter()
+            .flat_map(|to| ["--network-allow".into(), to.to_string().into()])
+            .collect(),
+    };
+    Setup {
+        root: root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
+        vulkan,
+        network,
+    }
+}
+
+/// Does what there is to do with Android's apps, and says what came of it.
+fn manage(setup: Setup, does: Manage) -> Result<(), String> {
+    if !android::is_android_root(&setup.root) {
+        return Err(format!("there is no Android at {}", setup.root.display()));
+    }
+    let root = setup.root.clone();
+    let desk = Desk {
+        setup,
+        program: std::env::current_exe().map_err(|e| format!("cannot find budwood: {e}"))?,
+        hertz: Desk::screen_hertz(),
+    };
+    match does {
+        Manage::Install { apks, agrees } => {
+            let parts = Desk::parts(&apks)?;
+            if !agrees && !may_install(&apks)? {
+                return Err("nothing was installed".into());
+            }
+            eprintln!("installing, which takes longer if Android has to start");
+            let package = desk.install_now(&parts)?;
+            println!("installed {package}");
+            eprintln!(
+                "To open it: budwood --root '{}' --app {package}",
+                root.display()
+            );
+        }
+        Manage::MakeApp(package) => {
+            println!("{}", desk.make_app(&package)?.display());
+        }
+    }
+    Ok(())
+}
+
+/// Asks the user whether to install the app with the parts `apks`.
+fn may_install(apks: &[PathBuf]) -> Result<bool, String> {
+    eprintln!("This app is to be installed:");
+    for apk in apks {
+        eprintln!("  {}", apk.display());
+    }
+    eprintln!(
+        "budwood does not know whether it is safe. Apps act with your Mac user's permissions, \
+         and budwood is not a sandbox: install only what you trust."
+    );
+    if !std::io::stdin().is_terminal() {
+        return Err("nobody is there to ask. Add --yes if you trust the app".into());
+    }
+    eprint!("Install it? [y/N] ");
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| format!("cannot read your answer: {e}"))?;
+    let answer = answer.trim();
+    Ok(["y", "yes"]
+        .iter()
+        .any(|yes| answer.eq_ignore_ascii_case(yes)))
 }
 
 /// Makes an Android root at `root`, and says how far it is.

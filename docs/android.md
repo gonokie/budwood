@@ -2,6 +2,7 @@
 
 - [Build an Android root](#build-an-android-root), once
 - [Open one app](#open-one-app) in a window of its own
+- [Install an app](#install-an-app)
 - [Make a Mac app of it](#make-a-mac-app-of-it)
 - [Run the whole phone](#run-the-whole-phone)
 - [Run Android's programs](#run-androids-programs) in the terminal, one at a time
@@ -99,12 +100,38 @@ the others open on it in about a second. It ends 30 seconds after the last has
 closed. What it says goes to a file in `~/Library/Logs/budwood`, which is new
 each time it starts. Up to eight apps can be open at a time.
 
+## Install an app
+
+`--install` has Android install an APK, and says what the app's package is:
+
+```sh
+budwood --root ~/android-root --install app.apk
+budwood --root ~/android-root --app org.example.app
+```
+
+budwood does not know whether an app is safe, and asks you first: apps act with
+your Mac user's permissions, and budwood is [not a sandbox](../SECURITY.md).
+Scripts, which nobody answers, need `--yes` after `--install`. An app that is there
+already is replaced, and keeps its data, if it is signed with the same key and no
+newer.
+
+Some apps come in parts, such as `base.apk` and `split_config.arm64_v8a.apk`. Give
+them all at once. An `.apkm`, `.apks` or `.xapk` file is a ZIP file of such parts:
+unpack it first. Android starts for this if no app is open, and ends half a minute
+after. The [whole phone](#run-the-whole-phone) must not be open.
+
 ## Make a Mac app of it
 
-Make Mac App, in the File menu, makes a Mac app of the app whose window is in
-front. It goes in the Applications folder of your home folder, with the app's
-icon and name, such as Clock (Android), as the Mac has a Clock too. It opens from
-Finder, Spotlight or the Dock like any other.
+`--make-app` makes a Mac app of an installed one, and says where it is:
+
+```sh
+budwood --root ~/android-root --make-app org.example.app
+```
+
+Make Mac App, in the File menu, does the same for the app whose window is in
+front. The Mac app goes in the Applications folder of your home folder, with the
+app's icon and name, such as Clock (Android), as the Mac has a Clock too. It opens
+from Finder, Spotlight or the Dock like any other.
 
 It uses the same Android root, so keep that where it is, and has a copy of
 budwood in it. Make it again after you update budwood: apps made by different

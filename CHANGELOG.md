@@ -28,6 +28,9 @@ change behaviour. Releases are beta (`-beta.N`) for now, and were alpha before.
   Mac's clipboard, and passwords are marked there as such. Paste writes the Mac's
   text into Android's text fields, and nothing else gives it to Android
   ([#562](https://github.com/gonokie/budwood/issues/562)).
+- `--install` has Android install an app from its APKs, once you have said that you
+  trust it, and `--make-app` makes a Mac app of one that is installed
+  ([#561](https://github.com/gonokie/budwood/issues/561)).
 - The menus have Close Window, Hide, Hide Others and Show All, with the Mac's usual
   keys. Close Window does what the window's red button does: in the phone's window
   it ends Android ([#563](https://github.com/gonokie/budwood/issues/563)).

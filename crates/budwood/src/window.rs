@@ -611,6 +611,14 @@ fn rate(frames: i64) -> u16 {
     u16::try_from(frames).map_or(FASTEST, |frames| frames.min(FASTEST))
 }
 
+/// The refresh rate to give Android for the Mac's screen, without a window.
+pub(crate) fn hertz() -> u16 {
+    pooled(|| {
+        let screen = send!(class(c"NSScreen"), c"mainScreen"; Id);
+        rate(send!(screen, c"maximumFramesPerSecond"; i64))
+    })
+}
+
 impl Window {
     /// What it shows, pixel by pixel, and its size. `None` before Android has
     /// drawn, and while the display is off. Not for the main thread, which the one that shows frames may
